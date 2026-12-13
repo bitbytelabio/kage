@@ -11,7 +11,7 @@ use std::{
 use base64::Engine as _;
 use kage_rpc::{
     paths::create_dir_0700,
-    v1::{CallReq, OpenSessionReq, SessionRef, WatchReq, kage_client::KageClient},
+    v1::{CallReq, Empty, OpenSessionReq, SessionRef, WatchReq, kage_client::KageClient},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -148,6 +148,16 @@ pub(super) enum LiveUpdate {
     Jobs(Vec<Job>),
     Issues(Vec<Issue>),
     Scope(ScopeInfo),
+    /// `history.rm` deleted the exchanges of `hosts` (`None`: every exchange).
+    HistoryRemoved {
+        hosts: Option<Vec<String>>,
+    },
+    /// `history.annotate` wrote `hl`/`note` (`None`: left as it was, `""`: cleared) on `ids`.
+    HistoryAnnotated {
+        ids: Vec<String>,
+        hl: Option<String>,
+        note: Option<String>,
+    },
     Event {
         seq: i64,
         kind: String,
@@ -383,6 +393,9 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
             return Ok(());
         }
     }
+    // Deletes and notes up to this event are in the backlog read next; the watch below replays
+    // them too, and only later ones may change it.
+    let backlog_seq = events_seq(&mut api).await?;
     let mut known = Known::new(KNOWN_CAP);
     let (rows, older, total) = history(&mut api, &mut known, 500, 10, false).await?;
     let mut last_total = total;
@@ -436,6 +449,14 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
                     .strip_prefix("KAGE-EVENT ")
                     .unwrap_or(&event.line)
                     .to_owned();
+                // A replayed event is already in the backlog (seq 0: live, not persisted).
+                let after_backlog = event.seq == 0 || event.seq > backlog_seq;
+                if after_backlog
+                    && let Some(u) = history_update(&event.kind, &event.json)
+                    && !send(u).await
+                {
+                    return Ok(());
+                }
                 let update = LiveUpdate::Event {
                     seq: event.seq,
                     kind: event.kind,
@@ -555,9 +576,74 @@ pub(super) async fn run(socket: PathBuf, since: i64, generation: u64, tx: Tx) {
     }
 }
 
+/// The sequence number of the daemon's latest persisted event (`Status` `events_seq`).
+async fn events_seq(api: &mut Api) -> Result<i64, String> {
+    let status = api
+        .client
+        .status(Empty {})
+        .await
+        .map_err(|s| s.message().to_owned())?
+        .into_inner();
+    let v: Value = serde_json::from_str(&status.json).map_err(|e| e.to_string())?;
+    Ok(v["events_seq"].as_i64().unwrap_or(0))
+}
+
+/// The history change a daemon event reports (`history-rm`, `history-annotate`), from its
+/// JSON; `None` for any other kind or an unreadable payload.
+fn history_update(kind: &str, json: &str) -> Option<LiveUpdate> {
+    #[derive(Deserialize)]
+    struct Removed {
+        hosts: Option<Vec<String>>,
+    }
+    #[derive(Deserialize)]
+    struct Annotated {
+        ids: Vec<String>,
+        hl: Option<String>,
+        note: Option<String>,
+    }
+    match kind {
+        "history-rm" => {
+            let r: Removed = serde_json::from_str(json).ok()?;
+            Some(LiveUpdate::HistoryRemoved { hosts: r.hosts })
+        }
+        "history-annotate" => {
+            let a: Annotated = serde_json::from_str(json).ok()?;
+            Some(LiveUpdate::HistoryAnnotated {
+                ids: a.ids,
+                hl: a.hl,
+                note: a.note,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_events_parse() {
+        let removed = |json| match history_update("history-rm", json) {
+            Some(LiveUpdate::HistoryRemoved { hosts }) => hosts,
+            _ => panic!("not a removal: {json}"),
+        };
+        assert_eq!(removed(r#"{"hosts":null,"all":true,"deleted":3}"#), None);
+        assert_eq!(
+            removed(r#"{"hosts":["a.test"]}"#),
+            Some(vec!["a.test".to_owned()])
+        );
+        let Some(LiveUpdate::HistoryAnnotated { ids, hl, note }) = history_update(
+            "history-annotate",
+            r#"{"ids":["1-1"],"hl":"red","note":null}"#,
+        ) else {
+            panic!("not an annotation");
+        };
+        assert_eq!(ids, ["1-1"]);
+        assert_eq!(hl.as_deref(), Some("red"));
+        assert_eq!(note, None);
+        assert!(history_update("oast", "{}").is_none());
+    }
 
     #[test]
     fn parses_job_and_issue_lists() {

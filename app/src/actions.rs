@@ -119,6 +119,17 @@ pub(super) fn forwarded() -> impl Iterator<Item = Box<dyn Action>> {
     Tool::ALL.into_iter().map(go_action).chain(shell)
 }
 
+/// Whether `action` works unseen: a tool window forwarding it leaves the main window behind.
+pub(super) fn background(action: &dyn Action) -> bool {
+    let name = action.name();
+    [
+        OpenBrowser.name(),
+        ToggleIntercept.name(),
+        RefreshLive.name(),
+    ]
+    .contains(&name)
+}
+
 /// What a palette row does.
 pub(super) enum PaletteRun {
     Action(Box<dyn Action>),
@@ -506,7 +517,7 @@ impl Desktop {
             }
             PaletteRun::RepeaterTab(i) => {
                 self.select_tool(Tool::Repeater, window, cx);
-                self.views.repeater_activate(*i, cx);
+                self.views.repeater_activate(*i, window, cx);
             }
             PaletteRun::Detach(tool) => self.detach(*tool, None, window, cx),
         }
@@ -885,6 +896,25 @@ pub(super) fn animate(el: Div, id: &'static str, cx: &App) -> AnyElement {
 mod tests {
     use super::*;
     use std::prelude::v1::test;
+
+    #[test]
+    fn background_actions_skip_activation() {
+        let unseen: [Box<dyn Action>; 3] = [
+            Box::new(OpenBrowser),
+            Box::new(ToggleIntercept),
+            Box::new(RefreshLive),
+        ];
+        for action in &unseen {
+            assert!(background(&**action), "{}", action.name());
+            assert!(
+                forwarded().any(|f| f.name() == action.name()),
+                "{} is forwarded",
+                action.name()
+            );
+        }
+        assert!(!background(&Palette));
+        assert!(!background(&ImportHar));
+    }
 
     #[test]
     fn go_shortcuts_follow_the_go_menu() {

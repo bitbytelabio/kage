@@ -255,7 +255,7 @@ mod tests {
         assert!(paths.record.is_file(), "kaged wrote its record");
         let socket = Record::read(&paths.record).unwrap().socket;
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        let feed = tokio::spawn(super::super::live::run(socket, 0, 7, tx));
+        let feed = tokio::spawn(super::super::live::run(socket.clone(), 0, 7, tx));
         let mut api = None;
         let mut lists = 0;
         while lists < 3 {
@@ -269,7 +269,9 @@ mod tests {
                 super::super::live::LiveUpdate::Lost(e) => panic!("feed lost: {e}"),
                 super::super::live::LiveUpdate::Event { .. }
                 | super::super::live::LiveUpdate::History { .. }
-                | super::super::live::LiveUpdate::Backlog { .. } => (),
+                | super::super::live::LiveUpdate::Backlog { .. }
+                | super::super::live::LiveUpdate::HistoryRemoved { .. }
+                | super::super::live::LiveUpdate::HistoryAnnotated { .. } => (),
             }
         }
         let plan = super::super::launcher::StartupPlan {
@@ -310,6 +312,46 @@ mod tests {
         )
         .await
         .unwrap();
+        // A delete made before a feed starts is in its backlog: the replayed event changes
+        // nothing; a later one does.
+        let rm_all = || serde_json::json!({"all": true});
+        let _: serde_json::Value =
+            super::super::live::call(&mut api, false, "history.rm", rm_all())
+                .await
+                .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let replay = tokio::spawn(super::super::live::run(socket, 0, 8, tx));
+        let applied = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await.expect("feed update").1 {
+                    super::super::live::LiveUpdate::HistoryRemoved { .. } => break true,
+                    super::super::live::LiveUpdate::Event { kind, .. } if kind == "history-rm" => {
+                        break false;
+                    }
+                    _ => (),
+                }
+            }
+        })
+        .await
+        .expect("the delete is replayed");
+        assert!(!applied, "a replayed delete is not applied to the backlog");
+        let _: serde_json::Value =
+            super::super::live::call(&mut api, false, "history.rm", rm_all())
+                .await
+                .unwrap();
+        let hosts = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let super::super::live::LiveUpdate::HistoryRemoved { hosts } =
+                    rx.recv().await.expect("feed update").1
+                {
+                    break hosts;
+                }
+            }
+        })
+        .await
+        .expect("a live delete reaches the feed");
+        assert_eq!(hosts, None, "delete all");
+        replay.abort();
         let outside = project::Fixture::new("pack");
         let pack = outside.0.join("x.kpack");
         fs::copy(&inside, &pack).unwrap();

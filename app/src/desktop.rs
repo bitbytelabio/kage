@@ -626,7 +626,9 @@ impl Desktop {
     }
 
     fn shutdown(&mut self, cx: &mut App) {
+        // Detached Repeater tabs go to the main Repeater first: one write saves them all.
         self.close_detached(cx);
+        self.views.flush_repeater(cx);
         self.connection.generation += 1;
         let api = self.api.take();
         self.sync_shared(cx);
@@ -734,8 +736,7 @@ impl Desktop {
             ToolEvent::DefaultBrowser(name) => {
                 self.store.prefs.default_browser = name.clone();
                 self.store.queue();
-                self.views.default_browser(name, cx);
-                self.each_detached(cx, |v, _, cx| v.default_browser(name, cx));
+                self.sync_default_browser(cx);
             }
             ToolEvent::InterceptSettings(prefs) => {
                 self.store.prefs.intercept = (**prefs).clone();
@@ -748,14 +749,31 @@ impl Desktop {
                 self.sync_proxy_prefs(from, window, cx);
             }
             ToolEvent::Intercept { on, held } => {
+                let flipped = self.intercept.0 != *on;
                 if self.intercept != (*on, *held) {
                     self.intercept = (*on, *held);
                     cx.notify();
                 }
+                // The other Proxy views reload; they report the same state, which ends here.
+                if flipped {
+                    self.views.intercept_changed(from, window, cx);
+                    self.each_detached(cx, |v, w, cx| v.intercept_changed(from, w, cx));
+                }
             }
             ToolEvent::Detach(tool, handoff) => self.detach(*tool, handoff.clone(), window, cx),
+            ToolEvent::Show(tool) => {
+                window.activate_window();
+                self.select_tool(*tool, window, cx);
+            }
             ToolEvent::ExportHar { host } => self.export_har(host.clone(), window, cx),
         }
+    }
+
+    /// Shows the stored default browser profile in every view.
+    fn sync_default_browser(&self, cx: &mut App) {
+        let name = &self.store.prefs.default_browser;
+        self.views.default_browser(name, cx);
+        self.each_detached(cx, |v, _, cx| v.default_browser(name, cx));
     }
 
     /// Shows the stored intercept rules and history filter in every Proxy view but `from`,
@@ -966,6 +984,14 @@ impl Desktop {
             LiveUpdate::Backlog { rows, older, total } => self
                 .traffic
                 .update(cx, |t, cx| t.push_backlog(rows, older, total, cx)),
+            // Deletes and notes from any client (the CLI, an agent, this app's own calls).
+            LiveUpdate::HistoryRemoved { hosts } => self.traffic.update(cx, |t, cx| match &hosts {
+                Some(h) => t.remove_hosts(h, cx),
+                None => t.clear(cx),
+            }),
+            LiveUpdate::HistoryAnnotated { ids, hl, note } => self.traffic.update(cx, |t, cx| {
+                t.annotate(&ids, hl.as_deref(), note.as_deref(), cx)
+            }),
             LiveUpdate::Issues(issues) => self.issues = issues,
             LiveUpdate::Scope(scope) => {
                 self.views.scope(&scope, cx);

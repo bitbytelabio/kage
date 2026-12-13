@@ -361,6 +361,15 @@ impl BrowserView {
         );
     }
 
+    /// Another view (or Reset preferences) changed the default profile: marks it, emitting
+    /// nothing back.
+    pub(super) fn set_default_browser(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.default != name {
+            name.clone_into(&mut self.default);
+            self.rebuild_table(cx);
+        }
+    }
+
     fn set_default(&mut self, name: String, cx: &mut Context<Self>) {
         self.default = name.clone();
         cx.emit(ToolEvent::DefaultBrowser(name));

@@ -80,7 +80,7 @@ const PAGES: [(Page, &str, &str, &str); 9] = [
 const GROUPS: [(&str, &str); 2] = [("Kage", "Global · Project"), ("User interface", "User")];
 
 pub(super) struct Settings {
-    page: Page,
+    pub page: Page,
     search: Entity<InputState>,
     accent: Entity<InputState>,
     ui: Entity<InputState>,
@@ -160,6 +160,16 @@ impl Settings {
             lists,
             list_errors: HashMap::new(),
         }
+    }
+}
+
+/// The page that edits Kage setting `key`.
+pub(super) fn page_of(key: &str) -> Page {
+    match key {
+        "net.ca_certs" | "net.routes" => Page::Connections,
+        "pools" => Page::Pools,
+        "scan.disabled" | "scan.filters" => Page::Scanner,
+        _ => Page::Proxy,
     }
 }
 
@@ -306,6 +316,10 @@ impl Desktop {
         self.previous = Some(self.root.clone());
         self.apply_preferences(cx);
         self.sync_fields(window, cx);
+        // Open views show the defaults too: the default browser first, as Hold's default
+        // sources follow it.
+        self.sync_default_browser(cx);
+        self.sync_proxy_prefs(None, window, cx);
     }
 
     fn choice(
@@ -650,5 +664,29 @@ impl Desktop {
                     )
                     .child(self.close_button(cx).primary().min_w(px(84.))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
+    use std::prelude::v1::test;
+
+    #[test]
+    fn list_keys_have_pages() {
+        let expected = [
+            ("net.passthrough", Page::Proxy),
+            ("net.intercept_only", Page::Proxy),
+            ("net.ca_certs", Page::Connections),
+            ("net.routes", Page::Connections),
+            ("scan.disabled", Page::Scanner),
+            ("scan.filters", Page::Scanner),
+            ("pools", Page::Pools),
+        ];
+        for (key, _) in kage_settings::LIST_KEYS {
+            let page = expected.iter().find(|(k, _)| *k == key).map(|(_, p)| *p);
+            assert_eq!(Some(page_of(key)), page, "{key}");
+        }
     }
 }

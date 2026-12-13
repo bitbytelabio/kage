@@ -26,13 +26,16 @@ pub(super) struct ToolWindow {
     focus: FocusHandle,
 }
 
-/// Runs `action` in the `main` window and brings it forward.
+/// Runs `action` in the `main` window, bringing it forward unless the action works unseen.
 fn forward(main: AnyWindowHandle, action: &dyn Action, cx: &mut App) {
+    let activate = !actions::background(action);
     let action = action.boxed_clone();
     // The dispatching window stays borrowed until its listener returns.
     cx.defer(move |cx| {
         let _ = main.update(cx, |_, window, cx| {
-            window.activate_window();
+            if activate {
+                window.activate_window();
+            }
             window.dispatch_action(action, cx);
         });
     });
@@ -159,8 +162,27 @@ impl Desktop {
                 Ok((handle, root)) => {
                     let view = root.read(cx).view.clone();
                     let mut subscriptions = view.subscribe(window, cx);
-                    subscriptions.push(cx.observe_release(&root, move |app, _, _| {
+                    subscriptions.push(cx.observe_release(&root, move |app, _, cx| {
+                        // A closed Repeater window's tabs go back to the main Repeater, as
+                        // Burp re-attaches them.
+                        let tabs = app
+                            .detached
+                            .iter()
+                            .find(|d| d.handle == handle)
+                            .map(|d| d.view.repeater_tabs(cx))
+                            .unwrap_or_default();
                         app.detached.retain(|d| d.handle != handle);
+                        if tabs.is_empty() {
+                            return;
+                        }
+                        let this = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            let _ = main.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |app, cx| {
+                                    app.views.repeater_adopt(tabs, window, cx)
+                                });
+                            });
+                        });
                     }));
                     app.detached.push(Detached {
                         view,
@@ -199,6 +221,10 @@ impl Desktop {
     /// Closes every detached window (project switch, quit).
     pub(super) fn close_detached(&mut self, cx: &mut App) {
         for d in std::mem::take(&mut self.detached) {
+            let tabs = d.view.repeater_tabs(cx);
+            if !tabs.is_empty() {
+                self.views.repeater_adopt_unshown(tabs, cx);
+            }
             let _ = d.handle.update(cx, |_, window, _| window.remove_window());
         }
     }

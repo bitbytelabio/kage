@@ -339,6 +339,15 @@ fn default_sources(default_browser: &str) -> BTreeSet<String> {
     BTreeSet::from([String::new(), profile_tag(default_browser)])
 }
 
+/// The sources Intercept holds under `p`: the listed ones, or the defaults when it lists none.
+fn hold_sources(p: &InterceptPrefs, default_browser: &str) -> BTreeSet<String> {
+    if p.sources.is_empty() {
+        default_sources(default_browser)
+    } else {
+        p.sources.iter().cloned().collect()
+    }
+}
+
 /// Checks or unchecks `tag`; never leaves the set empty. "All profiles" and single
 /// profiles exclude each other.
 fn toggle_source(set: &mut BTreeSet<String>, tag: &str) {
@@ -665,11 +674,7 @@ impl ProxyView {
             window,
             cx,
         );
-        let icpt_sources = if intercept.sources.is_empty() {
-            default_sources(&default_browser)
-        } else {
-            intercept.sources.iter().cloned().collect()
-        };
+        let icpt_sources = hold_sources(&intercept, &default_browser);
         let ws_view = view.clone();
         let ws_table = grid::state(
             Grid::new(&[
@@ -1037,9 +1042,7 @@ impl ProxyView {
         cx: &mut Context<Self>,
     ) {
         self.intercept = intercept.clone();
-        if !intercept.sources.is_empty() {
-            self.icpt_sources = intercept.sources.iter().cloned().collect();
-        }
+        self.icpt_sources = hold_sources(intercept, &self.default_browser);
         self.fill_rules(window, cx);
         self.settings = filter.clone();
         // `fill` emits no Change, so the extension subscriptions do not persist these back.
@@ -2588,9 +2591,15 @@ impl ProxyView {
             return;
         }
         let offset = self.ws_loaded;
-        // At most `room` rows, so a page never holds messages past the limit that the next
-        // offset would skip.
-        let limit = room.min(WS_ROWS_PER_REQUEST);
+        // `limit` caps the rows kaged scans. Unfiltered, at most `room` rows, so a page never
+        // holds messages past the limit that the next offset would skip. Filtered pages hold
+        // fewer items than rows: read a full page and keep every match (the list may pass
+        // `ws_limit` by under a page) rather than shrinking pages to the room left.
+        let limit = if self.ws_filtered(cx) {
+            WS_ROWS_PER_REQUEST
+        } else {
+            room.min(WS_ROWS_PER_REQUEST)
+        };
         let mut args = json!({"id": id, "offset": offset, "limit": limit});
         if let Some(dir) = ["", "c2s", "s2c"]
             .get(self.ws_dir)
@@ -3259,5 +3268,21 @@ mod tests {
         toggle_source(&mut s, "");
         toggle_source(&mut s, "profile-a");
         assert_eq!(s, set(&["profile-a"]));
+    }
+
+    #[test]
+    fn hold_sources_default_when_empty() {
+        assert_eq!(
+            hold_sources(&InterceptPrefs::default(), "work"),
+            default_sources("work")
+        );
+        let listed = InterceptPrefs {
+            sources: vec!["x".into()],
+            ..InterceptPrefs::default()
+        };
+        assert_eq!(
+            hold_sources(&listed, "work"),
+            BTreeSet::from(["x".to_owned()])
+        );
     }
 }

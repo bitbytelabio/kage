@@ -317,7 +317,7 @@ mod view {
 
     use super::super::*;
     use super::{KageConfig, Layer, Source, list_text, parse_list, scalar_text};
-    use settings::{Page, heading};
+    use settings::{Page, heading, page_of};
 
     /// How [`Desktop::set_config`] treats the field being edited.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -408,9 +408,14 @@ mod view {
         }
 
         /// Shows `layer`. The field being edited (clicking a button does not blur it) and every
-        /// list editor with unapplied text are saved to the layer they were typed for first;
-        /// a list that does not parse keeps the old layer shown, with its error.
+        /// list editor with unapplied text are saved to the layer they were typed for first,
+        /// and the layer switches once they are; a list that does not parse keeps the old
+        /// layer shown, with its error and its page.
         fn set_layer(&mut self, layer: Layer, window: &mut Window, cx: &mut Context<Self>) {
+            // A reply in flight belongs to the layer shown.
+            if self.settings.config_task.is_some() {
+                return;
+            }
             let Some(cfg) = self.settings.config.clone() else {
                 self.settings.layer = layer;
                 return;
@@ -439,14 +444,17 @@ mod view {
                     Err(e) => errors.push((*key, e)),
                 }
             }
-            if !errors.is_empty() {
+            if let Some((key, e)) = errors.first() {
+                self.settings.page = page_of(key);
+                self.settings.config_error =
+                    Some(format!("{key}: {e} — fix it before switching layer"));
                 self.settings.list_errors.extend(errors);
                 cx.notify();
                 return;
             }
             if !saves.is_empty() {
-                // Edits typed in the new layer before the reply stay.
-                self.config_calls(saves, Refill::KeepEdits { saved: "" }, window, cx);
+                self.config_calls(saves, Refill::All, Some(layer), window, cx);
+                return;
             }
             self.settings.layer = layer;
             self.set_config(cfg, Refill::All, window, cx);
@@ -462,15 +470,17 @@ mod view {
             cx: &mut Context<Self>,
         ) {
             let refill = Refill::KeepEdits { saved: key };
-            self.config_calls(vec![(key, value)], refill, window, cx);
+            self.config_calls(vec![(key, value)], refill, None, window, cx);
         }
 
         /// [`Self::config_call`] for each `(key, value)` in turn, so the reply shown, the
-        /// last one, holds every change.
+        /// last one, holds every change. With `then`, that layer is shown once they all
+        /// succeed; a failure keeps the layer and the typed text as they are.
         fn config_calls(
             &mut self,
             saves: Vec<(&'static str, Option<Value>)>,
             refill: Refill,
+            then: Option<Layer>,
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
@@ -498,9 +508,13 @@ mod view {
                 },
                 move |app: &mut Self, result: Result<KageConfig, String>, window, cx| {
                     app.settings.config_task = None;
-                    match result {
-                        Ok(cfg) => app.set_config(cfg, refill, window, cx),
-                        Err(e) => {
+                    match (result, then) {
+                        (Ok(cfg), Some(layer)) => {
+                            app.settings.layer = layer;
+                            app.set_config(cfg, Refill::All, window, cx);
+                        }
+                        (Ok(cfg), None) => app.set_config(cfg, refill, window, cx),
+                        (Err(e), _) => {
                             app.settings.config_error = Some(e);
                             cx.notify();
                         }

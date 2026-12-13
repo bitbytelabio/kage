@@ -458,11 +458,15 @@ impl HistoryTable {
         for (tool, label) in sends {
             let send = self.send.clone();
             let exchanges = exchanges.clone();
-            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                for handoff in exchanges.iter() {
-                    send(ToolEvent::SendTo(tool, handoff.clone()), window, cx);
-                }
-            }));
+            // Decoder shows one chain: several exchanges would replace each other.
+            let single_only = tool == Tool::Decoder && exchanges.len() > 1;
+            menu = menu.item(PopupMenuItem::new(label).disabled(single_only).on_click(
+                move |_, window, cx| {
+                    for handoff in exchanges.iter() {
+                        send(ToolEvent::SendTo(tool, handoff.clone()), window, cx);
+                    }
+                },
+            ));
         }
 
         // Highlight ▸: checked when every target has that colour.
@@ -879,6 +883,9 @@ pub(in crate::desktop) struct HistoryPane {
     full: bool,
     /// The selected exchange's note.
     note: Entity<InputState>,
+    /// The note text last filled into `note` (or saved from it): while the input still holds
+    /// it, a note changed elsewhere replaces it.
+    note_shown: String,
     note_task: Option<Task<()>>,
     copy_task: Option<Task<()>>,
     scope_task: Option<Task<()>>,
@@ -909,6 +916,7 @@ impl HistoryPane {
             cx.observe_in(&traffic, window, |pane, _, window, cx| {
                 pane.recompute(cx);
                 pane.pump(window, cx);
+                pane.sync_selection(window, cx);
             }),
             cx.subscribe_in(&table, window, |pane, _, event: &TableEvent, window, cx| {
                 if let TableEvent::SelectRow(ix) = event {
@@ -949,6 +957,7 @@ impl HistoryPane {
             shown: None,
             full: true,
             note,
+            note_shown: String::new(),
             note_task: None,
             copy_task: None,
             scope_task: None,
@@ -1253,7 +1262,8 @@ impl HistoryPane {
         let url = row.url.clone();
         let note = row.note.clone();
         self.selected = Some(id.clone());
-        fill(&self.note, note, window, cx);
+        fill(&self.note, note.clone(), window, cx);
+        self.note_shown = note;
         self.request.update(cx, |v, cx| {
             v.load(Some(id.clone()), window, cx);
             v.set_url(Some(url.clone()));
@@ -1265,15 +1275,32 @@ impl HistoryPane {
         cx.notify();
     }
 
-    /// Empties the viewers when the selected exchange is no longer loaded (deleted).
-    fn forget_missing_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.is_none() || self.selection(cx).is_some() {
+    /// Follows the selected exchange in `Traffic`: empties the viewers when it is no longer
+    /// loaded (deleted), and shows a note changed elsewhere unless one is being typed.
+    fn sync_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = &self.selected else {
             return;
-        }
-        self.selected = None;
-        fill(&self.note, "", window, cx);
-        self.request.update(cx, |v, cx| v.load(None, window, cx));
-        self.response.update(cx, |v, cx| v.load(None, window, cx));
+        };
+        let note = match self.traffic.read(cx).find(id) {
+            None => None,
+            Some(row) => {
+                let typed = self.note.read(cx).value();
+                if !note_refill(&self.note_shown, &typed, &row.note) {
+                    return;
+                }
+                Some(row.note.clone())
+            }
+        };
+        let Some(note) = note else {
+            self.selected = None;
+            fill(&self.note, "", window, cx);
+            self.note_shown.clear();
+            self.request.update(cx, |v, cx| v.load(None, window, cx));
+            self.response.update(cx, |v, cx| v.load(None, window, cx));
+            return;
+        };
+        fill(&self.note, note.clone(), window, cx);
+        self.note_shown = note;
     }
 
     pub(in crate::desktop) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1284,6 +1311,7 @@ impl HistoryPane {
         self.confirm = None;
         self.selected = None;
         fill(&self.note, "", window, cx);
+        self.note_shown.clear();
         self.table.update(cx, |t, cx| t.clear_selection(cx));
         self.request.update(cx, |v, cx| v.load(None, window, cx));
         self.response.update(cx, |v, cx| v.load(None, window, cx));
@@ -1364,9 +1392,14 @@ impl HistoryPane {
             move |pane: &mut Self, result: Result<Value, String>, _, cx| {
                 pane.note_task = None;
                 match result {
-                    Ok(_) => pane
-                        .traffic
-                        .update(cx, |t, cx| t.annotate(&[id], None, Some(&note), cx)),
+                    Ok(_) => {
+                        // A later note is shown over this one only while the input holds it.
+                        if pane.selected.as_deref() == Some(id.as_str()) {
+                            pane.note_shown.clone_from(&note);
+                        }
+                        pane.traffic
+                            .update(cx, |t, cx| t.annotate(&[id], None, Some(&note), cx));
+                    }
                     Err(e) => pane.error = Some(format!("Cannot save the note: {e}")),
                 }
             },
@@ -1476,9 +1509,9 @@ impl HistoryPane {
             move |pane: &mut Self, result: Result<Value, String>, window, cx| {
                 pane.delete_task = None;
                 match (result, confirm) {
+                    // The `Traffic` observer forgets a deleted selection.
                     (Ok(_), Confirm::Hosts(hosts)) => {
                         pane.traffic.update(cx, |t, cx| t.remove_hosts(&hosts, cx));
-                        pane.forget_missing_selection(window, cx);
                     }
                     (Ok(_), Confirm::All) => {
                         pane.traffic.update(cx, |t, cx| t.clear(cx));
@@ -1690,11 +1723,24 @@ impl Render for HistoryPane {
     }
 }
 
+/// Whether the note input should show the row's note `row`: it changed from the one shown and
+/// the input still holds that one (nothing typed over it).
+fn note_refill(shown: &str, typed: &str, row: &str) -> bool {
+    row != shown && typed.trim() == shown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
+
+    #[test]
+    fn note_refills_only_untouched_input() {
+        assert!(note_refill("a", "a", "b"));
+        assert!(!note_refill("a", "a x", "b"), "typed text stays");
+        assert!(!note_refill("a", "a", "a"), "unchanged note");
+    }
 
     #[test]
     fn groups_thousands() {

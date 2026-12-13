@@ -2,7 +2,13 @@
 //! (every match highlighted), or a regex with captures in the replacement (matched off the UI
 //! thread, every match filled).
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+};
 
 use gpui::{
     component::{
@@ -55,6 +61,10 @@ pub(super) struct FindBar {
     search: Option<Task<()>>,
     /// Throttles searching again while the target is edited.
     edit_debounce: Debounce,
+    /// Throttles regex searches while the query is typed.
+    query_debounce: Debounce,
+    /// Set to stop the running regex search (a newer one, closing, leaving regex mode).
+    stop: Arc<AtomicBool>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
     target_subscription: Subscription,
@@ -62,8 +72,14 @@ pub(super) struct FindBar {
 
 impl EventEmitter<FindClosed> for FindBar {}
 
-/// The non-empty matches of `pattern` in `text`, or the pattern's error.
-pub(super) fn regex_matches(text: &str, pattern: &str, case: bool) -> Result<Found, String> {
+/// The non-empty matches of `pattern` in `text`, or the pattern's error; stops early once
+/// `stop` is set.
+fn regex_matches(
+    text: &str,
+    pattern: &str,
+    case: bool,
+    stop: &AtomicBool,
+) -> Result<Found, String> {
     if pattern.is_empty() {
         return Ok((Vec::new(), false));
     }
@@ -72,6 +88,7 @@ pub(super) fn regex_matches(text: &str, pattern: &str, case: bool) -> Result<Fou
         .find_iter(text)
         .map(|m| m.range())
         .filter(|r| !r.is_empty())
+        .take_while(|_| !stop.load(Relaxed))
         .take(REGEX_MATCHES + 1)
         .collect();
     let truncated = matches.len() > REGEX_MATCHES;
@@ -94,6 +111,23 @@ fn replace_matches(text: &str, re: &Regex, rep: &str) -> String {
     }
     out.push_str(&text[copied..]);
     out
+}
+
+/// `rep` expanded for the match of `re` at `range` in `text`; `None` when `range` is no longer
+/// a match there (the text changed since the search).
+fn expand_at(re: &Regex, text: &str, range: Range<usize>, rep: &str) -> Option<String> {
+    if range.end > text.len()
+        || !text.is_char_boundary(range.start)
+        || !text.is_char_boundary(range.end)
+    {
+        return None;
+    }
+    let caps = re
+        .captures_at(text, range.start)
+        .filter(|c| c.get(0).is_some_and(|m| m.range() == range))?;
+    let mut out = String::new();
+    caps.expand(rep, &mut out);
+    Some(out)
 }
 
 fn compile(pattern: &str, case: bool) -> Result<Regex, String> {
@@ -132,6 +166,14 @@ impl FindBar {
             &query,
             window,
             |bar, _, e: &InputEvent, window, cx| match e {
+                // A regex runs once typing pauses: every keystroke would rescan the target.
+                InputEvent::Change if bar.regex => {
+                    bar.current = None;
+                    bar.reveal = true;
+                    bar.search = None;
+                    bar.query_debounce
+                        .schedule(window, cx, 150, FindBar::search);
+                }
                 InputEvent::Change => bar.refresh(window, cx),
                 InputEvent::PressEnter { shift, .. } => bar.step(!*shift, window, cx),
                 _ => (),
@@ -152,6 +194,8 @@ impl FindBar {
             highlights: None,
             search: None,
             edit_debounce: Debounce::default(),
+            query_debounce: Debounce::default(),
+            stop: Arc::default(),
             error: None,
             _subscriptions: subscriptions,
             target_subscription,
@@ -214,7 +258,9 @@ impl FindBar {
     /// Ends the search: no highlights remain.
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
         self.search = None;
+        self.stop.store(true, Relaxed);
         self.edit_debounce.cancel();
+        self.query_debounce.cancel();
         self.clear_highlights(cx);
         self.target.update(cx, |e, cx| e.close_search(cx));
     }
@@ -236,13 +282,26 @@ impl FindBar {
         let query = self.query_text(cx);
         self.error = None;
         if !self.regex {
-            self.reveal = false;
+            let reveal = std::mem::take(&mut self.reveal);
             let case = self.case;
-            self.target
-                .update(cx, |e, cx| e.set_search_query(query, !case, cx));
+            self.target.update(cx, |e, cx| {
+                e.set_search_query(query, !case, cx);
+                // The engine only marks its current match: select it (and so scroll to it), as
+                // the next step moves past it.
+                if reveal {
+                    let m = &e.search_session().matcher;
+                    let r = m.current().and_then(|i| m.matched_ranges().get(i).cloned());
+                    if let Some(r) = r {
+                        e.set_selected_range(r, cx);
+                    }
+                }
+            });
             cx.notify();
             return;
         }
+        // A newer search, or none: the running one stops scanning.
+        self.stop.store(true, Relaxed);
+        self.stop = Arc::default();
         if query.is_empty() {
             self.search = None;
             self.show_matches(Ok((Vec::new(), false)), cx);
@@ -251,10 +310,13 @@ impl FindBar {
         // The rope clone shares its chunks: the copy into one string happens off the UI thread.
         let text = self.target.read(cx).text().clone();
         let case = self.case;
-        let job = cx
-            .global::<Shared>()
-            .runtime
-            .spawn_blocking(move || regex_matches(&text.to_string(), &query, case));
+        let stop = self.stop.clone();
+        let job = cx.global::<Shared>().runtime.spawn_blocking(move || {
+            if stop.load(Relaxed) {
+                return Ok((Vec::new(), false));
+            }
+            regex_matches(&text.to_string(), &query, case, &stop)
+        });
         self.search = Some(cx.spawn_in(window, async move |bar, cx| {
             let Ok(found) = job.await else { return };
             let _ = bar.update(cx, |bar, cx| bar.show_matches(found, cx));
@@ -332,10 +394,13 @@ impl FindBar {
                 .update(cx, |e, cx| e.set_selected_range(range, cx));
         } else {
             self.target.update(cx, |e, cx| {
-                if forward {
-                    e.next_search_match(cx);
+                let r = if forward {
+                    e.next_search_match(cx)
                 } else {
-                    e.previous_search_match(cx);
+                    e.previous_search_match(cx)
+                };
+                if let Some(r) = r {
+                    e.set_selected_range(r, cx);
                 }
             });
         }
@@ -358,22 +423,21 @@ impl FindBar {
         };
         let text = self.target.read(cx).value();
         // The match again, anchored where it was, for its captures.
-        let Some(caps) = re
-            .captures_at(&text, range.start)
-            .filter(|c| c.get(0).is_some_and(|m| m.range() == range))
-        else {
+        let Some(expanded) = expand_at(&re, &text, range.clone(), &rep) else {
             self.refresh(window, cx);
             return;
         };
-        let mut expanded = String::new();
-        caps.expand(&rep, &mut expanded);
         self.target.update(cx, |e, cx| {
             e.set_selected_range(range, cx);
             e.replace(expanded, window, cx);
         });
-        // The same index is now the next match: select it once the search is back.
-        self.reveal = true;
-        self.search(window, cx);
+        // The same index is now the next match: select it once the search is back. The edit's
+        // Change (queued above) cancels any search started now: search after it.
+        cx.defer_in(window, |bar, window, cx| {
+            bar.edit_debounce.cancel();
+            bar.reveal = true;
+            bar.search(window, cx);
+        });
     }
 
     fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -401,6 +465,8 @@ impl FindBar {
         self.matches.clear();
         self.truncated = false;
         self.search = None;
+        self.stop.store(true, Relaxed);
+        self.query_debounce.cancel();
         if on {
             self.target.update(cx, |e, cx| e.close_search(cx));
         } else {
@@ -534,27 +600,58 @@ mod tests {
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
 
+    fn go() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
+    #[test]
+    fn expand_at_refuses_stale_ranges() {
+        let re = |p| compile(p, false).expect("valid pattern");
+        assert_eq!(expand_at(&re(r"\d+"), "a1", 5..7, "x"), None);
+        assert_eq!(
+            expand_at(&re(r"\d+"), "a12b", 1..3, "<$0>"),
+            Some("<12>".into())
+        );
+        assert_eq!(expand_at(&re(r"\d+"), "a12b", 1..2, "x"), None);
+        assert_eq!(expand_at(&re(r"\d+"), "é1", 1..2, "x"), None);
+    }
+
+    #[test]
+    fn regex_matching_stops() {
+        assert_eq!(
+            regex_matches("a1 b22", r"\d+", false, &AtomicBool::new(true)),
+            Ok((vec![], false))
+        );
+    }
+
     #[test]
     fn regex_matching() {
         assert_eq!(
-            regex_matches("a1 b22 c", r"\d+", false),
+            regex_matches("a1 b22 c", r"\d+", false, &go()),
             Ok((vec![1..2, 4..6], false))
         );
         let exact: Vec<Range<usize>> = std::iter::once(3..5).collect();
-        assert_eq!(regex_matches("Ab ab", "ab", true), Ok((exact, false)));
         assert_eq!(
-            regex_matches("Ab ab", "ab", false),
+            regex_matches("Ab ab", "ab", true, &go()),
+            Ok((exact, false))
+        );
+        assert_eq!(
+            regex_matches("Ab ab", "ab", false, &go()),
             Ok((vec![0..2, 3..5], false))
         );
-        assert_eq!(regex_matches("abc", "x*", false), Ok((vec![], false)));
-        assert_eq!(regex_matches("abc", "", false), Ok((vec![], false)));
-        assert!(regex_matches("abc", "(", false).is_err());
+        assert_eq!(
+            regex_matches("abc", "x*", false, &go()),
+            Ok((vec![], false))
+        );
+        assert_eq!(regex_matches("abc", "", false, &go()), Ok((vec![], false)));
+        assert!(regex_matches("abc", "(", false, &go()).is_err());
     }
 
     #[test]
     fn regex_matches_are_capped() {
-        let count =
-            |n: usize| regex_matches(&"a".repeat(n), "a", false).map(|(m, more)| (m.len(), more));
+        let count = |n: usize| {
+            regex_matches(&"a".repeat(n), "a", false, &go()).map(|(m, more)| (m.len(), more))
+        };
         assert_eq!(count(REGEX_MATCHES), Ok((REGEX_MATCHES, false)));
         assert_eq!(count(REGEX_MATCHES + 1), Ok((REGEX_MATCHES, true)));
         assert_eq!(count(REGEX_MATCHES + 5), Ok((REGEX_MATCHES, true)));

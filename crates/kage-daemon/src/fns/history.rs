@@ -856,7 +856,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("history.annotate", Effect::Mutates)
             .idempotent()
-            .doc("Marks exchanges for triage: a highlight colour and/or a note, shown as `hl` and `note` on history.ls, history.get and search rows. Only the fields passed change; \"\" clears one. Returns {n: ids written}.")
+            .doc("Marks exchanges for triage: a highlight colour and/or a note, shown as `hl` and `note` on history.ls, history.get and search rows. Only the fields passed change; \"\" clears one. Returns {n: ids written}. Emits a history-annotate event.")
             .arg("ids", "array", "exchange ids or handles (1 to 10000)")
             .returns("map")
             .example(r#"history.annotate(["1765000000-12"], #{hl: "red", note: "IDOR candidate"})"#)
@@ -869,6 +869,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             blocking(cx, move |cx| {
                 let x = Annotate::parse(&Args::new("history.annotate", &v))?;
                 let n = x.write(&cx.d.state.conn(), now())?;
+                cx.d.events.emit(
+                    "history-annotate",
+                    &cx.s.id,
+                    &format!("n={n}"),
+                    json!({"ids": x.ids, "hl": x.hl, "note": x.note}),
+                );
                 Ok(json!({"n": n}))
             })
         },

@@ -12,6 +12,7 @@ use super::{
     history::filter::FilterSettings,
     live::{self, Api},
     preferences::{InterceptPrefs, Tool},
+    repeater::SavedTab,
     theme::Metrics,
     websocket::WsHandoff,
 };
@@ -43,8 +44,8 @@ pub(super) enum Handoff {
     },
     /// A WebSocket (and one of its messages) for the Repeater.
     WebSocket(WsHandoff),
-    /// A whole Repeater HTTP tab ("Move to new window").
-    RepeaterTab(Box<RepeaterTab>),
+    /// A whole Repeater tab of any kind (Move to new window, a closed Repeater window).
+    RepeaterTab(Box<SavedTab>),
 }
 
 /// A Repeater HTTP tab's state, as moved between windows and saved with the project.
@@ -134,6 +135,8 @@ pub(super) enum ToolEvent {
     },
     /// Opens the tool in a window of its own, then hands it `Handoff`.
     Detach(Tool, Option<Handoff>),
+    /// Shows the tool in the main window.
+    Show(Tool),
     /// "Export HAR…", of one host or every exchange.
     ExportHar {
         host: Option<String>,
@@ -157,13 +160,45 @@ where
     F: FnOnce(Api) -> Fut,
     Fut: Future<Output = Result<T, String>> + Send + 'static,
 {
+    spawn_with(window, cx, false, work, done)
+}
+
+/// Aborts the tokio task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// [`spawn`]; with `abort`, dropping the returned task also aborts `work` (and so the call
+/// in flight).
+fn spawn_with<V, T, F, Fut>(
+    window: &Window,
+    cx: &mut Context<V>,
+    abort: bool,
+    work: F,
+    done: impl FnOnce(&mut V, Result<T, String>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()>
+where
+    V: 'static,
+    T: Send + 'static,
+    F: FnOnce(Api) -> Fut,
+    Fut: Future<Output = Result<T, String>> + Send + 'static,
+{
     let shared = cx.global::<Shared>();
     let generation = shared.generation;
     let job = shared
         .api
         .clone()
         .map(|api| shared.runtime.spawn(work(api)));
+    let abort_on_drop = job
+        .as_ref()
+        .filter(|_| abort)
+        .map(|j| AbortOnDrop(j.abort_handle()));
     cx.spawn_in(window, async move |this, cx| {
+        let _abort = abort_on_drop;
         let result = match job {
             None => Err(OFFLINE.to_owned()),
             Some(job) => job.await.map_err(|e| e.to_string()).and_then(|r| r),
@@ -196,6 +231,29 @@ where
     spawn(
         window,
         cx,
+        move |mut api| async move { live::call::<T>(&mut api, !rw, f, args).await },
+        done,
+    )
+}
+
+/// [`request`] whose call is aborted when the returned task is dropped (Cancel), for calls
+/// safe to stop halfway.
+pub(super) fn request_abortable<V, T>(
+    window: &Window,
+    cx: &mut Context<V>,
+    rw: bool,
+    f: &'static str,
+    args: Value,
+    done: impl FnOnce(&mut V, Result<T, String>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()>
+where
+    V: 'static,
+    T: DeserializeOwned + Send + 'static,
+{
+    spawn_with(
+        window,
+        cx,
+        true,
         move |mut api| async move { live::call::<T>(&mut api, !rw, f, args).await },
         done,
     )
@@ -404,5 +462,33 @@ impl Debounce {
     pub(super) fn cancel(&mut self) {
         self.task = None;
         self.pending.set(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    };
+
+    #[test]
+    fn abort_on_drop_stops_the_task() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let ran = Arc::new(AtomicBool::new(false));
+        rt.block_on(async {
+            let flag = ran.clone();
+            let job = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                flag.store(true, SeqCst);
+            });
+            drop(AbortOnDrop(job.abort_handle()));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        assert!(!ran.load(SeqCst), "the dropped guard aborts the task");
     }
 }

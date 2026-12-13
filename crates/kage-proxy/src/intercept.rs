@@ -871,11 +871,7 @@ impl Intercept {
                 Verdict::Forward
             }
             Some(Decision::Forward(Some(edit))) => {
-                let keep = edit.body.is_none();
-                edit.apply(flow, phase);
-                if keep {
-                    restore_encoding(flow, phase, encoded);
-                }
+                forward_edit(flow, phase, edit, encoded);
                 Verdict::Forward
             }
             Some(Decision::Drop) => Verdict::Drop,
@@ -967,6 +963,24 @@ fn decode_for_hold(flow: &mut Flow, phase: InterceptPhase) -> Option<Encoded> {
         body: std::mem::replace(body, plain),
         encoding: header.values("Content-Encoding").to_vec(),
     })
+}
+
+/// Applies `edit` to the held message; when it leaves the (decoded) body as it was (the app
+/// sends the body back with every edit), the encoded body and its `Content-Encoding` go back
+/// too, so a header-only edit never sends the decoded body under the encoded one's headers.
+fn forward_edit(flow: &mut Flow, phase: InterceptPhase, edit: Edit, encoded: Option<Encoded>) {
+    let unchanged = match (&edit.body, phase) {
+        (None, _) => true,
+        (Some(b), InterceptPhase::Request) => *b == flow.request.body,
+        (Some(b), InterceptPhase::Response) => {
+            flow.response.as_ref().and_then(|r| r.body.as_ref()) == Some(b)
+        }
+        (Some(_), InterceptPhase::Ws) => false,
+    };
+    edit.apply(flow, phase);
+    if unchanged {
+        restore_encoding(flow, phase, encoded);
+    }
 }
 
 /// Puts the encoded body and its `Content-Encoding` back (once).
@@ -1173,6 +1187,43 @@ mod tests {
             ..InterceptEdit::default()
         })
         .expect("edit")
+    }
+
+    #[test]
+    fn intercept_header_edit_restores_encoding() {
+        let edit = |body: &str| {
+            Edit::parse(InterceptEdit {
+                headers: Some(vec![
+                    ("Content-Length".into(), "99".into()),
+                    ("ETag".into(), "\"1\"".into()),
+                    ("X-New".into(), "1".into()),
+                ]),
+                body: Some(body.to_owned()),
+                ..InterceptEdit::default()
+            })
+            .expect("edit")
+        };
+        let gz = || {
+            Some(Encoded {
+                body: b"GZ".to_vec(),
+                encoding: vec![b"gzip".to_vec()],
+            })
+        };
+        let mut flow = held_flow();
+        forward_edit(&mut flow, InterceptPhase::Response, edit("abc"), gz());
+        let resp = flow.response.as_ref().expect("response");
+        assert_eq!(resp.body.as_deref(), Some(&b"GZ"[..]), "encoded body back");
+        assert_eq!(resp.header.get("Content-Encoding"), "gzip");
+        assert_eq!(resp.header.get("ETag"), "\"1\"");
+        assert_eq!(resp.header.get("X-New"), "1");
+        let mut flow = held_flow();
+        forward_edit(&mut flow, InterceptPhase::Response, edit("abcd"), gz());
+        let resp = flow.response.as_ref().expect("response");
+        assert_eq!(resp.body.as_deref(), Some(&b"abcd"[..]));
+        assert!(
+            !resp.header.has("Content-Encoding"),
+            "the edited body is sent plain"
+        );
     }
 
     #[test]

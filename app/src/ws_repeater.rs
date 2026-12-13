@@ -116,10 +116,37 @@ struct LiveSocket {
 #[serde(default)]
 struct Replayed {
     id: String,
+    /// The handshake's HTTP status (`0`: no response).
+    s: i64,
     sent: i64,
     received: i64,
     closed: bool,
     close_code: Value,
+}
+
+/// The status line of a new connection, or why there was none (no exchange recorded: the
+/// upgrade was refused or the connection failed).
+fn replay_outcome(r: &Replayed) -> Result<String, String> {
+    if r.id.is_empty() {
+        return Err(if r.s == 0 {
+            "The WebSocket connection failed".to_owned()
+        } else {
+            format!("The server refused the WebSocket upgrade (HTTP {})", r.s)
+        });
+    }
+    let mut status = format!(
+        "New connection {}: sent {}, received {}",
+        short_id(&r.id),
+        r.sent,
+        r.received
+    );
+    if r.closed {
+        match r.close_code.as_i64() {
+            Some(code) => status.push_str(&format!(", closed {code}")),
+            None => status.push_str(", closed"),
+        }
+    }
+    Ok(status)
 }
 
 /// A history row: the connection it came from (`live` or `replay <id>`) and the message.
@@ -162,8 +189,9 @@ pub(super) struct WsRepeater {
     replay: Option<Task<()>>,
     poll: Option<Task<()>>,
     poll_debounce: Debounce,
-    /// `error` is the last poll's failure (a later successful poll clears it).
-    poll_failed: bool,
+    /// The last poll's failure, shown as `error` (a later successful poll clears it while it
+    /// is still the one shown).
+    poll_failed: Option<String>,
     /// The loaded message is binary: it is sent as Binary once the socket shows live.
     loaded_binary: bool,
     status: Option<String>,
@@ -264,7 +292,7 @@ impl WsRepeater {
             replay: None,
             poll: None,
             poll_debounce: Debounce::default(),
-            poll_failed: false,
+            poll_failed: None,
             loaded_binary: false,
             status: None,
             error: None,
@@ -319,18 +347,21 @@ impl WsRepeater {
 
     /// Shows a failed poll and tries again in 1.5 s.
     fn poll_error(&mut self, e: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.poll_failed = Some(e.clone());
         self.error = Some(e);
-        self.poll_failed = true;
         self.poll_debounce
             .schedule(window, cx, 1500, |view: &mut Self, window, cx| {
                 view.poll(window, cx)
             });
     }
 
-    /// Clears the error a failed poll left.
+    /// Clears the error a failed poll left, unless another error replaced it since.
     fn poll_succeeded(&mut self) {
-        if self.poll_failed {
-            self.poll_failed = false;
+        if self
+            .poll_failed
+            .take()
+            .is_some_and(|e| self.error.as_ref() == Some(&e))
+        {
             self.error = None;
         }
     }
@@ -607,21 +638,11 @@ impl WsRepeater {
                 |view: &mut Self, result: Result<Replayed, String>, window, cx| {
                     view.sending = None;
                     view.status = None;
-                    match result {
-                        Ok(r) => {
-                            let short = short_id(&r.id).to_owned();
-                            let mut status = format!(
-                                "New connection {short}: sent {}, received {}",
-                                r.sent, r.received
-                            );
-                            if r.closed {
-                                match r.close_code.as_i64() {
-                                    Some(code) => status.push_str(&format!(", closed {code}")),
-                                    None => status.push_str(", closed"),
-                                }
-                            }
+                    match result.and_then(|r| replay_outcome(&r).map(|status| (r.id, status))) {
+                        Ok((id, status)) => {
+                            let short = short_id(&id).to_owned();
                             view.status = Some(status);
-                            view.load_replay(r.id, short, window, cx);
+                            view.load_replay(id, short, window, cx);
                         }
                         Err(e) => view.error = Some(e),
                     }
@@ -653,20 +674,6 @@ impl WsRepeater {
                 }
             },
         ));
-    }
-
-    /// What reopens this tab elsewhere (Move to new window); a tab that connects on its own
-    /// keeps its URL but not its headers.
-    pub(super) fn handoff(&self, cx: &App) -> WsHandoff {
-        let url = match &self.target {
-            Some((url, _)) => url.read(cx).value().trim().to_owned(),
-            None => self.url.clone(),
-        };
-        WsHandoff {
-            id: self.exchange.clone(),
-            url,
-            seq: None,
-        }
     }
 
     /// The tab as saved with the project.
@@ -922,6 +929,21 @@ mod tests {
     use super::*;
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
+
+    #[test]
+    fn refused_upgrade_is_an_error() {
+        let refused = replay_outcome(&Replayed {
+            s: 403,
+            ..Default::default()
+        });
+        assert!(refused.is_err_and(|e| e.contains("HTTP 403")));
+        let ok = replay_outcome(&Replayed {
+            id: "abc".into(),
+            s: 101,
+            ..Default::default()
+        });
+        assert!(ok.is_ok_and(|s| s.starts_with("New connection")));
+    }
 
     #[test]
     fn frame_arguments() {

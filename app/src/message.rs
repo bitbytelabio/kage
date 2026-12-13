@@ -26,6 +26,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
+    api_client::Edited,
     find::{FindBar, FindClosed},
     highlight,
     history::table::SendFn,
@@ -209,6 +210,9 @@ pub(super) struct MessageView {
     line_ends: Rc<Cell<bool>>,
     /// The whole body (up to `FULL_MAX`) is loaded.
     full: bool,
+    /// The shown view cut text the loaded body fits in (Pretty or protobuf grew past the
+    /// limit): "Load full" shows the rest.
+    cut: bool,
     /// "Load full" is reading the body; its task has its own slot so another action does
     /// not cancel it.
     loading_full: bool,
@@ -321,14 +325,18 @@ impl ViewOpts {
     }
 }
 
-/// `text`, cut to the view's limit with a note naming `total` when longer.
-fn capped(text: &str, total: usize, opts: ViewOpts) -> String {
+/// `text`, cut to the view's limit with a note naming `total` when longer, and whether it
+/// was cut.
+fn capped(text: &str, total: usize, opts: ViewOpts) -> (String, bool) {
     let cut = text.floor_char_boundary(opts.text_max());
     // A full load names what it left out even when the text fits.
     if cut == text.len() && !(opts.full && total > text.len()) {
-        return text.to_owned();
+        return (text.to_owned(), false);
     }
-    format!("{}\n\n{}", &text[..cut], cap_note(total, opts.full))
+    (
+        format!("{}\n\n{}", &text[..cut], cap_note(total, opts.full)),
+        cut < text.len(),
+    )
 }
 
 /// The head bytes, a blank line and `body` as a hex dump.
@@ -345,12 +353,14 @@ fn hex_text(head: &str, body: &[u8], total: u64, opts: ViewOpts) -> String {
     text
 }
 
-/// What `mode` shows for `msg`, except a binary body in Hex (read from the blob).
-fn view_text(msg: &Message, mode: Mode, opts: ViewOpts) -> String {
+/// What `mode` shows for `msg`, except a binary body in Hex (read from the blob), and
+/// whether the view cut text the body itself fits in (a Pretty body grown past the limit).
+/// Hex cuts at the body size, which `body_total` already tells.
+fn view_text(msg: &Message, mode: Mode, opts: ViewOpts) -> (String, bool) {
     let total = msg.body_total.max(msg.body.len() as u64);
-    let body = match mode {
-        Mode::Hex => return hex_text(&msg.head, msg.body.as_bytes(), total, opts),
-        Mode::Raw | Mode::Pretty if msg.binary => binary_note(msg),
+    let (body, cut) = match mode {
+        Mode::Hex => return (hex_text(&msg.head, msg.body.as_bytes(), total, opts), false),
+        Mode::Raw | Mode::Pretty if msg.binary => (binary_note(msg), false),
         Mode::Raw => capped(&msg.body, total as usize, opts),
         Mode::Pretty => match pretty::pretty_body(content_type_of(&msg.headers), &msg.body) {
             Some(body) => {
@@ -360,12 +370,13 @@ fn view_text(msg: &Message, mode: Mode, opts: ViewOpts) -> String {
             None => capped(&msg.body, total as usize, opts),
         },
     };
-    if opts.invisibles {
+    let text = if opts.invisibles {
         // The head as received (CRLF), so its line ends show too.
         format!("{}{}", visible_controls(&msg.head), visible_controls(&body))
     } else {
         format!("{}\n\n{body}", head_text(&msg.head))
-    }
+    };
+    (text, cut)
 }
 
 /// Whether a body of `content_type` is protobuf (gRPC or bare).
@@ -421,6 +432,9 @@ fn editor_state(
     })
 }
 
+/// "Update Content-Length" toggled (the Repeater saves its tabs).
+impl EventEmitter<Edited> for MessageView {}
+
 impl MessageView {
     pub(super) fn new(
         title: &'static str,
@@ -466,6 +480,7 @@ impl MessageView {
             invisibles: false,
             line_ends,
             full: false,
+            cut: false,
             loading_full: false,
             full_task: None,
             find: None,
@@ -504,6 +519,11 @@ impl MessageView {
             return;
         }
         self.language = lang;
+        // `␍␊` hints describe an HTTP head, never a WebSocket frame.
+        self.line_ends.set(self.invisibles && lang == "http");
+        if self.editable {
+            self.editor.update(cx, |e, cx| e.refresh(cx));
+        }
         if self.mode != Mode::Hex {
             self.editor.update(cx, |e, cx| e.set_highlighter(lang, cx));
             if let Some(preview) = &self.preview {
@@ -554,6 +574,7 @@ impl MessageView {
         self.render = None;
         self.action = None;
         self.full = false;
+        self.cut = false;
         self.loading_full = false;
         self.full_task = None;
         self.facts = None;
@@ -596,6 +617,7 @@ impl MessageView {
         self.exchange = None;
         self.status = None;
         self.full = false;
+        self.cut = false;
         self.loading_full = false;
         self.full_task = None;
         self.facts_task = None;
@@ -610,6 +632,7 @@ impl MessageView {
     fn forget_selection(&mut self) {
         self.selection = None;
         self.selection_task = None;
+        self.selection_debounce.cancel();
         self.last_selection = 0..0;
     }
 
@@ -699,7 +722,10 @@ impl MessageView {
                 move |view: &mut Self, result, window, cx| {
                     view.status = None;
                     match result {
-                        Ok(text) => view.set_editor(text, window, cx),
+                        Ok(text) => {
+                            view.cut = false;
+                            view.set_editor(text, window, cx)
+                        }
                         Err(e) => view.status = Some(e),
                     }
                 },
@@ -744,20 +770,25 @@ impl MessageView {
                     Ok(match decoded {
                         Ok(value) => {
                             let json = serde_json::to_string_pretty(&value).unwrap_or_default();
-                            format!("{head}\n\n{}", capped(&json, json.len(), opts))
+                            let (body, cut) = capped(&json, json.len(), opts);
+                            (format!("{head}\n\n{body}"), cut)
                         }
-                        Err(e) => {
+                        Err(e) => (
                             format!(
                                 "{head}\n\n{}\n[protobuf decode failed: {e}]",
                                 binary_note(&msg)
-                            )
-                        }
+                            ),
+                            false,
+                        ),
                     })
                 },
-                move |view: &mut Self, result: Result<String, String>, window, cx| {
+                move |view: &mut Self, result: Result<(String, bool), String>, window, cx| {
                     view.status = None;
                     match result {
-                        Ok(text) => view.set_editor(text, window, cx),
+                        Ok((text, cut)) => {
+                            view.cut = cut;
+                            view.set_editor(text, window, cx)
+                        }
                         Err(e) => view.status = Some(e),
                     }
                 },
@@ -771,8 +802,11 @@ impl MessageView {
             .runtime
             .spawn_blocking(move || view_text(&msg, mode, opts));
         self.render = Some(cx.spawn_in(window, async move |view, cx| {
-            let Ok(text) = job.await else { return };
-            let _ = view.update_in(cx, |view, window, cx| view.set_editor(text, window, cx));
+            let Ok((text, cut)) = job.await else { return };
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.cut = cut;
+                view.set_editor(text, window, cx)
+            });
         }));
     }
 
@@ -862,7 +896,7 @@ impl MessageView {
 
     fn toggle_invisibles(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.invisibles = on;
-        self.line_ends.set(on);
+        self.line_ends.set(on && self.language == "http");
         let editable = self.editable;
         self.editor.update(cx, |e, cx| {
             e.set_show_whitespaces(on, window, cx);
@@ -1571,10 +1605,10 @@ impl MessageView {
             Some(_) => t.danger,
         };
         let large = self.msg.as_ref().filter(|_| self.exchange.is_some());
-        let can_load_full =
-            !self.full && large.is_some_and(|m| m.truncated || m.body_total > VIEW_MAX as u64);
+        let can_load_full = !self.full
+            && large.is_some_and(|m| m.truncated || m.body_total > VIEW_MAX as u64 || self.cut);
         let can_save = large.is_some_and(|m| m.body_total > 0);
-        let invisibles_tip = if self.editable {
+        let invisibles_tip = if self.editable && self.language == "http" {
             "Show non-printable characters — line ends are sent as CRLF"
         } else {
             "Show non-printable characters"
@@ -1613,6 +1647,7 @@ impl MessageView {
                         )
                         .on_click(cx.listener(|view, on: &bool, window, cx| {
                             view.update_length = *on;
+                            cx.emit(Edited);
                             if view.mode == Mode::Hex {
                                 view.render_text(window, cx);
                             }
@@ -1787,7 +1822,8 @@ mod tests {
                     invisibles: true,
                     full: false
                 }
-            ),
+            )
+            .0,
             "HTTP/1.1 200 OK␍␊\nA: b␍␊\n␍␊\nhi"
         );
     }
@@ -1810,7 +1846,7 @@ mod tests {
     #[test]
     fn raw_view_is_capped() {
         let msg = big("a".repeat(300 * 1024));
-        let text = view_text(&msg, Mode::Raw, ViewOpts::default());
+        let text = view_text(&msg, Mode::Raw, ViewOpts::default()).0;
         assert!(text.ends_with("[showing the first 256 KiB of 307200 bytes]"));
         let body = text
             .strip_prefix("HTTP/1.1 200 OK\n\n")
@@ -1821,10 +1857,10 @@ mod tests {
             full: true,
             ..ViewOpts::default()
         };
-        assert!(!view_text(&msg, Mode::Raw, full).contains("[showing"));
+        assert!(!view_text(&msg, Mode::Raw, full).0.contains("[showing"));
         let mut huge = big("a".repeat(1024));
         huge.body_total = FULL_MAX + 1;
-        assert!(view_text(&huge, Mode::Raw, full).ends_with(&format!(
+        assert!(view_text(&huge, Mode::Raw, full).0.ends_with(&format!(
             "[showing the first 32 MiB of {} bytes — use Save body]",
             FULL_MAX + 1
         )));
@@ -1834,14 +1870,32 @@ mod tests {
     fn cap_respects_char_boundaries() {
         let msg = big("é".repeat(200 * 1024));
         for mode in [Mode::Raw, Mode::Pretty] {
-            assert!(view_text(&msg, mode, ViewOpts::default()).ends_with("of 409600 bytes]"));
+            assert!(
+                view_text(&msg, mode, ViewOpts::default())
+                    .0
+                    .ends_with("of 409600 bytes]")
+            );
         }
+    }
+
+    #[test]
+    fn pretty_growth_offers_load_full() {
+        let items = vec!["1"; 100 * 1024].join(",");
+        let mut msg = big(format!("{{\"a\":[{items}]}}"));
+        msg.headers = vec![("Content-Type".into(), "application/json".into())];
+        assert!(msg.body_total <= VIEW_MAX as u64, "the body itself fits");
+        assert!(view_text(&msg, Mode::Pretty, ViewOpts::default()).1);
+        let full = ViewOpts {
+            full: true,
+            ..ViewOpts::default()
+        };
+        assert!(!view_text(&msg, Mode::Pretty, full).1);
     }
 
     #[test]
     fn hex_view_is_capped() {
         let msg = big("a".repeat(300 * 1024));
-        let text = view_text(&msg, Mode::Hex, ViewOpts::default());
+        let text = view_text(&msg, Mode::Hex, ViewOpts::default()).0;
         assert!(text.ends_with("[showing the first 256 KiB of 307200 bytes]"));
         // 19 head bytes ("HTTP/1.1 200 OK\r\n\r\n") + 256 KiB of body, then the note line.
         let dumped = 19 + VIEW_MAX;

@@ -17,7 +17,7 @@ use super::{
     organizer::OrganizerView,
     preferences::{Preferences, Tool},
     proxy::ProxyView,
-    repeater::RepeaterView,
+    repeater::{RepeaterView, SavedTab},
     sequencer::SequencerView,
     shared::{Handoff, ToolEvent},
     sitemap::SiteMapView,
@@ -239,10 +239,28 @@ impl ToolEntity {
         }
     }
 
-    /// The default browser profile changed (Intercept's Hold menu marks it).
+    /// The default browser profile changed (Intercept's Hold menu and Browser's list mark
+    /// it).
     pub(super) fn default_browser(&self, name: &str, cx: &mut App) {
-        if let Self::Proxy(v) = self {
-            v.update(cx, |v, cx| v.set_default_browser(name, cx));
+        match self {
+            Self::Proxy(v) => v.update(cx, |v, cx| v.set_default_browser(name, cx)),
+            Self::Browser(v) => v.update(cx, |v, cx| v.set_default_browser(name, cx)),
+            _ => (),
+        }
+    }
+
+    /// Intercept was turned on or off in another Proxy view (`from`): this one reloads its
+    /// state.
+    pub(super) fn intercept_changed(
+        &self,
+        from: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Self::Proxy(v) = self
+            && from != Some(v.entity_id())
+        {
+            v.update(cx, |v, cx| v.intercept_changed(window, cx));
         }
     }
 
@@ -267,6 +285,14 @@ impl ToolEntity {
             v.update(cx, |v, cx| {
                 v.apply_prefs(&prefs.intercept, &prefs.history_filter, window, cx)
             });
+        }
+    }
+
+    /// A Repeater view's tabs, as saved; empty for other tools.
+    pub(super) fn repeater_tabs(&self, cx: &App) -> Vec<SavedTab> {
+        match self {
+            Self::Repeater(v) => v.read(cx).saved_tabs(cx),
+            _ => Vec::new(),
         }
     }
 
@@ -427,6 +453,16 @@ impl Views {
         ToolEntity::Proxy(self.proxy.clone()).apply_prefs(from, prefs, window, cx);
     }
 
+    /// Intercept was turned on or off in a Proxy view (`from`).
+    pub(super) fn intercept_changed(
+        &self,
+        from: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        ToolEntity::Proxy(self.proxy.clone()).intercept_changed(from, window, cx);
+    }
+
     /// Proxy's HTTP history filtered by `text`.
     pub(super) fn proxy_filter(&self, text: &str, window: &mut Window, cx: &mut App) {
         self.proxy
@@ -437,8 +473,24 @@ impl Views {
         self.repeater.read(cx).tab_names()
     }
 
-    pub(super) fn repeater_activate(&self, ix: usize, cx: &mut App) {
-        self.repeater.update(cx, |v, cx| v.activate(ix, cx));
+    pub(super) fn repeater_activate(&self, ix: usize, window: &mut Window, cx: &mut App) {
+        self.repeater.update(cx, |v, cx| v.activate(ix, window, cx));
+    }
+
+    /// Writes the Repeater tabs not saved yet (quit).
+    pub(super) fn flush_repeater(&self, cx: &mut App) {
+        self.repeater.update(cx, |v, cx| v.flush(cx));
+    }
+
+    /// The main Repeater shows the tabs of a Repeater window that closed.
+    pub(super) fn repeater_adopt(&self, tabs: Vec<SavedTab>, window: &mut Window, cx: &mut App) {
+        self.repeater.update(cx, |v, cx| v.adopt(tabs, window, cx));
+    }
+
+    /// The main Repeater saves the tabs of a Repeater window closed with no window to show
+    /// them in (quit, project switch).
+    pub(super) fn repeater_adopt_unshown(&self, tabs: Vec<SavedTab>, cx: &mut App) {
+        self.repeater.update(cx, |v, cx| v.adopt_unshown(tabs, cx));
     }
 
     /// The default browser profile changed (Intercept's Hold menu marks it).

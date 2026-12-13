@@ -23,6 +23,7 @@ use super::{
     events, field, fill,
     grid::{self, Grid, GridRow},
     history::table::sender,
+    live,
     message::{MessageView, Part},
     preferences::Tool,
     shared::{self, Handoff, ToolEvent},
@@ -86,6 +87,9 @@ pub(super) struct OrganizerView {
     naming: bool,
     task: Option<Task<()>>,
     list_task: Option<Task<()>>,
+    /// Exchanges sent here not added yet, and the task adding the ones before them.
+    pending_adds: Vec<String>,
+    add_task: Option<Task<()>>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -207,6 +211,8 @@ impl OrganizerView {
             naming: false,
             task: None,
             list_task: None,
+            pending_adds: Vec::new(),
+            add_task: None,
             error: None,
             _subscriptions: subscriptions,
         }
@@ -223,6 +229,8 @@ impl OrganizerView {
         self.selected = None;
         self.task = None;
         self.list_task = None;
+        self.pending_adds.clear();
+        self.add_task = None;
         self.error = None;
         self.naming = false;
         self.request.update(cx, |v, cx| v.load(None, window, cx));
@@ -337,11 +345,51 @@ impl OrganizerView {
         cx.notify();
     }
 
+    /// Queues the exchange: a bulk "Send to Organizer" delivers one handoff per row, and each
+    /// must be added, not replace the call before it.
     pub(super) fn add(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         let Handoff::Exchange { id, .. } = handoff else {
             return;
         };
-        self.mutate("organizer.add", json!({"exchange": id}), window, cx);
+        self.pending_adds.push(id);
+        if self.add_task.is_none() {
+            self.error = None;
+            self.flush_adds(window, cx);
+        }
+    }
+
+    /// Adds every queued exchange in one task, then reloads (or adds the ones queued since).
+    fn flush_adds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = std::mem::take(&mut self.pending_adds);
+        self.add_task = Some(shared::spawn(
+            window,
+            cx,
+            move |mut api| async move {
+                let mut failed: Vec<String> = Vec::new();
+                for id in ids {
+                    let args = json!({"exchange": id});
+                    if let Err(e) =
+                        live::call::<Value>(&mut api, false, "organizer.add", args).await
+                    {
+                        failed.push(e);
+                    }
+                }
+                Ok(failed)
+            },
+            |view: &mut Self, result: Result<Vec<String>, String>, window, cx| {
+                view.add_task = None;
+                let failed = result.unwrap_or_else(|e| vec![e]);
+                if let Some(first) = failed.first() {
+                    view.error = Some(format!("{} not added: {first}", failed.len()));
+                }
+                if view.pending_adds.is_empty() {
+                    view.reload(window, cx);
+                } else {
+                    view.flush_adds(window, cx);
+                }
+            },
+        ));
+        cx.notify();
     }
 
     fn set(&mut self, id: i64, mut args: Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -499,7 +547,7 @@ impl OrganizerView {
         let status = selected.map_or(0, |i| {
             STATUSES.iter().position(|s| *s == i.status).unwrap_or(0)
         });
-        let busy = self.task.is_some();
+        let busy = self.task.is_some() || self.add_task.is_some();
         v_flex()
             .size_full()
             .p_2()

@@ -242,6 +242,8 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
     let max = a.i64_or("max_requests", DEFAULT_MAX_REQUESTS)?.max(1);
     let mut combos: Vec<String> = Vec::new();
     let mut attack = String::new();
+    // Markers that stand for a literal `%s` of the request: always filled with `%s`.
+    let mut fixed: Vec<usize> = Vec::new();
     let script = match (a.str("script"), a.str("example")) {
         (Some(s), _) => s,
         (None, Some(name)) => kage_intruder::example(&name)
@@ -250,7 +252,8 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         (None, None) => {
             let at = positions(&request, a)?;
             // Tuples follow the request order.
-            let originals = at.template(&mut request);
+            let originals;
+            (originals, fixed) = at.template(&mut request);
             let mut sets: Vec<Vec<String>> = match a.get("sets") {
                 Some(Value::Array(s)) => {
                     let read = super::payloads::file_reader(&cx.d);
@@ -292,7 +295,10 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                     .unwrap_or(usize::MAX)
                     .min(super::payloads::MAX_COMBOS),
             )?;
-            for t in tuples {
+            for mut t in tuples {
+                for &i in &fixed {
+                    t.insert(i, "%s".to_owned());
+                }
                 if t.iter().any(|p| p.contains(['\n', '\r', COMBO_SEP])) {
                     return Err(CallError::usage("payloads cannot contain CR, LF or \\x1f"));
                 }
@@ -385,7 +391,14 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                 &d.state,
                 id,
                 &Row {
-                    words: row.words.join("/"),
+                    words: row
+                        .words
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !fixed.contains(i))
+                        .map(|(_, w)| w.as_str())
+                        .collect::<Vec<_>>()
+                        .join("/"),
                     label: row.label.clone(),
                     status: row.status,
                     length: row.length,
@@ -1882,17 +1895,32 @@ struct Positions {
 impl Positions {
     /// Replaces each span of `request` with `%s`, the last first so the earlier offsets still
     /// hold (two insertion points at one offset give `%s%s`), and returns the replaced texts in
-    /// request order.
-    fn template(&self, request: &mut String) -> Vec<String> {
+    /// request order with the marker index, ascending, of every literal `%s` outside the spans
+    /// (the template has no escape: each must be filled with `%s` again).
+    fn template(&self, request: &mut String) -> (Vec<String>, Vec<usize>) {
         let originals: Vec<String> = self
             .spans
             .iter()
             .map(|r| request[r.clone()].to_owned())
             .collect();
+        let mut fixed = Vec::new();
+        let (mut cursor, mut idx) = (0, 0);
+        let mut literals = |text: &str, idx: &mut usize| {
+            for _ in text.matches("%s") {
+                fixed.push(*idx);
+                *idx += 1;
+            }
+        };
+        for r in &self.spans {
+            literals(&request[cursor..r.start], &mut idx);
+            idx += 1;
+            cursor = r.end;
+        }
+        literals(&request[cursor..], &mut idx);
         for r in self.spans.iter().rev() {
             request.replace_range(r.clone(), "%s");
         }
-        originals
+        (originals, fixed)
     }
 }
 
@@ -2090,9 +2118,27 @@ mod tests {
         )
         .expect("touching offsets");
         let mut request = raw.to_owned();
-        let originals = p.template(&mut request);
+        let (originals, fixed) = p.template(&mut request);
         assert_eq!(originals, ["", "", "?a=", "1"]);
+        assert!(fixed.is_empty());
         assert_eq!(request, "GET /%s%s%s%s HTTP/1.1\r\n\r\n");
+    }
+
+    #[test]
+    fn intruder_literal_percent_s_is_a_fixed_marker() {
+        let raw = "GET /?f=%s&a=1 HTTP/1.1\r\n\r\n";
+        let p = pos(raw, json!({"raw": raw, "offsets": [[13, 14]]})).expect("offsets");
+        let mut request = raw.to_owned();
+        let (originals, fixed) = p.template(&mut request);
+        assert_eq!(request, "GET /?f=%s&a=%s HTTP/1.1\r\n\r\n");
+        assert_eq!(originals, ["1"]);
+        assert_eq!(fixed, [0]);
+        let raw = "GET /%s?a=1&b=%s HTTP/1.1\r\n\r\n";
+        let p = pos(raw, json!({"raw": raw, "offsets": [[10, 11]]})).expect("offsets");
+        let mut request = raw.to_owned();
+        let (originals, fixed) = p.template(&mut request);
+        assert_eq!(originals, ["1"]);
+        assert_eq!(fixed, [0, 2]);
     }
 
     #[test]

@@ -230,7 +230,13 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
         d.body = mine(b.as_str().map_or_else(|| b.to_string(), str::to_owned))?;
     }
     if let Some(r) = a.str("raw") {
-        d.raw = Some(mine(r)?);
+        let e = mine(r.clone())?;
+        // A vault value changed the body: re-measure the Content-Length the caller's text stated.
+        d.raw = Some(if recorded && e != r {
+            wire_raw(&r, &e)
+        } else {
+            e
+        });
     }
     for p in noted {
         if !d.placeholders.contains(&p) {
@@ -535,7 +541,7 @@ pub(crate) async fn send_draft(
         };
         let raw = match &d.raw {
             Some(r) if raw_verbatim => Some(r.clone().into_bytes()),
-            Some(r) => Some(wire_raw(r, &ex(r)?)),
+            Some(r) => Some(wire_raw(r, &ex(r)?).into_bytes()),
             None => None,
         };
         let mode = if raw.is_some() && mode == ReplayMode::Proxy {
@@ -690,11 +696,11 @@ fn split_head(raw: &str) -> (&str, Option<&str>) {
 /// line breaks become CRLF, the body's bytes stay as they are. When expansion changed the
 /// body's length, a sole numeric `Content-Length` that measured the written body (and no
 /// `Transfer-Encoding`) is updated; any other stated length is the caller's to keep.
-fn wire_raw(written: &str, expanded: &str) -> Vec<u8> {
+fn wire_raw(written: &str, expanded: &str) -> String {
     let (head, body) = split_head(expanded);
     let mut out = head.replace("\r\n", "\n").replace('\n', "\r\n");
     let Some(body) = body else {
-        return out.into_bytes();
+        return out;
     };
     let before = split_head(written).1.map_or(0, str::len);
     if body.len() != before
@@ -704,7 +710,7 @@ fn wire_raw(written: &str, expanded: &str) -> Vec<u8> {
     }
     out.push_str("\r\n");
     out.push_str(body);
-    out.into_bytes()
+    out
 }
 
 /// `head` (CRLF lines, request line first) with its `Content-Length` set to `to`, when it has
@@ -996,7 +1002,18 @@ mod tests {
     use super::*;
 
     fn wire(written: &str, expanded: &str) -> String {
-        String::from_utf8(wire_raw(written, expanded)).expect("utf-8")
+        wire_raw(written, expanded)
+    }
+
+    #[test]
+    fn http_recorded_raw_relength_survives_send() {
+        // Vault values expand when the draft is built: the send sees no length change left.
+        let once = wire(
+            "POST / HTTP/1.1\nContent-Length: 14\n\nk={{secret:x}}",
+            "POST / HTTP/1.1\nContent-Length: 14\n\nk=hunter2",
+        );
+        assert!(once.contains("Content-Length: 9"), "{once}");
+        assert_eq!(wire(&once, &once), once);
     }
 
     #[test]
