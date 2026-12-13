@@ -1,6 +1,8 @@
-//! `issue.report`: the findings as SARIF 2.1.0, JSON, Markdown or a self-contained HTML page,
-//! with CWE links and remediation.
+//! `issue.report`: the findings as SARIF 2.1.0, JSON, Markdown, a self-contained HTML page or
+//! that page printed to PDF by a headless browser, with CWE links and remediation.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use kage_proxy::{IssueQuery, IssueRow, severity_rank};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use serde_json::{Value, json};
@@ -291,10 +293,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     Effect::Reads
                 }
             })
-            .doc("A findings report: sarif (2.1.0, CWE tags and security-severity for code-scanning tools), json, md or html (self-contained). Most severe first; false positives are left out unless fp=true. Written to `out` (a local file) or returned as `text`.")
+            .doc("A findings report: sarif (2.1.0, CWE tags and security-severity for code-scanning tools), json, md, html (self-contained) or pdf (the html page printed by a headless browser profile; needs out). Most severe first; false positives are left out unless fp=true. Written to `out` (a local file) or returned as `text`.")
             .returns("map")
             .opts(&[
-                ("format", "string", "sarif, json, md (default) or html"),
+                ("format", "string", "sarif, json, md (default), html or pdf"),
+                ("browser", "string", "pdf: browser profile that renders it (default: the session's)"),
                 ("out", "path", "write the report to this file"),
                 ("host", "string", "host"),
                 ("severity", "string", "at least: info, low, medium, high, critical"),
@@ -303,30 +306,38 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("scope", "string", "in (default) or all"),
                 ("fp", "bool", "include false positives"),
             ]),
-        |cx: Cx, v| {
+        |cx: Cx, v| async move {
+            let a = Args::new("issue.report", &v);
+            let format = a.str_or("format", "md").to_ascii_lowercase();
+            if format == "pdf" {
+                let out = a.str("out").ok_or_else(|| CallError::usage("format=pdf needs out=PATH (a PDF is binary)"))?;
+                let profile = a
+                    .str("browser")
+                    .or_else(|| cx.browser.as_deref().map(str::to_owned))
+                    .ok_or_else(|| {
+                        CallError::usage("format=pdf needs browser=PROFILE: the browser profile that renders it")
+                            .with_hint("kage browser new report; kage issue report --format pdf --browser report --out report.pdf")
+                    })?;
+                let (cx2, v2) = (cx.clone(), v.clone());
+                let rows = tokio::task::spawn_blocking(move || report_rows(&cx2, &Args::new("issue.report", &v2)))
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))??;
+                let pdf = render_pdf(&cx, &profile, &html(&rows)).await?;
+                let (cx2, n, bytes) = (cx.clone(), rows.len(), pdf.len());
+                let path = tokio::task::spawn_blocking(move || crate::confine::write_confined(&cx2.d, &out, &pdf, "out"))
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))??;
+                return Ok(json!({"out": path.display().to_string(), "format": "pdf", "issues": n, "bytes": bytes}));
+            }
             blocking(cx, move |cx| {
                 let a = Args::new("issue.report", &v);
-                let q = IssueQuery {
-                    host: a.str("host"),
-                    min_severity: a.str("severity"),
-                    state: a.str("state"),
-                    source: a.str("source"),
-                    in_scope: a.str("scope").map_or_else(|| cx.s.setting("scope").as_deref() != Some("all"), |s| s != "all"),
-                    after: 0,
-                    limit: 100_000,
-                };
-                let mut rows = cx.d.traffic.issues(&q).map_err(proxy_err)?;
-                if !a.bool("fp")? && q.state.as_deref() != Some("false_positive") {
-                    rows.retain(|i| i.state != "false_positive");
-                }
-                rows.sort_by(|x, y| severity_rank(&y.severity).cmp(&severity_rank(&x.severity)).then(x.id.cmp(&y.id)));
-                let format = a.str_or("format", "md").to_ascii_lowercase();
+                let rows = report_rows(&cx, &a)?;
                 let text = match format.as_str() {
                     "sarif" => serde_json::to_string_pretty(&sarif(&rows)).unwrap_or_default(),
                     "json" => serde_json::to_string_pretty(&plain(&rows)).unwrap_or_default(),
                     "md" | "markdown" => markdown(&rows),
                     "html" => html(&rows),
-                    o => return Err(CallError::usage(format!("format must be sarif, json, md or html, got {o:?}"))),
+                    o => return Err(CallError::usage(format!("format must be sarif, json, md, html or pdf, got {o:?}"))),
                 };
                 match a.str("out") {
                     Some(path) => {
@@ -336,8 +347,57 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     None => Ok(json!({"format": format, "issues": rows.len(), "text": text})),
                 }
             })
+            .await
         },
     );
+}
+
+/// The issues a report lists, most severe first.
+fn report_rows(cx: &Cx, a: &Args<'_>) -> Result<Vec<IssueRow>, CallError> {
+    let q = IssueQuery {
+        host: a.str("host"),
+        min_severity: a.str("severity"),
+        state: a.str("state"),
+        source: a.str("source"),
+        in_scope: a.str("scope").map_or_else(|| cx.s.setting("scope").as_deref() != Some("all"), |s| s != "all"),
+        after: 0,
+        limit: 100_000,
+    };
+    let mut rows = cx.d.traffic.issues(&q).map_err(proxy_err)?;
+    if !a.bool("fp")? && q.state.as_deref() != Some("false_positive") {
+        rows.retain(|i| i.state != "false_positive");
+    }
+    rows.sort_by(|x, y| severity_rank(&y.severity).cmp(&severity_rank(&x.severity)).then(x.id.cmp(&y.id)));
+    Ok(rows)
+}
+
+/// `html` printed to PDF in a fresh context of browser profile `profile` (started headless
+/// when it is not running).
+async fn render_pdf(cx: &Cx, profile: &str, html: &str) -> Result<Vec<u8>, CallError> {
+    let run = super::browser::start(cx, profile, Some(false), Some(false), false).await?;
+    let ctx = super::browser_login::BrowserCtx::open(&run).await?;
+    let printed = async {
+        let tree = run.call(Some(&ctx.sid), "Page.getFrameTree", json!({})).await?;
+        let frame = tree["frameTree"]["frame"]["id"].as_str().unwrap_or_default().to_owned();
+        run.call(Some(&ctx.sid), "Page.setDocumentContent", json!({"frameId": frame, "html": html}))
+            .await?;
+        run.call(
+            Some(&ctx.sid),
+            "Page.printToPDF",
+            json!({"printBackground": true, "preferCSSPageSize": true}),
+        )
+        .await
+    }
+    .await;
+    ctx.close(&run).await;
+    let v = printed.map_err(|e| {
+        super::browser::browser_err(e).with_hint(
+            "issue.report format=pdf renders in a headless browser: kage browser stop NAME and retry",
+        )
+    })?;
+    STANDARD
+        .decode(v["data"].as_str().unwrap_or_default())
+        .map_err(|e| CallError::runtime(format!("printToPDF: {e}")))
 }
 
 #[cfg(test)]

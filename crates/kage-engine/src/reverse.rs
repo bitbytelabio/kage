@@ -74,19 +74,23 @@ impl ReverseTarget {
 }
 
 impl Proxy {
-    /// Serves reverse-proxy clients accepted on `listener` until [`Proxy::close`].
+    /// Serves reverse-proxy clients accepted on `listener` until [`Proxy::close`] or `stop`
+    /// completes.
     pub async fn serve_reverse(
         self: &Arc<Self>,
         listener: TcpListener,
         target: ReverseTarget,
+        stop: impl std::future::Future<Output = ()> + Send,
     ) -> Result<(), ProxyError> {
         let target = Arc::new(target);
         let mut shutdown = self.shutdown_rx();
+        let mut stop = std::pin::pin!(stop);
         loop {
             if *shutdown.borrow() {
                 return Ok(());
             }
             tokio::select! {
+                () = &mut stop => return Ok(()),
                 _ = shutdown.changed() => {}
                 res = listener.accept() => {
                     let (stream, remote) = match res {

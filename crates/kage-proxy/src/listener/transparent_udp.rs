@@ -63,6 +63,7 @@ impl TransparentUdpConfig {
 
 pub(crate) struct TransparentUdpServer {
     stop: CancellationToken,
+    tasks: super::Tasks,
 }
 
 impl TransparentUdpServer {
@@ -80,7 +81,8 @@ impl Traffic {
         let cfg = cfg.with_defaults();
         let bind = resolve_bind(&cfg.addr).await?;
         let stop = CancellationToken::new();
-        let bound = imp::start(self, cfg, bind, stop.clone()).await?;
+        let tasks = super::Tasks::default();
+        let bound = imp::start(self, cfg, bind, stop.clone(), &tasks).await?;
         {
             let mut guard = self
                 .transparent_udp
@@ -90,9 +92,25 @@ impl Traffic {
                 stop.cancel();
                 return Err(TransparentUdpError::AlreadyRunning.into());
             }
-            *guard = Some(Arc::new(TransparentUdpServer { stop }));
+            *guard = Some(Arc::new(TransparentUdpServer { stop, tasks }));
         }
         Ok(bound.to_string())
+    }
+
+    /// Stops the transparent UDP listener and waits until its address is free; `false` when
+    /// none ran.
+    pub async fn stop_transparent_udp(&self) -> bool {
+        let Some(srv) = self
+            .transparent_udp
+            .lock()
+            .expect("transparent UDP lock holders never panic")
+            .take()
+        else {
+            return false;
+        };
+        srv.close();
+        srv.tasks.join().await;
+        true
     }
 }
 
@@ -130,6 +148,7 @@ mod imp {
         _cfg: TransparentUdpConfig,
         _bind: SocketAddrV4,
         _stop: CancellationToken,
+        _tasks: &crate::listener::Tasks,
     ) -> Result<SocketAddrV4> {
         Err(TransparentUdpError::NotLinux.into())
     }
@@ -233,6 +252,7 @@ mod imp {
         cfg: TransparentUdpConfig,
         bind_addr: SocketAddrV4,
         stop: CancellationToken,
+        tasks: &crate::listener::Tasks,
     ) -> Result<SocketAddrV4> {
         let sock = transparent_socket(bind_addr, true, None).map_err(|source| {
             TransparentUdpError::Bind {
@@ -245,7 +265,7 @@ mod imp {
         };
         let proxy = cfg.mitm.then(|| Arc::clone(&t.proxy));
         let fallback = Arc::clone(&t.proxy);
-        tokio::spawn(serve(sock, bound, cfg, proxy, fallback, stop));
+        tasks.push(tokio::spawn(serve(sock, bound, cfg, proxy, fallback, stop)));
         Ok(bound)
     }
 

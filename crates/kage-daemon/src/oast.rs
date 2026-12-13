@@ -56,29 +56,75 @@ pub(crate) struct Hit {
     pub threshold: String,
     /// When the hit was stored (`oast_hits.ts`).
     pub ts: i64,
+    /// DNS query type (`A`, `AAAA`…); empty for other protocols.
+    pub q_type: String,
+    /// The whole queried subdomain.
+    pub full_id: String,
+    pub raw_response: String,
 }
+
+/// `s`, at most `n` characters, `…` marking a cut.
+fn clip(s: &str, n: usize) -> String {
+    let mut out: String = s.chars().take(n).collect();
+    if out.len() < s.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// Characters `oast.get` returns of each raw side.
+pub(crate) const HIT_RAW_MAX: usize = 1 << 20;
 
 impl Hit {
     pub(crate) fn json(&self) -> Value {
-        let mut raw: String = self.raw_request.chars().take(2048).collect();
-        if raw.len() < self.raw_request.len() {
-            raw.push('…');
-        }
         json!({
             "id": self.id,
             "probe": format!("kage://oast/{}", self.nonce),
             "protocol": self.protocol,
             "from": self.remote,
             "smtp_from": self.smtp_from,
+            "q_type": if self.q_type.is_empty() { Value::Null } else { json!(self.q_type) },
+            "full_id": self.full_id,
             "exchange": if self.exchange.is_empty() { Value::Null } else { json!(format!("kage://ex/{}", self.exchange)) },
-            "raw": raw,
+            "raw": clip(&self.raw_request, 2048),
             "t": self.ts,
         })
+    }
+
+    /// [`Self::json`] with both raw sides, each up to [`HIT_RAW_MAX`] characters.
+    pub(crate) fn full_json(&self) -> Value {
+        let mut v = self.json();
+        v["raw"] = json!(clip(&self.raw_request, HIT_RAW_MAX));
+        v["raw_response"] = json!(clip(&self.raw_response, HIT_RAW_MAX));
+        v
     }
 }
 
 fn oast_err(e: kage_oast::Error) -> CallError {
     CallError::runtime(format!("oast: {e}"))
+}
+
+/// The columns [`hit_row`] reads (`oast_hits h JOIN oast_probes p`).
+const HIT_COLS: &str = "h.id,h.nonce,h.protocol,h.remote,p.purpose,p.label,p.session,h.raw_request,h.smtp_from,h.exchange,p.threshold,h.ts,h.q_type,h.full_id,h.raw_response";
+
+fn hit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
+    Ok(Hit {
+        id: r.get(0)?,
+        nonce: r.get(1)?,
+        protocol: r.get(2)?,
+        remote: r.get(3)?,
+        purpose: r.get(4)?,
+        label: r.get(5)?,
+        session: r.get(6)?,
+        raw_request: r.get(7)?,
+        smtp_from: r.get(8)?,
+        exchange: r.get(9)?,
+        threshold: r.get(10)?,
+        ts: r.get(11)?,
+        q_type: r.get(12)?,
+        full_id: r.get(13)?,
+        raw_response: r.get(14)?,
+    })
 }
 
 /// Refuses a known public Interactsh server unless `oast.allow_public` (DR-2).
@@ -441,8 +487,8 @@ impl Oast {
         let c = self.state.conn();
         let ts = now();
         c.execute(
-            "INSERT INTO oast_hits(nonce,protocol,remote,q_type,full_id,raw_request,smtp_from,ts,exchange) VALUES(?,?,?,?,?,?,?,?,?)",
-            params![nonce, i.protocol, i.remote_address, i.q_type, i.full_id, i.raw_request, i.smtp_from, ts, exchange],
+            "INSERT INTO oast_hits(nonce,protocol,remote,q_type,full_id,raw_request,raw_response,smtp_from,ts,exchange) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![nonce, i.protocol, i.remote_address, i.q_type, i.full_id, i.raw_request, i.raw_response, i.smtp_from, ts, exchange],
         )
         .map_err(db_err)?;
         Ok(Some(Hit {
@@ -458,6 +504,9 @@ impl Oast {
             exchange,
             threshold,
             ts,
+            q_type: i.q_type.clone(),
+            full_id: i.full_id.clone(),
+            raw_response: i.raw_response.clone(),
         }))
     }
 
@@ -472,29 +521,28 @@ impl Oast {
     ) -> Result<Vec<Hit>, CallError> {
         let c = self.state.conn();
         let mut stmt = c
-            .prepare(
-                "SELECT h.id,h.nonce,h.protocol,h.remote,p.purpose,p.label,p.session,h.raw_request,h.smtp_from,h.exchange,p.threshold,h.ts FROM oast_hits h JOIN oast_probes p ON p.nonce=h.nonce WHERE (?1 IS NULL OR h.nonce=?1) AND p.purpose=?4 AND h.id>?2 ORDER BY h.id LIMIT ?3",
-            )
+            .prepare(&format!(
+                "SELECT {HIT_COLS} FROM oast_hits h JOIN oast_probes p ON p.nonce=h.nonce WHERE (?1 IS NULL OR h.nonce=?1) AND p.purpose=?4 AND h.id>?2 ORDER BY h.id LIMIT ?3"
+            ))
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(params![nonce, after, limit as i64, purpose], |r| {
-                Ok(Hit {
-                    id: r.get(0)?,
-                    nonce: r.get(1)?,
-                    protocol: r.get(2)?,
-                    remote: r.get(3)?,
-                    purpose: r.get(4)?,
-                    label: r.get(5)?,
-                    session: r.get(6)?,
-                    raw_request: r.get(7)?,
-                    smtp_from: r.get(8)?,
-                    exchange: r.get(9)?,
-                    threshold: r.get(10)?,
-                    ts: r.get(11)?,
-                })
-            })
+            .query_map(params![nonce, after, limit as i64, purpose], hit_row)
             .map_err(db_err)?;
         rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+    }
+
+    /// The stored hit `id` (any probe purpose).
+    pub(crate) fn hit(&self, id: i64) -> Result<Option<Hit>, CallError> {
+        let c = self.state.conn();
+        match c.query_row(
+            &format!("SELECT {HIT_COLS} FROM oast_hits h JOIN oast_probes p ON p.nonce=h.nonce WHERE h.id=?1"),
+            params![id],
+            hit_row,
+        ) {
+            Ok(h) => Ok(Some(h)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(db_err(e)),
+        }
     }
 
     /// Probes, newest first: `(nonce, domain, label, session, purpose, created, hits)`.
@@ -633,6 +681,35 @@ mod tests {
         assert_eq!(probes.len(), 1);
         assert_eq!(probes[0].nonce, "p");
         assert_eq!(o.hits(None, "mail", 0, 2).expect("hits").len(), 2);
+    }
+
+    #[test]
+    fn a_hit_reads_back_whole_with_its_dns_fields() {
+        let f = Fixture::new("hit");
+        let o = f.oast();
+        let long = "x".repeat(3000);
+        let id = {
+            let c = f.state.conn();
+            c.execute(
+                "INSERT INTO oast_probes(nonce,domain,purpose,created) VALUES('n','n.oast.test','probe',1)",
+                [],
+            )
+            .expect("probe");
+            c.execute(
+                "INSERT INTO oast_hits(nonce,protocol,q_type,full_id,raw_request,raw_response,ts) VALUES('n','dns','AAAA','abc.n',?1,'answer',1)",
+                params![long],
+            )
+            .expect("hit");
+            c.last_insert_rowid()
+        };
+        let h = o.hit(id).expect("read").expect("stored");
+        let short = h.json();
+        assert_eq!((short["q_type"].as_str(), short["full_id"].as_str()), (Some("AAAA"), Some("abc.n")));
+        assert_eq!(short["raw"].as_str().map(|r| r.chars().count()), Some(2049), "clipped with …");
+        let full = h.full_json();
+        assert_eq!(full["raw"].as_str().map(str::len), Some(3000));
+        assert_eq!(full["raw_response"], "answer");
+        assert!(o.hit(id + 1).expect("read").is_none());
     }
 
     #[tokio::test]

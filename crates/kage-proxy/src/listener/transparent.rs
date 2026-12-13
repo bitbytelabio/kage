@@ -211,12 +211,13 @@ pub(crate) struct TransparentServer {
     stopped: AtomicBool,
     /// Dials go through kage's routes (no `dial_context` was given): see `Socks5Server`.
     own_routes: bool,
+    tasks: super::Tasks,
 }
 
 impl TransparentServer {
     pub(crate) fn close(&self) {
         self.stopped.store(true, Ordering::Release);
-        let _ = self.stop_tx.send(true);
+        self.stop_tx.send_replace(true);
     }
 
     fn subscribe_stop(&self) -> watch::Receiver<bool> {
@@ -307,6 +308,7 @@ impl Traffic {
             cfg,
             bound_addr,
             own_routes,
+            tasks: super::Tasks::default(),
         });
 
         {
@@ -321,11 +323,27 @@ impl Traffic {
         }
 
         let srv_loop = Arc::clone(&srv);
-        tokio::spawn(async move {
+        srv.tasks.push(tokio::spawn(async move {
             serve_transparent(srv_loop, listener).await;
-        });
+        }));
 
         Ok(bound_addr.to_string())
+    }
+
+    /// Stops the transparent TCP listener and waits until its address is free; `false` when
+    /// none ran.
+    pub async fn stop_transparent(&self) -> bool {
+        let Some(srv) = self
+            .transparent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return false;
+        };
+        srv.close();
+        srv.tasks.join().await;
+        true
     }
 
     /// Returns the bound transparent TCP listener address, or `""` when disabled.

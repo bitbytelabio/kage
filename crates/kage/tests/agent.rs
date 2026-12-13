@@ -208,6 +208,34 @@ fn repeater_diffs_and_correlates_oast_hits() {
 }
 
 #[test]
+fn repeater_follows_redirects() {
+    let p = Project::new("redirects");
+    let app = Target::start_full(|r| {
+        if r.line.starts_with("GET /redir ") {
+            return (
+                302,
+                "text/plain",
+                vec![("Location".to_owned(), "/item".to_owned())],
+                "moved".into(),
+            );
+        }
+        (200, "text/html", Vec::new(), "<title>Item</title>".into())
+    });
+    let out = p.json(
+        "t",
+        &["send", "--url", &app.url("/redir"), "--follow-redirects", "always"],
+    );
+    let hops = out["redirects"].as_array().expect("redirects listed");
+    assert_eq!(hops.len(), 2, "{out}");
+    assert_eq!((hops[0]["s"].as_i64(), hops[1]["s"].as_i64()), (Some(302), Some(200)));
+    assert_eq!(out["s"], 200, "the final hop's response: {out}");
+    assert_eq!(out["fp"]["title"], "Item");
+    let plain = p.json("t", &["send", "--url", &app.url("/redir")]);
+    assert_eq!(plain["s"], 302, "never follows by default");
+    assert!(plain.get("redirects").is_none(), "{plain}");
+}
+
+#[test]
 fn jobs_issues_and_the_authz_matrix() {
     let p = Project::new("jobs");
     // /item/1 needs a cookie but never checks whose it is; /n/<k> exists for k ≤ 3.

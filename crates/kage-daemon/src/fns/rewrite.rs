@@ -1064,7 +1064,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let (_, errs) = compile_hooks(&hooks, b"");
                 let errs: BTreeMap<i64, String> = errs.iter().map(|(k, v)| (*k, v.to_string())).collect();
                 let items: Vec<Value> = hooks.iter().map(|h| hook_json(&cx.d, h, errs.get(&h.id), with_source)).collect();
-                Ok(json!({"items": items, "meta": {"total": items.len(), "active": cx.d.traffic.tamper_hooks().is_some()}}))
+                Ok(json!({"items": items, "meta": {"total": items.len(), "active": cx.d.traffic.tamper_hooks().is_some(), "local_rpc": super::net::local_rpc()}}))
             })
             .await
         },

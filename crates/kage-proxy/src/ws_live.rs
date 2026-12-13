@@ -25,6 +25,8 @@ pub struct WsRow {
     pub origin: String,
     /// Recorded messages (both directions).
     pub messages: i64,
+    /// `ws` (WebSocket) or `sse` (server-sent events).
+    pub kind: String,
 }
 
 /// A WebSocket the proxy is relaying.
@@ -96,11 +98,12 @@ impl Traffic {
             .remove(exchange_id);
     }
 
-    /// Recorded WebSocket exchanges, newest first: those whose URL contains `url` (ASCII case
-    /// ignored), only `live_only_ids` when given, from `cursor` (`"{ts}:{id}"`). Also returns the
-    /// next page's cursor.
+    /// Recorded WebSocket (`kind` `ws`), event-stream (`sse`) or both (`all`) exchanges, newest
+    /// first: those whose URL contains `url` (ASCII case ignored), only `live_only_ids` when
+    /// given, from `cursor` (`"{ts}:{id}"`). Also returns the next page's cursor.
     pub fn websocket_page(
         &self,
+        kind: &str,
         url: &str,
         live_only_ids: Option<&HashSet<String>>,
         cursor: Option<&str>,
@@ -108,8 +111,15 @@ impl Traffic {
     ) -> Result<(Vec<WsRow>, Option<String>)> {
         self.flush();
         let limit = limit.clamp(1, 500);
-        let mut sql = String::from(
-            "SELECT id, ts, url, tag, origin, (SELECT COUNT(*) FROM stream_messages s WHERE s.exchange_id = exchanges.id AND s.direction <> 'meta') FROM exchanges WHERE status = 101 AND content_type = 'websocket'",
+        const WS: &str = "(status = 101 AND content_type = 'websocket')";
+        const SSE: &str = "(content_type LIKE '%text/event-stream%')";
+        let filter = match kind {
+            "sse" => SSE.to_owned(),
+            "all" => format!("({WS} OR {SSE})"),
+            _ => WS.to_owned(),
+        };
+        let mut sql = format!(
+            "SELECT id, ts, url, tag, origin, (SELECT COUNT(*) FROM stream_messages s WHERE s.exchange_id = exchanges.id AND s.direction <> 'meta'), CASE WHEN content_type = 'websocket' THEN 'ws' ELSE 'sse' END FROM exchanges WHERE {filter}",
         );
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         if !url.is_empty() {
@@ -147,6 +157,7 @@ impl Traffic {
                     tag: row_string(r, 3)?,
                     origin: row_string(r, 4)?,
                     messages: r.get(5)?,
+                    kind: row_string(r, 6)?,
                 });
             }
             Ok(out)

@@ -542,7 +542,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let (res, _, _) = send_draft(
                 &cx,
                 d,
-                SendOpts { persona: Some(key.clone()), mode: ReplayMode::Proxy, http: None, hooks: false, origin: kage_proxy::origin::MACRO.to_owned(), timeout: Duration::from_secs(60), rps: None, after_persona: None, raw_verbatim: false, refresh: true },
+                SendOpts { persona: Some(key.clone()), mode: ReplayMode::Proxy, http: None, hooks: false, origin: kage_proxy::origin::MACRO.to_owned(), timeout: Duration::from_secs(60), rps: None, after_persona: None, raw_verbatim: false, refresh: true, profile: None },
             )
             .await?;
             let headers: Vec<(String, String)> = res.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect();

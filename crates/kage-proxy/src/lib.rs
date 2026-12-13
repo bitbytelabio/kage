@@ -31,6 +31,7 @@ pub use error::{
     SpecError, TcpReverseError, TransparentTcpError, TransparentUdpError, WireGuardError,
 };
 pub use export::archive::{ArchiveExchange, ArchiveSnapshot};
+pub use export::foreign::{MAX_BURP, MAX_MITM};
 pub use export::har::{
     DEFAULT_HAR_MAX_EXPORT_BYTES, DEFAULT_HAR_MAX_EXPORT_ENTRIES,
     DEFAULT_HAR_MAX_EXPORT_JSON_BYTES, DEFAULT_HAR_MAX_IMPORT_BYTES,

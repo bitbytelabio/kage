@@ -546,10 +546,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("issue.set", Effect::Mutates)
             .idempotent()
-            .doc("Triage: sets state (new, confirmed, false_positive, fixed, reported), severity and/or a note.")
+            .doc("Triage: sets state (new, confirmed, false_positive, fixed, reported), severity, confidence (certain, firm, tentative) and/or a note; emits issue-set.")
             .arg("id", "string", "issue id or handle")
             .returns("map")
-            .opts(&[("state", "string", "triage state"), ("severity", "string", "severity"), ("note", "string", "note")]),
+            .opts(&[("state", "string", "triage state"), ("severity", "string", "severity"), ("confidence", "string", "certain, firm or tentative"), ("note", "string", "note")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("issue.set", &v);
@@ -567,14 +567,39 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 {
                     return Err(CallError::usage(format!("severity must be one of {SEVERITIES:?}")));
                 }
-                if !cx.d.traffic.issue_set(id, state.as_deref(), sev.as_deref(), a.text("note").as_deref()).map_err(proxy_err)? {
+                let conf = confidence_arg(&a)?;
+                if !cx.d.traffic.issue_set(id, state.as_deref(), sev.as_deref(), conf.as_deref(), a.text("note").as_deref()).map_err(proxy_err)? {
                     return Err(CallError::not_found(format!("no issue {id}")));
                 }
                 let i = cx.d.traffic.issue(id).map_err(proxy_err)?.unwrap_or_default();
+                let rules = cx.d.scope.rules();
+                let out = rules.has_includes() && !i.url.is_empty() && !rules.url_in(&i.url);
+                cx.d.events.emit(
+                    "issue-set",
+                    &cx.s.id,
+                    &format!("{} state={} severity={} confidence={}", Handle::new(Kind::Issue, id.to_string()), i.state, i.severity, i.confidence),
+                    json!({"issue": id, "state": i.state, "severity": i.severity, "confidence": i.confidence, "scope": if out { "out" } else { "in" }}),
+                );
                 Ok(issue_json(&i, false))
             })
         },
     );
+}
+
+/// Confidences an issue takes.
+const CONFIDENCES: &[&str] = &["certain", "firm", "tentative"];
+
+/// `issue.set`'s `confidence`, lowercased and checked.
+fn confidence_arg(a: &Args<'_>) -> Result<Option<String>, CallError> {
+    let Some(c) = a.str("confidence").map(|c| c.trim().to_ascii_lowercase()) else {
+        return Ok(None);
+    };
+    if !CONFIDENCES.contains(&c.as_str()) {
+        return Err(CallError::usage(format!(
+            "confidence must be one of {CONFIDENCES:?}"
+        )));
+    }
+    Ok(Some(c))
 }
 
 /// The pump's passive-scan step: scans `ids` on the blocking pool and announces new issues.

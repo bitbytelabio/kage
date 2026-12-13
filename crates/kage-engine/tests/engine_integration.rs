@@ -2787,7 +2787,7 @@ async fn invisible_mode_h2c_and_reverse_listener() {
     let target = kage_engine::ReverseTarget::parse(&format!("http://{origin}")).expect("target");
     let p = Arc::clone(&proxy);
     let reverse_task = tokio::spawn(async move {
-        let _ = p.serve_reverse(rl, target).await;
+        let _ = p.serve_reverse(rl, target, std::future::pending()).await;
     });
     let mut s = TcpStream::connect(raddr).await.expect("connect reverse");
     s.write_all(
@@ -3266,7 +3266,7 @@ async fn reverse_listener_relays_websockets_and_grpc_trailers() {
     let target = kage_engine::ReverseTarget::parse(&format!("http://{ws_origin}")).expect("target");
     let p = Arc::clone(&proxy);
     let ws_rev_task = tokio::spawn(async move {
-        let _ = p.serve_reverse(rl, target).await;
+        let _ = p.serve_reverse(rl, target, std::future::pending()).await;
     });
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{ws_rev}/chat"))
         .await
@@ -3290,7 +3290,7 @@ async fn reverse_listener_relays_websockets_and_grpc_trailers() {
         kage_engine::ReverseTarget::parse(&format!("http://{grpc_origin}")).expect("target");
     let p = Arc::clone(&proxy);
     let grpc_rev_task = tokio::spawn(async move {
-        let _ = p.serve_reverse(rl, target).await;
+        let _ = p.serve_reverse(rl, target, std::future::pending()).await;
     });
     let ca_pem = proxy.ca().root_cert_pem().into_bytes();
     let mut cfg = (*tls_client_config_for_ca_pem(&ca_pem)).clone();
@@ -3729,7 +3729,7 @@ async fn reverse_listener_accepts_h2c_upgrade() {
     let target = kage_engine::ReverseTarget::parse(&format!("http://{origin}")).expect("target");
     let p = Arc::clone(&proxy);
     let reverse_task = tokio::spawn(async move {
-        let _ = p.serve_reverse(rl, target).await;
+        let _ = p.serve_reverse(rl, target, std::future::pending()).await;
     });
     let host = raddr.to_string();
     let [first, second] = h2c_upgrade_two_requests(
@@ -3889,7 +3889,7 @@ async fn reverse_ws_upgrade_holds_client_disconnect_until_ws_closes() {
     let target = kage_engine::ReverseTarget::parse(&format!("http://{ws_origin}")).expect("target");
     let p = Arc::clone(&proxy);
     let rev_task = tokio::spawn(async move {
-        let _ = p.serve_reverse(rl, target).await;
+        let _ = p.serve_reverse(rl, target, std::future::pending()).await;
     });
     let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{ws_rev}/chat"))
         .await

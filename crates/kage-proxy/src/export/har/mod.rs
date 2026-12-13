@@ -4,7 +4,7 @@ mod export;
 mod import;
 
 pub(crate) use export::{find_header_value, parse_stored_response_head};
-pub(crate) use import::ParsedHarExchange;
+pub(crate) use import::{ParsedHarExchange, har_exchange_id};
 
 use serde::{Deserialize, Serialize};
 

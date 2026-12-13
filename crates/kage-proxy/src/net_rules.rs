@@ -251,7 +251,8 @@ impl Traffic {
     }
 
     /// Starts a reverse listener on `listen` sending every client to `target`
-    /// (`http(s)://host[:port]`); returns the bound address. It stops with the proxy.
+    /// (`http(s)://host[:port]`); returns the bound address. It stops with the proxy or
+    /// [`Traffic::stop_reverse`].
     pub async fn start_reverse(self: &Arc<Self>, listen: &str, target: &str) -> Result<String> {
         let target = kage_engine::ReverseTarget::parse(target)?;
         let ln = tokio::net::TcpListener::bind(listen)
@@ -265,12 +266,50 @@ impl Traffic {
             .map(|a| a.to_string())
             .unwrap_or_else(|_| listen.to_owned());
         let proxy = Arc::clone(&self.proxy);
-        tokio::spawn(async move {
-            if let Err(err) = proxy.serve_reverse(ln, target).await {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let until = stop.clone().cancelled_owned();
+        let task = tokio::spawn(async move {
+            if let Err(err) = proxy.serve_reverse(ln, target, until).await {
                 tracing::warn!(err = %err, "[traffic] reverse listener stopped");
             }
         });
+        self.reverse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ReverseServer {
+                bound: bound.clone(),
+                stop,
+                task,
+            });
         Ok(bound)
+    }
+
+    /// Stops the reverse listener bound to `bound` and waits until the address is free;
+    /// `false` when none is.
+    pub async fn stop_reverse(&self, bound: &str) -> bool {
+        let srv = {
+            let mut all = self.reverse.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(i) = all.iter().position(|s| s.bound == bound) else {
+                return false;
+            };
+            all.remove(i)
+        };
+        srv.stop.cancel();
+        let _ = srv.task.await;
+        true
+    }
+}
+
+/// A running HTTP reverse listener.
+pub(crate) struct ReverseServer {
+    pub(crate) bound: String,
+    pub(crate) stop: tokio_util::sync::CancellationToken,
+    pub(crate) task: tokio::task::JoinHandle<()>,
+}
+
+impl ReverseServer {
+    pub(crate) fn close(&self) {
+        self.stop.cancel();
     }
 }
 

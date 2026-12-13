@@ -24,6 +24,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
+        FnDesc::new("intruder.wordlists", Effect::Reads)
+            .doc("Bundled wordlists: name and entry count. Use them as a payload set (sets: [\"wordlist:NAME\"]) or in a Turbo Intruder script as wordlists.NAME.")
+            .returns("map"),
+        |_cx: Cx, _v| async move {
+            let items: Vec<Value> = kage_intruder::WORDLISTS
+                .iter()
+                .map(|(name, text)| {
+                    let count = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count();
+                    json!({"name": name, "count": count})
+                })
+                .collect();
+            Ok(json!({"items": items}))
+        },
+    );
+    r.register(
         FnDesc::new("intruder.check", Effect::Reads)
             .doc("Compiles a Turbo Intruder Rhai script without sending anything: syntax plus fn queue_requests(target, wordlists) and fn handle_response(req, interesting).")
             .arg("script", "string", "Rhai source")

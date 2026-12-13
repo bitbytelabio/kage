@@ -299,8 +299,13 @@ fn is_hostname(h: &str) -> bool {
 enum Remove {
     /// Exact hostnames, lowercase.
     Hosts(Vec<String>),
+    /// Exchange ids.
+    Ids(Vec<String>),
     All,
 }
+
+/// Most exchange ids one `history.rm` takes.
+const MAX_RM_IDS: usize = 10_000;
 
 impl Remove {
     fn parse(a: &Args<'_>) -> Result<Self, CallError> {
@@ -320,10 +325,27 @@ impl Remove {
                 "hosts: {bad:?} is not a host name"
             )));
         }
-        match (hosts.is_empty(), a.bool("all")?) {
-            (false, false) => Ok(Self::Hosts(hosts)),
-            (true, true) => Ok(Self::All),
-            _ => Err(CallError::usage("pass hosts or all")),
+        let raw_ids = a.strings("ids");
+        if raw_ids.len() > MAX_RM_IDS {
+            return Err(CallError::usage(format!(
+                "ids: at most {MAX_RM_IDS} at once"
+            )));
+        }
+        let ids = raw_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(|id| {
+                Handle::id_of(id, Kind::Exchange)
+                    .map(|h| h.id)
+                    .map_err(|e| CallError::usage(format!("ids: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        match (hosts.is_empty(), ids.is_empty(), a.bool("all")?) {
+            (false, true, false) => Ok(Self::Hosts(hosts)),
+            (true, false, false) => Ok(Self::Ids(ids)),
+            (true, true, true) => Ok(Self::All),
+            _ => Err(CallError::usage("pass hosts, ids or all")),
         }
     }
 
@@ -332,6 +354,19 @@ impl Remove {
     fn run(&self, traffic: &Traffic, state: &StateDb) -> Result<i64, CallError> {
         match self {
             Self::Hosts(h) => traffic.delete_hosts_exact(h).map_err(proxy_err),
+            Self::Ids(ids) => {
+                let n = traffic.delete_ids(ids).map_err(proxy_err)?;
+                let conn = state.conn();
+                for chunk in ids.chunks(500) {
+                    let sql = format!(
+                        "DELETE FROM annotations WHERE id IN ({})",
+                        vec!["?"; chunk.len()].join(",")
+                    );
+                    conn.execute(&sql, rusqlite::params_from_iter(chunk))
+                        .map_err(db_err)?;
+                }
+                Ok(n)
+            }
             Self::All => {
                 let (n, _) = traffic.delete_all().map_err(proxy_err)?;
                 state
@@ -347,6 +382,7 @@ impl Remove {
     fn line(&self, n: i64) -> String {
         match self {
             Self::Hosts(h) => format!("hosts={} n={n}", h.join(",")),
+            Self::Ids(ids) => format!("ids={} n={n}", ids.len()),
             Self::All => format!("all n={n}"),
         }
     }
@@ -1031,6 +1067,17 @@ fn text_opts(a: &Args<'_>) -> Result<kage_query::TextOpts, CallError> {
     }
 }
 
+/// Whether `query` matches exchange `m` (no annotations; credential headers redacted).
+pub(super) fn query_matches(traffic: &Traffic, query: &kage_query::Query, m: &ExchangeMeta) -> bool {
+    let x = QRow {
+        m,
+        hl: "",
+        note: "",
+    };
+    query.eval(&x, &mut |d| Some(deep_hit(traffic, m, &query.deep()[d], true, None)))
+        == kage_query::Tri::Yes
+}
+
 fn parse_query(a: &Args<'_>, text: &str) -> Result<kage_query::Query, CallError> {
     kage_query::Query::parse(text, text_opts(a)?).map_err(CallError::usage)
 }
@@ -1339,26 +1386,28 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("history.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Deletes recorded exchanges: every exchange of the given exact hosts, or all of them (and every annotation). Returns {deleted} and emits a history-rm event.")
+            .doc("Deletes recorded exchanges: the given ids (and their annotations), every exchange of the given exact hosts, or all of them (and every annotation). Returns {deleted} and emits a history-rm event.")
             .returns("map")
             .example(r#"history.rm(#{hosts: ["ads.example.com"]})"#)
             .opts(&[
                 ("hosts", "array", "exact hostnames (no port or userinfo)"),
+                ("ids", "array", "exchange ids or handles (at most 10000)"),
                 ("all", "bool", "delete every recorded exchange"),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let what = Remove::parse(&Args::new("history.rm", &v))?;
                 let n = what.run(&cx.d.traffic, &cx.d.state)?;
-                let hosts = match &what {
-                    Remove::Hosts(h) => json!(h),
-                    Remove::All => Value::Null,
+                let (hosts, ids) = match &what {
+                    Remove::Hosts(h) => (json!(h), Value::Null),
+                    Remove::Ids(i) => (Value::Null, json!(i)),
+                    Remove::All => (Value::Null, Value::Null),
                 };
                 cx.d.events.emit(
                     "history-rm",
                     &cx.s.id,
                     &what.line(n),
-                    json!({"hosts": hosts, "all": what == Remove::All, "deleted": n}),
+                    json!({"hosts": hosts, "ids": ids, "all": what == Remove::All, "deleted": n}),
                 );
                 Ok(json!({"deleted": n}))
             })
@@ -2178,8 +2227,10 @@ mod tests {
             json!({"hosts": [" "]}),
             json!({"all": false}),
             json!({"hosts": ["a.test"], "all": true}),
+            json!({"hosts": ["a.test"], "ids": ["1-1"]}),
+            json!({"ids": ["1-1"], "all": true}),
         ] {
-            assert_eq!(usage_of(remove(v.clone())), "pass hosts or all", "{v}");
+            assert_eq!(usage_of(remove(v.clone())), "pass hosts, ids or all", "{v}");
         }
         assert_eq!(
             remove(json!({"hosts": ["::1", "10.0.0.1", "x_y.test"]}))
@@ -2195,6 +2246,13 @@ mod tests {
         }
         let many: Vec<String> = (0..=MAX_RM_HOSTS).map(|i| format!("h{i}.test")).collect();
         assert!(usage_of(remove(json!({ "hosts": many }))).contains("at most"));
+        assert_eq!(
+            remove(json!({"ids": [" kage://ex/1-2 ", "1-3"]})).expect("ids"),
+            Remove::Ids(vec!["1-2".to_owned(), "1-3".to_owned()])
+        );
+        let many: Vec<String> = (0..=MAX_RM_IDS).map(|i| format!("1-{i}")).collect();
+        assert_eq!(usage_of(remove(json!({ "ids": many }))), "ids: at most 10000 at once");
+        assert_eq!(Remove::Ids(vec!["a".into(), "b".into()]).line(1), "ids=2 n=1");
         assert_eq!(Remove::All.line(3), "all n=3");
         assert_eq!(
             Remove::Hosts(vec!["a.test".to_owned(), "b.test".to_owned()]).line(2),
@@ -2226,6 +2284,14 @@ mod tests {
             .write(&s.conn(), 1)
             .expect("annotate");
 
+        let b = rec("https://b.test/5");
+        annotate(json!({"ids": [b], "note": "x"}))
+            .expect("valid call")
+            .write(&s.conn(), 1)
+            .expect("annotate");
+        let by_id = Remove::Ids(vec![b.clone(), b.clone(), "9-9".to_owned()]);
+        assert_eq!(by_id.run(&tr, &s).expect("rm ids"), 1, "duplicates and unknown ids skipped");
+        assert_eq!(rows(&s.conn(), &[b.as_str()]), [json!({"id": b})], "its annotation went too");
         let hosts = remove(json!({"hosts": ["A.TEST"]})).expect("hosts");
         assert_eq!(
             hosts.run(&tr, &s).expect("rm hosts"),

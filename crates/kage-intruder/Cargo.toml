@@ -11,6 +11,8 @@ description = "Turbo Intruder port: Rhai-scripted HTTP/1.1 and HTTP/2 request en
 [features]
 # `TableRow::to_external`, for recording rows in the kage-proxy traffic store.
 proxy = ["dep:kage-proxy"]
+# `RunConfig::fingerprint`: HTTP/1 and HTTP/2 engines present a browser's TLS ClientHello.
+browser-fingerprint = ["kage-engine/browser-fingerprint"]
 
 [dependencies]
 kage-http = { workspace = true }

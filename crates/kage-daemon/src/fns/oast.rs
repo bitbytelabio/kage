@@ -195,6 +195,20 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
+        FnDesc::new("oast.get", Effect::Reads)
+            .doc("One stored OAST hit whole: oast.poll's fields plus raw (the request) and raw_response, each up to 1 MiB; vault values masked.")
+            .arg("id", "int", "hit id (oast.poll id)")
+            .returns("map"),
+        |cx: Cx, v| {
+            super::blocking(cx, move |cx| {
+                let a = Args::new("oast.get", &v);
+                let id = a.i64("id")?.ok_or_else(|| CallError::usage("id is required"))?;
+                let h = cx.d.oast.hit(id)?.ok_or_else(|| CallError::not_found(format!("no oast hit {id}")))?;
+                Ok(cx.d.mask_output(&cx.s, h.full_json()))
+            })
+        },
+    );
+    r.register(
         FnDesc::new("oast.ls", Effect::Reads)
             .doc("Probes, newest first, with hit counts.")
             .returns("map")

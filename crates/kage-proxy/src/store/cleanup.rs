@@ -207,6 +207,33 @@ impl Traffic {
         Ok(deleted)
     }
 
+    /// Removes the recorded exchanges with these ids (unknown ids are skipped); returns how
+    /// many went.
+    pub fn delete_ids(&self, ids: &[String]) -> Result<i64> {
+        self.flush();
+        let deleted = {
+            let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = HashSet::with_capacity(ids.len());
+            let unique: Vec<&String> = ids.iter().filter(|id| seen.insert(id.as_str())).collect();
+            let mut tx = self.db.begin()?;
+            let mut deleted = 0i64;
+            for chunk in unique.chunks(500) {
+                let clause = format!("id IN ({})", vec!["?"; chunk.len()].join(","));
+                let args: Vec<&dyn ToSql> = chunk.iter().map(|id| *id as &dyn ToSql).collect();
+                deleted += self.delete_where(&mut tx, &clause, &args)?;
+            }
+            tx.commit()
+                .map_err(|source| CleanupError::CommitIndexDeletion { source })?;
+            deleted
+        };
+        if deleted > 0 {
+            self.scope_rows_deleted();
+            self.reclaim();
+            self.gc_blobs()?;
+        }
+        Ok(deleted)
+    }
+
     /// Prepares a reversible exact-host deletion stage.
     pub fn stage_delete_hosts_exact<'a>(&'a self, hosts: &[String]) -> Result<HostDeleteStage<'a>> {
         self.stage_delete_hosts_exact_inner(hosts, 0, 0)

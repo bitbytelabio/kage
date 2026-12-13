@@ -240,6 +240,20 @@ pub(crate) fn apply_net(
 ) -> Result<(), CallError> {
     let policy = tls_policy(d, n, prev)?;
     let usage = |e: kage_proxy::Error| CallError::usage(e.to_string());
+    let up = if n.upstream.is_empty() {
+        d.cli_upstream.as_deref().unwrap_or("")
+    } else {
+        &n.upstream
+    };
+    d.traffic.set_upstream_proxy(up).map_err(usage)?;
+    let overrides: Vec<(String, String)> = n
+        .dns_overrides
+        .iter()
+        .map(|o| (o.name.clone(), o.ip.clone()))
+        .collect();
+    d.traffic
+        .set_dns_rules(&overrides, n.dns_strip_ech)
+        .map_err(usage)?;
     // Validate both lists before touching the proxy.
     d.traffic.set_upstream_routes(&routes(n)).map_err(usage)?;
     d.traffic
@@ -301,8 +315,21 @@ fn show(d: &Daemon, n: &NetConfig) -> Value {
         "passthrough": n.passthrough,
         "intercept_only": n.intercept_only,
         "routes": n.routes.iter().map(|r| json!({"host": r.host, "proxy": r.proxy})).collect::<Vec<_>>(),
+        "upstream": n.upstream,
+        "upstream_cli": d.cli_upstream,
+        "dns_overrides": n.dns_overrides,
+        "dns_strip_ech": n.dns_strip_ech,
+        "pkcs11_modules": d.pkcs11_modules,
+        "local_rpc": local_rpc(),
         "proxy": d.traffic.proxy_addr(),
         "file": d.paths.data.join("kage.toml"),
+    })
+}
+
+/// The `--hook-rpc` bridge (DR-5: read-only), or null when off.
+pub(crate) fn local_rpc() -> Value {
+    kage_hook::local_rpc_config().map_or(Value::Null, |c| {
+        json!({"socket": c.socket, "timeout_s": c.timeout.as_secs()})
     })
 }
 
@@ -599,7 +626,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("net.show", Effect::Reads)
-            .doc("The capture proxy's network settings: upstream verification and extra CAs, client certificates (mTLS) per host, passthrough and intercept-only host lists, per-host upstream proxies, invisible mode.")
+            .doc("The capture proxy's network settings: upstream verification and extra CAs, client certificates (mTLS) per host, passthrough and intercept-only host lists, per-host upstream proxies, the default upstream proxy (net.upstream; upstream_cli is kaged's --upstream, used while it is empty), DNS-mode overrides and ECH stripping, invisible mode; read-only: the --pkcs11-module allowlist (DR-6) and the --hook-rpc bridge (local_rpc, DR-5).")
             .returns("map"),
         |cx: Cx, _v| async move { Ok(show(&cx.d, &cx.d.config.raw().net)) },
     );

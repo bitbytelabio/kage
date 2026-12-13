@@ -1138,6 +1138,16 @@ impl Traffic {
         }
     }
 
+    /// The client fingerprint recorded with exchange `id` (blocking store read), for engines
+    /// outside the Repeater that present it.
+    #[cfg(feature = "browser-fingerprint")]
+    pub fn fingerprint_of(
+        &self,
+        id: &str,
+    ) -> crate::error::Result<Option<kage_engine::ClientFingerprint>> {
+        self.exchange_fingerprint(id)
+    }
+
     /// The TLS / HTTP-2 / QUIC / HTTP-3 fingerprint summary recorded with exchange `id`.
     pub fn exchange_fingerprint_summary(
         &self,

@@ -20,6 +20,7 @@ pub(crate) mod icpt;
 mod intruder;
 pub(crate) mod issues;
 pub(crate) mod jobs;
+pub(crate) mod listen;
 pub(crate) mod mail;
 pub(crate) mod net;
 pub(crate) mod oast;
@@ -29,6 +30,7 @@ mod payloads;
 pub(crate) mod persona;
 pub(crate) mod pool;
 mod porting;
+pub(crate) mod redirects;
 mod report;
 pub(crate) mod rewrite;
 mod scope;
@@ -160,6 +162,7 @@ pub(crate) fn build() -> Registry<Cx> {
     environment::register(&mut r);
     files::register(&mut r);
     compare::register(&mut r);
+    listen::register(&mut r);
     r
 }
 

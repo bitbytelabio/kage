@@ -4955,32 +4955,66 @@ async fn websocket_page_lists_recorded_sockets() {
     tr.ws_close(&a, 1000, String::new(), None).expect("close");
     assert!(wait_not_live(&tr, &a).await);
 
-    let (rows, next) = tr.websocket_page("", None, None, 10).expect("page");
+    let (rows, next) = tr.websocket_page("ws", "", None, None, 10).expect("page");
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, [b.as_str(), a.as_str()], "newest first");
     assert!(next.is_none());
     assert_eq!(rows[0].messages, 2);
     assert_eq!(rows[0].tag, "t1");
-    let (rows, _) = tr.websocket_page("ALPHA", None, None, 10).expect("page");
+    let (rows, _) = tr.websocket_page("ws", "ALPHA", None, None, 10).expect("page");
     assert_eq!(
         rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         [a.as_str()]
     );
     let live: std::collections::HashSet<String> =
         tr.websockets().into_iter().map(|w| w.exchange_id).collect();
-    let (rows, _) = tr.websocket_page("", Some(&live), None, 10).expect("page");
+    let (rows, _) = tr.websocket_page("ws", "", Some(&live), None, 10).expect("page");
     assert_eq!(
         rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         [b.as_str()]
     );
-    let (first, next) = tr.websocket_page("", None, None, 1).expect("page");
+    let (first, next) = tr.websocket_page("ws", "", None, None, 1).expect("page");
     assert_eq!(first[0].id, b);
     let (second, last) = tr
-        .websocket_page("", None, next.as_deref(), 1)
+        .websocket_page("ws", "", None, next.as_deref(), 1)
         .expect("page");
     assert_eq!(second[0].id, a);
     assert!(last.is_none());
     origin_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn websocket_page_lists_event_streams_by_kind() {
+    let tmp = TempDir::new("sse-page");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let sse = tr
+        .record_raw(RawExchange {
+            method: "GET".into(),
+            url: "https://h/events".into(),
+            status: 200,
+            response_headers: vec![("Content-Type".into(), "text/event-stream; charset=utf-8".into())],
+            response_body: b"data: hi\n\n".to_vec(),
+            ..RawExchange::default()
+        })
+        .expect("record sse");
+    tr.record_raw(RawExchange {
+        method: "GET".into(),
+        url: "https://h/page".into(),
+        status: 200,
+        response_headers: vec![("Content-Type".into(), "text/html".into())],
+        ..RawExchange::default()
+    })
+    .expect("record html");
+    let (rows, _) = tr.websocket_page("sse", "", None, None, 10).expect("page");
+    assert_eq!(
+        rows.iter().map(|r| (r.id.as_str(), r.kind.as_str())).collect::<Vec<_>>(),
+        [(sse.as_str(), "sse")]
+    );
+    let (rows, _) = tr.websocket_page("ws", "", None, None, 10).expect("page");
+    assert!(rows.is_empty(), "no WebSocket recorded: {rows:?}");
+    let (rows, _) = tr.websocket_page("all", "events", None, None, 10).expect("page");
+    assert_eq!(rows.len(), 1);
     tr.close().expect("close");
 }
 

@@ -34,6 +34,7 @@ pub struct QuicReverseConfig {
 
 pub(crate) struct QuicReverseServer {
     stop: CancellationToken,
+    tasks: super::Tasks,
 }
 
 impl QuicReverseServer {
@@ -97,18 +98,39 @@ impl Traffic {
             if guard.is_some() {
                 return Err(Error::QuicReverseAlreadyRunning);
             }
-            *guard = Some(Arc::new(QuicReverseServer { stop: stop.clone() }));
+            let srv = Arc::new(QuicReverseServer {
+                stop: stop.clone(),
+                tasks: super::Tasks::default(),
+            });
+            let sock = Arc::new(sock);
+            srv.tasks.watch(&sock);
+            srv.tasks.push(tokio::spawn(serve(
+                Arc::clone(&self.proxy),
+                Arc::downgrade(self),
+                sock,
+                local,
+                authority,
+                stop,
+            )));
+            *guard = Some(srv);
         }
-        let proxy = Arc::clone(&self.proxy);
-        tokio::spawn(serve(
-            proxy,
-            Arc::downgrade(self),
-            Arc::new(sock),
-            local,
-            authority,
-            stop,
-        ));
         Ok(local.to_string())
+    }
+
+    /// Stops the QUIC reverse listener and waits until its address is free; `false` when none
+    /// ran.
+    pub async fn stop_quic_reverse(&self) -> bool {
+        let Some(srv) = self
+            .quic_reverse
+            .lock()
+            .expect("QUIC reverse lock holders never panic")
+            .take()
+        else {
+            return false;
+        };
+        srv.close();
+        srv.tasks.join().await;
+        true
     }
 }
 

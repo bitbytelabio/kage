@@ -33,12 +33,31 @@ pub fn smart_decode(data: &[u8]) -> (Vec<u8>, Vec<&'static str>) {
     (bytes, recipe)
 }
 
-/// Every helper a recipe may name, with the position of its data argument (0 unless the
-/// helper takes a key, pattern or IV first).
-pub fn recipe_ops() -> Vec<(&'static str, usize)> {
+/// A helper a recipe may name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecipeOp {
+    pub name: &'static str,
+    /// Position of the data among the parameters (0 unless a key, pattern or IV comes first).
+    pub data_arg: usize,
+    /// `(name, kind)` in call order; kind is `bytes`, `string`, `int`, `bool` or `map`.
+    pub params: &'static [(&'static str, &'static str)],
+    /// The fewest arguments it takes (trailing parameters past it are optional).
+    pub min_args: usize,
+}
+
+/// Every helper a recipe may name.
+pub fn recipe_ops() -> Vec<RecipeOp> {
     crate::bake::RECIPE_OPS
         .iter()
-        .map(|&name| (name, crate::bake::data_arg(name)))
+        .map(|&(name, params)| RecipeOp {
+            name,
+            data_arg: crate::bake::data_arg(name),
+            params,
+            min_args: crate::bake::MIN_ARGS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or(params.len(), |&(_, k)| k),
+        })
         .collect()
 }
 
@@ -177,6 +196,43 @@ fn json_of(value: &Dynamic) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every listed parameter list (and the shortest one) names an overload the engine has:
+    /// a recipe step with those arguments never fails as an unknown operation.
+    #[test]
+    fn recipe_op_params_match_the_registered_arity() {
+        let sample = |kind: &str| match kind {
+            "string" => serde_json::json!("a"),
+            "int" => serde_json::json!(16),
+            "bool" => serde_json::json!(true),
+            "map" => serde_json::json!({}),
+            _ => serde_json::json!("k"),
+        };
+        for op in recipe_ops() {
+            let data_kind = op.params[op.data_arg].1;
+            for n in [op.min_args, op.params.len()] {
+                let mut step = vec![serde_json::json!(op.name)];
+                step.extend(
+                    op.params[..n]
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != op.data_arg)
+                        .map(|(_, (_, k))| sample(k)),
+                );
+                // The piped value starts as a blob: make it the kind the helper reads.
+                let lead = match data_kind {
+                    "string" => vec![serde_json::json!("hex_encode")],
+                    "map" => vec![serde_json::json!("query_parse")],
+                    _ => Vec::new(),
+                };
+                let mut recipe = lead;
+                recipe.push(serde_json::Value::Array(step));
+                if let Err(e) = run_recipe(b"a=1", &serde_json::Value::Array(recipe), false) {
+                    assert!(!e.contains("unknown operation"), "{} with {n} args: {e}", op.name);
+                }
+            }
+        }
+    }
 
     #[test]
     fn script_body_and_fn_forms() {

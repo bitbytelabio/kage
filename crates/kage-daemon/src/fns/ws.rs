@@ -148,14 +148,9 @@ pub(super) async fn handshake_headers(
 
 /// `ws.open`'s `fingerprint`: `source` (needs `from`) or `profile:<id>`.
 fn fingerprint_arg(a: &Args<'_>) -> Result<Option<String>, CallError> {
-    let Some(f) = a.str("fingerprint") else {
+    let Some(f) = super::http::fingerprint_arg(a)? else {
         return Ok(None);
     };
-    if f != "source" && !f.starts_with("profile:") {
-        return Err(CallError::usage(
-            "fingerprint must be source or profile:<id>",
-        ));
-    }
     if f == "source" && a.get("from").is_none() {
         return Err(CallError::usage(
             "fingerprint source needs from (the exchange whose browser to mimic)",
@@ -257,9 +252,9 @@ struct MsgFilters {
 impl MsgFilters {
     fn from_args(a: &Args<'_>) -> Result<Self, CallError> {
         let msg_type = a.str_or("type", "");
-        if !matches!(msg_type.as_str(), "" | "text" | "binary") {
+        if !matches!(msg_type.as_str(), "" | "text" | "binary" | "event") {
             return Err(CallError::usage(format!(
-                "type must be text or binary, got {msg_type:?}"
+                "type must be text, binary or event, got {msg_type:?}"
             )));
         }
         let regex = a
@@ -337,7 +332,7 @@ fn msg_json(
     } else {
         String::from_utf8_lossy(&data).into_owned()
     };
-    json!({
+    let mut v = json!({
         "seq": m.seq,
         "ts": m.ts,
         "dir": m.direction,
@@ -347,7 +342,13 @@ fn msg_json(
         "base64": base64,
         "clipped": i64::try_from(clip).unwrap_or(i64::MAX) < i64::from(m.size),
         "truncated": m.truncated,
-    })
+    });
+    if m.msg_type == "event" {
+        v["event"] = json!(m.event);
+        v["event_id"] = json!(m.event_id);
+        v["retry"] = json!(m.retry);
+    }
+    v
 }
 
 /// The vault values `cx` must not see, when there are any.
@@ -435,6 +436,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("map")
             .opts(&[
                 ("all", "bool", "include recorded (closed) sockets"),
+                ("kind", "string", "with all: ws (default), sse (server-sent event streams) or all"),
                 ("live", "bool", "live sockets only"),
                 ("url", "string", "URL substring"),
                 ("limit", "int", "with all: rows (default 200, 1-500)"),
@@ -443,6 +445,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("ws.ls", &v);
             let url = a.str_or("url", "");
+            let kind = a.str_or("kind", "ws");
+            if kind != "ws" && !a.bool("all")? {
+                return Err(CallError::usage(format!("kind {kind} needs all=true")));
+            }
             let live_only = a.bool("live")?;
             let live = cx.d.traffic.websockets();
             if !a.bool("all")? {
@@ -464,7 +470,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let d = Arc::clone(&cx.d);
             let only = live_only.then(|| live_ids.clone());
             let (rows, next) = tokio::task::spawn_blocking(move || {
-                d.traffic.websocket_page(&url, only.as_ref(), cursor.as_deref(), limit)
+                d.traffic.websocket_page(&kind, &url, only.as_ref(), cursor.as_deref(), limit)
             })
             .await
             .map_err(|e| CallError::runtime(e.to_string()))?
@@ -472,7 +478,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let items: Vec<Value> = rows
                 .into_iter()
                 .map(|r| {
-                    json!({"x": Handle::exchange(&r.id), "url": r.url, "tag": r.tag, "started": r.ts, "messages": r.messages, "live": live_ids.contains(&r.id), "owned": owned.contains(&r.id), "origin": r.origin})
+                    json!({"x": Handle::exchange(&r.id), "url": r.url, "tag": r.tag, "started": r.ts, "messages": r.messages, "live": live_ids.contains(&r.id), "owned": owned.contains(&r.id), "origin": r.origin, "kind": r.kind})
                 })
                 .collect();
             Ok(json!({"items": items, "meta": {"next": next}}))
@@ -480,19 +486,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("ws.messages", Effect::Reads)
-            .doc("Recorded messages of a WebSocket (live or closed) in order: seq, ts, dir (c2s = to server, s2c = to client, meta = recording-limit note), type (text, binary, meta), size, data (text, or base64 when base64=true; at most 4 KiB, clipped=true when shorter than the message: ws.message reads one whole), truncated (stored cut at 1 MiB). Vault values masked. type, regex and filter keep only matching messages of each page of rows (meta rows go): a page may hold fewer items than rows. meta {total, messages, next, scanned (rows read), errors (filter runs that failed)}: pass next as offset.")
+            .doc("Recorded messages of a WebSocket (live or closed) in order: seq, ts, dir (c2s = to server, s2c = to client, meta = recording-limit note), type (text, binary, meta; event for a server-sent event stream, with event, event_id and retry), size, data (text, or base64 when base64=true; at most 4 KiB, clipped=true when shorter than the message: ws.message reads one whole), truncated (stored cut at 1 MiB). Vault values masked. type, regex and filter keep only matching messages of each page of rows (meta rows go): a page may hold fewer items than rows. meta {total, messages, next, scanned (rows read), errors (filter runs that failed)}: pass next as offset.")
             .arg("id", "string", "the WebSocket's exchange id or handle")
             .returns("map")
             .opts(&[
                 ("offset", "int", "rows to skip (default 0)"),
                 ("limit", "int", "rows (default 1000, at most 1000)"),
                 ("dir", "string", "only c2s or s2c (meta rows stay)"),
-                ("type", "string", "text or binary"),
+                ("type", "string", "text, binary or event (SSE)"),
                 ("regex", "string", "only messages whose content (as UTF-8 text) matches this regex (at most 1024 bytes)"),
                 ("filter", "string", "Rhai over f.ws_text, f.ws_binary, f.ws_from_client, f.url, f.host, f.path"),
             ])
             .enum_values("dir", &["c2s", "s2c"])
-            .enum_values("type", &["text", "binary"]),
+            .enum_values("type", &["text", "binary", "event"]),
         |cx: Cx, v| {
             super::blocking(cx, move |cx| {
                 let a = Args::new("ws.messages", &v);
@@ -933,6 +939,21 @@ mod tests {
             (v["data"].as_str(), v["clipped"].as_bool()),
             (Some("xxxSECRETyyy"), Some(false))
         );
+        assert!(v.get("event").is_none(), "only SSE events carry event fields");
+        let ev = StreamMessage {
+            msg_type: "event".into(),
+            event: "tick".into(),
+            event_id: "7".into(),
+            retry: 3000,
+            payload: "SECRET".into(),
+            size: 6,
+            ..StreamMessage::default()
+        };
+        let v = msg_json(&ev, None, Some(&pairs));
+        assert_eq!(
+            (&v["event"], &v["event_id"], &v["retry"], &v["data"]),
+            (&json!("tick"), &json!("7"), &json!(3000), &json!("«vault»"))
+        );
     }
 
     #[test]
@@ -962,7 +983,7 @@ mod tests {
     fn message_filters_reject_bad_arguments() {
         let err = filters(&json!({"type": "ping"})).expect_err("bad type");
         assert!(
-            err.message.contains("type must be text or binary"),
+            err.message.contains("type must be text, binary or event"),
             "{}",
             err.message
         );
@@ -973,6 +994,7 @@ mod tests {
         let err = filters(&json!({"filter": "f.ws_text.contains("})).expect_err("bad Rhai");
         assert!(err.message.starts_with("filter: "), "{}", err.message);
         assert!(!filters(&json!({})).expect("none").active());
+        assert!(filters(&json!({"type": "event"})).expect("SSE events").active());
         let f = filters(&json!({"type": "binary"})).expect("type only");
         assert!(f.active() && !f.reads_content());
         let f = filters(&json!({"regex": "x", "filter": "f.ws_from_client"})).expect("both");

@@ -118,6 +118,25 @@ impl Traffic {
             .into());
         }
 
+        let items = entries.iter().enumerate().map(|(i, entry)| {
+            (
+                i,
+                entry.request.url.clone(),
+                parse_har_entry(entry).map_err(|e| e.to_string()),
+            )
+        });
+        Ok(self.import_parsed(items, entries.len(), &opts))
+    }
+
+    /// Inserts parsed exchanges idempotently (an id already recorded is skipped) up to
+    /// `opts.max_total_bytes` of heads and bodies; at most 50 errors are kept. `total` is the
+    /// number of items, for the count skipped at the byte cap.
+    pub(crate) fn import_parsed(
+        &self,
+        items: impl Iterator<Item = (usize, String, std::result::Result<ParsedHarExchange, String>)>,
+        total: usize,
+        opts: &HarImportOptions,
+    ) -> HarImportResult {
         let mut res = HarImportResult::default();
         let add_err = |res: &mut HarImportResult, idx: usize, raw_url: &str, reason: String| {
             if res.errors.len() < MAX_HAR_IMPORT_ERRORS {
@@ -128,14 +147,13 @@ impl Traffic {
                 });
             }
         };
-
         let mut total_bytes = 0i64;
-        for (i, entry) in entries.iter().enumerate() {
-            let parsed = match parse_har_entry(entry) {
+        for (i, url, parsed) in items {
+            let parsed = match parsed {
                 Ok(p) => p,
                 Err(err) => {
                     res.failed += 1;
-                    add_err(&mut res, i, &entry.request.url, err.to_string());
+                    add_err(&mut res, i, &url, err);
                     continue;
                 }
             };
@@ -144,7 +162,7 @@ impl Traffic {
                 + parsed.resp_head.len()
                 + parsed.resp_body.len()) as i64;
             if total_bytes + entry_bytes > opts.max_total_bytes {
-                let remaining = entries.len() - i;
+                let remaining = total - i;
                 res.truncated = true;
                 res.skipped = res
                     .skipped
@@ -152,7 +170,7 @@ impl Traffic {
                 add_err(
                     &mut res,
                     i,
-                    &entry.request.url,
+                    &url,
                     format!(
                         "decoded body byte cap ({} bytes) reached; {remaining} remaining entries skipped",
                         opts.max_total_bytes
@@ -170,11 +188,11 @@ impl Traffic {
                 }
                 Err(err) => {
                     res.failed += 1;
-                    add_err(&mut res, i, &entry.request.url, err.to_string());
+                    add_err(&mut res, i, &url, err.to_string());
                 }
             }
         }
-        Ok(res)
+        res
     }
 
     pub(crate) fn insert_har_exchange(&self, ex: &ParsedHarExchange) -> Result<bool> {
@@ -404,6 +422,7 @@ fn parse_har_entry(entry: &HarEntry) -> Result<ParsedHarExchange, HarEntryError>
 
     let canonical_url = u.to_string();
     let mut id = har_exchange_id(
+        "har",
         ts,
         &method,
         &canonical_url,
@@ -433,7 +452,8 @@ fn parse_har_entry(entry: &HarEntry) -> Result<ParsedHarExchange, HarEntryError>
     })
 }
 
-fn har_exchange_id(
+pub(crate) fn har_exchange_id(
+    prefix: &str,
     ts: i64,
     method: &str,
     raw_url: &str,
@@ -446,7 +466,7 @@ fn har_exchange_id(
     let mut h = Sha256::new();
     let payload = format!("{ts}\0{method}\0{raw_url}\0{status}\0{req_sum}\0{resp_sum}");
     h.update(payload.as_bytes());
-    format!("har-{}", hex::encode(h.finalize()))
+    format!("{prefix}-{}", hex::encode(h.finalize()))
 }
 
 fn valid_legacy_exchange_id(id: &str) -> bool {

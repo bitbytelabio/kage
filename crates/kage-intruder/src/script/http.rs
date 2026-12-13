@@ -325,7 +325,7 @@ pub(super) fn set_body(msg: &str, body: &str) -> Result<String, String> {
 /// The request that follows `resp`'s redirect (301, 302, 303, 307, 308) from `req`, sent to
 /// `endpoint` (`scheme://host:port`): its absolute URL and text. 301/302/303 turn a non-HEAD
 /// request into a body-less GET; 307/308 keep the method and body. Cookies stay as they are.
-pub(crate) fn redirect(req: &str, resp: &str, endpoint: &str) -> Option<(String, String)> {
+pub fn redirect(req: &str, resp: &str, endpoint: &str) -> Option<(String, String)> {
     let resp = final_message(resp);
     let status: u16 = resp.split(' ').nth(1)?.trim().parse().ok()?;
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {

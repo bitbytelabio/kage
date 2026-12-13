@@ -284,6 +284,7 @@ pub(crate) fn start_job(
                             after_persona: None,
                             raw_verbatim: false,
                             refresh: true,
+                            profile: None,
                         },
                     )
                     .await;

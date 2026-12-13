@@ -19,7 +19,7 @@ const MAX_PROBE_BODY: usize = 256 * 1024;
 fn base(cx: &Cx, ex: &str) -> Result<(super::http::Draft, String), CallError> {
     let v = json!({"from": ex});
     let d = build_draft(cx, &Args::new("scan.probe", &v))?;
-    let (raw, _) = super::jobs::raw_request(&d)?;
+    let (raw, _) = super::redirects::raw_request(&d)?;
     Ok((d, raw))
 }
 
@@ -479,6 +479,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     after_persona,
                     raw_verbatim: true,
                     refresh: !tampers_credentials(&credential_shape),
+                    profile: None,
                 },
             )
             .await?;

@@ -65,6 +65,7 @@ pub(crate) struct TableHandle(Arc<RunShared>);
 #[derive(Clone)]
 pub(crate) struct TargetHandle {
     pub(crate) req: ImmutableString,
+    pub(crate) reqs: Array,
     pub(crate) raw: Vec<u8>,
     pub(crate) endpoint: ImmutableString,
     pub(crate) base_input: ImmutableString,
@@ -346,6 +347,8 @@ pub(super) fn engine_from_cfg(shared: &RunShared, cfg: EngineConfig) -> Fallible
             slots: shared.slots.clone(),
             upstream: shared.upstream.clone(),
             upstream_tls: shared.upstream_tls.clone(),
+            #[cfg(feature = "browser-fingerprint")]
+            fingerprint: shared.fingerprint.clone(),
         },
     )?;
     core.user_state_bytes = Arc::clone(&shared.state_bytes);
@@ -1007,6 +1010,7 @@ fn register_values(engine: &mut Engine, extra: &[(String, Arc<str>)]) {
     engine
         .register_type_with_name::<TargetHandle>("Target")
         .register_get("req", |t: &mut TargetHandle| t.req.clone())
+        .register_get("reqs", |t: &mut TargetHandle| t.reqs.clone())
         .register_get("raw_req", |t: &mut TargetHandle| -> Blob { t.raw.clone() })
         .register_get("endpoint", |t: &mut TargetHandle| t.endpoint.clone())
         .register_get("base_input", |t: &mut TargetHandle| t.base_input.clone());

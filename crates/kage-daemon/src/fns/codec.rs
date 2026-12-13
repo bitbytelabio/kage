@@ -69,12 +69,15 @@ fn recipe_fn(
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("codec.ops", Effect::Reads)
-            .doc("The helpers a codec.bake / codec.unbake recipe may name: {items:[{name, data_arg}]}; data_arg is the position of the data among the step's arguments (0 = first; keys, patterns and IVs come before it).")
+            .doc("The helpers a codec.bake / codec.unbake recipe may name: {items:[{name, data_arg, params:[{name, kind}], min_args}]}; params lists the step's arguments in call order (kind bytes, string, int, bool or map; `data` is the piped value), data_arg is the data's position among them (0 = first; keys, patterns and IVs come before it) and min_args the fewest it takes (later parameters are optional). A recipe step [name, args…] gives every parameter but data.")
             .returns("map"),
         |_cx: Cx, _v| async move {
             let items: Vec<Value> = kage_hook::codec_api::recipe_ops()
                 .into_iter()
-                .map(|(name, data_arg)| json!({"name": name, "data_arg": data_arg}))
+                .map(|o| {
+                    let params: Vec<Value> = o.params.iter().map(|(n, k)| json!({"name": n, "kind": k})).collect();
+                    json!({"name": o.name, "data_arg": o.data_arg, "params": params, "min_args": o.min_args})
+                })
                 .collect();
             Ok(json!({"meta": {"total": items.len()}, "items": items}))
         },
@@ -154,8 +157,11 @@ mod tests {
     fn ops_list_every_recipe_helper_with_its_data_position() {
         let ops = kage_hook::codec_api::recipe_ops();
         assert!(ops.len() >= 104, "{} ops", ops.len());
-        assert!(ops.contains(&("base58_encode", 0)));
-        assert!(ops.contains(&("aes_cbc_encrypt", 2)));
+        let op = |n: &str| ops.iter().find(|o| o.name == n).copied().expect("listed");
+        assert_eq!(op("base58_encode").data_arg, 0);
+        assert_eq!(op("aes_cbc_encrypt").data_arg, 2);
+        assert_eq!(op("aes_cbc_encrypt").params, &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]);
+        assert_eq!((op("hex_encode").min_args, op("hex_encode").params.len()), (1, 2));
     }
 
     #[test]

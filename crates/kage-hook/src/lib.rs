@@ -74,7 +74,10 @@ pub use error::{CompileError, RunError};
 pub use filter::{Filter, FilterInput};
 pub use message::{Headers, Request, Response, WsMessage};
 pub use program::{MAX_SOURCE_BYTES, Phase, Program};
-pub use rpc::{LocalRpc, MAX_IN_FLIGHT, enable_local_rpc, local_rpc_timeout, without_local_rpc};
+pub use rpc::{
+    LocalRpc, MAX_IN_FLIGHT, enable_local_rpc, local_rpc_config, local_rpc_timeout,
+    without_local_rpc,
+};
 
 /// Registers the helper functions hooks get besides Rhai's own (`regex_*` including
 /// `regex_captures_all`, `json_*`,

@@ -16,7 +16,8 @@ use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{Handle, Kind};
 use serde_json::{Value, json};
 
-use super::http::{Draft, SendOpts, build_draft, diff_ids, send_draft};
+use super::http::{SendOpts, build_draft, diff_ids, send_draft};
+use super::redirects::{raw_request, redirects_of};
 use crate::daemon::{Cx, Daemon};
 use crate::jobs::{self, ANOMALY_AT, Live, Resume, Row};
 
@@ -24,6 +25,9 @@ use crate::jobs::{self, ANOMALY_AT, Live, Resume, Row};
 pub(crate) const BYPASS_FROM: f64 = 0.85;
 /// Default request cap of an Intruder job.
 const DEFAULT_MAX_REQUESTS: i64 = 10_000;
+/// Engine and script output lines an intruder job keeps (`result.log`); more are counted in
+/// `result.log_dropped`.
+const MAX_JOB_LOG: usize = 2000;
 /// Longest an intruder run may take (and its default): `job.start intruder --timeout`.
 const MAX_INTRUDER_SECS: u64 = 86_400;
 /// Most Intruder positions one `offsets` list may name (templating and payload rows grow with
@@ -60,62 +64,6 @@ pub(super) fn rps(cx: &Cx, a: &Args<'_>) -> Result<f64, CallError> {
     } else {
         job
     })
-}
-
-/// The raw HTTP/1.1 request and `scheme://host:port` endpoint of a draft.
-pub(crate) fn raw_request(d: &Draft) -> Result<(String, String), CallError> {
-    if let Some(raw) = &d.raw {
-        let u =
-            url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("endpoint url: {e}")))?;
-        return Ok((raw.clone(), endpoint_of(&u)));
-    }
-    let u = url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("url: {e}")))?;
-    let mut target = u.path().to_owned();
-    if let Some(q) = u.query() {
-        target.push('?');
-        target.push_str(q);
-    }
-    let host = match u.port() {
-        Some(p) => format!("{}:{p}", u.host_str().unwrap_or_default()),
-        None => u.host_str().unwrap_or_default().to_owned(),
-    };
-    let body = std::str::from_utf8(&d.body).map_err(|_| {
-        CallError::usage(
-            "request body is not UTF-8 text: this job templates a text request (pass body or raw)",
-        )
-    })?;
-    // One Host (the draft's own, which may hold a payload marker, else the URL's) and the
-    // length of the body actually sent: duplicates or a stale length desync the server.
-    let host_line = d
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-        .map_or(host.as_str(), |(_, v)| v.as_str());
-    let mut s = format!("{} {target} HTTP/1.1\r\nHost: {host_line}\r\n", d.method);
-    for (k, v) in &d.headers {
-        if ["host", "content-length", "connection", "transfer-encoding"]
-            .iter()
-            .any(|h| k.eq_ignore_ascii_case(h))
-        {
-            continue;
-        }
-        s.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if !body.is_empty() {
-        s.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    s.push_str("\r\n");
-    s.push_str(body);
-    Ok((s, endpoint_of(&u)))
-}
-
-fn endpoint_of(u: &url::Url) -> String {
-    format!(
-        "{}://{}:{}",
-        u.scheme(),
-        u.host_str().unwrap_or_default(),
-        u.port_or_known_default().unwrap_or(443)
-    )
 }
 
 /// Separates the payloads of one request in the `combos` wordlist.
@@ -187,8 +135,8 @@ fn grep_extract(
     v.to_string()
 }
 
-/// Records an Intruder row as an exchange of the session (origin `intruder`).
-fn record_row(d: &Daemon, tag: &str, parent: &str, row: &TableRow) -> String {
+/// Records an Intruder row as an exchange of the session with `origin`.
+fn record_row(d: &Daemon, origin: &str, tag: &str, parent: &str, row: &TableRow) -> String {
     let Some(ex) = row.to_external() else {
         return String::new();
     };
@@ -201,7 +149,7 @@ fn record_row(d: &Daemon, tag: &str, parent: &str, row: &TableRow) -> String {
             request_body: ex.request_body.into_bytes(),
             response_headers: ex.response_headers.into_iter().collect(),
             response_body: ex.response_body.into_bytes(),
-            origin: kage_proxy::origin::INTRUDER.to_owned(),
+            origin: origin.to_owned(),
             tag: tag.to_owned(),
             parent_id: parent.to_owned(),
             ..RawExchange::default()
@@ -331,6 +279,14 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         .unwrap_or(MAX_INTRUDER_SECS),
     );
     let redirects = redirects_of(cx, a, &endpoint)?;
+    #[cfg(feature = "browser-fingerprint")]
+    let fingerprint = intruder_fingerprint(cx, a, &draft.parent)?;
+    #[cfg(not(feature = "browser-fingerprint"))]
+    if super::http::fingerprint_arg(a)?.is_some() {
+        return Err(CallError::usage(
+            "fingerprint needs a kaged built with browser-fingerprint",
+        ));
+    }
     // Each followed hop is a request too: the cap grows with the hops allowed.
     let cap = max.saturating_mul(1 + redirects.as_ref().map_or(0, |r| i64::from(r.max)));
     let spec = json!({"from": draft.parent, "endpoint": endpoint, "attack": attack, "requests": combos.len(), "max_requests": max});
@@ -369,6 +325,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             for hop in &row.hops {
                 let x = record_row(
                     &d,
+                    kage_proxy::origin::INTRUDER,
                     &tag,
                     if first.is_empty() { &parent } else { &first },
                     hop,
@@ -379,6 +336,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             }
             let x = record_row(
                 &d,
+                kage_proxy::origin::INTRUDER,
                 &tag,
                 if first.is_empty() { &parent } else { &first },
                 row,
@@ -467,11 +425,24 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             rt: tokio::runtime::Handle::current(),
         }) as Arc<dyn kage_intruder::RunPersona>
     });
+    let log_lines: Arc<std::sync::Mutex<(Vec<String>, usize)>> = Arc::default();
+    let log: kage_intruder::LogSink = {
+        let lines = Arc::clone(&log_lines);
+        Arc::new(move |line: &str| {
+            let mut g = lines.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0.len() < MAX_JOB_LOG {
+                g.0.push(line.to_owned());
+            } else {
+                g.1 += 1;
+            }
+        })
+    };
     let cfg = RunConfig {
         script,
         request: request.into_bytes(),
         endpoint,
         base_input: a.str_or("base_input", ""),
+        log: Some(log),
         on_table_add: Some(sink),
         open_file: Some({
             let d = Arc::clone(&cx.d);
@@ -504,6 +475,8 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             Arc::new(move |a: &str| t.upstream_for(a))
         }),
         upstream_tls: Some(cx.d.traffic.upstream_tls()),
+        #[cfg(feature = "browser-fingerprint")]
+        fingerprint,
         limits: kage_intruder::Limits {
             max_concurrent_connections: pool.max_concurrent(),
             max_operations: max_ops,
@@ -516,9 +489,14 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
     };
     let rt = tokio::runtime::Handle::current();
     let cancel = live.cancel.clone();
+    let pairs = cx.d.mask_pairs(&cx.s);
     tokio::task::spawn_blocking(move || {
         let out = kage_intruder::run(cfg, rt);
         let n = sent.load(Ordering::Relaxed).min(cap);
+        let (lines, dropped) = std::mem::take(&mut *log_lines.lock().unwrap_or_else(|e| e.into_inner()));
+        // The stored row outlives the session's reveal setting: always masked.
+        let mut result = json!({"sent": n, "log": lines, "log_dropped": dropped});
+        crate::daemon::mask_json(&mut result, &pairs);
         let stopped = capped.lock().unwrap_or_else(|e| e.into_inner()).take();
         let (state, err) = match out {
             _ if stopped.is_some() => ("done", stopped.unwrap_or_default()),
@@ -533,37 +511,149 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
             },
             Err(e) => ("failed", e.to_string()),
         };
-        finish(&d, id, &session, state, &err, json!({"sent": n}));
+        let err = crate::daemon::mask_text(&err, &pairs);
+        finish(&d, id, &session, state, &err, result);
     });
     Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
 }
 
-/// Intruder's `follow_redirects` (never, on_site, in_scope, always) and `max_redirects`.
-fn redirects_of(
+/// The TLS hello an intruder job presents: its `fingerprint` option, `source` (the browser
+/// that made the base exchange `parent`) or `profile:<id>`.
+#[cfg(feature = "browser-fingerprint")]
+fn intruder_fingerprint(
     cx: &Cx,
     a: &Args<'_>,
-    endpoint: &str,
-) -> Result<Option<kage_intruder::Redirects>, CallError> {
-    let mode = a.str_or("follow_redirects", "never");
-    let max = u32::try_from(a.i64_or("max_redirects", 10)?.clamp(1, 10)).unwrap_or(10);
-    let allow: Arc<dyn Fn(&str) -> bool + Send + Sync> = match mode.as_str() {
-        "never" => return Ok(None),
-        "on_site" => {
-            let endpoint = endpoint.to_owned();
-            Arc::new(move |u: &str| url::Url::parse(u).is_ok_and(|u| endpoint_of(&u) == endpoint))
-        }
-        "in_scope" => {
-            let rules = cx.d.scope.rules();
-            Arc::new(move |u: &str| rules.has_includes() && rules.url_in(u))
-        }
-        "always" => Arc::new(|_: &str| true),
-        other => {
-            return Err(CallError::usage(format!(
-                "follow_redirects must be never, on_site, in_scope or always, got {other:?}"
-            )));
-        }
+    parent: &str,
+) -> Result<Option<kage_engine::ClientFingerprint>, CallError> {
+    let Some(f) = super::http::fingerprint_arg(a)? else {
+        return Ok(None);
     };
-    Ok(Some(kage_intruder::Redirects { max, allow }))
+    if let Some(id) = f.strip_prefix("profile:") {
+        return kage_engine::profile_fingerprint(id)
+            .map(Some)
+            .ok_or_else(|| CallError::not_found(format!("unknown browser profile {id}")));
+    }
+    if parent.is_empty() {
+        return Err(CallError::usage(
+            "fingerprint source needs from (the exchange whose browser to mimic)",
+        ));
+    }
+    cx.d.traffic
+        .fingerprint_of(parent)
+        .map_err(crate::util::proxy_err)?
+        .map(Some)
+        .ok_or_else(|| {
+            CallError::not_found(format!("exchange {parent} has no recorded client fingerprint"))
+        })
+}
+
+/// One response of a [`single_packet`] send.
+pub(crate) struct PacketResult {
+    /// Index of the request in the group.
+    pub i: usize,
+    /// Arrival rank (0 = first answered).
+    pub order: usize,
+    pub id: String,
+    pub status: i64,
+    pub length: i64,
+    pub ms: i64,
+    pub error: String,
+}
+
+/// Sends `requests` (raw HTTP/1 texts, all to `endpoint`) behind one gate released at once:
+/// the last frames of every request in one packet (`engine` http2 or http3) or the last byte
+/// of each on its own connection (`threaded`). Each is recorded with origin `repeater`.
+pub(crate) async fn single_packet(
+    cx: &Cx,
+    requests: Vec<String>,
+    endpoint: String,
+    engine: &str,
+    persona: Option<String>,
+    timeout: Duration,
+) -> Result<Vec<PacketResult>, CallError> {
+    let n = requests.len();
+    let script = format!(
+        "fn queue_requests(t, w) {{ let e = request_engine(#{{endpoint: t.endpoint, engine: \"{engine}\", concurrent_connections: 1}}); let i = 0; for r in t.reqs {{ e.queue(r, [], #{{gate: \"g\", literal: true, label: `${{i}}`}}); i += 1; }} e.open_gate(\"g\"); }}\nfn handle_response(req, interesting) {{ table.add(req); }}"
+    );
+    let results: Arc<std::sync::Mutex<Vec<PacketResult>>> = Arc::default();
+    let sink: TableSink = {
+        let (d, tag, results) = (Arc::clone(&cx.d), cx.s.tag.clone(), Arc::clone(&results));
+        Arc::new(move |row: &TableRow| {
+            let id = record_row(&d, kage_proxy::origin::REPEATER, &tag, "", row);
+            let mut r = results.lock().unwrap_or_else(|e| e.into_inner());
+            let order = r.len();
+            r.push(PacketResult {
+                i: row.label.parse().unwrap_or(order),
+                order,
+                id,
+                status: row.status,
+                length: row.length,
+                ms: row.ttlb_us / 1000,
+                error: row.error.clone().unwrap_or_default(),
+            });
+        })
+    };
+    let cancel = kage_intruder::CancellationToken::new();
+    let check = {
+        let cx3 = cx.clone();
+        let rules = crate::egress::enforced_rules(cx);
+        Arc::new(
+            move |ep: &kage_intruder::Endpoint, req: &[u8]| -> Result<(), String> {
+                if let Some(r) = &rules {
+                    let urls =
+                        crate::egress::raw_request_urls(ep.scheme.as_str(), &ep.authority(), req)
+                            .ok_or("not an HTTP/1 request")?;
+                    for u in &urls {
+                        crate::egress::url_rule_ok(r, u)?;
+                    }
+                }
+                super::http::spend(&cx3, 1).map_err(|e| e.message)
+            },
+        )
+    };
+    let persona = persona.map(|key| {
+        Arc::new(DaemonPersona {
+            cx: cx.clone(),
+            key,
+            rt: tokio::runtime::Handle::current(),
+        }) as Arc<dyn kage_intruder::RunPersona>
+    });
+    let cfg = RunConfig {
+        script,
+        requests: requests.into_iter().map(String::into_bytes).collect(),
+        endpoint,
+        on_table_add: Some(sink),
+        check_request: Some(check),
+        persona,
+        cancel,
+        tls_policy: Some((*cx.d.traffic.upstream_tls()).clone()),
+        scope_gate: crate::egress::EgressGate::for_session(cx),
+        upstream: Some({
+            let t = Arc::clone(&cx.d.traffic);
+            Arc::new(move |a: &str| t.upstream_for(a))
+        }),
+        upstream_tls: Some(cx.d.traffic.upstream_tls()),
+        limits: kage_intruder::Limits {
+            max_concurrent_connections: n,
+            max_operations: MAX_OPS_CEILING,
+            max_expr_depth: 64,
+            max_function_expr_depth: 32,
+            max_randstr_len: 1 << 10,
+            max_duration: Some(timeout),
+        },
+        ..RunConfig::default()
+    };
+    let rt = tokio::runtime::Handle::current();
+    let out = tokio::task::spawn_blocking(move || kage_intruder::run(cfg, rt))
+        .await
+        .map_err(|e| CallError::runtime(format!("single packet: {e}")))?
+        .map_err(|e| CallError::runtime(format!("single packet: {e}")))?;
+    if let Some(e) = out.script_error {
+        return Err(CallError::runtime(format!("single packet: {e}")));
+    }
+    let mut r = std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
+    r.sort_by_key(|p| p.i);
+    Ok(r)
 }
 
 /// The payload tuples of an intruder-style job, in template order: one payload set per
@@ -1590,6 +1680,177 @@ const CRED_HEADERS: &[&str] = &[
     "x-xsrf-token",
 ];
 
+/// What probing one owner exchange as every identity gave.
+#[derive(Default)]
+struct AuthzOutcome {
+    /// Issues filed.
+    findings: usize,
+    /// Requests sent.
+    sends: usize,
+    /// Cancelled or shut down part way: the rest is probed again on resume.
+    stop: bool,
+    /// The first request-budget refusal.
+    error: Option<CallError>,
+}
+
+/// Replays owner exchange `ex_id` as each identity of `who` (skipping the `"{ex_id} as
+/// {ident}"` keys in `done`), adds a row per identity to job `id` and files likely bypasses.
+async fn probe_owner(
+    cx: &Cx,
+    id: i64,
+    live: &Live,
+    ex_id: &str,
+    who: &[String],
+    rate: f64,
+    done: &HashSet<String>,
+) -> AuthzOutcome {
+    let mut out = AuthzOutcome::default();
+    let d = Arc::clone(&cx.d);
+        let Ok(meta) = d.traffic.meta(ex_id) else {
+            return out;
+        };
+        let draft = {
+            let cx3 = cx.clone();
+            let v = json!({"from": ex_id});
+            tokio::task::spawn_blocking(move || build_draft(&cx3, &Args::new("authz", &v)))
+                .await
+        };
+        let Ok(Ok(base)) = draft else { return out };
+        let had_creds = base
+            .headers
+            .iter()
+            .any(|(k, _)| CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
+        let mut none_same = false;
+        for ident in who {
+            if live.cancel.is_cancelled() {
+                out.stop = true;
+                return out;
+            }
+            let key = format!("{ex_id} as {ident}");
+            if done.contains(&key) {
+                // A resumed job: the unauthenticated verdict still marks what is public.
+                if ident == "none" {
+                    let d2 = Arc::clone(&d);
+                    let label = tokio::task::spawn_blocking(move || {
+                        jobs::row_label(&d2.state, id, &key)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    none_same = matches!(label.as_deref(), Some("public" | "unauth-same"));
+                }
+                continue;
+            }
+            let mut dr = base.clone();
+            // Credentials of the recorded identity never leak into another identity's probe.
+            dr.headers
+                .retain(|(k, _)| !CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
+            let persona = (ident != "none").then(|| ident.clone());
+            let res = send_draft(
+                cx,
+                dr,
+                SendOpts {
+                    persona,
+                    mode: ReplayMode::Proxy,
+                    http: None,
+                    hooks: false,
+                    origin: kage_proxy::origin::AUTHZ.to_owned(),
+                    timeout: Duration::from_secs(30),
+                    rps: Some(rate),
+                    after_persona: None,
+                    raw_verbatim: false,
+                    refresh: true,
+                    profile: None,
+                },
+            )
+            .await;
+            let (status, x, sim, err) = match res {
+                Ok((r, _, _)) => {
+                    let cx3 = cx.clone();
+                    let (a2, b2) = (ex_id.to_owned(), r.exchange_id.clone());
+                    let sim = tokio::task::spawn_blocking(move || diff_ids(&cx3, &a2, &b2))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|v| v.get("similarity").and_then(Value::as_f64))
+                        .unwrap_or(0.0);
+                    (i64::from(r.status), r.exchange_id, sim, String::new())
+                }
+                Err(e) => {
+                    if e.code == "budget" && out.error.is_none() {
+                        out.error = Some(e.clone());
+                    }
+                    (0, String::new(), 0.0, e.message)
+                }
+            };
+            out.sends += 1;
+            if !err.is_empty() && live.cancel.is_cancelled() {
+                // Cut short by a cancel or shutdown: probed again on resume.
+                out.stop = true;
+                return out;
+            }
+            let same = (200..300).contains(&status) && sim >= BYPASS_FROM;
+            let verdict = match status {
+                401 | 403 => "denied",
+                0 => "error",
+                _ if same && ident == "none" => {
+                    none_same = true;
+                    if had_creds { "unauth-same" } else { "public" }
+                }
+                _ if same && none_same => "public",
+                _ if same => "same",
+                _ => "differs",
+            };
+            let finding = matches!(verdict, "same" | "unauth-same") && had_creds;
+            if finding {
+                let title = if ident == "none" {
+                    format!(
+                        "Unauthenticated access: {} {}",
+                        meta.method, meta.url_template
+                    )
+                } else {
+                    format!(
+                        "Authorization bypass: {ident} reads {} {}",
+                        meta.method, meta.url_template
+                    )
+                };
+                let issue = NewIssue {
+                    source: "authz".to_owned(),
+                    rule: "authz-matrix".to_owned(),
+                    severity: "high".to_owned(),
+                    confidence: "tentative".to_owned(),
+                    title,
+                    host: meta.host.clone(),
+                    url: meta.url.clone(),
+                    exchange: x.clone(),
+                    evidence: format!("similarity {sim:.3} to {} (owner), status {status}", Handle::exchange(ex_id)),
+                    detail: "The response as this identity matches the recorded owner's response (similarity ≥ 0.85). Confirm the data really belongs to the owner before reporting.".to_owned(),
+                    session: cx.s.id.clone(),
+                    dedup: format!("authz|{ident}|{}|{}", meta.method, meta.url_template),
+                    cwe: "639,285".to_owned(),
+                    remediation: "Check on the server, for every object access, that the authenticated principal owns or may act on that object; do not rely on unguessable identifiers.".to_owned(),
+                };
+                if let Ok(Some(iid)) = super::issues::file(&d, issue) {
+                    out.findings += 1;
+                    super::issues::announce(&d, iid);
+                }
+            }
+            let d2 = Arc::clone(&d);
+            let row = Row {
+                words: format!("{ex_id} as {ident}"),
+                label: verdict.to_owned(),
+                status,
+                error: err,
+                exchange: x,
+                extra: json!({"identity": ident, "owner": ex_id, "similarity": (sim * 1000.0).round() / 1000.0, "verdict": verdict}).to_string(),
+                ..Row::default()
+            };
+            let _ =
+                tokio::task::spawn_blocking(move || jobs::add_row(&d2.state, id, &row)).await;
+        }
+    out
+}
+
 fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, CallError> {
     let ids = targets(cx, a)?;
     let who = identities(cx, a)?;
@@ -1612,139 +1873,11 @@ fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, C
     tokio::spawn(async move {
         let d = Arc::clone(&cx2.d);
         let mut bypasses = 0;
-        'outer: for ex_id in &ids {
-            let Ok(meta) = d.traffic.meta(ex_id) else {
-                continue;
-            };
-            let draft = {
-                let cx3 = cx2.clone();
-                let v = json!({"from": ex_id});
-                tokio::task::spawn_blocking(move || build_draft(&cx3, &Args::new("authz", &v)))
-                    .await
-            };
-            let Ok(Ok(base)) = draft else { continue };
-            let had_creds = base
-                .headers
-                .iter()
-                .any(|(k, _)| CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
-            let mut none_same = false;
-            for ident in &who {
-                if live.cancel.is_cancelled() {
-                    break 'outer;
-                }
-                let key = format!("{ex_id} as {ident}");
-                if done.contains(&key) {
-                    // A resumed job: the unauthenticated verdict still marks what is public.
-                    if ident == "none" {
-                        let d2 = Arc::clone(&d);
-                        let label = tokio::task::spawn_blocking(move || {
-                            jobs::row_label(&d2.state, id, &key)
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        none_same = matches!(label.as_deref(), Some("public" | "unauth-same"));
-                    }
-                    continue;
-                }
-                let mut dr = base.clone();
-                // Credentials of the recorded identity never leak into another identity's probe.
-                dr.headers
-                    .retain(|(k, _)| !CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
-                let persona = (ident != "none").then(|| ident.clone());
-                let res = send_draft(
-                    &cx2,
-                    dr,
-                    SendOpts {
-                        persona,
-                        mode: ReplayMode::Proxy,
-                        http: None,
-                        hooks: false,
-                        origin: kage_proxy::origin::AUTHZ.to_owned(),
-                        timeout: Duration::from_secs(30),
-                        rps: Some(rate),
-                        after_persona: None,
-                        raw_verbatim: false,
-                        refresh: true,
-                    },
-                )
-                .await;
-                let (status, x, sim, err) = match res {
-                    Ok((r, _, _)) => {
-                        let cx3 = cx2.clone();
-                        let (a2, b2) = (ex_id.clone(), r.exchange_id.clone());
-                        let sim = tokio::task::spawn_blocking(move || diff_ids(&cx3, &a2, &b2))
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .and_then(|v| v.get("similarity").and_then(Value::as_f64))
-                            .unwrap_or(0.0);
-                        (i64::from(r.status), r.exchange_id, sim, String::new())
-                    }
-                    Err(e) => (0, String::new(), 0.0, e.message),
-                };
-                if !err.is_empty() && live.cancel.is_cancelled() {
-                    // Cut short by a cancel or shutdown: probed again on resume.
-                    break 'outer;
-                }
-                let same = (200..300).contains(&status) && sim >= BYPASS_FROM;
-                let verdict = match status {
-                    401 | 403 => "denied",
-                    0 => "error",
-                    _ if same && ident == "none" => {
-                        none_same = true;
-                        if had_creds { "unauth-same" } else { "public" }
-                    }
-                    _ if same && none_same => "public",
-                    _ if same => "same",
-                    _ => "differs",
-                };
-                let finding = matches!(verdict, "same" | "unauth-same") && had_creds;
-                if finding {
-                    let title = if ident == "none" {
-                        format!(
-                            "Unauthenticated access: {} {}",
-                            meta.method, meta.url_template
-                        )
-                    } else {
-                        format!(
-                            "Authorization bypass: {ident} reads {} {}",
-                            meta.method, meta.url_template
-                        )
-                    };
-                    let issue = NewIssue {
-                        source: "authz".to_owned(),
-                        rule: "authz-matrix".to_owned(),
-                        severity: "high".to_owned(),
-                        confidence: "tentative".to_owned(),
-                        title,
-                        host: meta.host.clone(),
-                        url: meta.url.clone(),
-                        exchange: x.clone(),
-                        evidence: format!("similarity {sim:.3} to {} (owner), status {status}", Handle::exchange(ex_id)),
-                        detail: "The response as this identity matches the recorded owner's response (similarity ≥ 0.85). Confirm the data really belongs to the owner before reporting.".to_owned(),
-                        session: cx2.s.id.clone(),
-                        dedup: format!("authz|{ident}|{}|{}", meta.method, meta.url_template),
-                        cwe: "639,285".to_owned(),
-                        remediation: "Check on the server, for every object access, that the authenticated principal owns or may act on that object; do not rely on unguessable identifiers.".to_owned(),
-                    };
-                    if let Ok(Some(iid)) = super::issues::file(&d, issue) {
-                        bypasses += 1;
-                        super::issues::announce(&d, iid);
-                    }
-                }
-                let d2 = Arc::clone(&d);
-                let row = Row {
-                    words: format!("{ex_id} as {ident}"),
-                    label: verdict.to_owned(),
-                    status,
-                    error: err,
-                    exchange: x,
-                    extra: json!({"identity": ident, "owner": ex_id, "similarity": (sim * 1000.0).round() / 1000.0, "verdict": verdict}).to_string(),
-                    ..Row::default()
-                };
-                let _ =
-                    tokio::task::spawn_blocking(move || jobs::add_row(&d2.state, id, &row)).await;
+        for ex_id in &ids {
+            let o = probe_owner(&cx2, id, &live, ex_id, &who, rate, &done).await;
+            bypasses += o.findings;
+            if o.stop {
+                break;
             }
         }
         let state = if live.cancel.is_cancelled() {
@@ -1760,6 +1893,174 @@ fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, C
         .await;
     });
     Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
+}
+
+/// Methods `authz_live` replays by default.
+const LIVE_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE"];
+/// Endpoint keys an `authz_live` job remembers (and saves) to replay each once; past this it
+/// stops deduplicating.
+const LIVE_SEEN: usize = 10_000;
+
+/// Which new exchanges `authz_live` replays.
+#[derive(Debug, Default)]
+struct LiveFilter {
+    /// Exact hosts, lowercase; empty: any.
+    hosts: Vec<String>,
+    /// Uppercase methods.
+    methods: Vec<String>,
+    include_static: bool,
+}
+
+/// The dedupe key (`METHOD url_template`) of an exchange `authz_live` replays: a proxied 2xx
+/// answer, in scope, of a wanted host and method, not static (unless asked), not seen yet.
+fn live_wanted(
+    ev: &kage_proxy::ExchangeEvent,
+    f: &LiveFilter,
+    in_scope: bool,
+    seen: &HashSet<String>,
+) -> Option<String> {
+    use kage_query::mime::Mime;
+    if ev.origin != kage_proxy::origin::PROXY || !(200..300).contains(&ev.status) || !in_scope {
+        return None;
+    }
+    if !f.hosts.is_empty() && !f.hosts.iter().any(|h| h.eq_ignore_ascii_case(&ev.host)) {
+        return None;
+    }
+    if !f.methods.iter().any(|m| m.eq_ignore_ascii_case(&ev.method)) {
+        return None;
+    }
+    if !f.include_static
+        && matches!(
+            kage_query::mime::mime_class(&ev.content_type, &ev.url),
+            Mime::Css | Mime::Images | Mime::Fonts | Mime::Script
+        )
+    {
+        return None;
+    }
+    let key = format!("{} {}", ev.method.to_ascii_uppercase(), ev.url_template);
+    (!seen.contains(&key)).then_some(key)
+}
+
+/// `job.start kind=authz_live`: replays each new proxied endpoint as every identity while
+/// the job runs.
+fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, CallError> {
+    let who = identities(cx, a)?;
+    let mut methods: Vec<String> = a.strings("methods").iter().map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty()).collect();
+    if methods.is_empty() {
+        methods = LIVE_METHODS.iter().map(|m| (*m).to_owned()).collect();
+    }
+    let filter = LiveFilter {
+        hosts: a
+            .str_or("host", "")
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect(),
+        methods,
+        include_static: a.bool("include_static")?,
+    };
+    let q = a.str("q").filter(|q| !q.trim().is_empty());
+    let query = q
+        .as_deref()
+        .map(|t| kage_query::Query::parse(t, kage_query::TextOpts::default()))
+        .transpose()
+        .map_err(|e| CallError::usage(format!("q: {e}")))?;
+    let max = a.i64_or("max_requests", DEFAULT_MAX_REQUESTS)?.max(1);
+    let rate = rps(cx, a)?;
+    let spec = json!({"identities": who, "filter": {"host": filter.hosts, "methods": filter.methods, "q": q, "include_static": filter.include_static}});
+    let job = Resume::or_new(resume, || {
+        cx.d.jobs.create(&cx.d.state, "authz_live", &cx.s.id, &a.str_or("label", ""), 0, &spec, &pool_of(cx, a)?)
+    })?;
+    let (id, live) = (job.id, job.live);
+    let mut seen: HashSet<String> = job
+        .cursor
+        .as_ref()
+        .and_then(|c| c.get("seen"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
+    let mut cx2 = cx.clone();
+    cx2.job = Some(Arc::clone(&live.ctl));
+    let dropped = Arc::new(AtomicI64::new(0));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<kage_proxy::ExchangeEvent>(1000);
+    {
+        let mut events = cx.d.traffic.subscribe();
+        let (cancel, dropped) = (live.cancel.clone(), Arc::clone(&dropped));
+        tokio::spawn(async move {
+            loop {
+                let ev = tokio::select! {
+                    () = cancel.cancelled() => return,
+                    ev = events.recv() => ev,
+                };
+                match ev {
+                    Ok(ev) => {
+                        if tx.try_send(ev).is_err() {
+                            dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        dropped.fetch_add(i64::try_from(n).unwrap_or(i64::MAX), Ordering::Relaxed);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+    }
+    tokio::spawn(async move {
+        let d = Arc::clone(&cx2.d);
+        let (mut findings, mut probed, mut sends) = (0usize, 0usize, 0i64);
+        let none = HashSet::new();
+        let mut ending: (&str, String) = ("cancelled", String::new());
+        loop {
+            let ev = tokio::select! {
+                () = live.cancel.cancelled() => break,
+                ev = rx.recv() => ev,
+            };
+            let Some(ev) = ev else { break };
+            let rules = d.scope.rules();
+            let in_scope = !rules.has_includes() || rules.url_in(&ev.url);
+            let Some(key) = live_wanted(&ev, &filter, in_scope, &seen) else {
+                continue;
+            };
+            if let Some(q) = &query {
+                let (d2, q2, ex) = (Arc::clone(&d), q.clone(), ev.id.clone());
+                let hit = tokio::task::spawn_blocking(move || {
+                    d2.traffic.meta(&ex).is_ok_and(|m| super::history::query_matches(&d2.traffic, &q2, &m))
+                })
+                .await
+                .unwrap_or(false);
+                if !hit {
+                    continue;
+                }
+            }
+            if seen.len() < LIVE_SEEN {
+                seen.insert(key);
+                let (d2, cursor) = (Arc::clone(&d), json!({"seen": seen.iter().collect::<Vec<_>>()}));
+                let _ = tokio::task::spawn_blocking(move || jobs::set_cursor(&d2.state, id, &cursor)).await;
+            }
+            let o = probe_owner(&cx2, id, &live, &ev.id, &who, rate, &none).await;
+            findings += o.findings;
+            probed += 1;
+            sends += i64::try_from(o.sends).unwrap_or(i64::MAX);
+            if let Some(e) = o.error {
+                ending = ("failed", e.message);
+                break;
+            }
+            if o.stop {
+                break;
+            }
+            if sends >= max {
+                ending = ("done", format!("stopped at max_requests {max}"));
+                break;
+            }
+        }
+        live.cancel.cancel();
+        let result = json!({"findings": findings, "probed": probed, "dropped": dropped.load(Ordering::Relaxed)});
+        let sid = cx2.s.id.clone();
+        let (state, err) = ending;
+        let _ = tokio::task::spawn_blocking(move || finish(&d, id, &sid, state, &err, result)).await;
+    });
+    Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": 0}))
 }
 
 /// Waits ≤ `secs` for a job; `{pending: true}` when it is still running.
@@ -1827,24 +2128,24 @@ async fn wait(cx: &Cx, id: i64, secs: u64) -> Result<Value, CallError> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.start", Effect::Sends)
-            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active checks on --from IDs or --host: every built-in active check by default (--builtin to pick; scan.rules lists them, kind=active), or your Rhai `fn check(ex)` scripts (--checks FILE|DIR, --source) returning issue maps {title, severity, confidence, evidence, detail, cwe, remediation}; blind payloads use {{oast}} and their hits are filed when they arrive), crawl (a breadth-first spider from --url/--from over the scope, or the seeds' hosts without one: links, GET forms, script paths, robots.txt and sitemap.xml; pages recorded as origin spider; --browser PROFILE reads links from the live DOM and captures XHR; --max-pages, --max-depth), script (--source; --max_ops caps Rhai operations (default and max 50000000), --timeout caps wall-clock seconds (default 3600, max 86400); prints kept), authz (the authorization matrix; see authz.matrix), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
-            .arg("kind", "string", "intruder, ws_intruder, scan, crawl, script, authz or sequencer")
+            .doc("Starts a background job and returns its handle at once. Kinds: intruder (from an exchange; --marker TEXT replaced by each of --payloads, or --script/--example; rows recorded as origin=intruder, paced by pacer.rps, capped by max_requests), scan (active checks on --from IDs or --host: every built-in active check by default (--builtin to pick; scan.rules lists them, kind=active), or your Rhai `fn check(ex)` scripts (--checks FILE|DIR, --source) returning issue maps {title, severity, confidence, evidence, detail, cwe, remediation}; blind payloads use {{oast}} and their hits are filed when they arrive), crawl (a breadth-first spider from --url/--from over the scope, or the seeds' hosts without one: links, GET forms, script paths, robots.txt and sitemap.xml; pages recorded as origin spider; --browser PROFILE reads links from the live DOM and captures XHR; --max-pages, --max-depth), script (--source; --max_ops caps Rhai operations (default and max 50000000), --timeout caps wall-clock seconds (default 3600, max 86400); prints kept), authz (the authorization matrix; see authz.matrix), authz_live (while it runs, replays each new proxied 2xx endpoint (METHOD + URL template, once) as every identity: --personas/--accounts, --host, --methods, --q, --include-static; rows and verdicts as authz; stop it with job.cancel), sequencer (replays --from `count` times, extracts the token with --cookie/--header/--pointer/--regex and analyses it like seq.analyze; result in the job). Ends with a `job-done` event.")
+            .arg("kind", "string", "intruder, ws_intruder, scan, crawl, script, authz, authz_live or sequencer")
             .enum_values(
                 "kind",
-                &["intruder", "ws_intruder", "scan", "crawl", "script", "authz", "sequencer"],
+                &["intruder", "ws_intruder", "scan", "crawl", "script", "authz", "authz_live", "sequencer"],
             )
             .returns("map")
             .opts(&[
                 ("from", "string", "exchange id(s), comma-separated"),
                 ("ids", "array", "exchange ids"),
-                ("host", "string", "scan/authz: recent exchanges of this host"),
+                ("host", "string", "scan/authz: recent exchanges of this host; authz_live: only these hosts, comma-separated"),
                 ("limit", "int", "with host: exchanges (default 100)"),
                 ("marker", "string", "intruder: request text replaced by each payload"),
                 ("payloads", "array", "intruder: payloads (@file: one per line)"),
                 ("markers", "array", "intruder: several positions (texts in the request, each replaced at its first occurrence)"),
                 ("offsets", "array", "intruder: positions as byte ranges [[start, end], …] into raw, sorted and not overlapping (start = end: an insertion point); instead of marker/markers"),
                 ("attack", "string", "intruder: sniper (default; each position in turn), battering_ram (same payload everywhere), pitchfork (set i at position i, in step), cluster_bomb (every combination)"),
-                ("sets", "array", "intruder: one payload set per position (in --markers or --offsets order): an array, or a generator num:FROM..TO[:STEP[:WIDTH]], date:FROM..TO[:FORMAT][/STEPd], null:N, chars:SET:LEN, list:a,b, file:PATH, url:LIST[:TAG[:ATTACKER[:ALLOWED]]], xss:CATEGORY[:BROWSER[:INTERACTION]]"),
+                ("sets", "array", "intruder: one payload set per position (in --markers or --offsets order): an array, or a generator num:FROM..TO[:STEP[:WIDTH]], date:FROM..TO[:FORMAT][/STEPd], null:N, chars:SET:LEN, list:a,b, file:PATH, wordlist:NAME (intruder.wordlists), url:LIST[:TAG[:ATTACKER[:ALLOWED]]], xss:CATEGORY[:BROWSER[:INTERACTION]]"),
                 ("process", "array", "intruder: payload processing in order: prefix:X, suffix:X, replace:A=>B, encode:url|urlall|base64|base64url|hex|html, hash:md5|sha1|sha256, upper, lower, reverse, skip:REGEX (drops matching payloads)"),
                 ("grep", "array", "intruder: regexes flagged per row (extra.grep)"),
                 ("extract", "array", "intruder: regexes captured per row (extra.extract, group 1)"),
@@ -1867,13 +2168,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("personas", "array", "authz: persona keys"),
                 ("accounts", "array", "authz: accounts (their linked persona)"),
                 ("no_unauth", "bool", "authz: skip the unauthenticated column"),
+                ("methods", "array", "authz_live: methods replayed (default GET, POST, PUT, PATCH, DELETE)"),
+                ("q", "string", "authz_live: kage-query filter on new exchanges"),
+                ("include_static", "bool", "authz_live: also replay CSS, images, fonts and scripts"),
                 ("count", "int", "sequencer: samples (default 200, max 20000)"),
                 ("cookie", "string", "sequencer: token = this Set-Cookie value"),
                 ("header", "string", "sequencer: token = this response header"),
                 ("pointer", "string", "sequencer: token = this JSON pointer in the body"),
                 ("regex", "string", "sequencer: token = group 1 of this regex"),
                 ("persona", "string", "intruder/scan/sequencer/crawl: send as this persona"),
-                ("max_ops", "int", "script: Rhai operation budget (default and cap 50000000)"),
+                ("max_ops", "int", "script/intruder: Rhai operation budget (default and cap 50000000)"),
                 ("timeout", "int", "script: seconds (default 3600, max 86400); intruder: seconds (default and max 86400)"),
                 ("base_input", "string", "intruder: target.base_input of the script"),
                 ("max_pages", "int", "crawl: pages fetched (default 200)"),
@@ -1891,6 +2195,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("retries", "int", "intruder marker jobs: retries per failed request (default 3, max 10)"),
                 ("follow_redirects", "string", "intruder: follow 3xx Location like Burp Redirections: never (default), on_site (same scheme, host and port), in_scope (scope includes the URL), always; the row shows the final response, extra.redirects the hops"),
                 ("max_redirects", "int", "intruder: hops followed per request (default and max 10)"),
+                ("fingerprint", "string", "intruder: source (the browser of --from) or profile:<id> (http.profiles): HTTPS connections present that TLS ClientHello only; HTTP/2 frames are the engine's own; not with the http3 engine"),
             ])
             .enum_values("follow_redirects", &["never", "on_site", "in_scope", "always"]),
         |cx: Cx, v| async move {
@@ -2059,9 +2364,28 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                     }
                     start_authz_resolved(cx, &v3, resume)
                 }
+                "authz_live" => {
+                    let cx2 = cx.clone();
+                    let v2 = v.clone();
+                    let who = tokio::task::spawn_blocking(move || identities(&cx2, &Args::new("job.start", &v2)))
+                        .await
+                        .map_err(|e| CallError::runtime(e.to_string()))??;
+                    for p in who.iter().filter(|p| *p != "none") {
+                        if cx.d.traffic.sessions().snapshot(p).is_none() {
+                            return Err(CallError::not_found(format!("persona {p}")));
+                        }
+                    }
+                    let mut v3 = v.clone();
+                    v3["personas"] = json!(who);
+                    v3["no_unauth"] = json!(true);
+                    if let Some(m) = v3.as_object_mut() {
+                        m.remove("accounts");
+                    }
+                    start_authz_live(cx, &Args::new("job.start", &v3), resume)
+                }
                 "ws_intruder" => start_ws_intruder(cx, &v, resume).await,
                 o => Err(CallError::usage(format!(
-                    "job kind must be intruder, ws_intruder, scan, crawl, script, authz or sequencer, got {o:?}"
+                    "job kind must be intruder, ws_intruder, scan, crawl, script, authz, authz_live or sequencer, got {o:?}"
                 ))),
             }
         }
@@ -2124,6 +2448,7 @@ fn register_more(r: &mut Registry<Cx>) {
                 ("offset", "int", "skip rows"),
                 ("after", "int", "cursor: rows after the row with this n in this order (meta.next of the previous page; stable while a job adds rows)"),
                 ("status", "int", "only this status"),
+                ("label", "string", "only rows with this label (authz: verdict)"),
                 ("min_anomaly", "float", "only rows scoring at least this"),
                 ("reveal", "bool", "sequencer tokens and report unredacted (audited)"),
             ])
@@ -2151,6 +2476,9 @@ fn register_more(r: &mut Registry<Cx>) {
             let cursor = after.map(|n| (n, r.iter().find(|x| x.n == n).map(|x| sort_key(&sort, x)).or((sort == "n").then_some(0))));
             if let Some(s) = a.i64("status")? {
                 r.retain(|x| x.row.status == s);
+            }
+            if let Some(l) = a.str("label") {
+                r.retain(|x| x.row.label == l);
             }
             if let Some(m) = a.get("min_anomaly").and_then(Value::as_f64) {
                 r.retain(|x| x.anomaly >= m);
@@ -2549,35 +2877,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn raw_request_one_host_canonical_length() {
-        let d = Draft {
-            method: "POST".into(),
-            url: "https://10.0.0.1/p".into(),
-            headers: vec![
-                ("Host".into(), "FUZZ".into()),
-                ("content-length".into(), "3".into()),
-            ],
-            body: b"abcdef".to_vec(),
-            ..Draft::default()
+    fn live_authz_replays_new_proxied_endpoints_once() {
+        let ev = |origin: &str, method: &str, status: i32, ct: &str, url: &str| kage_proxy::ExchangeEvent {
+            origin: origin.into(),
+            method: method.into(),
+            status,
+            content_type: ct.into(),
+            url: url.into(),
+            url_template: "/api/items/{id}".into(),
+            host: "a.test".into(),
+            ..kage_proxy::ExchangeEvent::default()
         };
-        let (raw, endpoint) = raw_request(&d).expect("text body");
-        assert_eq!(
-            raw,
-            "POST /p HTTP/1.1\r\nHost: FUZZ\r\nContent-Length: 6\r\n\r\nabcdef"
-        );
-        assert_eq!(endpoint, "https://10.0.0.1:443");
+        let f = LiveFilter {
+            methods: LIVE_METHODS.iter().map(|m| (*m).to_owned()).collect(),
+            ..LiveFilter::default()
+        };
+        let none = HashSet::new();
+        let api = ev("proxy", "get", 200, "application/json", "https://a.test/api/items/1");
+        assert_eq!(live_wanted(&api, &f, true, &none).as_deref(), Some("GET /api/items/{id}"));
+        assert_eq!(live_wanted(&api, &f, false, &none), None, "out of scope");
+        assert_eq!(live_wanted(&ev("authz", "GET", 200, "", "https://a.test/x"), &f, true, &none), None, "own probes");
+        assert_eq!(live_wanted(&ev("proxy", "GET", 302, "", "https://a.test/x"), &f, true, &none), None, "non-2xx");
+        assert_eq!(live_wanted(&ev("proxy", "GET", 200, "text/css", "https://a.test/s.css"), &f, true, &none), None, "static");
+        let with_static = LiveFilter { include_static: true, ..LiveFilter { methods: f.methods.clone(), ..LiveFilter::default() } };
+        assert!(live_wanted(&ev("proxy", "GET", 200, "image/png", "https://a.test/i.png"), &with_static, true, &none).is_some());
+        assert_eq!(live_wanted(&ev("proxy", "OPTIONS", 200, "", "https://a.test/x"), &f, true, &none), None, "method filter");
+        let seen: HashSet<String> = ["GET /api/items/{id}".to_owned()].into();
+        let other_id = ev("proxy", "GET", 200, "application/json", "https://a.test/api/items/2");
+        assert_eq!(live_wanted(&other_id, &f, true, &seen), None, "same method and template");
+        let hosts = LiveFilter { hosts: vec!["b.test".into()], methods: f.methods.clone(), ..LiveFilter::default() };
+        assert_eq!(live_wanted(&api, &hosts, true, &none), None, "other host");
     }
 
-    #[test]
-    fn raw_request_refuses_binary_body() {
-        let d = Draft {
-            method: "POST".into(),
-            url: "https://a.test/".into(),
-            body: vec![0xff],
-            ..Draft::default()
-        };
-        assert_eq!(raw_request(&d).expect_err("binary").code, "usage");
-    }
 
     #[test]
     fn sequencer_words_are_redacted_unless_raw() {

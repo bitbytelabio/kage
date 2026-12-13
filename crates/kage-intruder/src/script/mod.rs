@@ -93,6 +93,8 @@ pub struct RunConfig {
     pub script: String,
     /// The base request (`target.req`), raw HTTP/1.
     pub request: Vec<u8>,
+    /// More raw HTTP/1 requests (`target.reqs`), e.g. a Repeater send group.
+    pub requests: Vec<Vec<u8>>,
     /// `target.endpoint`.
     pub endpoint: String,
     /// `target.base_input`.
@@ -139,6 +141,10 @@ pub struct RunConfig {
     pub extra_wordlists: Vec<(String, Arc<str>)>,
     /// `None` delivers 3xx answers as they are.
     pub redirects: Option<Redirects>,
+    /// HTTPS connections of HTTP/1 and HTTP/2 engines present this TLS ClientHello (the
+    /// HTTP/2 frames stay the engine's own); an HTTP/3 engine refuses it.
+    #[cfg(feature = "browser-fingerprint")]
+    pub fingerprint: Option<kage_engine::ClientFingerprint>,
 }
 
 /// Getters on `wordlists` other than the bundled lists.
@@ -219,6 +225,8 @@ pub(crate) struct RunShared {
     pub(crate) slots: Option<Arc<dyn SendSlots>>,
     pub(crate) upstream: Option<UpstreamFor>,
     pub(crate) upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
+    #[cfg(feature = "browser-fingerprint")]
+    pub(crate) fingerprint: Option<Arc<kage_engine::ClientFingerprint>>,
     /// `read_lines` files open now.
     pub(crate) open_lines: Arc<std::sync::atomic::AtomicUsize>,
     /// Bytes `set_state` holds across the run's engines.
@@ -344,6 +352,8 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         slots: config.slots,
         upstream: config.upstream,
         upstream_tls: config.upstream_tls,
+        #[cfg(feature = "browser-fingerprint")]
+        fingerprint: config.fingerprint.map(Arc::new),
         open_lines: Arc::default(),
         state_bytes: Arc::default(),
         blocked_ms: AtomicU64::new(0),
@@ -353,6 +363,11 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
     });
     let target = TargetHandle {
         req: latin1_decode(&request).into(),
+        reqs: config
+            .requests
+            .iter()
+            .map(|r| Dynamic::from(rhai::ImmutableString::from(latin1_decode(r))))
+            .collect(),
         raw: config.request,
         endpoint: config.endpoint.into(),
         base_input: config.base_input.into(),

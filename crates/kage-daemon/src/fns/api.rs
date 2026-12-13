@@ -78,6 +78,7 @@ impl Transport for DaemonTransport {
                 after_persona: None,
                 raw_verbatim: false,
                 refresh: true,
+                profile: None,
             };
             let (r, _, _) = send_draft(&self.cx, draft, opts)
                 .await

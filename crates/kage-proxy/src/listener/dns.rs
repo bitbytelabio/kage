@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,11 +32,47 @@ const MAX_NAME_WIRE: usize = 255;
 /// A running DNS listener; [`Self::close`] stops both loops.
 pub(crate) struct DnsServer {
     stop: CancellationToken,
+    tasks: super::Tasks,
 }
 
 impl DnsServer {
     pub(crate) fn close(&self) {
         self.stop.cancel();
+    }
+}
+
+/// One name DNS mode answers itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Override {
+    /// Lowercase, without the trailing dot; for `*.suffix` the suffix.
+    name: String,
+    /// `*.suffix`: subdomains of `name`, not `name` itself.
+    wildcard: bool,
+    ip: IpAddr,
+}
+
+/// What DNS mode changes in answers ([`Traffic::set_dns_rules`]).
+#[derive(Debug, Default)]
+pub(crate) struct DnsRules {
+    overrides: Vec<Override>,
+    strip_ech: bool,
+}
+
+impl DnsRules {
+    /// The address of the first override matching `name`.
+    fn lookup(&self, name: &str) -> Option<IpAddr> {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        self.overrides
+            .iter()
+            .find(|o| {
+                if o.wildcard {
+                    name.strip_suffix(o.name.as_str())
+                        .is_some_and(|head| head.len() > 1 && head.ends_with('.'))
+                } else {
+                    name == o.name
+                }
+            })
+            .map(|o| o.ip)
     }
 }
 
@@ -222,6 +258,242 @@ pub(crate) fn summarize(msg: &[u8]) -> Option<DnsSummary> {
     })
 }
 
+/// The answer DNS mode gives itself for `query` when its first question's name has an
+/// override: the address when the type matches (A, AAAA or ANY), else NOERROR with no answers.
+pub(crate) fn local_answer(query: &[u8], r: &DnsRules) -> Option<Vec<u8>> {
+    if r.overrides.is_empty() || query.get(2)? & 0x80 != 0 || u16_at(query, 4)? == 0 {
+        return None;
+    }
+    let (name, p) = read_name(query, 12)?;
+    let qtype = u16_at(query, p)?;
+    let question = query.get(12..p + 4)?;
+    let ip = r.lookup(&name)?;
+    let rdata: Option<(u16, Vec<u8>)> = match (qtype, ip) {
+        (1 | 255, IpAddr::V4(v4)) => Some((1, v4.octets().to_vec())),
+        (28 | 255, IpAddr::V6(v6)) => Some((28, v6.octets().to_vec())),
+        _ => None,
+    };
+    let rd = query[2] & 0x01;
+    let mut out = Vec::with_capacity(12 + question.len() + 28);
+    out.extend_from_slice(&query[..2]);
+    out.extend_from_slice(&[0x80 | rd, 0x80, 0, 1, 0, u8::from(rdata.is_some()), 0, 0, 0, 0]);
+    out.extend_from_slice(question);
+    if let Some((t, data)) = rdata {
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        out.extend_from_slice(&t.to_be_bytes());
+        out.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+        out.extend_from_slice(&u16::try_from(data.len()).ok()?.to_be_bytes());
+        out.extend_from_slice(&data);
+    }
+    Some(out)
+}
+
+/// The wire form of the (possibly compressed) name at `pos`, without pointers; and the
+/// position after it.
+fn expand_name(msg: &[u8], mut pos: usize) -> Option<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let mut end = None;
+    for _ in 0..128 {
+        let len = *msg.get(pos)?;
+        match len {
+            0 => {
+                out.push(0);
+                return (out.len() <= MAX_NAME_WIRE).then(|| (out, end.unwrap_or(pos + 1)));
+            }
+            l if l & 0xc0 == 0xc0 => {
+                end.get_or_insert(pos + 2);
+                pos = usize::from(u16_at(msg, pos)? & 0x3fff);
+            }
+            l if l & 0xc0 != 0 => return None,
+            l => {
+                let l = usize::from(l);
+                out.extend_from_slice(msg.get(pos..pos + 1 + l)?);
+                if out.len() >= MAX_NAME_WIRE {
+                    return None;
+                }
+                pos += 1 + l;
+            }
+        }
+    }
+    None
+}
+
+/// SVCB/HTTPS rdata (RFC 9460) without the `ech` key (5), and 5 removed from `mandatory`
+/// (key 0); `None` when it holds neither.
+fn strip_ech_rdata(msg: &[u8], start: usize, rdata: &[u8]) -> Option<Vec<u8>> {
+    let (target, after) = expand_name(msg, start + 2)?;
+    let mut i = after - start;
+    let mut params = Vec::new();
+    let mut changed = false;
+    while i < rdata.len() {
+        let key = u16_at(rdata, i)?;
+        let len = usize::from(u16_at(rdata, i + 2)?);
+        let value = rdata.get(i + 4..i + 4 + len)?;
+        i += 4 + len;
+        match key {
+            5 => changed = true,
+            0 => {
+                let keys: Vec<u16> = value
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes(*c))
+                    .collect();
+                let kept: Vec<u16> = keys.iter().copied().filter(|k| *k != 5).collect();
+                if kept.len() != keys.len() {
+                    changed = true;
+                }
+                if !kept.is_empty() {
+                    params.extend_from_slice(&0u16.to_be_bytes());
+                    params.extend_from_slice(&u16::try_from(kept.len() * 2).ok()?.to_be_bytes());
+                    for k in kept {
+                        params.extend_from_slice(&k.to_be_bytes());
+                    }
+                }
+            }
+            _ => {
+                params.extend_from_slice(&key.to_be_bytes());
+                params.extend_from_slice(&u16::try_from(len).ok()?.to_be_bytes());
+                params.extend_from_slice(value);
+            }
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut out = rdata.get(..2)?.to_vec();
+    out.extend_from_slice(&target);
+    out.extend_from_slice(&params);
+    Some(out)
+}
+
+/// Rdata with its names expanded, so the record can move within the message.
+fn portable_rdata(msg: &[u8], rtype: u16, start: usize, rdata: &[u8]) -> Option<Vec<u8>> {
+    Some(match rtype {
+        2 | 5 | 12 => expand_name(msg, start)?.0,
+        15 => {
+            let mut out = rdata.get(..2)?.to_vec();
+            out.extend_from_slice(&expand_name(msg, start + 2)?.0);
+            out
+        }
+        6 => {
+            let (mname, p) = expand_name(msg, start)?;
+            let (rname, p) = expand_name(msg, p)?;
+            let mut out = mname;
+            out.extend_from_slice(&rname);
+            out.extend_from_slice(msg.get(p..start + rdata.len())?);
+            out
+        }
+        _ => rdata.to_vec(),
+    })
+}
+
+/// One resource record of a reply, ready to re-encode.
+struct Record<'a> {
+    /// Owner name, expanded.
+    name: Vec<u8>,
+    rtype: u16,
+    /// Type, class and TTL as received.
+    fixed: &'a [u8],
+    rdata: Vec<u8>,
+    /// Where the next record starts.
+    next: usize,
+}
+
+/// `reply` with the ECH config removed from its HTTPS/SVCB answers; `None` when it has none.
+/// The message is rebuilt: question as received, answers with names expanded, the OPT record
+/// kept and the authority section dropped.
+pub(crate) fn strip_ech(reply: &[u8]) -> Option<Vec<u8>> {
+    let qd = u16_at(reply, 4)?;
+    let an = u16_at(reply, 6)?;
+    let ns = u16_at(reply, 8)?;
+    let ar = u16_at(reply, 10)?;
+    let mut pos = 12;
+    for _ in 0..qd {
+        pos = read_name(reply, pos)?.1 + 4;
+    }
+    let question = reply.get(12..pos)?;
+    let mut answers = Vec::new();
+    let mut changed = false;
+    let mut record = |pos: usize| -> Option<Record<'_>> {
+        let (name, p) = expand_name(reply, pos)?;
+        let rtype = u16_at(reply, p)?;
+        let fixed = reply.get(p..p + 8)?;
+        let len = usize::from(u16_at(reply, p + 8)?);
+        let start = p + 10;
+        let rdata = reply.get(start..start + len)?;
+        let new = match rtype {
+            64 | 65 => match strip_ech_rdata(reply, start, rdata) {
+                Some(r) => {
+                    changed = true;
+                    r
+                }
+                None => portable_rdata(reply, rtype, start, rdata)?,
+            },
+            _ => portable_rdata(reply, rtype, start, rdata)?,
+        };
+        Some(Record {
+            name,
+            rtype,
+            fixed,
+            rdata: new,
+            next: start + len,
+        })
+    };
+    for _ in 0..an {
+        let r = record(pos)?;
+        answers.extend_from_slice(&r.name);
+        answers.extend_from_slice(r.fixed);
+        answers.extend_from_slice(&u16::try_from(r.rdata.len()).ok()?.to_be_bytes());
+        answers.extend_from_slice(&r.rdata);
+        pos = r.next;
+    }
+    for _ in 0..ns {
+        pos = record(pos)?.next;
+    }
+    let mut opt: Option<&[u8]> = None;
+    for _ in 0..ar {
+        let r = record(pos)?;
+        if r.rtype == 41 && opt.is_none() {
+            opt = reply.get(pos..r.next);
+        }
+        pos = r.next;
+    }
+    if !changed {
+        return None;
+    }
+    let mut out = Vec::with_capacity(reply.len());
+    out.extend_from_slice(reply.get(..6)?);
+    out.extend_from_slice(&an.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, u8::from(opt.is_some())]);
+    out.extend_from_slice(question);
+    out.extend_from_slice(&answers);
+    if let Some(o) = opt {
+        out.extend_from_slice(o);
+    }
+    Some(out)
+}
+
+/// The reply DNS mode gives for `query`: an override's local answer, else `forward`'s reply
+/// (ECH stripped when set); and the `X-Kage-Dns` note it records.
+async fn answer(
+    tr: &Traffic,
+    query: &[u8],
+    forward: impl std::future::Future<Output = Option<Vec<u8>>>,
+) -> (Option<Vec<u8>>, Option<&'static str>) {
+    let rules = tr.dns_rules.load_full();
+    if let Some(a) = local_answer(query, &rules) {
+        return (Some(a), Some("override"));
+    }
+    let reply = forward.await;
+    if rules.strip_ech
+        && let Some(stripped) = reply.as_deref().and_then(strip_ech)
+    {
+        return (Some(stripped), Some("ech-stripped"));
+    }
+    (reply, None)
+}
+
 /// Binds UDP on `listen` and TCP on the UDP socket's address. With port 0 the kernel picks a UDP
 /// port that may be taken for TCP, so a fresh pair is tried up to `BIND_ATTEMPTS` times.
 async fn bind_udp_tcp(listen: &str) -> io::Result<(UdpSocket, TcpListener)> {
@@ -261,19 +533,24 @@ impl Traffic {
         let udp = Arc::new(udp);
         let bound = udp.local_addr().map_err(listen_err)?;
         let stop = CancellationToken::new();
+        let srv = Arc::new(DnsServer {
+            stop: stop.clone(),
+            tasks: super::Tasks::default(),
+        });
+        srv.tasks.watch(&udp);
         {
             let mut slot = self.dns.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_some() {
                 return Err(Error::DnsAlreadyRunning);
             }
-            *slot = Some(Arc::new(DnsServer { stop: stop.clone() }));
+            *slot = Some(Arc::clone(&srv));
         }
 
         let upstream = cfg.upstream;
         let t = Arc::downgrade(self);
         let tw = t.clone();
         let udp_stop = stop.clone();
-        tokio::spawn(async move {
+        srv.tasks.push(tokio::spawn(async move {
             let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_UDP));
             let mut buf = vec![0u8; MAX_MESSAGE];
             loop {
@@ -297,24 +574,24 @@ impl Traffic {
                 tokio::spawn(async move {
                     // A closed listener answers and records nothing more.
                     let bind = |s: &UdpSocket| tr.bind_upstream_udp(s);
-                    let reply = tokio::select! {
+                    let (reply, note) = tokio::select! {
                         biased;
                         () = stop.cancelled() => return,
-                        reply = forward_udp(&bind, &query, upstream) => reply,
+                        r = answer(&tr, &query, forward_udp(&bind, &query, upstream)) => r,
                     };
                     if let Some(r) = &reply {
                         let _ = sock.send_to(r, client).await;
                     }
                     // The permit is held until the record is written.
                     let _ = tokio::task::spawn_blocking(move || {
-                        tr.record_dns(client, &query, reply.as_deref(), "udp");
+                        tr.record_dns(client, &query, reply.as_deref(), "udp", note);
                         drop(permit);
                     })
                     .await;
                 });
             }
-        });
-        tokio::spawn(async move {
+        }));
+        srv.tasks.push(tokio::spawn(async move {
             let conns = Arc::new(Semaphore::new(MAX_TCP_CONNS));
             loop {
                 let got = tokio::select! {
@@ -340,11 +617,61 @@ impl Traffic {
                     drop(permit);
                 });
             }
-        });
+        }));
         Ok(bound.to_string())
     }
 
-    fn record_dns(&self, client: SocketAddr, query: &[u8], reply: Option<&[u8]>, transport: &str) {
+    /// Stops DNS mode and waits until its address is free; `false` when it was not running.
+    pub async fn stop_dns(&self) -> bool {
+        let Some(srv) = self.dns.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return false;
+        };
+        srv.close();
+        srv.tasks.join().await;
+        true
+    }
+
+    /// Sets the names DNS mode answers itself (`name` exact or `*.suffix`, first match wins)
+    /// and whether it strips ECH keys from HTTPS/SVCB answers. Nothing changes on error.
+    pub fn set_dns_rules(&self, overrides: &[(String, String)], strip_ech: bool) -> Result<()> {
+        let overrides = overrides
+            .iter()
+            .map(|(name, ip)| {
+                let ip = ip.trim().parse::<IpAddr>().map_err(|_| {
+                    Error::NetRule(format!("dns override {name}: {ip:?} is not an IP"))
+                })?;
+                let n = name.trim().trim_end_matches('.').to_ascii_lowercase();
+                let (n, wildcard) = match n.strip_prefix("*.") {
+                    Some(s) => (s.to_owned(), true),
+                    None => (n, false),
+                };
+                if n.is_empty() || n.contains(['*', ' ', '/']) {
+                    return Err(Error::NetRule(format!(
+                        "dns override name {name:?} must be host.example or *.example"
+                    )));
+                }
+                Ok(Override {
+                    name: n,
+                    wildcard,
+                    ip,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.dns_rules.store(Arc::new(DnsRules {
+            overrides,
+            strip_ech,
+        }));
+        Ok(())
+    }
+
+    fn record_dns(
+        &self,
+        client: SocketAddr,
+        query: &[u8],
+        reply: Option<&[u8]>,
+        transport: &str,
+        note: Option<&'static str>,
+    ) {
         let Some(q) = summarize(query) else {
             debug!(%client, "[traffic] unparsable DNS query");
             return;
@@ -375,10 +702,14 @@ impl Traffic {
                 ("X-Dns-Transport".to_owned(), transport.to_owned()),
             ],
             request_body: format!("{name} {qtype}").into_bytes(),
-            response_headers: vec![
-                ("Content-Type".to_owned(), "text/plain".to_owned()),
-                ("X-Dns-Rcode".to_owned(), rcode.to_owned()),
-            ],
+            response_headers: [
+                ("Content-Type", "text/plain"),
+                ("X-Dns-Rcode", rcode),
+            ]
+            .into_iter()
+            .chain(note.map(|n| ("X-Kage-Dns", n)))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
             response_body: body.into_bytes(),
             origin: crate::origin::DNS.to_owned(),
             tag: "dns".to_owned(),
@@ -449,7 +780,7 @@ pub(crate) async fn relay_tcp_dns<S>(
     while let Ok(Some(query)) =
         tokio::time::timeout(Duration::from_secs(30), read_framed(&mut client)).await
     {
-        let reply = async {
+        let forward = async {
             let mut up = tokio::time::timeout(
                 UPSTREAM_TIMEOUT,
                 dial(
@@ -472,8 +803,8 @@ pub(crate) async fn relay_tcp_dns<S>(
             tokio::time::timeout(UPSTREAM_TIMEOUT, read_framed(&mut up))
                 .await
                 .ok()?
-        }
-        .await;
+        };
+        let (reply, note) = answer(&tr, &query, forward).await;
         if let Some(r) = &reply {
             let Ok(len) = u16::try_from(r.len()) else {
                 break;
@@ -490,7 +821,7 @@ pub(crate) async fn relay_tcp_dns<S>(
         let done = reply.is_none();
         let tr2 = Arc::clone(&tr);
         let _ = tokio::task::spawn_blocking(move || {
-            tr2.record_dns(addr, &query, reply.as_deref(), "tcp");
+            tr2.record_dns(addr, &query, reply.as_deref(), "tcp", note);
         })
         .await;
         if done {
@@ -548,6 +879,117 @@ mod tests {
         looped.truncate(12);
         looped.extend_from_slice(&[0xc0, 12]);
         assert!(summarize(&looped).is_none());
+    }
+
+    /// A query (id 0x1234, RD set) for `name` of type `qtype`.
+    fn query(name: &str, qtype: u16) -> Vec<u8> {
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for l in name.split('.') {
+            q.push(u8::try_from(l.len()).expect("label"));
+            q.extend_from_slice(l.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&qtype.to_be_bytes());
+        q.extend_from_slice(&[0, 1]);
+        q
+    }
+
+    fn rules(overrides: &[(&str, &str)]) -> DnsRules {
+        let dir = std::env::temp_dir().join(format!("kage-dns-rules-{}", std::process::id()));
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let o: Vec<(String, String)> = overrides
+            .iter()
+            .map(|(n, i)| ((*n).to_owned(), (*i).to_owned()))
+            .collect();
+        tr.set_dns_rules(&o, false).expect("valid rules");
+        let r = DnsRules {
+            overrides: tr.dns_rules.load().overrides.clone(),
+            strip_ech: false,
+        };
+        drop(tr);
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    #[test]
+    fn overrides_answer_locally() {
+        let r = rules(&[("a.test", "10.1.2.3"), ("*.b.test", "::1")]);
+        let a = local_answer(&query("A.Test", 1), &r).expect("override");
+        let s = summarize(&a).expect("parses");
+        assert_eq!((s.id, s.rcode), (0x1234, 0));
+        assert_eq!(s.answers, ["A.Test 60 A 10.1.2.3"]);
+        assert_eq!(a[2] & 0x81, 0x81, "QR set and RD copied");
+        // Wrong family and HTTPS: NOERROR, no answers.
+        for (name, t) in [("a.test", 28), ("a.test", 65), ("x.b.test", 1), ("x.b.test", 64)] {
+            let s = summarize(&local_answer(&query(name, t), &r).expect("hit")).expect("parses");
+            assert!(s.rcode == 0 && s.answers.is_empty(), "{name} {t}: {s:?}");
+        }
+        let s = summarize(&local_answer(&query("deep.x.b.test", 28), &r).expect("hit")).expect("ok");
+        assert_eq!(s.answers, ["deep.x.b.test 60 AAAA ::1"]);
+        assert!(local_answer(&query("b.test", 1), &r).is_none(), "*.b.test is subdomains only");
+        assert!(local_answer(&query("c.test", 1), &r).is_none());
+        let (_, reply) = messages();
+        assert!(local_answer(&reply, &r).is_none(), "a response is not a query");
+    }
+
+    #[test]
+    fn bad_override_ips_are_refused() {
+        let dir = std::env::temp_dir().join(format!("kage-dns-bad-{}", std::process::id()));
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let err = tr
+            .set_dns_rules(&[("a.test".to_owned(), "nope".to_owned())], true)
+            .expect_err("not an IP");
+        assert!(err.to_string().contains("\"nope\" is not an IP"), "{err}");
+        assert!(!tr.dns_rules.load().strip_ech, "nothing changed");
+        drop(tr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An HTTPS reply for `a.test` whose record has alpn (1), ech (5), ipv6hint (6) and
+    /// mandatory=[5, 1], plus an NS authority record and an OPT record.
+    fn https_reply() -> Vec<u8> {
+        let mut r = query("a.test", 65);
+        r[2] = 0x81;
+        r[3] = 0x80;
+        r[7] = 1; // AN
+        r[9] = 1; // NS
+        r[11] = 1; // AR
+        let mut rdata = vec![0, 1, 0]; // priority 1, target "."
+        let mut param = |key: u16, value: &[u8]| {
+            rdata.extend_from_slice(&key.to_be_bytes());
+            rdata.extend_from_slice(&u16::try_from(value.len()).expect("len").to_be_bytes());
+            rdata.extend_from_slice(value);
+        };
+        param(0, &[0, 5, 0, 1]);
+        param(1, b"\x02h2");
+        param(5, b"ECHCONFIG");
+        param(6, &[0; 16]);
+        r.extend_from_slice(&[0xc0, 12, 0, 65, 0, 1, 0, 0, 1, 0]);
+        r.extend_from_slice(&u16::try_from(rdata.len()).expect("len").to_be_bytes());
+        r.extend_from_slice(&rdata);
+        r.extend_from_slice(&[0xc0, 12, 0, 2, 0, 1, 0, 0, 1, 0, 0, 2, 0xc0, 12]);
+        r.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+        r
+    }
+
+    #[test]
+    fn ech_is_stripped_from_https_answers() {
+        let out = strip_ech(&https_reply()).expect("changed");
+        assert_eq!(u16_at(&out, 6), Some(1), "one answer");
+        assert_eq!((u16_at(&out, 8), u16_at(&out, 10)), (Some(0), Some(1)), "NS dropped, OPT kept");
+        let s = summarize(&out).expect("parses");
+        let rdata = s.answers[0].rsplit(' ').next().expect("rdata");
+        assert!(!rdata.contains(&hex("ECHCONFIG")), "{rdata}");
+        // mandatory now lists 1 only; alpn and ipv6hint stay.
+        assert!(rdata.starts_with("000100000000020001000100030268320006"), "{rdata}");
+        assert_eq!(out[out.len() - 11..], [0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+        assert!(strip_ech(&out).is_none(), "nothing left to strip");
+        let (_, plain) = messages();
+        assert!(strip_ech(&plain).is_none(), "no HTTPS record");
+    }
+
+    fn hex(s: &str) -> String {
+        s.bytes().map(|b| format!("{b:02x}")).collect()
     }
 
     /// A name of `labels` labels of `len` bytes each, at offset 0.
@@ -666,6 +1108,18 @@ mod tests {
             .expect("recv");
         assert_eq!(&b[..n], &r[..]);
 
+        tr.set_dns_rules(&[("override.test".to_owned(), "10.9.8.7".to_owned())], false)
+            .expect("rules");
+        c.send_to(&query("override.test", 1), &bound).await.expect("send");
+        let n = tokio::time::timeout(Duration::from_secs(5), c.recv(&mut b))
+            .await
+            .expect("reply")
+            .expect("recv");
+        assert_eq!(
+            summarize(&b[..n]).expect("parses").answers,
+            ["override.test 60 A 10.9.8.7"]
+        );
+
         let mut s = TcpStream::connect(&bound).await.expect("tcp");
         s.write_all(&(q.len() as u16).to_be_bytes())
             .await
@@ -683,6 +1137,16 @@ mod tests {
             ),
             "one DNS listener at a time"
         );
+        assert!(tr.stop_dns().await, "stops the running listener");
+        assert!(!tr.stop_dns().await, "nothing left to stop");
+        let again = tr
+            .start_dns(DnsConfig {
+                listen: bound.clone(),
+                upstream: up_addr,
+            })
+            .await
+            .expect("the stopped listener's address is free again");
+        assert_eq!(again, bound);
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -694,7 +1158,11 @@ mod tests {
                 .iter()
                 .filter(|m| m.url == "dns://example.com/?type=A")
                 .collect();
-            if dns.len() == 2 {
+            let overridden = page
+                .rows
+                .iter()
+                .any(|m| m.url == "dns://override.test/?type=A" && m.status == 200);
+            if dns.len() == 2 && overridden {
                 assert!(dns.iter().all(|m| m.status == 200 && m.method == "QUERY"));
                 break;
             }

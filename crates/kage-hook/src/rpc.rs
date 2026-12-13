@@ -56,6 +56,11 @@ pub fn enable_local_rpc(cfg: LocalRpc) -> Result<(), LocalRpc> {
     CONFIG.set(cfg)
 }
 
+/// The `--hook-rpc` settings, when `local_rpc` is enabled.
+pub fn local_rpc_config() -> Option<&'static LocalRpc> {
+    CONFIG.get()
+}
+
 /// The call timeout of an enabled `local_rpc`; hook budgets grow by it.
 pub fn local_rpc_timeout() -> Option<Duration> {
     CONFIG.get().map(|c| c.timeout)

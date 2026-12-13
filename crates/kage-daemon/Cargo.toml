@@ -12,7 +12,7 @@ name = "kaged"
 path = "src/main.rs"
 
 [features]
-browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fingerprint"]
+browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fingerprint", "kage-intruder/browser-fingerprint"]
 
 [dependencies]
 pem = { workspace = true }

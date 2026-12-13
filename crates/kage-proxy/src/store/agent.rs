@@ -1013,18 +1013,20 @@ impl Traffic {
             .map_err(Into::into)
     }
 
-    /// Triage: sets state, severity and/or note; returns whether the finding exists.
+    /// Triage: sets state, severity, confidence and/or note; returns whether the finding
+    /// exists.
     pub fn issue_set(
         &self,
         id: i64,
         state: Option<&str>,
         severity: Option<&str>,
+        confidence: Option<&str>,
         note: Option<&str>,
     ) -> Result<bool> {
         let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let n = self.db.exec(
-            "UPDATE issues SET state=COALESCE(?2,state), severity=COALESCE(?3,severity), note=COALESCE(?4,note), updated=?5 WHERE id=?1",
-            params![id, state, severity, note, unix_now()],
+            "UPDATE issues SET state=COALESCE(?2,state), severity=COALESCE(?3,severity), confidence=COALESCE(?4,confidence), note=COALESCE(?5,note), updated=?6 WHERE id=?1",
+            params![id, state, severity, confidence, note, unix_now()],
         )?;
         Ok(n > 0)
     }
@@ -1069,5 +1071,32 @@ mod tests {
         assert_eq!(clamp_range(u64::MAX, 5), (MAX_DECODED_TOTAL, 0));
         assert_eq!(clamp_range(10, u64::MAX), (10, MAX_DECODED_TOTAL - 10));
         assert_eq!(clamp_range(3, 4), (3, 4));
+    }
+
+    #[test]
+    fn issue_set_changes_only_given_fields() {
+        let dir = std::env::temp_dir().join(format!("kage-issue-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = crate::Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let id = tr
+            .issue_add(&crate::NewIssue {
+                title: "t".into(),
+                severity: "low".into(),
+                confidence: "tentative".into(),
+                rule: "r".into(),
+                dedup: "d".into(),
+                ..crate::NewIssue::default()
+            })
+            .expect("add")
+            .expect("new");
+        assert!(tr.issue_set(id, None, None, Some("firm"), None).expect("set"));
+        let i = tr.issue(id).expect("read").expect("exists");
+        assert_eq!((i.confidence.as_str(), i.severity.as_str(), i.state.as_str()), ("firm", "low", "new"));
+        assert!(tr.issue_set(id, Some("confirmed"), None, None, None).expect("set"));
+        let i = tr.issue(id).expect("read").expect("exists");
+        assert_eq!((i.confidence.as_str(), i.state.as_str()), ("firm", "confirmed"));
+        assert!(!tr.issue_set(id + 99, None, None, Some("firm"), None).expect("set"), "unknown issue");
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

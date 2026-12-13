@@ -110,6 +110,9 @@ pub enum Error {
     /// The HAR document was rejected as a whole.
     #[error("invalid HAR: {0}")]
     InvalidHar(#[from] HarError),
+    /// A Burp XML or mitmproxy dump was rejected as a whole.
+    #[error("{0}")]
+    InvalidImport(String),
     /// The spec document was rejected as a whole.
     #[error("invalid spec: {0}")]
     InvalidSpec(#[from] SpecError),

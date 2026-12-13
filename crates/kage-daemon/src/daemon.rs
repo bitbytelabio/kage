@@ -157,6 +157,12 @@ pub struct Daemon {
     pub(crate) masks: std::sync::Mutex<(u64, std::time::Instant, MaskTable)>,
     /// Canonical paths of the `--pkcs11-module` modules (DR-6).
     pub(crate) pkcs11_modules: Vec<PathBuf>,
+    /// kaged's `--upstream`, used while `net.upstream` is empty.
+    pub(crate) cli_upstream: Option<String>,
+    /// Running listeners beside the proxy (`listen.*`).
+    pub(crate) listeners: tokio::sync::Mutex<Vec<crate::fns::listen::Listener>>,
+    /// The number of the next `listen.add` id (`l1`, `l2`…).
+    pub(crate) next_listener: std::sync::atomic::AtomicU64,
     /// Serializes `[net]` read-modify-apply-save.
     pub(crate) net_lock: std::sync::Mutex<()>,
     /// Idempotency keys of calls in flight (`session\0key\0fn`).
@@ -481,7 +487,7 @@ impl Daemon {
 /// The pf rules that send this Mac's web traffic (and, on `en0`, other devices') to the
 /// transparent listener `bound`; kaged's own connections are exempt by uid.
 #[cfg(target_os = "macos")]
-fn pf_hint(bound: &str) -> String {
+pub(crate) fn pf_hint(bound: &str) -> String {
     let port = bound.rsplit(':').next().unwrap_or(bound);
     let uid = nix::unistd::geteuid();
     format!(
@@ -493,81 +499,173 @@ fn start_err(what: &str, e: impl std::fmt::Display) -> RpcError {
     RpcError::new("start", format!("{what}: {e}"), exit::RUNTIME)
 }
 
-async fn start_listeners(tr: &Arc<Traffic>, l: &ListenerOptions) -> Result<(), RpcError> {
+/// A listener [`start_one`] started.
+pub(crate) struct Started {
+    pub bound: String,
+    /// What the operator still has to do (pf rules for `transparent` on macOS).
+    pub hint: Option<String>,
+}
+
+/// Starts one listener of kind `c.kind` (see [`crate::fns::listen::KINDS`]).
+pub(crate) async fn start_one(
+    tr: &Arc<Traffic>,
+    c: &crate::config::ListenerConfig,
+) -> Result<Started, String> {
+    let err = |what: &str, e: kage_proxy::Error| format!("{what}: {e}");
+    let mut hint = None;
+    let bound = match c.kind.as_str() {
+        "socks5" => tr
+            .start_socks5(Socks5Config {
+                addr: c.listen.clone(),
+                enable_udp: c.udp,
+                ..Socks5Config::default()
+            })
+            .await
+            .map_err(|e| err("socks5", e))?,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        "transparent" => {
+            let bound = tr
+                .start_transparent_tcp(kage_proxy::TransparentTcpConfig {
+                    addr: c.listen.clone(),
+                    ..kage_proxy::TransparentTcpConfig::default()
+                })
+                .await
+                .map_err(|e| err("transparent", e))?;
+            #[cfg(target_os = "macos")]
+            {
+                hint = Some(pf_hint(&bound));
+            }
+            bound
+        }
+        #[cfg(target_os = "linux")]
+        "transparent_udp" => tr
+            .start_transparent_udp(kage_proxy::TransparentUdpConfig {
+                addr: c.listen.clone(),
+                ..kage_proxy::TransparentUdpConfig::default()
+            })
+            .await
+            .map_err(|e| err("transparent udp", e))?,
+        "quic_reverse" => tr
+            .start_quic_reverse(kage_proxy::QuicReverseConfig {
+                listen: c.listen.clone(),
+                target: c.target.clone(),
+            })
+            .await
+            .map_err(|e| err("quic reverse", e))?,
+        "reverse" => tr
+            .start_reverse(&c.listen, &c.target)
+            .await
+            .map_err(|e| err("reverse", e))?,
+        "tcp_reverse" => tr
+            .start_tcp_reverse(kage_proxy::TcpReverseConfig {
+                listen: c.listen.clone(),
+                target: c.target.clone(),
+            })
+            .await
+            .map_err(|e| err("tcp reverse", e))?,
+        "dns" => {
+            let upstream = match c.upstream.trim() {
+                "" => kage_proxy::system_dns_upstream(),
+                u => u
+                    .parse::<std::net::SocketAddr>()
+                    .map_err(|e| format!("dns upstream {u:?}: {e}"))?,
+            };
+            tr.start_dns(kage_proxy::DnsConfig {
+                listen: c.listen.clone(),
+                upstream,
+            })
+            .await
+            .map_err(|e| err("dns", e))?
+        }
+        k => return Err(format!("{k} listeners are not supported on this system")),
+    };
+    Ok(Started { bound, hint })
+}
+
+/// The listener configs of kaged's flags, in start order; a flag missing its `=` is a usage
+/// error.
+fn cli_listeners(l: &ListenerOptions) -> Result<Vec<crate::config::ListenerConfig>, RpcError> {
+    use crate::config::ListenerConfig;
+    let at = |kind: &str, listen: &str| ListenerConfig {
+        kind: kind.to_owned(),
+        listen: listen.to_owned(),
+        ..ListenerConfig::default()
+    };
+    fn pair<'a>(spec: &'a str, flag: &str, what: &str) -> Result<(&'a str, &'a str), RpcError> {
+        spec.split_once('=').ok_or_else(|| {
+            RpcError::new("usage", format!("{flag} takes LISTEN={what}"), exit::USAGE)
+        })
+    }
+    let mut out = Vec::new();
+    if let Some(addr) = &l.socks5 {
+        out.push(ListenerConfig {
+            udp: l.socks5_udp,
+            ..at("socks5", addr)
+        });
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(addr) = &l.transparent {
+        out.push(at("transparent", addr));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(addr) = &l.transparent_udp {
+        out.push(at("transparent_udp", addr));
+    }
+    if let Some(spec) = &l.quic_reverse {
+        let (listen, url) = pair(spec, "--quic-reverse", "URL")?;
+        out.push(ListenerConfig {
+            target: url.to_owned(),
+            ..at("quic_reverse", listen)
+        });
+    }
+    for spec in &l.reverse {
+        let (listen, url) = pair(spec, "--reverse", "URL")?;
+        out.push(ListenerConfig {
+            target: url.to_owned(),
+            ..at("reverse", listen)
+        });
+    }
+    for spec in &l.tcp_reverse {
+        let (listen, target) = pair(spec, "--tcp-reverse", "HOST:PORT")?;
+        out.push(ListenerConfig {
+            target: target.to_owned(),
+            ..at("tcp_reverse", listen)
+        });
+    }
+    if let Some(spec) = &l.dns {
+        let (listen, upstream) = spec.split_once('=').unwrap_or((spec.as_str(), ""));
+        out.push(ListenerConfig {
+            upstream: upstream.to_owned(),
+            ..at("dns", listen)
+        });
+    }
+    Ok(out)
+}
+
+/// Starts the listeners of kaged's flags; returns them as `source: "cli"` entries.
+async fn start_listeners(
+    tr: &Arc<Traffic>,
+    l: &ListenerOptions,
+) -> Result<Vec<crate::fns::listen::Listener>, RpcError> {
     if let Some(up) = &l.upstream {
         tr.set_upstream_proxy(up)
             .map_err(|e| start_err("upstream", e))?;
     }
-    if let Some(addr) = &l.socks5 {
-        let bound = tr
-            .start_socks5(Socks5Config {
-                addr: addr.clone(),
-                enable_udp: l.socks5_udp,
-                ..Socks5Config::default()
-            })
+    let mut started = Vec::new();
+    for (i, c) in cli_listeners(l)?.into_iter().enumerate() {
+        let s = start_one(tr, &c)
             .await
-            .map_err(|e| start_err("socks5", e))?;
-        eprintln!("socks5 listening on {bound}");
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(addr) = &l.transparent {
-        let bound = tr
-            .start_transparent_tcp(kage_proxy::TransparentTcpConfig {
-                addr: addr.clone(),
-                ..kage_proxy::TransparentTcpConfig::default()
-            })
-            .await
-            .map_err(|e| start_err("transparent", e))?;
-        eprintln!("transparent TCP listening on {bound}");
-        #[cfg(target_os = "macos")]
-        eprintln!("{}", pf_hint(&bound));
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(addr) = &l.transparent_udp {
-        let bound = tr
-            .start_transparent_udp(kage_proxy::TransparentUdpConfig {
-                addr: addr.clone(),
-                ..kage_proxy::TransparentUdpConfig::default()
-            })
-            .await
-            .map_err(|e| start_err("transparent udp", e))?;
-        eprintln!("transparent UDP listening on {bound}");
-    }
-    if let Some(spec) = &l.quic_reverse {
-        let (listen, url) = spec.split_once('=').ok_or_else(|| {
-            RpcError::new("usage", "--quic-reverse takes LISTEN=URL", exit::USAGE)
-        })?;
-        let bound = tr
-            .start_quic_reverse(kage_proxy::QuicReverseConfig {
-                listen: listen.to_owned(),
-                target: url.to_owned(),
-            })
-            .await
-            .map_err(|e| start_err("quic reverse", e))?;
-        eprintln!("QUIC reverse listening on {bound} → {url}");
-    }
-    for spec in &l.reverse {
-        let (listen, url) = spec
-            .split_once('=')
-            .ok_or_else(|| RpcError::new("usage", "--reverse takes LISTEN=URL", exit::USAGE))?;
-        let bound = tr
-            .start_reverse(listen, url)
-            .await
-            .map_err(|e| start_err("reverse", e))?;
-        eprintln!("reverse listening on {bound} → {url}");
-    }
-    for spec in &l.tcp_reverse {
-        let (listen, target) = spec.split_once('=').ok_or_else(|| {
-            RpcError::new("usage", "--tcp-reverse takes LISTEN=HOST:PORT", exit::USAGE)
-        })?;
-        let bound = tr
-            .start_tcp_reverse(kage_proxy::TcpReverseConfig {
-                listen: listen.to_owned(),
-                target: target.to_owned(),
-            })
-            .await
-            .map_err(|e| start_err("tcp reverse", e))?;
-        eprintln!("TCP reverse listening on {bound} → {target}");
+            .map_err(|e| RpcError::new("start", e, exit::RUNTIME))?;
+        let arrow = match c.kind.as_str() {
+            "dns" => format!(" (udp+tcp) → {}", if c.upstream.is_empty() { "system resolver" } else { &c.upstream }),
+            _ if !c.target.is_empty() => format!(" → {}", c.target),
+            _ => String::new(),
+        };
+        eprintln!("{} listening on {}{arrow}", c.kind, s.bound);
+        if let Some(h) = &s.hint {
+            eprintln!("{h}");
+        }
+        started.push(crate::fns::listen::Listener::new(format!("c{}", i + 1), &c, s, "cli"));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(spec) = &l.tun {
@@ -591,25 +689,6 @@ async fn start_listeners(tr: &Arc<Traffic>, l: &ListenerOptions) -> Result<(), R
         eprintln!(
             "route a range: sudo route -n add -net <CIDR> -interface {dev} (kaged's own connections to it would loop; kaged runs as uid {euid})"
         );
-    }
-    if let Some(spec) = &l.dns {
-        let (listen, upstream) = match spec.split_once('=') {
-            Some((l, u)) => (
-                l,
-                u.parse::<std::net::SocketAddr>().map_err(|e| {
-                    RpcError::new("usage", format!("--dns upstream {u:?}: {e}"), exit::USAGE)
-                })?,
-            ),
-            None => (spec.as_str(), kage_proxy::system_dns_upstream()),
-        };
-        let bound = tr
-            .start_dns(kage_proxy::DnsConfig {
-                listen: listen.to_owned(),
-                upstream,
-            })
-            .await
-            .map_err(|e| start_err("dns", e))?;
-        eprintln!("DNS listening on {bound} (udp+tcp) → {upstream}");
     }
     if let Some(addr) = &l.wireguard {
         let bound = tr
@@ -644,7 +723,7 @@ async fn start_listeners(tr: &Arc<Traffic>, l: &ListenerOptions) -> Result<(), R
             eprintln!("{rule}");
         }
     }
-    Ok(())
+    Ok(started)
 }
 
 /// The `Endpoint` of the printed WireGuard configs: `flag` with the bound port added when it
@@ -718,7 +797,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     let ca = crate::ca::ensure().map_err(|e| start_err("CA", e))?;
     topts.ca_dir = Some(ca.dir);
     let traffic = Traffic::open(&data, topts).map_err(|e| start_err("open store", e))?;
-    start_listeners(&traffic, &opts.listeners).await?;
+    let cli_started = start_listeners(&traffic, &opts.listeners).await?;
 
     let scope = ScopeMgr::load(data.join("scope.toml"), Arc::clone(&traffic));
     let events = EventBus::new(Arc::clone(&traffic));
@@ -790,6 +869,9 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         control: std::sync::Mutex::new(None),
         idem_inflight: std::sync::Mutex::default(),
         pkcs11_modules,
+        cli_upstream: opts.listeners.upstream.clone(),
+        listeners: tokio::sync::Mutex::new(cli_started),
+        next_listener: std::sync::atomic::AtomicU64::new(1),
         net_lock: std::sync::Mutex::new(()),
         masks: std::sync::Mutex::new((
             u64::MAX,
@@ -803,6 +885,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         warn!("[kaged] passive scan: {w}");
     }
     d.pools.sync(&d.config.get().pools);
+    crate::fns::listen::start_configured(&d).await;
     crate::fns::persona::restore(&d);
     crate::fns::icpt::install_hooks(&d);
     d.traffic
@@ -1068,12 +1151,30 @@ async fn assist_loop(d: Arc<Daemon>) {
     let mut n: u64 = 0;
     // Rows done per running job at the last progress event.
     let mut progress: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    // The exchange count at the last automatic backup.
+    let mut backed_up: Option<i32> = None;
     loop {
         tokio::select! {
             () = d.shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
         n += 1;
+        let every = d.config.get().backup.interval_min.saturating_mul(60);
+        if every > 0 && n.is_multiple_of(every) {
+            let d2 = Arc::clone(&d);
+            let last = backed_up;
+            backed_up = tokio::task::spawn_blocking(move || {
+                let count = d2.traffic.count().ok()?;
+                if Some(count) != last {
+                    let _ = crate::fns::pack::backup_now(&d2);
+                }
+                Some(count)
+            })
+            .await
+            .ok()
+            .flatten()
+            .or(backed_up);
+        }
         let poll = d.config.get().oast.poll_secs.max(1);
         if n.is_multiple_of(poll) {
             let d2 = Arc::clone(&d);

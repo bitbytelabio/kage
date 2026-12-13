@@ -139,6 +139,58 @@ pub(crate) struct NetConfig {
     pub intercept_only: Vec<String>,
     /// Per-host upstream proxies, first match wins.
     pub routes: Vec<RouteConfig>,
+    /// The upstream proxy for every host without a route; empty: kaged's `--upstream`.
+    pub upstream: String,
+    /// Names DNS mode answers itself, first match wins.
+    pub dns_overrides: Vec<DnsOverrideConfig>,
+    /// DNS mode removes ECH keys from HTTPS/SVCB answers.
+    pub dns_strip_ech: bool,
+}
+
+/// A name DNS mode answers with `ip` instead of asking upstream.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct DnsOverrideConfig {
+    /// `host.example` or `*.example` (any subdomain).
+    pub name: String,
+    pub ip: String,
+}
+
+/// A listener started by `listen.add` (saved in `[[proxy.listeners]]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ListenerConfig {
+    /// reverse, tcp_reverse, quic_reverse, transparent, transparent_udp, dns or socks5.
+    pub kind: String,
+    /// `ip:port`.
+    pub listen: String,
+    /// Reverse kinds: where clients go.
+    pub target: String,
+    /// dns: the resolver asked (default: the system's).
+    pub upstream: String,
+    /// socks5: UDP ASSOCIATE.
+    pub udp: bool,
+    /// Binds a non-loopback address.
+    pub public: bool,
+}
+
+/// Automatic project backups (`backup.*`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct BackupConfig {
+    /// Minutes between backups; 0 turns them off.
+    pub interval_min: u64,
+    /// Backups kept; older ones are deleted.
+    pub keep: u32,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            interval_min: 0,
+            keep: 7,
+        }
+    }
 }
 
 /// Scan policy (`scan.*`): rules turned off, alert filters, active-scan strength and the
@@ -186,6 +238,8 @@ pub(crate) struct ProxyConfig {
     pub listen: String,
     /// Record proxied traffic (default on); off still proxies it, storing nothing.
     pub capture: Option<bool>,
+    /// Listeners `listen.add` saved; started with kaged.
+    pub listeners: Vec<ListenerConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -199,6 +253,7 @@ pub(crate) struct Config {
     pub pacer: PacerConfig,
     pub net: NetConfig,
     pub scan: ScanConfig,
+    pub backup: BackupConfig,
     /// Resource pools by name; `default` always exists.
     pub pools: std::collections::BTreeMap<String, PoolConfig>,
 }
@@ -327,6 +382,10 @@ pub(crate) const KEYS: &[&str] = &[
     "pacer.rps",
     "net.verify_upstream",
     "net.invisible",
+    "net.upstream",
+    "net.dns_strip_ech",
+    "backup.interval_min",
+    "backup.keep",
     "scan.strength",
     "scan.threshold",
     "scan.passive",
@@ -341,6 +400,7 @@ pub(crate) const LIST_KEYS: &[&str] = &[
     "net.passthrough",
     "net.intercept_only",
     "net.routes",
+    "net.dns_overrides",
     "scan.disabled",
     "scan.filters",
     "pools",
@@ -465,6 +525,7 @@ fn set_json(
         "net.passthrough" => c.net.passthrough = from(key, v)?,
         "net.intercept_only" => c.net.intercept_only = from(key, v)?,
         "net.routes" => c.net.routes = from(key, v)?,
+        "net.dns_overrides" => c.net.dns_overrides = dns_overrides(v)?,
         "scan.disabled" => c.scan.disabled = from(key, v)?,
         "scan.filters" => c.scan.filters = from(key, v)?,
         "pools" => {
@@ -490,6 +551,48 @@ fn set_json(
 }
 
 type PoolMap = std::collections::BTreeMap<String, PoolConfig>;
+
+/// `net.dns_overrides` entries: `{name, ip}` maps or `"NAME => IP"` text.
+fn dns_overrides(v: &serde_json::Value) -> Result<Vec<DnsOverrideConfig>, CallError> {
+    let items = v
+        .as_array()
+        .ok_or_else(|| CallError::usage("net.dns_overrides must be a list"))?;
+    items
+        .iter()
+        .map(|it| {
+            let o = match it {
+                serde_json::Value::String(s) => {
+                    let (name, ip) = s.split_once("=>").ok_or_else(|| {
+                        CallError::usage(format!(
+                            "net.dns_overrides entry {s:?} must be NAME => IP"
+                        ))
+                    })?;
+                    DnsOverrideConfig {
+                        name: name.trim().to_owned(),
+                        ip: ip.trim().to_owned(),
+                    }
+                }
+                v => serde_json::from_value(v.clone())
+                    .map_err(|e| CallError::usage(format!("net.dns_overrides: {e}")))?,
+            };
+            let name = o.name.trim_end_matches('.');
+            let bare = name.strip_prefix("*.").unwrap_or(name);
+            if bare.is_empty() || bare.contains(['*', ' ', '/']) {
+                return Err(CallError::usage(format!(
+                    "dns override name {:?} must be host.example or *.example",
+                    o.name
+                )));
+            }
+            if o.ip.parse::<std::net::IpAddr>().is_err() {
+                return Err(CallError::usage(format!(
+                    "dns override {}: {:?} is not an IP",
+                    o.name, o.ip
+                )));
+            }
+            Ok(o)
+        })
+        .collect()
+}
 
 fn unknown_key(key: &str) -> CallError {
     CallError::usage(format!("unknown config key {key:?}")).with_hint(format!(
@@ -711,6 +814,22 @@ impl ConfigFile {
             }
             "net.verify_upstream" => c.net.verify_upstream = b(value)?,
             "net.invisible" => c.net.invisible = b(value)?,
+            "net.upstream" => value.trim().clone_into(&mut c.net.upstream),
+            "net.dns_strip_ech" => c.net.dns_strip_ech = b(value)?,
+            "backup.interval_min" => {
+                c.backup.interval_min = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| CallError::usage("backup.interval_min must be an integer (0 = off)"))?;
+            }
+            "backup.keep" => {
+                c.backup.keep = value
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|k| *k >= 1)
+                    .ok_or_else(|| CallError::usage("backup.keep must be an integer ≥ 1"))?;
+            }
             "scan.strength" => {
                 if !STRENGTHS.contains(&value) {
                     return Err(CallError::usage(
@@ -961,6 +1080,51 @@ mod tests {
     }
 
     #[test]
+    fn listeners_round_trip() {
+        let d = Dirs::new("listeners");
+        let c = d.load("", "");
+        let l = ListenerConfig {
+            kind: "reverse".into(),
+            listen: "127.0.0.1:18081".into(),
+            target: "http://127.0.0.1:9000".into(),
+            ..ListenerConfig::default()
+        };
+        c.update(|c| {
+            c.proxy.listeners.push(l.clone());
+            Ok(())
+        })
+        .unwrap();
+        let again = ConfigFile::load(d.project(), Some(d.global()));
+        assert_eq!(again.get().proxy.listeners, [l]);
+    }
+
+    #[test]
+    fn net_upstream_dns_and_backup_keys() {
+        let d = Dirs::new("netkeys");
+        let c = d.load("", "");
+        c.set("net.upstream", " socks5://127.0.0.1:1080 ").unwrap();
+        assert_eq!(c.get().net.upstream, "socks5://127.0.0.1:1080");
+        c.set("net.dns_strip_ech", "on").unwrap();
+        assert!(c.get().net.dns_strip_ech);
+        c.commit(
+            Layer::Project,
+            "net.dns_overrides",
+            &Edit::Json(json!(["a.test => 10.1.2.3", {"name": "*.b.test", "ip": "::1"}])),
+        )
+        .unwrap();
+        let o = c.get().net.dns_overrides;
+        assert_eq!((o[0].name.as_str(), o[0].ip.as_str()), ("a.test", "10.1.2.3"));
+        assert_eq!(o[1].name, "*.b.test");
+        assert_eq!(c.get().backup, BackupConfig::default());
+        c.set("backup.interval_min", "30").unwrap();
+        c.set("backup.keep", "3").unwrap();
+        assert_eq!((c.get().backup.interval_min, c.get().backup.keep), (30, 3));
+        for (k, v) in [("backup.keep", "0"), ("backup.interval_min", "x")] {
+            assert!(c.set(k, v).is_err(), "{k}={v}");
+        }
+    }
+
+    #[test]
     fn bad_values_rejected() {
         let d = Dirs::new("bad");
         let c = d.load("", "");
@@ -980,6 +1144,13 @@ mod tests {
             )
             .is_err()
         );
+        for bad in [json!(["a.test => nope"]), json!(["a.test"]), json!([{"name": "", "ip": "1.2.3.4"}])] {
+            assert!(
+                c.commit(Layer::Project, "net.dns_overrides", &Edit::Json(bad.clone()))
+                    .is_err(),
+                "{bad}"
+            );
+        }
         assert!(c.commit(Layer::Project, "nope", &Edit::Unset).is_err());
         assert!(Dirs::table(d.project()).is_empty(), "nothing saved");
     }

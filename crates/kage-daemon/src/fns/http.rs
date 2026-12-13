@@ -545,6 +545,9 @@ pub(crate) struct SendOpts {
     /// A persona's login macro may run when the answer says it logged out. Off for a send
     /// that tampers with the credentials itself (its 401 is the finding, not an expiry).
     pub(crate) refresh: bool,
+    /// Browser profile id whose TLS hello fingerprint mode presents (instead of the parent
+    /// exchange's).
+    pub(crate) profile: Option<String>,
 }
 
 /// Sends a draft as the session (placeholders expanded, budget spent) and returns the
@@ -565,6 +568,7 @@ pub(crate) async fn send_draft(
         after_persona,
         raw_verbatim,
         refresh,
+        profile,
     } = o;
     let rps = rps.or(cx.rps);
     // When `raw_verbatim` is set (e.g. `scan.probe`), `d.raw` is already expanded and sent
@@ -656,6 +660,7 @@ pub(crate) async fn send_draft(
                     .is_some()
                     .then(|| super::browser_login::macro_browser(&cx2)),
                 persona,
+                profile,
                 parent_id: d.parent.clone(),
                 tag: cx2.s.tag.clone(),
                 origin,
@@ -895,6 +900,103 @@ fn http_of(a: &Args<'_>) -> Result<Option<ReplayHttp>, CallError> {
     })
 }
 
+/// A `fingerprint` option: `source` (the browser of the parent exchange) or `profile:<id>`.
+pub(crate) fn fingerprint_arg(a: &Args<'_>) -> Result<Option<String>, CallError> {
+    let Some(f) = a.str("fingerprint").filter(|f| !f.is_empty()) else {
+        return Ok(None);
+    };
+    if f != "source" && !f.starts_with("profile:") {
+        return Err(CallError::usage(
+            "fingerprint must be source or profile:<id>",
+        ));
+    }
+    Ok(Some(f))
+}
+
+/// The mode and browser profile of an `http.send` `fingerprint` value for `d`.
+fn fingerprint_send(
+    f: Option<&str>,
+    d: &Draft,
+    mode: ReplayMode,
+) -> Result<(ReplayMode, Option<String>), CallError> {
+    let Some(f) = f else {
+        return Ok((mode, None));
+    };
+    if !d.url.trim().to_ascii_lowercase().starts_with("https://") {
+        return Err(CallError::usage("fingerprint needs an https target"));
+    }
+    match f.strip_prefix("profile:") {
+        Some(id) => Ok((ReplayMode::Fingerprint, Some(id.to_owned()))),
+        None if d.parent.is_empty() => Err(CallError::usage(
+            "fingerprint source needs from (the exchange whose browser to mimic)",
+        )),
+        None => Ok((ReplayMode::Fingerprint, None)),
+    }
+}
+
+/// A response's status line and headers as HTTP/1 text, for redirect resolution.
+pub(crate) fn response_head(r: &ReplayResult) -> String {
+    let mut s = format!("HTTP/1.1 {} x\r\n", r.status);
+    for h in &r.headers {
+        s.push_str(&h.name);
+        s.push_str(": ");
+        s.push_str(&h.value);
+        s.push_str("\r\n");
+    }
+    s.push_str("\r\n");
+    s
+}
+
+/// Statuses whose `Location` a redirect follows.
+const REDIRECTS: [i32; 5] = [301, 302, 303, 307, 308];
+
+/// One send of a followed chain: its exchange, status and URL.
+struct Hop {
+    id: String,
+    status: i32,
+    url: String,
+}
+
+/// `http.send_group` modes.
+const GROUP_MODES: &[&str] = &["sequence", "parallel", "single_packet"];
+
+/// The endpoint every request of a single-packet group shares; usage error when they differ.
+fn shared_endpoint(endpoints: &[String]) -> Result<String, CallError> {
+    let first = endpoints.first().cloned().unwrap_or_default();
+    if endpoints.iter().any(|e| *e != first) {
+        return Err(CallError::usage(
+            "single_packet requests must share one endpoint (scheme://host:port)",
+        ));
+    }
+    Ok(first)
+}
+
+/// A group item's request text as sent: placeholders expanded (on a recorded request only the
+/// caller's), head lines CRLF, and its `scheme://host:port`.
+async fn group_text(cx: &Cx, d: &Draft) -> Result<(String, String), CallError> {
+    let (text, endpoint) = super::redirects::raw_request(d)?;
+    let probes = if d.recorded {
+        let texts: Vec<&str> = d.placeholders.iter().map(String::as_str).collect();
+        oast_probes(cx, &texts).await?
+    } else {
+        oast_probes(cx, &[text.as_str()]).await?
+    };
+    let (cx2, recorded, placeholders) = (cx.clone(), d.recorded, d.placeholders.clone());
+    let expanded = tokio::task::spawn_blocking(move || {
+        let kinds = if recorded {
+            super::expand::Kinds::Only(&placeholders)
+        } else {
+            super::expand::Kinds::All
+        };
+        let e = super::expand::expand_kinds(&cx2, &text, &probes, kinds)?;
+        cx2.s.remember_secrets(&e.secrets);
+        Ok::<_, CallError>(wire_raw(&text, &e.text))
+    })
+    .await
+    .map_err(|e| CallError::runtime(e.to_string()))??;
+    Ok((expanded, endpoint))
+}
+
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("http.send", Effect::Sends)
@@ -918,9 +1020,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("hooks", "bool", "apply rewrite rules and tamper hooks (proxy mode)"),
                 ("diff", "string", "exchange to diff the response against (default: the parent)"),
                 ("timeout", "int", "seconds (default 30)"),
+                ("fingerprint", "string", "source (the browser of `from`) or profile:<id> (http.profiles): send with that TLS hello and HTTP/2 start; https only"),
+                ("follow_redirects", "string", "never (default), on_site, in_scope or always: follow 3xx answers, each hop recorded"),
+                ("max_redirects", "int", "hops followed at most (1-10, default 10)"),
             ])
             .enum_values("mode", &["proxy", "auto", "raw", "fingerprint"])
-            .enum_values("http", &["1.1", "1", "2", "3"]),
+            .enum_values("http", &["1.1", "1", "2", "3"])
+            .enum_values("follow_redirects", &["never", "on_site", "in_scope", "always"]),
         |cx: Cx, v| async move {
             let v = flatten_req_opts(v);
             // Options that came inside the request map skipped the registry's argument check:
@@ -940,7 +1046,49 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             };
             let parent = d.parent.clone();
             let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
-            let (res, probes, url) = send_draft(&cx, d, SendOpts { persona: a.str("persona"), mode: mode_of(&a)?, http: http_of(&a)?, hooks: a.bool("hooks")?, origin: String::new(), timeout, rps: None, after_persona: None, raw_verbatim: false, refresh: true }).await?;
+            let fp = fingerprint_arg(&a)?;
+            let (mode, profile) = fingerprint_send(fp.as_deref(), &d, mode_of(&a)?)?;
+            let endpoint = url::Url::parse(&d.url).map(|u| super::redirects::endpoint_of(&u)).unwrap_or_default();
+            let follow = super::redirects::redirects_of(&cx, &a, &endpoint)?;
+            let mut draft = follow.as_ref().map(|_| d.clone());
+            let persona = a.str("persona");
+            let (http, hooks) = (http_of(&a)?, a.bool("hooks")?);
+            let opts = |profile: Option<String>| SendOpts { persona: persona.clone(), mode, http, hooks, origin: String::new(), timeout, rps: None, after_persona: None, raw_verbatim: false, refresh: true, profile };
+            let (mut res, probes, mut url) = send_draft(&cx, d, opts(profile.clone())).await?;
+            let mut hops = vec![Hop { id: res.exchange_id.clone(), status: res.status, url: url.clone() }];
+            let mut follow_note = None;
+            if let (Some(policy), Some(draft)) = (&follow, draft.as_mut()) {
+                let hop_parent = if res.exchange_id.is_empty() { parent.clone() } else { res.exchange_id.clone() };
+                while REDIRECTS.contains(&res.status) {
+                    if hops.len() > policy.max as usize {
+                        follow_note = Some(format!("stopped at max_redirects {}", policy.max));
+                        break;
+                    }
+                    let Ok((sent, endpoint)) = super::redirects::raw_request(draft) else {
+                        follow_note = Some("redirect not followed: the request body is not text".to_owned());
+                        break;
+                    };
+                    let Some((next_url, next)) = kage_intruder::redirect(&sent, &response_head(&res), &endpoint) else {
+                        break;
+                    };
+                    if !(policy.allow)(&next_url) {
+                        follow_note = Some(format!("redirect to {next_url} not followed ({})", a.str_or("follow_redirects", "never")));
+                        break;
+                    }
+                    *draft = Draft {
+                        method: next.split(' ').next().unwrap_or("GET").to_owned(),
+                        url: next_url,
+                        raw: Some(next),
+                        parent: hop_parent.clone(),
+                        recorded: draft.recorded,
+                        placeholders: draft.placeholders.clone(),
+                        ..Draft::default()
+                    };
+                    let (r, _, u) = send_draft(&cx, draft.clone(), opts(profile.clone())).await?;
+                    hops.push(Hop { id: r.exchange_id.clone(), status: r.status, url: u.clone() });
+                    (res, url) = (r, u);
+                }
+            }
             let diff_base = a.str("diff").or_else(|| (!parent.is_empty()).then(|| parent.clone()));
             let headers: Vec<(String, String)> = res.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect();
             let id = res.exchange_id.clone();
@@ -962,8 +1110,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if !probes.made.is_empty() {
                 out["oast"] = probes.handles();
             }
+            if follow.is_some() {
+                out["redirects"] = hops.iter().map(|h| json!({"id": h.id, "s": h.status, "url": h.url})).collect();
+                if let Some(n) = &follow_note {
+                    out["note"] = json!(n);
+                }
+            }
+            let earlier: Vec<(String, String)> = hops[..hops.len() - 1].iter().map(|h| (h.url.clone(), h.id.clone())).collect();
             let cx2 = cx.clone();
             let (scope, diff) = blocking(cx2, move |cx| {
+                for (u, i) in &earlier {
+                    scope_note(&cx, u, i);
+                }
                 let scope = scope_note(&cx, &url, &id);
                 let diff = match (&diff_base, id.is_empty()) {
                     (Some(base), false) => diff_ids(&cx, &ex_id(&Args::new("diff", &json!({"id": base})), "id")?.id, &id).ok(),
@@ -990,6 +1148,124 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }
             let masked = cx.s.mask(&out.to_string());
             Ok(serde_json::from_str(&masked).unwrap_or(out))
+        },
+    );
+
+    r.register(
+        FnDesc::new("http.send_group", Effect::Sends)
+            .takes_secrets()
+            .doc("Sends 2-50 requests as one group (Repeater tab groups), each recorded with origin=repeater: sequence (one after another, default), parallel (all at once on their own connections) or single_packet (all to one endpoint, released together: the last HTTP/2 or HTTP/3 frames of every request in one packet, or with http=1.1 the last byte of each request on its own connection). Items take http.send's request keys (raw, url, method, set_header, body, from). Returns {mode, group, items: [{i, id, s, ms, len, error}]} in request order; single_packet items add order (arrival rank).")
+            .example(r#"http.send_group([#{raw: a, url: u}, #{raw: b, url: u}], #{mode: "single_packet"})"#)
+            .arg("requests", "array", "the requests: maps with http.send's request keys")
+            .opts(&[
+                ("mode", "string", "sequence (default), parallel or single_packet"),
+                ("http", "string", "1.1, 2 or 3 (single_packet: 2 by default)"),
+                ("persona", "string", "send as this persona"),
+                ("timeout", "int", "seconds (default 30)"),
+                ("label", "string", "a label kept in the reply"),
+            ])
+            .enum_values("mode", GROUP_MODES)
+            .enum_values("http", &["1.1", "1", "2", "3"]),
+        |cx: Cx, v| async move {
+            let a = Args::new("http.send_group", &v);
+            let items = match a.get("requests") {
+                Some(Value::Array(items)) if (2..=50).contains(&items.len()) => items.clone(),
+                Some(Value::Array(_)) => return Err(CallError::usage("requests holds 2 to 50 requests")),
+                _ => return Err(CallError::usage("requests must be an array of request maps")),
+            };
+            let mode = a.str_or("mode", "sequence");
+            let http = http_of(&a)?;
+            let persona = a.str("persona");
+            let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
+            let drafts = {
+                let cx2 = cx.clone();
+                tokio::task::spawn_blocking(move || {
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, item)| {
+                            if !item.is_object() {
+                                return Err(CallError::usage(format!("requests[{i}] is not a map")));
+                            }
+                            build_draft(&cx2, &Args::new("http.send_group", item))
+                                .map_err(|e| CallError::usage(format!("requests[{i}]: {}", e.message)))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .await
+                .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))??
+            };
+            let opts = || SendOpts { persona: persona.clone(), mode: ReplayMode::Proxy, http, hooks: false, origin: String::new(), timeout, rps: None, after_persona: None, raw_verbatim: false, refresh: true, profile: None };
+            let item = |i: usize, r: Result<(ReplayResult, Probes, String), CallError>| match r {
+                Ok((res, _, _)) => json!({"i": i, "id": res.exchange_id, "s": res.status, "ms": res.duration_ms, "len": res.body.len()}),
+                Err(e) => json!({"i": i, "error": e.message}),
+            };
+            let mut out: Vec<Value> = Vec::with_capacity(drafts.len());
+            match mode.as_str() {
+                "sequence" => {
+                    for (i, d) in drafts.into_iter().enumerate() {
+                        let r = send_draft(&cx, d, opts()).await;
+                        // A spent budget stops the group; other errors stay on their item.
+                        if let Err(e) = &r && e.code == "budget" {
+                            return Err(e.clone());
+                        }
+                        out.push(item(i, r));
+                    }
+                }
+                "parallel" => {
+                    let sends = drafts.into_iter().map(|d| send_draft(&cx, d, opts()));
+                    for (i, r) in futures_util::future::join_all(sends).await.into_iter().enumerate() {
+                        out.push(item(i, r));
+                    }
+                }
+                "single_packet" => {
+                    let mut texts = Vec::with_capacity(drafts.len());
+                    let mut endpoints = Vec::with_capacity(drafts.len());
+                    for d in &drafts {
+                        crate::egress::check(&cx, &d.url).await?;
+                        let (t, e) = group_text(&cx, d).await?;
+                        texts.push(t);
+                        endpoints.push(e);
+                    }
+                    let endpoint = shared_endpoint(&endpoints)?;
+                    let engine = match http {
+                        Some(ReplayHttp::Http3) => "http3",
+                        Some(ReplayHttp::Http1) => "threaded",
+                        _ => "http2",
+                    };
+                    for p in super::jobs::single_packet(&cx, texts, endpoint, engine, persona.clone(), timeout).await? {
+                        let mut v = json!({"i": p.i, "order": p.order, "id": p.id, "s": p.status, "ms": p.ms, "len": p.length});
+                        if !p.error.is_empty() {
+                            v["error"] = json!(p.error);
+                        }
+                        out.push(v);
+                    }
+                }
+                o => return Err(CallError::usage(format!("mode must be sequence, parallel or single_packet, got {o:?}"))),
+            }
+            let group = out.first().and_then(|v| v.get("id")).cloned().unwrap_or(Value::Null);
+            let mut reply = json!({"mode": mode, "group": group, "items": out});
+            if let Some(l) = a.str("label") {
+                reply["label"] = json!(l);
+            }
+            let masked = cx.s.mask(&reply.to_string());
+            Ok(serde_json::from_str(&masked).unwrap_or(reply))
+        },
+    );
+
+    r.register(
+        FnDesc::new("http.profiles", Effect::Reads)
+            .doc("Browser profiles http.send, ws.open and Intruder jobs can present (fingerprint=profile:<id>): id, browser, version, os, user agent, QUIC support, and whether it is the newest of its browser and OS.")
+            .returns("map"),
+        |_cx: Cx, _v| async move {
+            #[cfg(feature = "browser-fingerprint")]
+            {
+                Ok(json!({"items": kage_engine::browser_profiles()}))
+            }
+            #[cfg(not(feature = "browser-fingerprint"))]
+            {
+                Ok(json!({"items": [], "note": "built without browser-fingerprint"}))
+            }
         },
     );
 
@@ -1202,6 +1478,72 @@ fn id_empty(v: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_head_renders_status_and_headers() {
+        let r = ReplayResult {
+            status: 302,
+            headers: vec![ReplayHeader {
+                name: "Location".into(),
+                value: "/next".into(),
+            }],
+            ..ReplayResult::default()
+        };
+        assert_eq!(response_head(&r), "HTTP/1.1 302 x\r\nLocation: /next\r\n\r\n");
+        let req = "GET /a HTTP/1.1\r\nHost: h\r\n\r\n";
+        let (url, next) = kage_intruder::redirect(req, &response_head(&r), "https://h:443")
+            .expect("a redirect");
+        assert_eq!(url, "https://h/next");
+        assert!(next.starts_with("GET /next HTTP/1.1\r\n"), "{next}");
+    }
+
+    #[test]
+    fn single_packet_needs_one_endpoint() {
+        let one = vec!["https://a:443".to_owned(), "https://a:443".to_owned()];
+        assert_eq!(shared_endpoint(&one).expect("same"), "https://a:443");
+        let two = vec!["https://a:443".to_owned(), "https://b:443".to_owned()];
+        assert_eq!(
+            shared_endpoint(&two).expect_err("differs").message,
+            "single_packet requests must share one endpoint (scheme://host:port)"
+        );
+    }
+
+    #[test]
+    fn fingerprint_values_pick_mode_and_profile() {
+        let fp = |v: Value| fingerprint_arg(&Args::new("http.send", &v));
+        assert_eq!(fp(json!({})).expect("none"), None);
+        assert_eq!(fp(json!({"fingerprint": ""})).expect("empty is off"), None);
+        assert!(fp(json!({"fingerprint": "chrome"})).is_err());
+        let https = Draft {
+            url: "https://a/".into(),
+            parent: "p1".into(),
+            ..Draft::default()
+        };
+        assert_eq!(
+            fingerprint_send(Some("profile:chrome-133-macos"), &https, ReplayMode::Proxy)
+                .expect("profile"),
+            (ReplayMode::Fingerprint, Some("chrome-133-macos".to_owned()))
+        );
+        assert_eq!(
+            fingerprint_send(Some("source"), &https, ReplayMode::Proxy).expect("source"),
+            (ReplayMode::Fingerprint, None)
+        );
+        let orphan = Draft {
+            parent: String::new(),
+            ..https.clone()
+        };
+        assert!(fingerprint_send(Some("source"), &orphan, ReplayMode::Proxy).is_err());
+        let plain = Draft {
+            url: "http://a/".into(),
+            ..https
+        };
+        assert_eq!(
+            fingerprint_send(Some("source"), &plain, ReplayMode::Proxy)
+                .expect_err("http")
+                .message,
+            "fingerprint needs an https target"
+        );
+    }
 
     #[test]
     fn http_raw_dial_url_encodes_what_http_uri_refuses() {

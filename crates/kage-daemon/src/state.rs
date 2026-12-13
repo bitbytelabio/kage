@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS oast_hits (
   q_type      TEXT NOT NULL DEFAULT '',
   full_id     TEXT NOT NULL DEFAULT '',
   raw_request TEXT NOT NULL DEFAULT '',
+  raw_response TEXT NOT NULL DEFAULT '',
   smtp_from   TEXT NOT NULL DEFAULT '',
   ts          INTEGER NOT NULL,
   exchange    TEXT NOT NULL DEFAULT ''
@@ -237,6 +238,14 @@ impl StateDb {
             .exists([])?;
         if !has_cursor {
             conn.execute_batch("ALTER TABLE jobs ADD COLUMN cursor TEXT NOT NULL DEFAULT ''")?;
+        }
+        let has_raw_response: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('oast_hits') WHERE name='raw_response'")?
+            .exists([])?;
+        if !has_raw_response {
+            conn.execute_batch(
+                "ALTER TABLE oast_hits ADD COLUMN raw_response TEXT NOT NULL DEFAULT ''",
+            )?;
         }
         let has_probe_threshold: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('oast_probes') WHERE name='threshold'")?

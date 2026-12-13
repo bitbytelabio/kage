@@ -33,7 +33,8 @@ pub(super) fn file_reader(
 /// One payload set: a list, or a generator spec string:
 /// `num:FROM..TO[:STEP[:WIDTH]]`, `date:YYYY-MM-DD..YYYY-MM-DD[:FORMAT][/STEPd]`
 /// (FORMAT tokens YYYY, MM, DD; e.g. `date:2024-01-01..2024-01-31:DD/MM/YYYY/7d`),
-/// `null:N` (N empty payloads), `file:PATH` (one per line), `list:a,b,c`, `chars:SET:LEN`
+/// `null:N` (N empty payloads), `file:PATH` (one per line), `wordlist:NAME` (a bundled
+/// wordlist, `intruder.wordlists`), `list:a,b,c`, `chars:SET:LEN`
 /// (every string of LEN characters from SET), `url:LIST[:TAG[:ATTACKER[:ALLOWED]]]`
 /// (PortSwigger URL cheat sheet; LIST `all` or a list name), `xss:CATEGORY[:BROWSER[:INTERACTION]]`
 /// (PortSwigger XSS cheat sheet; CATEGORY `all` or a category, BROWSER chrome/firefox/safari/
@@ -59,8 +60,26 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
     let bad = |m: &str| CallError::usage(format!("payload set {spec:?}: {m}"));
     let (kind, rest) = spec
         .split_once(':')
-        .ok_or_else(|| bad("expected KIND:ARGS (num, date, null, file, list, chars, url, xss)"))?;
+        .ok_or_else(|| bad("expected KIND:ARGS (num, date, null, file, list, chars, url, xss, wordlist)"))?;
     match kind {
+        "wordlist" => {
+            let text = kage_intruder::wordlist(rest.trim()).ok_or_else(|| {
+                let names: Vec<&str> = kage_intruder::WORDLISTS.iter().map(|(n, _)| *n).collect();
+                CallError::usage(format!(
+                    "unknown wordlist {}; available: {}",
+                    rest.trim(),
+                    names.join(", ")
+                ))
+            })?;
+            let out: Vec<String> = text
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .take(MAX_SET)
+                .map(str::to_owned)
+                .collect();
+            Ok(out)
+        }
         "num" => {
             let mut parts = rest.split(':');
             let range = parts.next().unwrap_or_default();
@@ -558,6 +577,14 @@ mod tests {
         );
         assert!(set_of(&json!("date:2024-01-01..2024-01-03/0d")).is_err());
         assert_eq!(set_of(&json!("null:2")).unwrap(), ["", ""]);
+        let common = set_of(&json!("wordlist:common")).unwrap();
+        assert!(
+            !common.is_empty() && common.iter().all(|w| !w.is_empty() && !w.starts_with('#')),
+            "bundled lines, without blanks or comments"
+        );
+        let err = set_of(&json!("wordlist:nope")).unwrap_err().message;
+        assert!(err.starts_with("unknown wordlist nope; available: "), "{err}");
+        assert!(err.contains("common"), "{err}");
         assert_eq!(
             set_of(&json!("chars:ab:2")).unwrap(),
             ["aa", "ab", "ba", "bb"]

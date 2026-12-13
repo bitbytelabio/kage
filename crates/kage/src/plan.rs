@@ -3,10 +3,10 @@
 //! ```yaml
 //! scope: { include: [rule…], exclude: [rule…], enforce: bool }   # all optional
 //! personas: { <key>: { <persona.set options> } }
-//! import: [ { spec: path, <import.spec options> } | { har: path, <import.har options> } ]
+//! import: [ { spec | har | burp | mitm: path, <that import.* function's options> } ]
 //! jobs:                                                           # in order, each waited for
 //!   - { kind: crawl|scan|intruder|ws_intruder|sequencer|script|authz, opts: { … } }
-//! report: { <issue.report options: format, out, host, severity, state, source, scope, fp> }
+//! report: { <issue.report options: format (sarif, json, md, html, pdf), out, browser (pdf), host, severity, state, source, scope, fp> }
 //! fail_on: high      # info|low|medium|high|critical|none (default high)
 //! timeout: 30m       # whole-plan deadline (default 60m)
 //! ```
@@ -196,17 +196,19 @@ fn load(file: &Path) -> Result<Loaded, RpcError> {
         push("persona.set", Value::Object(args))?;
     }
     for mut i in plan.import {
-        let func = match (i.remove("spec"), i.remove("har")) {
-            (Some(f), None) => {
-                i.insert("file".into(), f);
-                "import.spec"
-            }
-            (None, Some(f)) => {
-                i.insert("file".into(), f);
-                "import.har"
-            }
-            _ => return Err(bad("import entry needs exactly one of spec or har")),
-        };
+        let given: Vec<(&str, Value)> = [
+            ("spec", "import.spec"),
+            ("har", "import.har"),
+            ("burp", "import.burp"),
+            ("mitm", "import.mitm"),
+        ]
+        .into_iter()
+        .filter_map(|(k, f)| i.remove(k).map(|v| (f, v)))
+        .collect();
+        let [(func, file)] = <[_; 1]>::try_from(given).map_err(|_| {
+            bad("import entry needs exactly one of spec, har, burp or mitm")
+        })?;
+        i.insert("file".into(), file);
         push(func, Value::Object(i))?;
     }
     let kinds = desc("job.start")?
@@ -401,7 +403,7 @@ mod tests {
                 .any(|c| c.func == "job.start" && c.args["kind"] == "authz")
         );
         let e = plan("empty", "import: [{}]\n").err().unwrap();
-        assert_eq!(e.message, "import entry needs exactly one of spec or har");
+        assert_eq!(e.message, "import entry needs exactly one of spec, har, burp or mitm");
         assert!(plan("kind", "jobs: [{kind: nope}]\n").is_err());
     }
 }

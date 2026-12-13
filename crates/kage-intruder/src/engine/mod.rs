@@ -398,6 +398,8 @@ pub(crate) struct RunHooks {
     pub(crate) slots: Option<Arc<dyn crate::script::SendSlots>>,
     pub(crate) upstream: Option<crate::script::UpstreamFor>,
     pub(crate) upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
+    #[cfg(feature = "browser-fingerprint")]
+    pub(crate) fingerprint: Option<Arc<kage_engine::ClientFingerprint>>,
 }
 
 pub(crate) struct EngineCore {
@@ -438,6 +440,9 @@ pub(crate) struct EngineCore {
     /// The upstream proxy route of the run.
     upstream: Option<crate::script::UpstreamFor>,
     upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
+    /// The TLS hello HTTPS connections present and the policy they verify with.
+    #[cfg(feature = "browser-fingerprint")]
+    fingerprint: Option<(Arc<kage_engine::ClientFingerprint>, kage_engine::UpstreamTlsPolicy)>,
 }
 
 impl EngineCore {
@@ -487,6 +492,20 @@ impl EngineCore {
                 Some(Arc::new(tls))
             }
         };
+        #[cfg(feature = "browser-fingerprint")]
+        let fingerprint = match (hooks.fingerprint, cfg.endpoint.scheme, cfg.kind) {
+            (Some(_), _, EngineKind::Http3) => {
+                return Err("fingerprint is not supported with the http3 engine".to_owned());
+            }
+            (Some(fp), Scheme::Https, _) => Some((
+                fp,
+                tls_policy
+                    .cloned()
+                    .unwrap_or_else(kage_engine::UpstreamTlsPolicy::insecure)
+                    .or_verify(cfg.verify_certificates),
+            )),
+            _ => None,
+        };
         let now = Instant::now();
         Ok(EngineCore {
             cfg,
@@ -518,6 +537,8 @@ impl EngineCore {
             slots: hooks.slots,
             upstream: hooks.upstream,
             upstream_tls: hooks.upstream_tls,
+            #[cfg(feature = "browser-fingerprint")]
+            fingerprint,
         })
     }
 
@@ -968,6 +989,27 @@ impl EngineCore {
                     })?,
             ),
         };
+        #[cfg(feature = "browser-fingerprint")]
+        if let Some((fp, policy)) = &self.fingerprint {
+            let host = ep.host.trim_matches(|c| c == '[' || c == ']');
+            let io: kage_engine::BoxUpstreamIo = Box::new(UpIo(tcp));
+            let handshake = async {
+                match self.cfg.kind {
+                    EngineKind::Http2 => {
+                        kage_engine::connect_fingerprinted_tls_h2(io, fp, host, policy).await
+                    }
+                    _ => kage_engine::connect_fingerprinted_tls_h1(io, fp, host, policy).await,
+                }
+            };
+            let (stream, alpn) = tokio::time::timeout(self.cfg.timeout, handshake)
+                .await
+                .map_err(|_| "TLS handshake timed out".to_owned())?
+                .map_err(|e| format!("TLS (fingerprint): {e}"))?;
+            if self.cfg.kind == EngineKind::Http2 && alpn.as_deref() != Some(b"h2") {
+                return Err("TLS (fingerprint): the server did not choose h2".to_owned());
+            }
+            return Ok((Box::new(stream), alpn));
+        }
         let Some(tls) = &self.tls else {
             return Ok((tcp, None));
         };
@@ -984,6 +1026,49 @@ impl EngineCore {
         Ok((Box::new(stream), alpn))
     }
 }
+
+/// An engine connection handed to kage-engine's fingerprinted TLS client.
+#[cfg(feature = "browser-fingerprint")]
+struct UpIo(BoxIo);
+
+#[cfg(feature = "browser-fingerprint")]
+impl AsyncRead for UpIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+#[cfg(feature = "browser-fingerprint")]
+impl AsyncWrite for UpIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+#[cfg(feature = "browser-fingerprint")]
+impl kage_engine::UpstreamIo for UpIo {}
 
 /// A job that reached its gate and must be sent again waits on the gate again.
 fn unreach_gate(job: &mut Job) {

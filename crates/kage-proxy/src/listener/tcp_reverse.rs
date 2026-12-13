@@ -40,11 +40,13 @@ pub(crate) struct TcpReverseServer {
     stop_tx: watch::Sender<bool>,
     /// Dials the target through `--upstream`/`net.routes`.
     dial: crate::net::DialFn,
+    pub(crate) bound_addr: String,
+    tasks: super::Tasks,
 }
 
 impl TcpReverseServer {
     pub(crate) fn close(&self) {
-        let _ = self.stop_tx.send(true);
+        self.stop_tx.send_replace(true);
     }
 
     async fn dial(&self) -> Option<crate::net::BoxConn> {
@@ -96,13 +98,30 @@ impl Traffic {
             sem: Arc::new(Semaphore::new(DEFAULT_SOCKS5_MAX_CONCURRENT)),
             stop_tx,
             dial: self.routed_dialer(self.direct_dialer()),
+            bound_addr: bound_addr.to_string(),
+            tasks: super::Tasks::default(),
         });
         self.tcp_reverse
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::clone(&srv));
-        tokio::spawn(serve(srv, listener));
+        srv.tasks.push(tokio::spawn(serve(Arc::clone(&srv), listener)));
         Ok(bound_addr.to_string())
+    }
+
+    /// Stops the TCP reverse listener bound to `bound` and waits until the address is free;
+    /// `false` when none is.
+    pub async fn stop_tcp_reverse(&self, bound: &str) -> bool {
+        let srv = {
+            let mut all = self.tcp_reverse.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(i) = all.iter().position(|s| s.bound_addr == bound) else {
+                return false;
+            };
+            all.remove(i)
+        };
+        srv.close();
+        srv.tasks.join().await;
+        true
     }
 }
 
@@ -220,7 +239,28 @@ async fn handle(srv: Arc<TcpReverseServer>, client: TcpStream) {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_target;
+    use super::*;
+
+    #[tokio::test]
+    async fn stopped_listener_frees_its_address() {
+        let dir = std::env::temp_dir().join(format!("kage-tcp-rev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("127.0.0.1:0")).expect("open");
+        let cfg = |listen: &str| TcpReverseConfig {
+            listen: listen.to_owned(),
+            target: "127.0.0.1:9".to_owned(),
+        };
+        let bound = tr.start_tcp_reverse(cfg("127.0.0.1:0")).await.expect("start");
+        assert!(!tr.stop_tcp_reverse("127.0.0.1:1").await, "unknown address");
+        assert!(tr.stop_tcp_reverse(&bound).await);
+        let again = tr
+            .start_tcp_reverse(cfg(&bound))
+            .await
+            .expect("the stopped listener's address is free again");
+        assert_eq!(again, bound);
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn malformed_targets_are_refused() {

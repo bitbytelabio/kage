@@ -23,111 +23,126 @@ const MAX_RECIPE_DEPTH: usize = 4;
 /// Operations a `codec_api` recipe may run: pure, bounded data transforms. Hooks keep calling
 /// any function (they can anyway); `bake`, `unbake`, `smart_decode`, `local_rpc`,
 /// `random_bytes`, `unix_time`, `totp`, handle methods and Rhai built-ins are left out.
-pub(crate) const RECIPE_OPS: &[&str] = &[
-    "as_string",
-    "to_blob",
-    "base64_encode",
-    "base64_decode",
-    "base64url_encode",
-    "base64url_decode",
-    "base32_encode",
-    "base32_decode",
-    "base32hex_encode",
-    "base32hex_decode",
-    "base58_encode",
-    "base58_decode",
-    "base62_encode",
-    "base62_decode",
-    "base85_encode",
-    "base85_decode",
-    "hex_encode",
-    "hex_decode",
-    "binary_encode",
-    "binary_decode",
-    "octal_encode",
-    "octal_decode",
-    "decimal_encode",
-    "decimal_decode",
-    "url_encode",
-    "url_decode",
-    "url_encode_all",
-    "percent_encode",
-    "percent_decode",
-    "query_parse",
-    "query_encode",
-    "html_encode",
-    "html_encode_all",
-    "html_decode",
-    "unicode_escape",
-    "unicode_escape_all",
-    "unicode_unescape",
-    "string_escape",
-    "string_unescape",
-    "punycode_encode",
-    "punycode_decode",
-    "text_encode",
-    "text_decode",
-    "rot13",
-    "rot47",
-    "json_encode",
-    "json_decode",
-    "jwt_decode",
-    "protobuf_decode_raw",
-    "protobuf_encode_raw",
-    "gzip_compress",
-    "gzip_decompress",
-    "zlib_compress",
-    "zlib_decompress",
-    "deflate_compress",
-    "deflate_decompress",
-    "zstd_compress",
-    "zstd_decompress",
-    "brotli_decompress",
-    "md5",
-    "md5_hex",
-    "sha1",
-    "sha1_hex",
-    "sha256",
-    "sha256_hex",
-    "sha512",
-    "sha512_hex",
-    "hash",
-    "hmac_sha1",
-    "hmac_sha1_hex",
-    "hmac_sha256",
-    "hmac_sha256_hex",
-    "hmac_sha512",
-    "hmac_sha512_hex",
-    "hmac",
-    "hkdf",
-    "aes_gcm_encrypt",
-    "aes_gcm_decrypt",
-    "aes_cbc_encrypt",
-    "aes_cbc_decrypt",
-    "aes_ecb_encrypt",
-    "aes_ecb_decrypt",
-    "aes_ctr_encrypt",
-    "aes_ctr_decrypt",
-    "aes_cfb_encrypt",
-    "aes_cfb_decrypt",
-    "des_cbc_encrypt",
-    "des_cbc_decrypt",
-    "des_ecb_encrypt",
-    "des_ecb_decrypt",
-    "chacha20_poly1305_encrypt",
-    "chacha20_poly1305_decrypt",
-    "rc4",
-    "xor",
-    "rsa_encrypt",
-    "rsa_verify",
-    "ecdsa_sign",
-    "ed25519_sign",
-    "jwt_sign",
-    "regex_is_match",
-    "regex_find",
-    "regex_find_all",
-    "regex_captures_all",
-    "regex_replace_all",
+pub(crate) const RECIPE_OPS: &[(&str, &[(&str, &str)])] = &[
+    ("as_string", &[("data", "string")]),
+    ("to_blob", &[("data", "bytes")]),
+    ("base64_encode", &[("data", "bytes")]),
+    ("base64_decode", &[("data", "bytes")]),
+    ("base64url_encode", &[("data", "bytes")]),
+    ("base64url_decode", &[("data", "bytes")]),
+    ("base32_encode", &[("data", "bytes")]),
+    ("base32_decode", &[("data", "bytes")]),
+    ("base32hex_encode", &[("data", "bytes")]),
+    ("base32hex_decode", &[("data", "bytes")]),
+    ("base58_encode", &[("data", "bytes")]),
+    ("base58_decode", &[("data", "bytes")]),
+    ("base62_encode", &[("data", "bytes")]),
+    ("base62_decode", &[("data", "bytes")]),
+    ("base85_encode", &[("data", "bytes")]),
+    ("base85_decode", &[("data", "bytes")]),
+    ("hex_encode", &[("data", "bytes"), ("sep", "string")]),
+    ("hex_decode", &[("data", "bytes")]),
+    ("binary_encode", &[("data", "bytes"), ("sep", "string")]),
+    ("binary_decode", &[("data", "bytes")]),
+    ("octal_encode", &[("data", "bytes"), ("sep", "string")]),
+    ("octal_decode", &[("data", "bytes")]),
+    ("decimal_encode", &[("data", "bytes"), ("sep", "string")]),
+    ("decimal_decode", &[("data", "bytes")]),
+    ("url_encode", &[("data", "bytes")]),
+    ("url_decode", &[("data", "bytes")]),
+    ("url_encode_all", &[("data", "bytes")]),
+    ("percent_encode", &[("data", "bytes")]),
+    ("percent_decode", &[("data", "bytes")]),
+    ("query_parse", &[("data", "bytes")]),
+    ("query_encode", &[("data", "map")]),
+    ("html_encode", &[("data", "bytes")]),
+    ("html_encode_all", &[("data", "bytes"), ("format", "string")]),
+    ("html_decode", &[("data", "bytes")]),
+    ("unicode_escape", &[("data", "bytes"), ("prefix", "string")]),
+    ("unicode_escape_all", &[("data", "bytes"), ("prefix", "string")]),
+    ("unicode_unescape", &[("data", "bytes")]),
+    ("string_escape", &[("data", "bytes")]),
+    ("string_unescape", &[("data", "bytes")]),
+    ("punycode_encode", &[("data", "bytes")]),
+    ("punycode_decode", &[("data", "bytes")]),
+    ("text_encode", &[("data", "bytes"), ("charset", "string")]),
+    ("text_decode", &[("data", "bytes"), ("charset", "string")]),
+    ("rot13", &[("data", "bytes")]),
+    ("rot47", &[("data", "bytes")]),
+    ("json_encode", &[("data", "bytes")]),
+    ("json_decode", &[("data", "bytes")]),
+    ("jwt_decode", &[("data", "bytes")]),
+    ("protobuf_decode_raw", &[("data", "bytes")]),
+    ("protobuf_encode_raw", &[("data", "map")]),
+    ("gzip_compress", &[("data", "bytes")]),
+    ("gzip_decompress", &[("data", "bytes")]),
+    ("zlib_compress", &[("data", "bytes")]),
+    ("zlib_decompress", &[("data", "bytes")]),
+    ("deflate_compress", &[("data", "bytes")]),
+    ("deflate_decompress", &[("data", "bytes")]),
+    ("zstd_compress", &[("data", "bytes")]),
+    ("zstd_decompress", &[("data", "bytes")]),
+    ("brotli_decompress", &[("data", "bytes")]),
+    ("md5", &[("data", "bytes")]),
+    ("md5_hex", &[("data", "bytes")]),
+    ("sha1", &[("data", "bytes")]),
+    ("sha1_hex", &[("data", "bytes")]),
+    ("sha256", &[("data", "bytes")]),
+    ("sha256_hex", &[("data", "bytes")]),
+    ("sha512", &[("data", "bytes")]),
+    ("sha512_hex", &[("data", "bytes")]),
+    ("hash", &[("data", "bytes"), ("alg", "string")]),
+    ("hmac_sha1", &[("key", "bytes"), ("data", "bytes")]),
+    ("hmac_sha1_hex", &[("key", "bytes"), ("data", "bytes")]),
+    ("hmac_sha256", &[("key", "bytes"), ("data", "bytes")]),
+    ("hmac_sha256_hex", &[("key", "bytes"), ("data", "bytes")]),
+    ("hmac_sha512", &[("key", "bytes"), ("data", "bytes")]),
+    ("hmac_sha512_hex", &[("key", "bytes"), ("data", "bytes")]),
+    ("hmac", &[("key", "bytes"), ("data", "bytes"), ("alg", "string")]),
+    ("hkdf", &[("data", "bytes"), ("salt", "bytes"), ("info", "bytes"), ("len", "int"), ("alg", "string")]),
+    ("aes_gcm_encrypt", &[("key", "bytes"), ("nonce", "bytes"), ("data", "bytes"), ("aad", "bytes")]),
+    ("aes_gcm_decrypt", &[("key", "bytes"), ("nonce", "bytes"), ("data", "bytes"), ("aad", "bytes")]),
+    ("aes_cbc_encrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
+    ("aes_cbc_decrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
+    ("aes_ecb_encrypt", &[("key", "bytes"), ("data", "bytes")]),
+    ("aes_ecb_decrypt", &[("key", "bytes"), ("data", "bytes")]),
+    ("aes_ctr_encrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
+    ("aes_ctr_decrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
+    ("aes_cfb_encrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
+    ("aes_cfb_decrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
+    ("des_cbc_encrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
+    ("des_cbc_decrypt", &[("key", "bytes"), ("iv", "bytes"), ("data", "bytes")]),
+    ("des_ecb_encrypt", &[("key", "bytes"), ("data", "bytes")]),
+    ("des_ecb_decrypt", &[("key", "bytes"), ("data", "bytes")]),
+    ("chacha20_poly1305_encrypt", &[("key", "bytes"), ("nonce", "bytes"), ("data", "bytes"), ("aad", "bytes")]),
+    ("chacha20_poly1305_decrypt", &[("key", "bytes"), ("nonce", "bytes"), ("data", "bytes"), ("aad", "bytes")]),
+    ("rc4", &[("key", "bytes"), ("data", "bytes")]),
+    ("xor", &[("key", "bytes"), ("data", "bytes")]),
+    ("rsa_encrypt", &[("key", "bytes"), ("data", "bytes"), ("opts", "map")]),
+    ("rsa_verify", &[("key", "bytes"), ("data", "bytes"), ("sig", "bytes"), ("opts", "map")]),
+    ("ecdsa_sign", &[("key", "bytes"), ("data", "bytes"), ("opts", "map")]),
+    ("ed25519_sign", &[("key", "bytes"), ("data", "bytes")]),
+    ("jwt_sign", &[("data", "map"), ("payload", "map"), ("key", "bytes")]),
+    ("regex_is_match", &[("pattern", "string"), ("data", "string")]),
+    ("regex_find", &[("pattern", "string"), ("data", "string")]),
+    ("regex_find_all", &[("pattern", "string"), ("data", "string")]),
+    ("regex_captures_all", &[("pattern", "string"), ("data", "string")]),
+    ("regex_replace_all", &[("pattern", "string"), ("data", "string"), ("replacement", "string")]),
+];
+
+/// Recipe helpers that also take fewer arguments than [`RECIPE_OPS`] lists: (name, least).
+pub(crate) const MIN_ARGS: &[(&str, usize)] = &[
+    ("hex_encode", 1),
+    ("binary_encode", 1),
+    ("octal_encode", 1),
+    ("decimal_encode", 1),
+    ("html_encode_all", 1),
+    ("unicode_escape", 1),
+    ("unicode_escape_all", 1),
+    ("hkdf", 4),
+    ("rsa_encrypt", 2),
+    ("rsa_verify", 3),
+    ("ecdsa_sign", 2),
 ];
 
 /// Charges `v`'s approximate compact JSON size against `left`, refusing nesting past
@@ -170,12 +185,12 @@ pub(crate) fn check_recipe(recipe: &serde_json::Value, reverse: bool) -> Result<
         else {
             continue;
         };
-        if !RECIPE_OPS.contains(&name) {
+        if !is_recipe_op(name) {
             return Err(format!("step {n}: {name} is not a recipe operation"));
         }
         if reverse
             && let Some((inv, _)) = inverse(name)
-            && !RECIPE_OPS.contains(&inv.as_ref())
+            && !is_recipe_op(&inv)
         {
             return Err(format!("step {n}: {inv} is not a recipe operation"));
         }
@@ -185,51 +200,23 @@ pub(crate) fn check_recipe(recipe: &serde_json::Value, reverse: bool) -> Result<
 /// Most encoding layers `smart_decode` peels.
 pub(crate) const SMART_MAX_LAYERS: usize = 8;
 
-/// Position of the data argument for helpers that do not take it first.
-const DATA_ARG: &[(&str, usize)] = &[
-    ("regex_is_match", 1),
-    ("regex_find", 1),
-    ("regex_find_all", 1),
-    ("regex_captures_all", 1),
-    ("regex_replace_all", 1),
-    ("hmac_sha1", 1),
-    ("hmac_sha1_hex", 1),
-    ("hmac_sha256", 1),
-    ("hmac_sha256_hex", 1),
-    ("hmac_sha512", 1),
-    ("hmac_sha512_hex", 1),
-    ("hmac", 1),
-    ("aes_ecb_encrypt", 1),
-    ("aes_ecb_decrypt", 1),
-    ("des_ecb_encrypt", 1),
-    ("des_ecb_decrypt", 1),
-    ("rc4", 1),
-    ("xor", 1),
-    ("rsa_encrypt", 1),
-    ("rsa_verify", 1),
-    ("ecdsa_sign", 1),
-    ("ed25519_sign", 1),
-    ("local_rpc", 1),
-    ("aes_cbc_encrypt", 2),
-    ("aes_cbc_decrypt", 2),
-    ("aes_ctr_encrypt", 2),
-    ("aes_ctr_decrypt", 2),
-    ("aes_cfb_encrypt", 2),
-    ("aes_cfb_decrypt", 2),
-    ("des_cbc_encrypt", 2),
-    ("des_cbc_decrypt", 2),
-    ("aes_gcm_encrypt", 2),
-    ("aes_gcm_decrypt", 2),
-    ("chacha20_poly1305_encrypt", 2),
-    ("chacha20_poly1305_decrypt", 2),
-];
+/// Whether `name` is a [`RECIPE_OPS`] helper.
+pub(crate) fn is_recipe_op(name: &str) -> bool {
+    RECIPE_OPS.iter().any(|(n, _)| *n == name)
+}
 
-/// The data argument's position for helper `name` (see [`DATA_ARG`]).
+/// The data argument's position for helper `name`: where `data` is among its
+/// [`RECIPE_OPS`] parameters (keys, patterns and IVs come first); `local_rpc(method, data)`
+/// takes it second; other helpers first.
 pub(crate) fn data_arg(name: &str) -> usize {
-    DATA_ARG
+    if name == "local_rpc" {
+        return 1;
+    }
+    RECIPE_OPS
         .iter()
         .find(|(n, _)| *n == name)
-        .map_or(0, |(_, i)| *i)
+        .and_then(|(_, params)| params.iter().position(|(p, _)| *p == "data"))
+        .unwrap_or(0)
 }
 
 /// Inverses whose arguments do not apply to the inverse (a separator, a prefix, a format).
@@ -401,10 +388,7 @@ fn call_step(
     mut args: Array,
     value: Dynamic,
 ) -> Fallible<Dynamic> {
-    let pos = DATA_ARG
-        .iter()
-        .find(|(f, _)| *f == name)
-        .map_or(0, |&(_, p)| p);
+    let pos = data_arg(name);
     if args.len() < pos {
         return Err(
             format!("{func}: step {n} ({name}): expected at least {pos} argument(s)").into(),

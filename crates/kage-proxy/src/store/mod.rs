@@ -114,6 +114,7 @@ pub struct Traffic {
     pub(crate) socks: Mutex<Option<Arc<Socks5Server>>>,
     pub(crate) transparent: Mutex<Option<Arc<TransparentServer>>>,
     pub(crate) tcp_reverse: Mutex<Vec<Arc<crate::listener::tcp_reverse::TcpReverseServer>>>,
+    pub(crate) reverse: Mutex<Vec<crate::net_rules::ReverseServer>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) tun: Mutex<Option<Arc<crate::listener::tun::TunServer>>>,
     #[cfg(target_os = "linux")]
@@ -123,6 +124,8 @@ pub struct Traffic {
         Mutex<Option<Arc<crate::listener::transparent_udp::TransparentUdpServer>>>,
     pub(crate) wireguard: Mutex<Option<Arc<crate::listener::wireguard::WireGuardServer>>>,
     pub(crate) dns: Mutex<Option<Arc<crate::listener::dns::DnsServer>>>,
+    /// Names DNS mode answers itself and whether it strips ECH ([`Traffic::set_dns_rules`]).
+    pub(crate) dns_rules: arc_swap::ArcSwap<crate::listener::dns::DnsRules>,
     /// Serialises read-modify-write of the WireGuard key file.
     pub(crate) wireguard_keys: Mutex<()>,
     pub(crate) pacer: Arc<dyn Pacer>,
@@ -274,6 +277,7 @@ impl Traffic {
             socks: Mutex::new(None),
             transparent: Mutex::new(None),
             tcp_reverse: Mutex::new(Vec::new()),
+            reverse: Mutex::new(Vec::new()),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tun: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -282,6 +286,7 @@ impl Traffic {
             transparent_udp: Mutex::new(None),
             wireguard: Mutex::new(None),
             dns: Mutex::new(None),
+            dns_rules: arc_swap::ArcSwap::from_pointee(crate::listener::dns::DnsRules::default()),
             wireguard_keys: Mutex::new(()),
             pacer: Arc::clone(&pacer),
             intercept: Arc::clone(&intercept),
@@ -491,6 +496,14 @@ impl Traffic {
         }
         for srv in self
             .tcp_reverse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            srv.close();
+        }
+        for srv in self
+            .reverse
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)

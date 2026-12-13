@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use kage_proxy::{HarExportOptions, HarImportOptions, SnippetFormat, SpecImportOptions};
+use kage_proxy::{HarExportOptions, HarImportOptions, SnippetFormat, SpecImportOptions, Traffic};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{Handle, Kind};
 use serde_json::{Value, json};
@@ -135,6 +135,40 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             })
         },
     );
+    for (name, doc, cap, run) in [
+        (
+            "import.burp",
+            "Imports a Burp Suite items export (Proxy history or Target \"Save selected items\", XML with raw or base64 requests and responses) as exchanges (origin import; duplicates skipped). Returns {imported, skipped, failed, truncated, errors}.",
+            kage_proxy::MAX_BURP,
+            Traffic::import_burp as fn(&Traffic, &[u8], HarImportOptions) -> kage_proxy::Result<kage_proxy::HarImportResult>,
+        ),
+        (
+            "import.mitm",
+            "Imports a mitmproxy flow dump (mitmdump -w FILE; tnetstring flows) as exchanges (origin import; duplicates skipped): its HTTP flows. Returns {imported, skipped, failed, truncated, errors}.",
+            kage_proxy::MAX_MITM,
+            Traffic::import_mitm,
+        ),
+    ] {
+        r.register(
+            FnDesc::new(name, Effect::Mutates)
+                .doc(doc)
+                .arg("file", "path", "the export (inside the project)")
+                .returns("map")
+                .opts(&[("max", "int", "entries (default 20000)")]),
+            move |cx: Cx, v| {
+                blocking(cx, move |cx| {
+                    let a = Args::new(name, &v);
+                    let (_, raw) = crate::confine::read_confined(&cx.d, &a.req_str("file")?, cap as u64, "file")?;
+                    let opts = HarImportOptions {
+                        max_entries: usize::try_from(a.i64_or("max", 20_000)?.clamp(1, 1_000_000)).unwrap_or(20_000),
+                        ..HarImportOptions::default()
+                    };
+                    let res = run(&cx.d.traffic, &raw, opts).map_err(proxy_err)?;
+                    serde_json::to_value(res).map_err(|e| CallError::runtime(e.to_string()))
+                })
+            },
+        );
+    }
     r.register(
         FnDesc::new("import.spec", Effect::Mutates)
             .doc("Imports an API description: OpenAPI 3 or Swagger 2 (JSON or YAML), a Postman v2 collection, a GraphQL schema (SDL or an introspection result) or a WSDL document. Each operation becomes a request-only exchange (origin import) with example values, ready for repeater, intruder or `job start scan`. Returns {format, imported, skipped, failed, truncated, ids, errors}.")

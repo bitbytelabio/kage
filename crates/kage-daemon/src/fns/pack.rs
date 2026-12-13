@@ -117,25 +117,54 @@ fn fill<W: Write + Seek>(
     Ok(())
 }
 
+/// Where a pack goes.
+pub(crate) enum PackOut {
+    /// A project-relative path the caller gave (confined, DR-3).
+    Confined(String),
+    /// A path kaged chose itself (auto-backups).
+    Path(PathBuf),
+    /// Returned as base64.
+    Inline,
+}
+
+/// What a pack holds.
+pub(crate) struct ExportSpec {
+    pub hosts: Vec<String>,
+    pub ids: Vec<String>,
+    pub issues: bool,
+    pub issue_ids: Vec<i64>,
+    pub accounts: Vec<String>,
+    /// The passphrase the account secrets are sealed to; `None` leaves them out.
+    pub secrets: Option<String>,
+    pub scope: bool,
+    pub label: String,
+}
+
 fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
     let out = match (a.str("out"), a.bool("inline")?) {
-        (Some(o), false) => Some(o),
-        (None, true) => None,
+        (Some(o), false) => PackOut::Confined(o),
+        (None, true) => PackOut::Inline,
         _ => {
             return Err(CallError::usage(
                 "pack.export needs out PATH or inline=true",
             ));
         }
     };
-    let d = &cx.d;
-    let hosts = a.strings("hosts");
     let mut ids: Vec<String> = a.strings("exchanges");
     for i in &mut ids {
         *i = kage_view::Handle::id_of(i, kage_view::Kind::Exchange)
             .map_err(|e| CallError::usage(e.to_string()))?
             .id;
     }
-    let accounts = a.strings("accounts");
+    let mut issue_ids: Vec<i64> = Vec::new();
+    for raw in a.strings("issue_ids") {
+        let h = kage_view::Handle::id_of(&raw, kage_view::Kind::Issue)
+            .map_err(|e| CallError::usage(e.to_string()))?;
+        issue_ids.push(
+            h.id.parse()
+                .map_err(|_| CallError::usage(format!("bad issue id {raw:?}")))?,
+        );
+    }
     let secrets = a.bool("include_secrets")?;
     let passphrase = a.str("passphrase");
     if secrets && passphrase.as_deref().is_none_or(str::is_empty) {
@@ -143,31 +172,49 @@ fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
             "--include-secrets needs --passphrase (e.g. --passphrase @file or @-)",
         ));
     }
+    let spec = ExportSpec {
+        hosts: a.strings("hosts"),
+        ids,
+        issues: a.bool("issues")?,
+        issue_ids,
+        accounts: a.strings("accounts"),
+        secrets: if secrets { passphrase } else { None },
+        scope: a.bool("scope")?,
+        label: a.str_or("label", ""),
+    };
+    export_to(&cx.d, &cx.s.id, &spec, &out)
+}
+
+/// Writes the pack `spec` describes to `out`; returns {pack, manifest} (Inline: {data}).
+/// `session` is named in the vault audit of exported secrets.
+pub(crate) fn export_to(
+    d: &Daemon,
+    session: &str,
+    spec: &ExportSpec,
+    out: &PackOut,
+) -> Result<Value, CallError> {
+    let ExportSpec {
+        hosts,
+        ids,
+        accounts,
+        ..
+    } = spec;
     let tmp = temp_dir(d, "pack")?;
     let result = (|| -> Result<Value, CallError> {
         let mut exchanges = 0;
         if !hosts.is_empty() {
             exchanges += d
                 .traffic
-                .export_hosts(&hosts, &tmp.join("traffic"))
+                .export_hosts(hosts, &tmp.join("traffic"))
                 .map_err(proxy_err)?;
         }
         if !ids.is_empty() {
             exchanges += d
                 .traffic
-                .export_ids(&ids, &tmp.join("traffic-ids"))
+                .export_ids(ids, &tmp.join("traffic-ids"))
                 .map_err(proxy_err)?;
         }
-        let issues = if a.bool("issues")? || !a.strings("issue_ids").is_empty() {
-            let mut wanted: Vec<i64> = Vec::new();
-            for raw in a.strings("issue_ids") {
-                let h = kage_view::Handle::id_of(&raw, kage_view::Kind::Issue)
-                    .map_err(|e| CallError::usage(e.to_string()))?;
-                wanted.push(
-                    h.id.parse()
-                        .map_err(|_| CallError::usage(format!("bad issue id {raw:?}")))?,
-                );
-            }
+        let issues = if spec.issues || !spec.issue_ids.is_empty() {
             let all = d
                 .traffic
                 .issues(&IssueQuery {
@@ -176,7 +223,7 @@ fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                 })
                 .map_err(proxy_err)?;
             all.into_iter()
-                .filter(|i| wanted.is_empty() || wanted.contains(&i.id))
+                .filter(|i| spec.issue_ids.is_empty() || spec.issue_ids.contains(&i.id))
                 .filter(|i| {
                     hosts.is_empty() || hosts.iter().any(|h| h.eq_ignore_ascii_case(&i.host))
                 })
@@ -186,13 +233,13 @@ fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         };
         let mut metas = Vec::new();
         let mut secret_parts = Vec::new();
-        for name in &accounts {
+        for name in accounts {
             metas.push(
                 d.vault
                     .account_meta(name)
                     .map_err(super::vault::vault_err)?,
             );
-            if secrets {
+            if spec.secrets.is_some() {
                 secret_parts.push(
                     d.vault
                         .account_secrets(name)
@@ -200,19 +247,19 @@ fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                 );
             }
         }
-        let scope = a.bool("scope")?.then(|| d.scope.file());
+        let scope = spec.scope.then(|| d.scope.file());
         let manifest = json!({
             "kind": "kage-pack",
             "version": PACK_VERSION,
             "id": crate::util::rand_hex(8),
             "created": now(),
             "source": project_name(d),
-            "label": a.str_or("label", ""),
+            "label": spec.label,
             "exchanges": exchanges,
             "issues": issues.len(),
             "accounts": accounts,
             "scope": scope.is_some(),
-            "secrets": secrets,
+            "secrets": spec.secrets.is_some(),
         });
         let mut entries: Vec<(&str, Vec<u8>)> = Vec::new();
         if !issues.is_empty() {
@@ -224,21 +271,33 @@ fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         if !metas.is_empty() {
             entries.push(("accounts.json", serde_json::to_vec(&metas).map_err(io)?));
         }
-        if secrets {
+        if let Some(pass) = &spec.secrets {
             let plain = serde_json::to_vec(&secret_parts).map_err(io)?;
-            let sealed = seal_passphrase(passphrase.as_deref().unwrap_or_default(), &plain)
-                .map_err(super::vault::vault_err)?;
+            let sealed = seal_passphrase(pass, &plain).map_err(super::vault::vault_err)?;
             entries.push(("secrets.age", sealed));
         }
-        let res = match &out {
-            Some(o) => {
+        let to_file = |path: PathBuf, f: std::fs::File| -> Result<Value, CallError> {
+            let mut z = zip::ZipWriter::new(f);
+            fill(&mut z, &manifest, &tmp, &entries)?;
+            z.finish().map_err(io)?;
+            Ok(json!({"pack": path.display().to_string(), "manifest": manifest}))
+        };
+        let res = match out {
+            PackOut::Confined(o) => {
                 let (path, f) = crate::confine::open_confined(d, o, "out", true)?;
-                let mut z = zip::ZipWriter::new(f);
-                fill(&mut z, &manifest, &tmp, &entries)?;
-                z.finish().map_err(io)?;
-                json!({"pack": path.display().to_string(), "manifest": manifest})
+                to_file(path, f)?
             }
-            None => {
+            PackOut::Path(p) => {
+                use std::os::unix::fs::OpenOptionsExt;
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(p)
+                    .map_err(io)?;
+                to_file(p.clone(), f)?
+            }
+            PackOut::Inline => {
                 let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
                 fill(&mut z, &manifest, &tmp, &entries)?;
                 let buf = z.finish().map_err(io)?.into_inner();
@@ -251,15 +310,83 @@ fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                 json!({"pack": null, "data": STANDARD.encode(buf), "manifest": manifest})
             }
         };
-        if secrets {
+        if spec.secrets.is_some() {
             let _ = d
                 .vault
-                .audit(&cx.s.id, "pack-export-secrets", &accounts.join(","), true);
+                .audit(session, "pack-export-secrets", &accounts.join(","), true);
         }
         Ok(res)
     })();
     let _ = std::fs::remove_dir_all(&tmp);
     result
+}
+
+/// Deletes the oldest `kage-*.kpack` files of `dir` beyond the newest `keep`.
+pub(crate) fn prune_backups(dir: &Path, keep: usize) -> std::io::Result<usize> {
+    let mut packs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("kage-") && n.ends_with(".kpack"))
+        })
+        .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
+        .collect();
+    packs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut removed = 0;
+    for (_, p) in packs.into_iter().skip(keep) {
+        if std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Packs every recorded host's exchanges, the issues and the scope rules (no accounts or
+/// secrets) to `<project>/backups/kage-<unix>.kpack`, keeps the newest `backup.keep` and emits
+/// a `backup` event.
+pub(crate) fn backup_now(d: &Daemon) -> Result<PathBuf, CallError> {
+    let res = (|| -> Result<(PathBuf, Value), CallError> {
+        let dir = crate::confine::project_root(d).join("backups");
+        kage_rpc::paths::create_dir_0700(&dir).map_err(io)?;
+        let path = dir.join(format!("kage-{}.kpack", now()));
+        let spec = ExportSpec {
+            hosts: d
+                .traffic
+                .hosts()
+                .map_err(proxy_err)?
+                .into_iter()
+                .map(|h| h.host)
+                .collect(),
+            ids: Vec::new(),
+            issues: true,
+            issue_ids: Vec::new(),
+            accounts: Vec::new(),
+            secrets: None,
+            scope: true,
+            label: "auto-backup".to_owned(),
+        };
+        let out = export_to(d, "", &spec, &PackOut::Path(path.clone()))?;
+        let keep = usize::try_from(d.config.get().backup.keep.max(1)).unwrap_or(7);
+        prune_backups(&dir, keep).map_err(io)?;
+        Ok((path, out["manifest"]["exchanges"].clone()))
+    })();
+    match &res {
+        Ok((path, n)) => d.events.emit(
+            "backup",
+            "",
+            &format!("backup {} ({n} exchanges)", path.display()),
+            json!({"out": path, "exchanges": n}),
+        ),
+        Err(e) => d.events.emit(
+            "backup",
+            "",
+            &format!("backup failed: {}", e.message),
+            json!({"error": e.message}),
+        ),
+    };
+    res.map(|(p, _)| p)
 }
 
 /// Reads a whole entry, refusing one larger than [`MAX_ENTRY`] once inflated.
@@ -485,6 +612,15 @@ fn import_from<R: Read + Seek>(
     Ok(report)
 }
 
+/// A pack's entry names, without the traffic blobs.
+fn entry_names<R: Read + Seek>(z: &zip::ZipArchive<R>) -> Vec<String> {
+    z.file_names()
+        .filter_map(Result::ok)
+        .filter(|n| !n.contains("/blobs/"))
+        .map(std::borrow::Cow::into_owned)
+        .collect()
+}
+
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("pack.export", Effect::Mutates)
@@ -506,6 +642,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| blocking(cx, move |cx| export(&cx, &Args::new("pack.export", &v))),
     );
     r.register(
+        FnDesc::new("pack.backup", Effect::Mutates)
+            .doc("Backs the project up now: every recorded exchange, the issues and the scope rules (no accounts or secrets) to <project>/backups/kage-<unix>.kpack; only the newest backup.keep stay. kage.toml backup.interval_min runs it on a timer while traffic changes.")
+            .returns("map"),
+        |cx: Cx, _v| {
+            blocking(cx, move |cx| {
+                let out = backup_now(&cx.d)?;
+                Ok(json!({"out": out.display().to_string()}))
+            })
+        },
+    );
+    r.register(
         FnDesc::new("pack.import", Effect::Mutates)
             .doc("Imports a .kpack: missing exchanges, new issues, accounts that do not exist yet (never overwritten; source pack:<project>), scope rules with `scope`, and secrets with the pack's `passphrase`.")
             .opt_arg("file", "path", ".kpack file (inside the project)")
@@ -515,23 +662,57 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("pack.show", Effect::Reads)
-            .doc("A .kpack's manifest and entries, without importing.")
-            .arg("file", "path", ".kpack file (inside the project)")
+            .doc("A .kpack's manifest and entries, without importing (manifest.secrets: whether pack.import needs a passphrase).")
+            .opt_arg("file", "path", ".kpack file (inside the project)")
+            .opts(&[("data", "string", "the pack as base64 instead of file")])
             .returns("map"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("pack.show", &v);
-                let (z, m) = open_pack(
-                    crate::confine::open_confined(&cx.d, &a.req_str("file")?, "file", false)?.1,
-                )?;
-                let entries: Vec<String> = z
-                    .file_names()
-                    .filter_map(Result::ok)
-                    .filter(|n| !n.contains("/blobs/"))
-                    .map(|n| n.into_owned())
-                    .collect();
-                Ok(json!({"manifest": m, "entries": entries}))
+                match (a.str("file"), a.str("data")) {
+                    (Some(f), None) => {
+                        let (z, m) = open_pack(crate::confine::open_confined(&cx.d, &f, "file", false)?.1)?;
+                        Ok(json!({"manifest": m, "entries": entry_names(&z)}))
+                    }
+                    (None, Some(data)) => {
+                        let raw = STANDARD.decode(data.trim()).map_err(|_| CallError::usage("data is not base64"))?;
+                        if raw.len() as u64 > MAX_INLINE_PACK {
+                            return Err(CallError::usage(format!("data: at most {MAX_INLINE_PACK} bytes")));
+                        }
+                        let (z, m) = open_pack(Cursor::new(raw))?;
+                        Ok(json!({"manifest": m, "entries": entry_names(&z)}))
+                    }
+                    _ => Err(CallError::usage("pass file or data")),
+                }
             })
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_keeps_the_newest_backups() {
+        let dir = std::env::temp_dir().join(format!("kage-backups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for i in 0..4u64 {
+            let p = dir.join(format!("kage-{i}.kpack"));
+            std::fs::write(&p, b"x").expect("write");
+            let f = std::fs::File::options().write(true).open(&p).expect("open");
+            f.set_modified(t0 + std::time::Duration::from_secs(i)).expect("mtime");
+        }
+        std::fs::write(dir.join("notes.txt"), b"keep me").expect("write");
+        assert_eq!(prune_backups(&dir, 2).expect("prune"), 2);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read")
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["kage-2.kpack", "kage-3.kpack", "notes.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

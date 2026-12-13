@@ -2,7 +2,7 @@
 
 /// Bundled wordlists as `(name, text)`, every `wordlists/*.txt` sorted by name; scripts iterate
 /// them as `wordlists.<name>`.
-pub(crate) const WORDLISTS: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/wordlists.rs"));
+pub const WORDLISTS: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/wordlists.rs"));
 
 /// Text of the bundled wordlist `name` (`params`, `api`, `common`, ...).
 pub fn wordlist(name: &str) -> Option<&'static str> {
@@ -42,6 +42,13 @@ mod tests {
         for (name, source) in EXAMPLES {
             assert!(source.starts_with("// "), "{name} lacks a description line");
         }
+    }
+
+    #[test]
+    fn wordlists_are_sorted_and_found_by_name() {
+        assert!(WORDLISTS.windows(2).all(|w| w[0].0 < w[1].0), "sorted by name");
+        assert!(WORDLISTS.iter().all(|(n, t)| wordlist(n) == Some(*t)));
+        assert_eq!(wordlist("nope"), None);
     }
 
     #[test]
