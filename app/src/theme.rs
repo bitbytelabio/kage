@@ -67,16 +67,6 @@ pub(super) const TITLE2: TextStyle = TextStyle {
     size: 18.,
     line: 24.,
 };
-/// The launcher subtitle.
-pub(super) const TITLE1: TextStyle = TextStyle {
-    size: 22.,
-    line: 28.,
-};
-/// The launcher wordmark.
-pub(super) const DISPLAY: TextStyle = TextStyle {
-    size: 39.,
-    line: 44.,
-};
 
 /// Sets text from the type scale, so sizes and line heights stay in step across views.
 pub(super) trait Typeset: Styled + Sized {

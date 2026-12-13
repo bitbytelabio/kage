@@ -27,5 +27,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync"
 toml.workspace = true
 tonic.workspace = true
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

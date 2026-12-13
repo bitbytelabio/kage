@@ -1,5 +1,11 @@
 use super::*;
-use gpui::component::checkbox::Checkbox;
+use gpui::{
+    base::{self, RadioGroup},
+    component::{
+        checkbox::Checkbox,
+        radio::{self, Radio},
+    },
+};
 use kage_rpc::{
     paths::{DaemonPaths, Record},
     spawn::{find_kaged, lock_held},
@@ -28,10 +34,13 @@ pub(super) struct StartupPlan {
     pub enforce: bool,
 }
 
-pub(super) struct Row {
-    pub path: PathBuf,
-    pub opened_at: i64,
-    pub live_pid: Option<u32>,
+struct Row {
+    path: Arc<Path>,
+    name: SharedString,
+    full: SharedString,
+    date: SharedString,
+    opened_at: i64,
+    live_pid: Option<u32>,
 }
 
 pub(super) struct Launcher {
@@ -43,6 +52,9 @@ pub(super) struct Launcher {
     pack: Entity<InputState>,
     selected: Option<PathBuf>,
     rows: Vec<Row>,
+    recent_scroll: ScrollHandle,
+    next_focus: FocusHandle,
+    start_focus: FocusHandle,
     import: bool,
     enforce: bool,
     remember: bool,
@@ -61,7 +73,7 @@ fn rows(recent: Vec<Recent>, running: Vec<PathBuf>) -> Vec<Row> {
         .into_iter()
         .map(|path| Recent { path, opened_at: 0 });
     for entry in recent.into_iter().chain(found) {
-        if out.iter().any(|r| r.path == entry.path) || !entry.path.is_dir() {
+        if out.iter().any(|r| r.path.as_ref() == entry.path) || !entry.path.is_dir() {
             continue;
         }
         let paths = DaemonPaths::new(&entry.path);
@@ -73,7 +85,10 @@ fn rows(recent: Vec<Recent>, running: Vec<PathBuf>) -> Vec<Row> {
         };
         let live_pid = record.filter(|_| lock_held(&paths)).map(|r| r.pid);
         out.push(Row {
-            path: entry.path,
+            name: project::display_name(&entry.path).into(),
+            full: entry.path.display().to_string().into(),
+            path: entry.path.into(),
+            date: events::local_time(opened_at, "%b %-d, %Y").into(),
             opened_at,
             live_pid,
         });
@@ -185,6 +200,9 @@ impl Launcher {
             pack,
             selected: None,
             rows: Vec::new(),
+            recent_scroll: ScrollHandle::new(),
+            next_focus: cx.focus_handle(),
+            start_focus: cx.focus_handle(),
             import: false,
             enforce: false,
             remember: false,
@@ -216,7 +234,7 @@ impl Launcher {
         let selected = self.selected.as_ref()?;
         self.rows
             .iter()
-            .find(|r| &r.path == selected)
+            .find(|r| r.path.as_ref() == selected)
             .and_then(|r| r.live_pid)
     }
 
@@ -247,7 +265,7 @@ impl Desktop {
         for input in [&list.path, &list.pack] {
             fill(input, "", window, cx);
         }
-        self.modal.focus(window, cx);
+        list.next_focus.focus(window, cx);
         self.refresh(cx);
     }
 
@@ -298,7 +316,7 @@ impl Desktop {
                     Ok(()) => {
                         app.launcher.error = None;
                         app.launcher.step = Step::Configuration;
-                        app.modal.focus(window, cx);
+                        app.launcher.start_focus.focus(window, cx);
                     }
                     Err(e) => app.launcher.error = Some(e.to_string()),
                 }
@@ -385,92 +403,26 @@ impl Desktop {
         cx.notify();
     }
 
-    fn radio(&self, id: &'static str, label: &'static str, active: bool, cx: &App) -> Button {
-        let t = cx.theme();
-        Button::new(id)
-            .ghost()
-            .small()
-            .px(px(2.))
-            .accessibility_label(label)
-            .child(
-                h_flex()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size(px(15.))
-                            .rounded_full()
-                            .border(px(1.5))
-                            .border_color(if active { t.ring } else { t.input })
-                            .when(active, |el| {
-                                el.child(div().size(px(8.)).rounded_full().bg(t.ring))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(t.font_size)
-                            .font_weight(FontWeight::BOLD)
-                            .child(label),
-                    ),
-            )
-    }
-
     fn labeled(&self, label: &'static str, field: impl IntoElement) -> Div {
         h_flex()
-            .gap(px(5.))
-            .child(div().w(px(56.)).flex_none().text_right().child(label))
+            .gap_2()
+            .child(div().w(rems(4.)).flex_none().text_right().child(label))
             .child(div().flex_1().min_w_0().child(field))
     }
 
-    fn header(&self, text: &'static str, cx: &App) -> Div {
-        let t = cx.theme();
-        let welcome = h_flex()
-            .gap(px(11.))
-            .flex_1()
-            .min_w_0()
-            .child(
-                div()
-                    .size(px(20.))
-                    .flex_none()
-                    .rounded_full()
-                    .border(px(1.5))
-                    .border_color(t.foreground)
-                    .text_center()
-                    .line_height(px(17.))
-                    .font_weight(FontWeight::BOLD)
-                    .child("?"),
-            )
-            .child(div().flex_1().child(text));
-        let wordmark = h_flex()
-            .items_start()
-            .gap(px(7.))
-            .mr(px(8.))
+    fn launcher_heading(&self, title: &'static str, cx: &App) -> Div {
+        h_flex()
+            .flex_none()
+            .gap_3()
+            .mb(cx.theme().spacing_tokens().lg)
             .child(self.brand.mark(true))
             .child(
-                v_flex()
-                    .child(
-                        div()
-                            .typeset(DISPLAY)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("KAGE"),
-                    )
-                    .child(
-                        div()
-                            .typeset(TITLE1)
-                            .font_weight(FontWeight::LIGHT)
-                            .child("Proxy"),
-                    ),
-            );
-        h_flex()
-            .justify_between()
-            .items_start()
-            .h(px(76.))
-            .flex_none()
-            .child(welcome)
-            .child(wordmark)
+                div()
+                    .text_2xl()
+                    .line_height(relative(1.25))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
     }
 
     fn error_line(&self, mode: Mode, cx: &App) -> Option<Div> {
@@ -478,7 +430,7 @@ impl Desktop {
         (list.mode == mode)
             .then(|| list.error.clone())
             .flatten()
-            .map(|e| div().ml(px(61.)).text_color(cx.theme().danger).child(e))
+            .map(|e| self.labeled("", div().text_color(cx.theme().danger).child(e)))
     }
 
     fn select_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
@@ -490,33 +442,209 @@ impl Desktop {
         cx.notify();
     }
 
+    fn select_recent(
+        &mut self,
+        path: &Path,
+        advance: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = &mut self.launcher;
+        // Discovery can replace the list between drawing a row and activating it.
+        let Some(index) = list.rows.iter().position(|row| row.path.as_ref() == path) else {
+            return;
+        };
+        if list.mode != Mode::Existing || list.selected.as_deref() != Some(path) {
+            list.set_existing(path.to_path_buf(), window, cx);
+            list.recent_scroll.scroll_to_item(index);
+            cx.notify();
+        }
+        if advance {
+            self.next(window, cx);
+        }
+    }
+
+    fn recent_projects(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let list = &self.launcher;
+        if list.rows.is_empty() {
+            return v_flex()
+                .min_h(self.metrics.control)
+                .justify_center()
+                .text_color(t.muted_foreground)
+                .child("No recent projects. Choose a folder below.");
+        }
+        let rows = list.rows.iter().enumerate().map(|(i, row)| {
+            let selected =
+                list.mode == Mode::Existing && list.selected.as_deref() == Some(row.path.as_ref());
+            let full = row.full.clone();
+            let path = row.path.clone();
+            let select = cx.listener(move |app, _: &ClickEvent, window, cx| {
+                app.select_recent(&path, false, window, cx);
+            });
+            let path = row.path.clone();
+            base::Radio::new(path.clone())
+                .accessibility_label(full.clone())
+                .set_position(i + 1, list.rows.len())
+                .checked(selected)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded(t.radius)
+                .border_1()
+                .border_color(transparent_black())
+                .focus_visible(|r| r.border_color(t.ring))
+                .when(selected, |r| r.bg(t.list_active))
+                .when(!selected, |r| r.hover(|r| r.bg(t.list_hover)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(row.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .text_color(t.muted_foreground)
+                                .child(full.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(t.muted_foreground)
+                        .child(row.date.clone()),
+                )
+                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                .on_change(move |_, event, window, cx| select(event, window, cx))
+                .on_click(cx.listener(move |app, e: &ClickEvent, window, cx| {
+                    if e.click_count() >= 2
+                        || matches!(e, ClickEvent::Keyboard(k) if k.button == KeyboardButton::Enter)
+                    {
+                        app.select_recent(&path, true, window, cx);
+                    }
+                }))
+        });
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .justify_between()
+                    .px_3()
+                    .py_1()
+                    .text_color(t.muted_foreground)
+                    .child("Recent projects")
+                    .child("Last opened"),
+            )
+            .child(
+                RadioGroup::new("recent")
+                    .aria_label("Recent projects")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&list.recent_scroll)
+                    .children(rows),
+            )
+    }
+
+    fn launcher_footer(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let space = t.spacing_tokens();
+        h_flex()
+            .mt(space.lg)
+            .pt(space.md)
+            .border_t_1()
+            .border_color(t.border)
+            .flex_none()
+            .justify_end()
+            .gap_2()
+            .when(self.launcher.step == Step::Project, |el| {
+                let status = if self.launcher.kaged {
+                    h_flex()
+                        .gap_2()
+                        .child(shell::dot(t.success))
+                        .child("kaged: auto-managed")
+                } else {
+                    h_flex()
+                        .gap_2()
+                        .child(shell::dot(t.danger))
+                        .child("kaged not found — install kaged next to Kage Proxy or set KAGED")
+                };
+                el.child(div().flex_1().min_w_0().child(status))
+            })
+            .child(
+                self.button("cancel", "Cancel")
+                    .min_w(rems(6.))
+                    .min_h(rems(2.))
+                    .on_click(cx.listener(|app, _, w, cx| app.dismiss(w, cx))),
+            )
+    }
+
     fn project_step(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let list = &self.launcher;
-        let divider = || div().flex_none().h(px(1.)).my(px(12.)).bg(t.border);
-        let section = |radio: Button, body: Div| {
+        let space = t.spacing_tokens();
+        let divider = || div().flex_none().h(px(1.)).my(space.lg).bg(t.border);
+        let section = |radio: Radio, body: Div| {
             h_flex()
                 .items_start()
-                .child(h_flex().w(px(250.)).flex_none().child(radio))
+                .gap_4()
+                .child(
+                    h_flex()
+                        .w(rems(14.))
+                        .min_h(self.metrics.control)
+                        .flex_none()
+                        .child(radio),
+                )
                 .child(body.flex_1().min_w_0())
         };
         let mode_radio = |id: &'static str, label: &'static str, mode: Mode| {
-            self.radio(id, label, list.mode == mode, cx)
-                .on_click(cx.listener(move |app, _, _, cx| app.select_mode(mode, cx)))
+            Radio::new(id)
+                .label(label)
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .checked(list.mode == mode)
+                .on_change(cx.listener(move |app, _, _, cx| app.select_mode(mode, cx)))
+                .on_key_down(cx.listener(move |app, e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "enter" && !e.keystroke.modifiers.modified() {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        if !e.is_held {
+                            app.select_mode(mode, cx);
+                            app.next(window, cx);
+                        }
+                    }
+                }))
         };
         let temporary = section(
             mode_radio("temporary", "Temporary project", Mode::Temporary),
-            v_flex().pt(px(5.)).child(
-                div()
-                    .text_color(t.muted_foreground)
-                    .child("Scratch data directory, deleted when you close the project or quit."),
-            ),
+            v_flex()
+                .min_h(self.metrics.control)
+                .justify_center()
+                .text_color(t.muted_foreground)
+                .child("Deleted when you close the project or quit Kage."),
         );
-        let name = list.name.read(cx).value().trim().to_owned();
-        let folder = list.folder.read(cx).value().trim().to_owned();
+        let name = list.name.read(cx).value();
+        let folder = list.folder.read(cx).value();
+        let (name, folder) = (name.trim(), folder.trim());
         let choose_folder = self
             .button("choose-folder", "Choose…")
-            .w(px(122.))
+            .accessibility_label("Choose parent folder")
+            .min_w(rems(7.))
+            .min_h(rems(2.))
             .on_click(cx.listener(|app, _, w, cx| {
                 app.launcher.mode = Mode::New;
                 app.pick(true, w, cx, pick_error, |app, path, w, cx| {
@@ -530,126 +658,36 @@ impl Desktop {
             mode_radio("new", "New project on disk", Mode::New),
             v_flex()
                 .gap_2()
-                .child(self.labeled("Name:", self.input(&list.name, "Project name")))
+                .child(self.labeled("Name", self.input(&list.name, "Project name")))
                 .child(
                     h_flex()
-                        .gap(px(5.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.labeled("Folder:", self.input(&list.folder, "Folder"))),
-                        )
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(
+                            self.labeled("Folder", self.input(&list.folder, "Parent folder")),
+                        ))
                         .child(choose_folder),
                 )
                 .when(!name.is_empty() && !folder.is_empty(), |el| {
                     el.child(
-                        div()
-                            .ml(px(61.))
-                            .truncate()
-                            .text_color(t.muted_foreground)
-                            .child(format!(
-                                "Data directory: {}",
-                                Path::new(&folder).join(&name).display()
-                            )),
+                        self.labeled(
+                            "",
+                            div()
+                                .truncate()
+                                .text_color(t.muted_foreground)
+                                .child(format!(
+                                    "Data directory: {}",
+                                    Path::new(folder).join(name).display()
+                                )),
+                        ),
                     )
                 })
                 .children(self.error_line(Mode::New, cx)),
         );
-        let hover = t.list_hover;
-        let table_rows = list.rows.iter().enumerate().map(|(i, row)| {
-            let selected = list.mode == Mode::Existing && list.selected.as_ref() == Some(&row.path);
-            let full = row.path.display().to_string();
-            h_flex()
-                .id(("project", i))
-                .flex_none()
-                .h(self.metrics.row)
-                .when(i % 2 == 1, |r| r.bg(t.table_even))
-                .cursor_pointer()
-                .when(selected, |r| r.bg(t.list_active))
-                .when(!selected, |r| r.hover(move |r| r.bg(hover)))
-                .child(
-                    div()
-                        .w(px(150.))
-                        .flex_none()
-                        .px(px(8.))
-                        .truncate()
-                        .child(project::display_name(&row.path)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .px(px(6.))
-                        .child(full.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(120.))
-                        .flex_none()
-                        .px(px(6.))
-                        .child(events::local_time(row.opened_at, "%b %-d, %Y")),
-                )
-                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-                .on_click(cx.listener(move |app, e: &ClickEvent, window, cx| {
-                    let Some(path) = app.launcher.rows.get(i).map(|r| r.path.clone()) else {
-                        return;
-                    };
-                    app.launcher.set_existing(path, window, cx);
-                    if e.click_count() >= 2 {
-                        app.next(window, cx);
-                    }
-                    cx.notify();
-                }))
-        });
-        let head = |label: &'static str| {
-            div()
-                .px(px(6.))
-                .border_r_1()
-                .border_color(t.input)
-                .child(label)
-        };
-        let table = v_flex()
-            .flex_1()
-            .min_h(px(90.))
-            .bg(t.background)
-            .border_1()
-            .border_color(t.border)
-            .child(
-                h_flex()
-                    .h(px(26.))
-                    .flex_none()
-                    .bg(t.table_head)
-                    .child(head("Name").w(px(150.)).flex_none().px(px(8.)))
-                    .child(head("Path").flex_1())
-                    .child(
-                        div()
-                            .w(px(120.))
-                            .flex_none()
-                            .px(px(6.))
-                            .child("Last Opened ⌄"),
-                    ),
-            )
-            .when(list.rows.is_empty(), |el| {
-                el.child(
-                    div()
-                        .p_3()
-                        .text_color(t.muted_foreground)
-                        .child("No recent projects. Choose a project directory."),
-                )
-            })
-            .child(
-                v_flex()
-                    .id("recent")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(table_rows),
-            );
         let choose_path = self
             .button("choose-path", "Choose…")
-            .w(px(122.))
+            .accessibility_label("Choose existing project")
+            .min_w(rems(7.))
+            .min_h(rems(2.))
             .on_click(cx.listener(|app, _, w, cx| {
                 app.launcher.mode = Mode::Existing;
                 app.pick(true, w, cx, pick_error, |app, path, w, cx| {
@@ -658,92 +696,80 @@ impl Desktop {
                     cx.notify();
                 });
             }));
-        let existing = section(
-            mode_radio("existing", "Open existing project", Mode::Existing),
-            v_flex()
-                .h_full()
-                .min_h_0()
-                .gap(px(6.))
-                .child(table)
-                .child(
-                    h_flex()
-                        .gap(px(5.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.labeled("Path:", self.input(&list.path, "Path"))),
-                        )
-                        .child(choose_path),
-                )
-                .when_some(
-                    list.live_selected().filter(|_| list.mode == Mode::Existing),
-                    |el, pid| {
-                        el.child(div().ml(px(61.)).text_color(t.success).child(format!(
-                            "Live kaged session detected (PID {pid}) — attaching without restarting."
-                        )))
-                    },
-                )
-                .children(self.error_line(Mode::Existing, cx))
-                .when_some(list.warning.clone(), |el, w| {
-                    el.child(div().ml(px(61.)).text_color(t.warning).child(w))
-                }),
-        )
-        .flex_1()
-        .min_h_0();
-        let kaged = if list.kaged {
-            h_flex()
-                .gap_2()
-                .child(shell::dot(t.success))
-                .child("kaged: auto-managed")
-        } else {
-            h_flex()
-                .gap_2()
-                .child(shell::dot(t.danger))
-                .child("kaged not found — install kaged next to Kage Proxy or set KAGED")
-        };
+        let existing =
+            section(
+                mode_radio("existing", "Open existing project", Mode::Existing),
+                v_flex()
+                    .h_full()
+                    .min_h_0()
+                    .gap_2()
+                    .child(self.recent_projects(cx))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(
+                                self.labeled("Path", self.input(&list.path, "Project path")),
+                            ))
+                            .child(choose_path),
+                    )
+                    .when_some(
+                        list.live_selected().filter(|_| list.mode == Mode::Existing),
+                        |el, pid| {
+                            el.child(self.labeled(
+                                "",
+                                div().text_color(t.success).child(format!(
+                                    "Kage will use the running kaged session (PID {pid})."
+                                )),
+                            ))
+                        },
+                    )
+                    .children(self.error_line(Mode::Existing, cx))
+                    .when_some(list.warning.clone(), |el, w| {
+                        el.child(self.labeled("", div().text_color(t.warning).child(w)))
+                    }),
+            )
+            .flex_1()
+            .min_h_0();
         v_flex()
             .size_full()
-            .p(px(15.))
-            .child(self.header(
-                "Welcome to Kage Proxy. Choose a project directory or start a temporary project.",
-                cx,
-            ))
-            .child(temporary)
-            .child(divider())
-            .child(new)
-            .child(divider())
-            .child(existing)
+            .px(space.xl)
+            .py(space.lg)
+            .child(self.launcher_heading("Choose a project", cx))
             .child(
-                h_flex()
-                    .mt(px(16.))
-                    .flex_none()
-                    .gap(px(10.))
-                    .child(div().flex_1().min_w_0().truncate().child(kaged))
-                    .child(
-                        self.button("cancel", "Cancel")
-                            .w(px(84.))
-                            .on_click(cx.listener(|app, _, w, cx| app.dismiss(w, cx))),
-                    )
-                    .child(
-                        self.button("next", "Next")
-                            .min_w(px(84.))
-                            .primary()
-                            .disabled(!list.can_continue())
-                            .on_click(cx.listener(|app, _, w, cx| app.next(w, cx))),
-                    ),
+                RadioGroup::new("project-mode")
+                    .aria_label("Project type")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(temporary)
+                    .child(divider())
+                    .child(new)
+                    .child(divider())
+                    .child(existing),
+            )
+            .child(
+                self.launcher_footer(cx).child(
+                    self.button("next", "Next")
+                        .min_w(rems(6.))
+                        .min_h(rems(2.))
+                        .primary()
+                        .track_focus(&list.next_focus)
+                        .disabled(!list.can_continue())
+                        .on_click(cx.listener(|app, _, w, cx| app.next(w, cx))),
+                ),
             )
     }
 
     fn configuration_step(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let list = &self.launcher;
-        let divider = || div().flex_none().h(px(1.)).my(px(14.)).bg(t.border);
+        let space = t.spacing_tokens();
         let choose_pack = self
             .button("choose-pack", "Choose file…")
-            .w(px(122.))
+            .min_w(rems(7.))
+            .min_h(rems(2.))
             .on_click(cx.listener(|app, _, w, cx| {
-                app.launcher.import = true;
                 app.pick(false, w, cx, pick_error, |app, path, w, cx| {
                     app.launcher.import = true;
                     app.launcher.error = None;
@@ -751,64 +777,49 @@ impl Desktop {
                     cx.notify();
                 });
             }));
-        let set_import = |import: bool| {
-            cx.listener(move |app: &mut Self, _: &ClickEvent, _, cx| {
-                app.launcher.import = import;
-                app.launcher.error = None;
-                cx.notify();
-            })
-        };
         v_flex()
             .size_full()
-            .p(px(15.))
-            .child(self.header("Select the startup configuration for this project.", cx))
+            .px(space.xl)
+            .py(space.lg)
+            .child(self.launcher_heading("Session configuration", cx))
             .child(
-                h_flex().child(
-                    self.radio(
-                        "project-settings",
-                        "Use project settings saved in kage.toml & scope.toml",
-                        !list.import,
-                        cx,
+                radio::RadioGroup::vertical("configuration")
+                    .flex_none()
+                    .selected_index(Some(usize::from(list.import)))
+                    .child(
+                        Radio::new("project-settings")
+                            .text_base()
+                            .label("Use project settings from kage.toml and scope.toml"),
                     )
-                    .on_click(set_import(false)),
-                ),
+                    .child(
+                        Radio::new("import")
+                            .text_base()
+                            .label("Import traffic, issues and scope rules from a .kpack file"),
+                    )
+                    .on_change(cx.listener(|app, index: &usize, _, cx| {
+                        app.launcher.import = *index == 1;
+                        app.launcher.error = None;
+                        cx.notify();
+                    })),
             )
             .child(
                 h_flex()
-                    .mt(px(10.))
-                    .items_start()
-                    .child(
-                        h_flex().w(px(360.)).flex_none().child(
-                            self.radio(
-                                "import",
-                                "Import a .kpack (traffic, issues, scope rules)",
-                                list.import,
-                                cx,
-                            )
-                            .on_click(set_import(true)),
-                        ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(5.))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    self.labeled("File:", self.input(&list.pack, "Pack file")),
-                                ),
-                            )
-                            .child(choose_pack),
-                    ),
+                    .mt(space.md)
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(self.labeled(
+                        "File",
+                        self.input(&list.pack, "Pack file").disabled(!list.import),
+                    )))
+                    .child(choose_pack),
             )
-            .child(divider())
+            .child(div().flex_none().h(px(1.)).my(space.lg).bg(t.border))
             .child(
                 v_flex()
                     .gap_3()
-                    .pl(px(4.))
                     .child(
                         Checkbox::new("enforce")
-                            .label("Enforce target scope immediately (scope.enforce = on)")
+                            .text_base()
+                            .label("Enforce target scope immediately")
                             .checked(list.enforce)
                             .on_click(cx.listener(|app, checked: &bool, _, cx| {
                                 app.launcher.enforce = *checked;
@@ -817,6 +828,7 @@ impl Desktop {
                     )
                     .child(
                         Checkbox::new("remember")
+                            .text_base()
                             .label("Remember these choices for future launches")
                             .checked(list.remember && !list.import)
                             .disabled(list.import)
@@ -826,27 +838,21 @@ impl Desktop {
                             })),
                     ),
             )
-            .child(div().flex_1())
             .when_some(list.error.clone(), |el, e| {
-                el.child(div().mb_2().text_color(t.danger).child(e))
+                el.child(div().mt_3().text_color(t.danger).child(e))
             })
+            .child(div().flex_1())
             .child(
-                h_flex()
-                    .flex_none()
-                    .justify_end()
-                    .gap(px(10.))
-                    .child(
-                        self.button("cancel", "Cancel")
-                            .w(px(84.))
-                            .on_click(cx.listener(|app, _, w, cx| app.dismiss(w, cx))),
-                    )
+                self.launcher_footer(cx)
                     .child(
                         self.button("back", "Back")
-                            .w(px(84.))
+                            .min_w(rems(6.))
+                            .min_h(rems(2.))
                             .disabled(list.starting)
-                            .on_click(cx.listener(|app, _, _, cx| {
+                            .on_click(cx.listener(|app, _, window, cx| {
                                 app.launcher.step = Step::Project;
                                 app.launcher.error = None;
+                                app.launcher.next_focus.focus(window, cx);
                                 cx.notify();
                             })),
                     )
@@ -859,8 +865,10 @@ impl Desktop {
                                 "Start Kage"
                             },
                         )
-                        .min_w(px(100.))
+                        .min_w(rems(7.))
+                        .min_h(rems(2.))
                         .primary()
+                        .track_focus(&list.start_focus)
                         .disabled(list.starting)
                         .on_click(cx.listener(|app, _, w, cx| app.start_project(w, cx))),
                     ),
@@ -877,7 +885,11 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{Recent, check_pack, project, rows};
+    use super::{Desktop, Mode, Recent, Startup, Step, Store, check_pack, project, rows};
+    use gpui_kit::{
+        AppContext, InputEvent, KeyUpEvent, Keystroke, TestAppContext, WindowOptions, px, size,
+        test::{TestEventExt, TestWindowExt},
+    };
 
     #[test]
     fn rows_merge_recent_and_running_newest_first() {
@@ -900,12 +912,94 @@ mod tests {
             },
         ];
         let got = rows(recent, vec![dir.0.join("a"), dir.0.join("c")]);
-        let paths: Vec<_> = got.iter().map(|r| r.path.clone()).collect();
+        let paths: Vec<_> = got.iter().map(|r| r.path.as_ref()).collect();
         assert_eq!(paths, [dir.0.join("b"), dir.0.join("a"), dir.0.join("c")]);
         assert!(got.iter().all(|r| r.live_pid.is_none()), "no daemon runs");
         assert!(
             check_pack(&dir.0.join("a")).is_err(),
             "a directory is no pack"
         );
+    }
+
+    #[gpui_kit::test]
+    async fn launcher_keyboard_selection_and_back_navigation(cx: &mut TestAppContext) {
+        let dir = project::Fixture::new("recent-focus");
+        let paths = [dir.0.join("a"), dir.0.join("b")];
+        for path in &paths {
+            std::fs::create_dir(path).unwrap();
+        }
+        let projects = rows(Vec::new(), paths.to_vec());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        cx.update(gpui_kit::init);
+        let (window, desktop) = cx
+            .update(|cx| {
+                cx.set_reduce_motion(true);
+                gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                    cx.new(|cx| {
+                        let startup = Startup {
+                            store: Store::load(None),
+                            custom: None,
+                            project: None,
+                        };
+                        let mut app = Desktop::new(handle, startup, window, cx);
+                        app.launcher.discovery = None;
+                        app.launcher.rows = projects;
+                        app.launcher.step = Step::Configuration;
+                        app.launcher.start_focus.focus(window, cx);
+                        app
+                    })
+                })
+            })
+            .await
+            .unwrap();
+        cx.simulate_window_resize(window, size(px(900.), px(600.)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("tab", cx);
+            assert_eq!(window.find("project-settings").focused(), Some(true));
+            window.press("down", cx);
+            assert!(desktop.read(cx).launcher.import);
+            assert_eq!(window.find("remember").disabled(), Some(true));
+            window.press("up", cx);
+            assert!(!desktop.read(cx).launcher.import);
+            window.click("back", cx);
+            assert_eq!(window.find("next").focused(), Some(true));
+            window.press("tab", cx);
+            assert_eq!(window.find("temporary").focused(), Some(true));
+            window.press("down", cx);
+            assert!(desktop.read(cx).launcher.mode == Mode::New);
+            window.press("down", cx);
+            assert_eq!(window.find("existing").selected(), Some(true));
+            window.press("tab", cx);
+            let [first, second] = paths
+                .each_ref()
+                .map(|p| std::sync::Arc::<std::path::Path>::from(p.as_path()));
+            assert_eq!(window.find(first.clone()).focused(), Some(true));
+            window.key_down("space", false, cx);
+            // Release against the displayed frame, before the refreshed order is painted.
+            desktop.update(cx, |app, _| app.launcher.rows.reverse());
+            let release = KeyUpEvent {
+                keystroke: Keystroke::parse("space").unwrap(),
+            };
+            window.dispatch_event(release.to_platform_input(), cx);
+            window.render_frame(cx);
+            assert_eq!(desktop.read(cx).launcher.existing_path(cx), paths[0]);
+            assert_eq!(window.find(first.clone()).selected(), Some(true));
+            window.press("down", cx);
+            assert_eq!(window.find(second.clone()).focused(), Some(true));
+            assert_eq!(window.find(second).selected(), Some(true));
+            assert_eq!(window.find(first.clone()).selected(), Some(false));
+            let list = &desktop.read(cx).launcher;
+            assert!(list.mode == Mode::Existing);
+            assert_eq!(list.existing_path(cx), paths[1]);
+            assert_eq!(
+                list.path.read(cx).value().as_ref(),
+                paths[1].to_str().unwrap()
+            );
+            window.click(first, cx);
+            assert_eq!(desktop.read(cx).launcher.existing_path(cx), paths[0]);
+        })
+        .unwrap();
     }
 }

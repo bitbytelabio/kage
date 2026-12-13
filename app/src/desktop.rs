@@ -133,7 +133,7 @@ use serde_json::{Value, json};
 use settings::Settings;
 use shared::{Handoff, Shared, ToolEvent};
 use shell::{IssueTab, TargetTab, Uptime};
-use theme::{CALLOUT, CAPTION, DISPLAY, Metrics, TITLE, TITLE1, TITLE2, Typeset};
+use theme::{CALLOUT, CAPTION, Metrics, TITLE, TITLE2, Typeset};
 use tools::Views;
 use traffic::Traffic;
 

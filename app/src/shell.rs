@@ -195,9 +195,9 @@ impl Desktop {
         if let Some(overlay) = self.overlay {
             let name = match overlay {
                 Overlay::Launcher if self.launcher.step == launcher::Step::Configuration => {
-                    "Session Configuration"
+                    "Step 2 of 2"
                 }
-                Overlay::Launcher => "Select Project",
+                Overlay::Launcher => "Step 1 of 2",
                 Overlay::Palette => "Command Palette",
                 Overlay::Settings => "Settings",
                 Overlay::Health => "Daemon details",
