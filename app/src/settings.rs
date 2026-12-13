@@ -571,13 +571,9 @@ impl Desktop {
                         .rounded(px(6.))
                         .flex()
                         .items_center()
-                        .cursor_pointer()
                         .map(|d| {
                             if selected {
-                                d.bg(m.tab_active)
-                                    .text_color(t.accent_foreground)
-                                    .border_l_2()
-                                    .border_color(t.primary)
+                                d.bg(m.tab_active).text_color(t.accent_foreground)
                             } else {
                                 d.text_color(t.foreground).hover(|s| s.bg(t.list_hover))
                             }

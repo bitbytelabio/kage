@@ -2036,7 +2036,6 @@ impl ProxyView {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .cursor_pointer()
                                 .child(filter)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.edit_intercept_filter(window, cx)
@@ -3021,7 +3020,6 @@ pub(super) fn rhai_notes<V>(
                 .id("rhai-summary")
                 .px_3()
                 .py_1()
-                .cursor_pointer()
                 .truncate()
                 .text_color(t.muted_foreground)
                 .hover(|el| el.text_color(t.foreground))

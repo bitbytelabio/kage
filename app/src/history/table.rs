@@ -1643,6 +1643,41 @@ impl HistoryPane {
             )
     }
 
+    /// The selected exchange's note and its request and response side by side, or an empty
+    /// state while no row is selected.
+    fn detail(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+        let pane = v_flex()
+            .size_full()
+            .border_t_1()
+            .border_color(cx.theme().border);
+        if self.selected.is_none() {
+            return pane.child(widgets::empty(
+                "No exchange selected",
+                "Select a row to inspect its request and response.",
+                cx,
+            ));
+        }
+        pane.child(self.note_strip(cx)).child(
+            div().flex_1().min_h_0().child(
+                h_resizable((self.id, 1usize))
+                    .child(
+                        resizable_panel()
+                            .size(width * 0.45)
+                            .child(self.request.clone()),
+                    )
+                    .child(
+                        resizable_panel().child(
+                            div()
+                                .size_full()
+                                .border_l_1()
+                                .border_color(cx.theme().border)
+                                .child(self.response.clone()),
+                        ),
+                    ),
+            ),
+        )
+    }
+
     fn send_selected(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((id, url)) = self.selection(cx) {
             (self.send)(
@@ -1691,34 +1726,7 @@ impl Render for HistoryPane {
                                     .child(self.footer(cx)),
                             ),
                     )
-                    .child(
-                        resizable_panel().child(
-                            v_flex()
-                                .size_full()
-                                .border_t_1()
-                                .border_color(cx.theme().border)
-                                .child(self.note_strip(cx))
-                                .child(
-                                    div().flex_1().min_h_0().child(
-                                        h_resizable((self.id, 1usize))
-                                            .child(
-                                                resizable_panel()
-                                                    .size(width * 0.45)
-                                                    .child(self.request.clone()),
-                                            )
-                                            .child(
-                                                resizable_panel().child(
-                                                    div()
-                                                        .size_full()
-                                                        .border_l_1()
-                                                        .border_color(cx.theme().border)
-                                                        .child(self.response.clone()),
-                                                ),
-                                            ),
-                                    ),
-                                ),
-                        ),
-                    ),
+                    .child(resizable_panel().child(self.detail(width, cx))),
             )
     }
 }

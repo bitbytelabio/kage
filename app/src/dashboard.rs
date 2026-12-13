@@ -155,7 +155,6 @@ impl Desktop {
             .gap_1()
             .rounded(px(6.))
             .border_1()
-            .cursor_pointer()
             .map(|d| {
                 if self.task == task {
                     d.bg(m.tab_active).border_color(m.tab_active_border)
@@ -803,7 +802,6 @@ impl Desktop {
                             .h(m.row)
                             .px_3()
                             .gap_3()
-                            .cursor_pointer()
                             .typeset(CALLOUT)
                             .when(i % 2 == 1, |el| el.bg(t.table_even))
                             .when(active, |el| el.bg(t.list_active))

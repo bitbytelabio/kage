@@ -462,7 +462,6 @@ impl OrganizerView {
                     .px_2()
                     .gap_2()
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .when(active, |el| el.bg(t.list_active))
                     .when(!active, |el| el.hover(move |el| el.bg(hover)))
                     .child(div().flex_1().min_w_0().truncate().child(c.name.clone()))

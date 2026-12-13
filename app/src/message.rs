@@ -1468,7 +1468,6 @@ impl MessageView {
         h_flex()
             .id(key)
             .gap_1()
-            .cursor_pointer()
             .font_weight(FontWeight::SEMIBOLD)
             .child(if open { "▾" } else { "▸" })
             .child(title)
@@ -1500,7 +1499,6 @@ impl MessageView {
                         .id((key, i))
                         .gap_2()
                         .min_w_0()
-                        .cursor_pointer()
                         .child(
                             div()
                                 .flex_none()

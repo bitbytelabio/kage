@@ -627,7 +627,6 @@ impl Render for DiscoverView {
                 .px_3()
                 .py_1()
                 .gap(px(2.))
-                .cursor_pointer()
                 .when(active, |el| el.bg(t.list_active))
                 .when(!active, |el| el.hover(move |el| el.bg(hover)))
                 .child(div().truncate().child(format!(

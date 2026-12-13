@@ -541,7 +541,7 @@ impl Desktop {
                 )
             }),
             pending: None,
-            drawer: Some(Drawer::Events),
+            drawer: None,
             severity: None,
             issue_filter,
             health_notice: None,
