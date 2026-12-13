@@ -4,11 +4,11 @@
 use gpui::{
     base::SelectableText,
     component::{
-        ActiveTheme, Disableable, Icon, IconName, Sizable,
+        ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
         button::ButtonVariants,
         checkbox::Checkbox,
         h_flex, h_resizable,
-        input::{InputEvent, InputState},
+        input::{Editor, EditorState, InputEvent, InputState},
         resizable_panel,
         table::{TableEvent, TableState},
         v_flex,
@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::{
     events, field, fill,
     grid::{self, Grid, GridRow},
-    live,
+    highlight, live,
     shared::{self, Debounce, Items, ToolEvent},
     shell::dot,
     theme::{TITLE, Typeset},
@@ -34,6 +34,65 @@ pub(super) const BROWSER_PROFILE: &str = "desktop";
 /// The OS a new default profile claims: the host's (the app is macOS-only).
 const DEFAULT_PLATFORM: &str = "macOS";
 const OSES: [&str; 4] = ["macOS", "Windows", "Linux", "Android"];
+/// The detail pane's sections; all but Overview need a running profile.
+const SECTIONS: [&str; 6] = [
+    "Overview",
+    "Cookies",
+    "Storage",
+    "Console",
+    "Screenshot",
+    "WebAuthn",
+];
+const COOKIE_COLS: [(&str, f32); 8] = [
+    ("Name", 130.),
+    ("Domain", 140.),
+    ("Path", 70.),
+    ("Value", 180.),
+    ("Secure", 60.),
+    ("HttpOnly", 70.),
+    ("SameSite", 70.),
+    ("Expires", 150.),
+];
+
+/// The scheme and authority of `url` (`https://a.test`), or `""`.
+fn origin_of(url: &str) -> String {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return String::new();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if !matches!(scheme, "http" | "https") || authority.is_empty() {
+        return String::new();
+    }
+    format!("{scheme}://{authority}")
+}
+
+/// The grid cells of a CDP cookie.
+fn cookie_cells(c: &Value) -> [String; 8] {
+    let s = |k: &str| c[k].as_str().unwrap_or_default().to_owned();
+    let yes = |k: &str| {
+        if c[k].as_bool() == Some(true) {
+            "✓"
+        } else {
+            ""
+        }
+        .to_owned()
+    };
+    let expires = match c["expires"].as_f64() {
+        Some(e) if e > 0. => events::local_time(e as i64, "%b %-d %Y %H:%M"),
+        _ => "Session".to_owned(),
+    };
+    [
+        s("name"),
+        s("domain"),
+        s("path"),
+        s("value"),
+        yes("secure"),
+        yes("httpOnly"),
+        s("sameSite"),
+        expires,
+    ]
+}
 
 /// A `browser.ls` row.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -128,7 +187,46 @@ pub(super) struct BrowserView {
     form_name: Entity<InputState>,
     form: Option<Form>,
     debounce: Debounce,
+    /// The detail section shown (`SECTIONS`).
+    section: usize,
+    /// The call of a section (cookies, storage, console, screenshot, WebAuthn).
+    inspect_task: Option<Task<()>>,
+    inspect_error: Option<String>,
+    cookie_domain: Entity<InputState>,
+    cookie_reveal: bool,
+    cookie_table: Entity<TableState<Grid>>,
+    cookies_loaded: bool,
+    cookie_import: Option<Entity<EditorState>>,
+    storage_origin: Entity<InputState>,
+    storage_reveal: bool,
+    storage_local: Entity<EditorState>,
+    storage_session: Entity<EditorState>,
+    js: Entity<EditorState>,
+    cdp_method: Entity<InputState>,
+    cdp_params: Entity<EditorState>,
+    cdp_page: bool,
+    console_out: Entity<EditorState>,
+    shot_full: bool,
+    shot: Option<String>,
+    webauthn: [bool; 3],
+    webauthn_reply: Option<Value>,
+    /// The Engine… card: `browser.engine_check`, and the install options.
+    engine: Option<Value>,
+    engine_open: bool,
+    engine_widevine: bool,
+    engine_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A read-only JSON editor box.
+fn json_editor(window: &mut Window, cx: &mut App) -> Entity<EditorState> {
+    cx.new(|cx| {
+        let mut e = EditorState::new(window, cx)
+            .line_number(false)
+            .soft_wrap(true);
+        highlight::install(&mut e, "json", cx);
+        e
+    })
 }
 
 impl EventEmitter<ToolEvent> for BrowserView {}
@@ -164,6 +262,7 @@ impl BrowserView {
                     view.selected = Some(p.name.clone());
                     view.form = None;
                     view.confirm_delete = None;
+                    view.clear_inspect();
                     cx.notify();
                 }
             }),
@@ -197,8 +296,302 @@ impl BrowserView {
             form_name,
             form: None,
             debounce: Debounce::default(),
+            section: 0,
+            inspect_task: None,
+            inspect_error: None,
+            cookie_domain: field("Domain (optional)", window, cx),
+            cookie_reveal: false,
+            cookie_table: grid::state(Grid::new(&COOKIE_COLS), window, cx),
+            cookies_loaded: false,
+            cookie_import: None,
+            storage_origin: field("https://app.example", window, cx),
+            storage_reveal: false,
+            storage_local: json_editor(window, cx),
+            storage_session: json_editor(window, cx),
+            js: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .line_number(false)
+                    .soft_wrap(true)
+                    .placeholder("document.title")
+            }),
+            cdp_method: field("Network.getAllCookies", window, cx),
+            cdp_params: cx.new(|cx| {
+                let mut e = EditorState::new(window, cx)
+                    .line_number(false)
+                    .soft_wrap(true)
+                    .placeholder("{}");
+                highlight::install(&mut e, "json", cx);
+                e
+            }),
+            cdp_page: false,
+            console_out: json_editor(window, cx),
+            shot_full: false,
+            shot: None,
+            webauthn: [false; 3],
+            webauthn_reply: None,
+            engine: None,
+            engine_open: false,
+            engine_widevine: false,
+            engine_task: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Drops what the sections showed for the previous profile.
+    fn clear_inspect(&mut self) {
+        self.inspect_task = None;
+        self.inspect_error = None;
+        self.cookies_loaded = false;
+        self.cookie_import = None;
+        self.shot = None;
+        self.webauthn_reply = None;
+    }
+
+    /// Runs a section call on the selected profile (`name` is added to `args`).
+    fn inspect<T: serde::de::DeserializeOwned + Send + 'static>(
+        &mut self,
+        f: &'static str,
+        rw: bool,
+        mut args: Value,
+        done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self.selected.clone() else {
+            return;
+        };
+        args["name"] = json!(name);
+        self.inspect_error = None;
+        self.inspect_task = Some(shared::request(
+            window,
+            cx,
+            rw,
+            f,
+            args,
+            move |view: &mut Self, result: Result<T, String>, window, cx| {
+                view.inspect_task = None;
+                match result {
+                    Ok(v) => done(view, v, window, cx),
+                    Err(e) => view.inspect_error = Some(e),
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    fn load_cookies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut args = json!({"reveal": self.cookie_reveal});
+        let domain = self.cookie_domain.read(cx).value().trim().to_owned();
+        if !domain.is_empty() {
+            args["domain"] = json!(domain);
+        }
+        // A reveal is audited: the read-write session.
+        let rw = self.cookie_reveal;
+        self.inspect(
+            "browser.cookies",
+            rw,
+            args,
+            |view: &mut Self, v: Items<Value>, _, cx| {
+                let rows: Vec<GridRow> = v
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| GridRow::new(i, cookie_cells(c)))
+                    .collect();
+                view.cookies_loaded = true;
+                view.cookie_table.update(cx, |t, cx| {
+                    t.delegate_mut().set_rows(rows);
+                    cx.notify();
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn import_cookies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.cookie_import else {
+            return;
+        };
+        let cookies = match serde_json::from_str::<Value>(&editor.read(cx).value()) {
+            Ok(v @ Value::Array(_)) => v,
+            Ok(_) => {
+                self.inspect_error =
+                    Some("Cookies: a JSON array of CDP CookieParam objects.".into());
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.inspect_error = Some(format!("Cookies JSON: {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.inspect(
+            "browser.set_cookies",
+            true,
+            json!({"cookies": cookies}),
+            |view: &mut Self, _: Value, window, cx| {
+                view.cookie_import = None;
+                view.load_cookies(window, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn load_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let origin = match self.storage_origin.read(cx).value().trim() {
+            "" => origin_of(&self.url.read(cx).value()),
+            o => o.to_owned(),
+        };
+        if origin.is_empty() {
+            self.inspect_error = Some("Enter the origin, like https://app.example.".into());
+            cx.notify();
+            return;
+        }
+        let rw = self.storage_reveal;
+        self.inspect(
+            "browser.storage",
+            rw,
+            json!({"origin": origin, "reveal": self.storage_reveal}),
+            |view: &mut Self, v: Value, window, cx| {
+                let pretty = |x: &Value| serde_json::to_string_pretty(x).unwrap_or_default();
+                let (local, session) = (pretty(&v["local"]), pretty(&v["session"]));
+                view.storage_local
+                    .update(cx, |e, cx| e.set_value(local, window, cx));
+                view.storage_session
+                    .update(cx, |e, cx| e.set_value(session, window, cx));
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn show_output(&mut self, v: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let text = serde_json::to_string_pretty(v).unwrap_or_default();
+        self.console_out
+            .update(cx, |e, cx| e.set_value(text, window, cx));
+    }
+
+    fn run_js(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let js = self.js.read(cx).value().trim().to_owned();
+        if js.is_empty() {
+            return;
+        }
+        self.inspect(
+            "browser.eval",
+            true,
+            json!({"js": js}),
+            |view: &mut Self, v: Value, window, cx| view.show_output(&v["value"], window, cx),
+            window,
+            cx,
+        );
+    }
+
+    fn run_cdp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let method = self.cdp_method.read(cx).value().trim().to_owned();
+        if method.is_empty() {
+            self.inspect_error = Some("Enter a CDP method like Page.getFrameTree.".into());
+            cx.notify();
+            return;
+        }
+        let params = match self.cdp_params.read(cx).value().trim() {
+            "" => json!({}),
+            text => match serde_json::from_str::<Value>(text) {
+                Ok(v @ Value::Object(_)) => v,
+                _ => {
+                    self.inspect_error = Some("CDP params: a JSON object.".into());
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        self.inspect(
+            "browser.cdp",
+            true,
+            json!({"method": method, "params": params, "page": self.cdp_page}),
+            |view: &mut Self, v: Value, window, cx| view.show_output(&v, window, cx),
+            window,
+            cx,
+        );
+    }
+
+    fn screenshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspect(
+            "browser.shot",
+            true,
+            json!({"full": self.shot_full}),
+            |view: &mut Self, v: Value, _, _| {
+                view.shot = v["path"].as_str().map(str::to_owned);
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn set_webauthn(&mut self, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let [up, uv, sig] = self.webauthn;
+        let args = if reset {
+            json!({"reset": true})
+        } else {
+            json!({"bad_up": up, "bad_uv": uv, "bogus_signature": sig})
+        };
+        self.inspect(
+            "browser.webauthn",
+            true,
+            args,
+            move |view: &mut Self, v: Value, _, _| {
+                if reset {
+                    view.webauthn = [false; 3];
+                }
+                view.webauthn_reply = Some(v);
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn engine_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.engine_open = true;
+        self.engine_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "browser.engine_check",
+            json!({}),
+            |view: &mut Self, result: Result<Value, String>, _, _| {
+                view.engine_task = None;
+                match result {
+                    Ok(v) => view.engine = Some(v),
+                    Err(e) => view.error = Some(e),
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    fn engine_install(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        // Not abortable: a cut download leaves a half-written cache.
+        self.engine_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "browser.engine_install",
+            json!({"force": force, "widevine": self.engine_widevine}),
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.engine_task = None;
+                match result {
+                    Ok(_) => {
+                        cx.emit(ToolEvent::Info("Browser engine installed".into()));
+                        view.engine_check(window, cx);
+                    }
+                    Err(e) => view.error = Some(e),
+                }
+            },
+        ));
+        cx.notify();
     }
 
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -228,6 +621,11 @@ impl BrowserView {
         self.confirm_delete = None;
         self.form = None;
         self.debounce.cancel();
+        self.section = 0;
+        self.clear_inspect();
+        self.engine = None;
+        self.engine_open = false;
+        self.engine_task = None;
         fill(&self.url, "", window, cx);
         fill(&self.form_name, "", window, cx);
         self.rebuild_table(cx);
@@ -618,6 +1016,20 @@ impl BrowserView {
                     .disabled(self.list_task.is_some())
                     .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
             )
+            .child(
+                widgets::button("browser-engine", "Engine…", cx)
+                    .ghost()
+                    .selected(self.engine_open)
+                    .tooltip("The browser engine: version, updates, install")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if view.engine_open {
+                            view.engine_open = false;
+                            cx.notify();
+                        } else {
+                            view.engine_check(window, cx);
+                        }
+                    })),
+            )
             .child(div().flex_1())
             .child(widgets::label(summary, cx))
     }
@@ -816,13 +1228,402 @@ impl BrowserView {
                             .on_click(cx.listener(|view, _, window, cx| view.open_url(window, cx))),
                     ),
             );
+        let labels: Vec<SharedString> = SECTIONS.iter().map(|&l| l.into()).collect();
+        let tabs = widgets::tabs(
+            "browser-detail-tab",
+            &labels,
+            self.section,
+            true,
+            cx,
+            |view: &mut Self, i, _, cx| {
+                view.section = i;
+                view.inspect_error = None;
+                cx.notify();
+            },
+        );
+        let body = if self.section == 0 {
+            v_flex()
+                .gap_4()
+                .child(props)
+                .child(actions)
+                .children(confirm)
+                .child(open)
+        } else if !running {
+            v_flex().gap_2().child(
+                div()
+                    .text_color(t.muted_foreground)
+                    .child("Start the profile first: this section reads its live page."),
+            )
+        } else {
+            self.section_view(cx)
+        };
         v_flex()
             .gap_4()
             .child(header)
-            .child(props)
-            .child(actions)
-            .children(confirm)
-            .child(open)
+            .child(tabs)
+            .when_some(self.inspect_error.clone(), |el, e| {
+                el.child(widgets::banner(e, t.danger))
+            })
+            .child(body)
+    }
+
+    /// The selected section of a running profile.
+    fn section_view(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let busy = self.inspect_task.is_some();
+        let boxed = |e: &Entity<EditorState>, name: &'static str, h: f32, readonly: bool| {
+            div()
+                .h(px(h))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(t.border)
+                .overflow_hidden()
+                .child(
+                    Editor::new(e)
+                        .bordered(false)
+                        .readonly(readonly)
+                        .aria_label(name)
+                        .h(relative(1.)),
+                )
+        };
+        match self.section {
+            1 => v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(widgets::input(&self.cookie_domain, "Cookie domain", cx)))
+                        .child(
+                            Checkbox::new("browser-cookie-reveal")
+                                .label("Reveal")
+                                .checked(self.cookie_reveal)
+                                .tooltip("Show cookie values (audited)")
+                                .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                    view.cookie_reveal = *on;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            widgets::button("browser-cookies", "Load", cx)
+                                .loading(busy)
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, window, cx| view.load_cookies(window, cx))),
+                        ),
+                )
+                .child(div().h(px(260.)).child(if self.cookies_loaded {
+                    grid::table(&self.cookie_table, cx)
+                        .accessibility_label("Profile cookies")
+                        .into_any_element()
+                } else {
+                    div().text_color(t.muted_foreground).child("Load lists the page's cookies.").into_any_element()
+                }))
+                .child(match &self.cookie_import {
+                    None => h_flex().child(
+                        widgets::button("browser-cookie-import", "Import JSON…", cx)
+                            .ghost()
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.cookie_import = Some(cx.new(|cx| {
+                                    let mut e = EditorState::new(window, cx)
+                                        .line_number(false)
+                                        .soft_wrap(true)
+                                        .placeholder(r#"[{"name":"sid","value":"…","domain":"app.example","path":"/"}]"#);
+                                    highlight::install(&mut e, "json", cx);
+                                    e
+                                }));
+                                cx.notify();
+                            })),
+                    ),
+                    Some(editor) => v_flex()
+                        .gap_2()
+                        .child(widgets::label("CDP CookieParam array", cx))
+                        .child(boxed(editor, "Cookies to import", 120., false))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    widgets::button("browser-cookie-set", "Set cookies", cx)
+                                        .primary()
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|view, _, window, cx| view.import_cookies(window, cx))),
+                                )
+                                .child(
+                                    widgets::button("browser-cookie-cancel", "Cancel", cx)
+                                        .ghost()
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.cookie_import = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                }),
+            2 => v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(widgets::input(&self.storage_origin, "Storage origin", cx)))
+                        .child(
+                            Checkbox::new("browser-storage-reveal")
+                                .label("Reveal")
+                                .checked(self.storage_reveal)
+                                .tooltip("Show stored values (audited)")
+                                .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                    view.storage_reveal = *on;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            widgets::button("browser-storage", "Load", cx)
+                                .loading(busy)
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, window, cx| view.load_storage(window, cx))),
+                        ),
+                )
+                .child(widgets::prop_label("localStorage", cx))
+                .child(boxed(&self.storage_local, "localStorage", 160., true))
+                .child(widgets::prop_label("sessionStorage", cx))
+                .child(boxed(&self.storage_session, "sessionStorage", 160., true)),
+            3 => v_flex()
+                .gap_2()
+                .child(widgets::prop_label("JavaScript", cx))
+                .child(boxed(&self.js, "JavaScript", 90., false))
+                .child(
+                    h_flex().child(
+                        widgets::button("browser-eval", "Run", cx)
+                            .primary()
+                            .loading(busy)
+                            .disabled(busy)
+                            .tooltip("Evaluate in the page (promises awaited)")
+                            .on_click(cx.listener(|view, _, window, cx| view.run_js(window, cx))),
+                    ),
+                )
+                .child(widgets::prop_label("CDP", cx))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(widgets::input(&self.cdp_method, "CDP method", cx)))
+                        .child(
+                            Checkbox::new("browser-cdp-page")
+                                .label("Page target")
+                                .checked(self.cdp_page)
+                                .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                    view.cdp_page = *on;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(boxed(&self.cdp_params, "CDP params", 70., false))
+                .child(
+                    h_flex().child(
+                        widgets::button("browser-cdp", "Send", cx)
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, window, cx| view.run_cdp(window, cx))),
+                    ),
+                )
+                .child(widgets::prop_label("Result", cx))
+                .child(boxed(&self.console_out, "Console result", 200., true)),
+            4 => v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            widgets::button("browser-shot", "Capture", cx)
+                                .primary()
+                                .loading(busy)
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, window, cx| view.screenshot(window, cx))),
+                        )
+                        .child(
+                            Checkbox::new("browser-shot-full")
+                                .label("Full page")
+                                .checked(self.shot_full)
+                                .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                    view.shot_full = *on;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when_some(self.shot.clone(), |el, path| {
+                    let (copy, reveal) = (path.clone(), path.clone());
+                    el.child(
+                        div()
+                            .w_full()
+                            .h(px(320.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(t.border)
+                            .overflow_hidden()
+                            .child(
+                                img(std::path::PathBuf::from(&path))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().child(path))
+                            .child(
+                                widgets::button("browser-shot-copy", "Copy path", cx)
+                                    .ghost()
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                                    }),
+                            )
+                            .child(
+                                widgets::button("browser-shot-reveal", "Reveal in Finder", cx)
+                                    .ghost()
+                                    .on_click(move |_, _, _| {
+                                        let _ = std::process::Command::new("open").arg("-R").arg(&reveal).spawn();
+                                    }),
+                            ),
+                    )
+                }),
+            _ => {
+                let flag = |i: usize, id: &'static str, label: &'static str| {
+                    Checkbox::new(id)
+                        .label(label)
+                        .checked(self.webauthn[i])
+                        .on_click(cx.listener(move |view, on: &bool, _, cx| {
+                            view.webauthn[i] = *on;
+                            cx.notify();
+                        }))
+                };
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_color(t.muted_foreground)
+                            .child("Bend the page's virtual authenticator for the next WebAuthn ceremonies."),
+                    )
+                    .child(flag(0, "browser-wa-up", "User presence off (bad UP)"))
+                    .child(flag(1, "browser-wa-uv", "User verification off (bad UV)"))
+                    .child(flag(2, "browser-wa-sig", "Bogus signature"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                widgets::button("browser-wa-apply", "Apply", cx)
+                                    .primary()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|view, _, window, cx| view.set_webauthn(false, window, cx))),
+                            )
+                            .child(
+                                widgets::button("browser-wa-reset", "Reset", cx)
+                                    .ghost()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|view, _, window, cx| view.set_webauthn(true, window, cx))),
+                            ),
+                    )
+                    .when_some(self.webauthn_reply.as_ref(), |el, r| {
+                        let on = |k: &str| if r[k].as_bool() == Some(true) { "on" } else { "off" };
+                        el.child(widgets::prop(
+                            "Applied",
+                            format!(
+                                "bad UP {} · bad UV {} · bogus signature {}",
+                                on("isBadUP"),
+                                on("isBadUV"),
+                                on("isBogusSignature")
+                            ),
+                            cx,
+                        ))
+                    })
+            }
+        }
+    }
+
+    /// The Engine… card.
+    fn engine_card(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let busy = self.engine_task.is_some();
+        let info = self.engine.as_ref();
+        let installed = info.is_some_and(|v| {
+            v.get("installed")
+                .is_some_and(|i| !i.is_null() && i != &json!(false) && i != &json!(""))
+        });
+        let sync = info.is_some_and(|v| v["sync_needed"].as_bool() == Some(true));
+        let props: Vec<(String, String)> = info
+            .and_then(Value::as_object)
+            .map(|o| {
+                o.iter()
+                    .map(|(k, v)| {
+                        let text = match v {
+                            Value::String(s) => s.clone(),
+                            Value::Null => "—".into(),
+                            other => other.to_string(),
+                        };
+                        (k.replace('_', " "), text)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        v_flex()
+            .mx_3()
+            .my_2()
+            .p_3()
+            .gap_1()
+            .rounded(t.radius)
+            .border_1()
+            .border_color(t.border)
+            .child(widgets::heading("Browser engine", cx))
+            .when(info.is_none(), |el| {
+                el.child(widgets::label(if busy { "Checking…" } else { "—" }, cx))
+            })
+            .children(props.into_iter().map(|(k, v)| {
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w(px(140.))
+                            .flex_none()
+                            .text_color(t.muted_foreground)
+                            .child(k),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(t.mono_font_family.clone())
+                            .child(v),
+                    )
+            }))
+            .when(sync, |el| {
+                el.child(div().text_color(t.warning).child(
+                    "The engine fork must sync upstream before fresh installs (sync_needed).",
+                ))
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        widgets::button(
+                            "browser-engine-install",
+                            if installed { "Reinstall" } else { "Install" },
+                            cx,
+                        )
+                        .primary()
+                        .loading(busy)
+                        .disabled(busy)
+                        .tooltip("Downloads the engine into the per-user cache (takes a while)")
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| view.engine_install(installed, window, cx),
+                        )),
+                    )
+                    .child(
+                        Checkbox::new("browser-engine-widevine")
+                            .label("Widevine")
+                            .checked(self.engine_widevine)
+                            .tooltip("Also fetch the Widevine CDM")
+                            .on_click(cx.listener(|view, on: &bool, _, cx| {
+                                view.engine_widevine = *on;
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     fn form(&self, form: &Form, cx: &Context<Self>) -> Div {
@@ -939,6 +1740,7 @@ impl Render for BrowserView {
         };
         widgets::island(cx)
             .child(self.toolbar(cx))
+            .when(self.engine_open, |el| el.child(self.engine_card(cx)))
             .when_some(self.list_error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
             })
@@ -975,5 +1777,29 @@ impl Render for BrowserView {
                         ),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` exports its own `test` attribute; tests here are plain ones.
+    use std::prelude::v1::test;
+
+    #[test]
+    fn origins_and_cookie_cells() {
+        assert_eq!(
+            origin_of("https://a.test:8443/x?y#z"),
+            "https://a.test:8443"
+        );
+        assert_eq!(origin_of(" http://a.test "), "http://a.test");
+        assert_eq!(origin_of("about:blank"), "");
+        assert_eq!(origin_of("file:///tmp/x"), "");
+        let c = json!({"name": "sid", "domain": ".a.test", "path": "/", "value": "v", "secure": true, "httpOnly": false, "sameSite": "Lax", "expires": -1});
+        let cells = cookie_cells(&c);
+        assert_eq!(cells[0], "sid");
+        assert_eq!(cells[4], "✓");
+        assert_eq!(cells[5], "");
+        assert_eq!(cells[7], "Session");
     }
 }
