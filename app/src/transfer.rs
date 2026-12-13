@@ -476,6 +476,26 @@ impl Desktop {
     }
 }
 
+/// One CSV record of `fields` with its line end: a field holding `,` `"` CR or LF is quoted,
+/// its `"` doubled.
+pub(super) fn csv_line(fields: &[&str]) -> String {
+    let mut out = String::new();
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if f.contains([',', '"', '\r', '\n']) {
+            out.push('"');
+            out.push_str(&f.replace('"', "\"\""));
+            out.push('"');
+        } else {
+            out.push_str(f);
+        }
+    }
+    out.push('\n');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +522,14 @@ mod tests {
         );
         assert_eq!(fs::read(&path).expect("copy"), b"{\"log\":1}");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn csv_quotes_only_what_needs_it() {
+        assert_eq!(
+            csv_line(&["a", "b,c", "d\"e", "x\ny"]),
+            "a,\"b,c\",\"d\"\"e\",\"x\ny\"\n"
+        );
+        assert_eq!(csv_line(&[]), "\n");
     }
 }

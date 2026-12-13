@@ -576,6 +576,8 @@ pub(super) struct JobRow {
     pub status: i64,
     pub len: i64,
     pub wc: i64,
+    /// Lines of the response.
+    pub lc: i64,
     pub ms: i64,
     pub anomaly: f64,
     pub label: String,
@@ -604,6 +606,9 @@ impl JobRow {
 #[derive(Deserialize)]
 pub(super) struct JobRows {
     pub items: Vec<JobRow>,
+    /// `next`: the cursor of the following page, when there is one.
+    #[serde(default)]
+    pub meta: Value,
 }
 
 /// The job number of a `kage://job/N` handle (or a bare number).

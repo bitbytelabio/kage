@@ -7,7 +7,6 @@ use std::{
     collections::HashSet,
     io,
     path::{Path, PathBuf},
-    rc::Rc,
     sync::{Arc, LazyLock, Mutex},
 };
 
@@ -32,7 +31,7 @@ use serde_json::{Value, json};
 use super::{
     actions::SendRequest,
     api_client::{Edited, GraphqlClient, GraphqlForm, GrpcClient, GrpcForm},
-    comparer::diff_lines,
+    comparer::{DiffView, diff_lines, diff_view},
     events, field, fill,
     history::table::sender,
     httpx, identity, live,
@@ -455,39 +454,6 @@ fn reflection_pattern(reflections: &[Reflection]) -> String {
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     let alternation: Vec<String> = values.into_iter().map(regex::escape).collect();
     format!("(?:{})", alternation.join("|"))
-}
-
-/// The inline diff of the shown response against the previous send.
-struct DiffView {
-    header: String,
-    lines: Rc<Vec<SharedString>>,
-}
-
-/// The diff view of a `diff` reply (`text_diff: line`).
-fn diff_view(v: &Value) -> DiffView {
-    let similarity = (v["similarity"].as_f64().unwrap_or(0.) * 100.).round();
-    let status = if v["status_equal"].as_bool() == Some(false) {
-        "different"
-    } else {
-        "same"
-    };
-    let changes = v["changed"].as_array().map_or(0, Vec::len);
-    let mut header = format!("≈{similarity}% · status {status} · {changes} JSON changes");
-    if v["text"]["truncated"].as_bool() == Some(true) {
-        header.push_str(" · more hunks not shown");
-    }
-    let lines = v["text"]["hunks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .flat_map(|h| h.split('\n'))
-        .map(|l| SharedString::from(l.to_owned()))
-        .collect();
-    DiffView {
-        header,
-        lines: Rc::new(lines),
-    }
 }
 
 /// A history message as text to search: head and body, the head only when binary.

@@ -302,6 +302,39 @@ impl ComparerView {
     }
 }
 
+/// A `diff` reply (`text_diff: line`) as a header line and unified diff lines.
+pub(super) struct DiffView {
+    pub(super) header: String,
+    pub(super) lines: Rc<Vec<SharedString>>,
+}
+
+/// The diff view of a `diff` reply (`text_diff: line`).
+pub(super) fn diff_view(v: &serde_json::Value) -> DiffView {
+    let similarity = (v["similarity"].as_f64().unwrap_or(0.) * 100.).round();
+    let status = if v["status_equal"].as_bool() == Some(false) {
+        "different"
+    } else {
+        "same"
+    };
+    let changes = v["changed"].as_array().map_or(0, Vec::len);
+    let mut header = format!("≈{similarity}% · status {status} · {changes} JSON changes");
+    if v["text"]["truncated"].as_bool() == Some(true) {
+        header.push_str(" · more hunks not shown");
+    }
+    let lines = v["text"]["hunks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .flat_map(|h| h.split('\n'))
+        .map(|l| SharedString::from(l.to_owned()))
+        .collect();
+    DiffView {
+        header,
+        lines: Rc::new(lines),
+    }
+}
+
 /// Unified diff `lines`, coloured: `+` added, `-` removed, `@` hunk headers.
 pub(super) fn diff_lines(
     id: &'static str,

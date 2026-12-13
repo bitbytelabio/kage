@@ -21,17 +21,22 @@ use gpui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use kage_query::url::contains_ci;
+
 use super::{
     api_client::header_lines,
+    comparer::{DiffView, diff_lines, diff_view},
     field, fill,
     grid::{self, Grid, GridRow},
     highlight,
     history::table::sender,
     httpx, identity,
-    live::Job,
-    message::{Message, MessageView, Part, raw_text},
+    live::{self, Api, Job},
+    message::{self, Message, MessageView, Part, raw_text},
+    preferences::Tool,
     shared::{self, Debounce, Handoff, Items, JobRow, JobRows, ToolEvent},
     theme::{CAPTION, Typeset},
+    transfer::csv_line,
     websocket::{WsHandoff, WsMsg},
     widgets,
     ws_transcript::WsTranscript,
@@ -72,7 +77,20 @@ const PAYLOAD_TYPES: &[&str] = &[
     "Null payloads",
     "URL bypass",
     "XSS cheat sheet",
+    "Runtime file",
+    "Dates",
+    "Brute forcer",
 ];
+/// Brute forcer sets larger than this are refused before the attack starts.
+const MAX_BRUTE: u64 = 1_000_000;
+const REDIRECT_MODES: &[&str] = &["Never", "On-site only", "In-scope only", "Always"];
+const REDIRECT_KEYS: [&str; 4] = ["never", "on_site", "in_scope", "always"];
+/// The Grep - Extract pattern of a redirect's target.
+const LOCATION_EXTRACT: &str = "(?im)^location:[ \\t]*([^\\r\\n]*)";
+/// Rows one `job.rows` page brings.
+const ROWS_PAGE: i64 = 5000;
+/// Rows an attack keeps (the daemon's own cap).
+const MAX_ROWS: usize = 200_000;
 /// `xss:` generator categories (the daemon rejects an unknown one with the real list).
 const XSS_CATEGORIES: &[&str] = &[
     "all",
@@ -141,6 +159,7 @@ const RULES: &[&str] = &[
     "Upper",
     "Lower",
     "Reverse",
+    "Skip if matches regex",
 ];
 const ENCODINGS: &[&str] = &["url", "urlall", "base64", "base64url", "hex", "html"];
 const HASHES: &[&str] = &["md5", "sha1", "sha256"];
@@ -171,8 +190,18 @@ fn rule_spec(kind: usize, arg: &str, arg2: &str, pick: usize) -> Result<String, 
         "Hash" => format!("hash:{}", HASHES[pick.min(HASHES.len() - 1)]),
         "Upper" => "upper".into(),
         "Lower" => "lower".into(),
-        _ => "reverse".into(),
+        "Reverse" => "reverse".into(),
+        _ => {
+            need(arg)?;
+            regex::Regex::new(arg).map_err(|e| format!("Skip regex: {e}"))?;
+            format!("skip:{arg}")
+        }
     })
+}
+
+/// Payloads `chars:CHARSET:LEN` makes: `None` past `u64`.
+fn brute_count(charset: &str, length: u32) -> Option<u64> {
+    (charset.chars().count() as u64).checked_pow(length)
 }
 
 /// The payload list of a Simple list: one payload per non-empty line.
@@ -314,6 +343,18 @@ struct PayloadSet {
     xss_browser: usize,
     /// Only vectors that run without user interaction.
     xss_no_interaction: bool,
+    /// Runtime file: a path the daemon reads (a hosted file's).
+    path: Entity<InputState>,
+    date_from: Entity<InputState>,
+    date_to: Entity<InputState>,
+    date_format: Entity<InputState>,
+    date_step: Entity<InputState>,
+    charset: Entity<InputState>,
+    length: Entity<InputState>,
+    /// Numbers: zero-padded to this many digits (0 = none).
+    width: Entity<InputState>,
+    /// This set's processing rules, in order.
+    process: Vec<String>,
 }
 
 /// The `xss:` generator for the picked category, browser (0 = any) and interaction filter.
@@ -356,7 +397,56 @@ impl PayloadSet {
             xss_category: 0,
             xss_browser: 0,
             xss_no_interaction: true,
+            path: field("Hosted file path", window, cx),
+            date_from: number("From (YYYY-MM-DD)", "2024-01-01", window, cx),
+            date_to: number("To (YYYY-MM-DD)", "2024-01-31", window, cx),
+            date_format: number("YYYY-MM-DD", "YYYY-MM-DD", window, cx),
+            date_step: number("Days", "1", window, cx),
+            charset: number(
+                "Characters",
+                "abcdefghijklmnopqrstuvwxyz0123456789",
+                window,
+                cx,
+            ),
+            length: number("Length", "4", window, cx),
+            width: number("Width", "0", window, cx),
+            process: Vec::new(),
         }
+    }
+
+    /// A new set holding this one's settings (Duplicate attack).
+    fn copy(&self, window: &mut Window, cx: &mut App) -> Self {
+        let mut out = Self::new(window, cx);
+        let text = |f: &Entity<InputState>, cx: &App| f.read(cx).value().to_string();
+        for (from, to) in [
+            (&self.from, &out.from),
+            (&self.to, &out.to),
+            (&self.step, &out.step),
+            (&self.count, &out.count),
+            (&self.attacker, &out.attacker),
+            (&self.allowed, &out.allowed),
+            (&self.path, &out.path),
+            (&self.date_from, &out.date_from),
+            (&self.date_to, &out.date_to),
+            (&self.date_format, &out.date_format),
+            (&self.date_step, &out.date_step),
+            (&self.charset, &out.charset),
+            (&self.length, &out.length),
+            (&self.width, &out.width),
+        ] {
+            let value = text(from, cx);
+            fill(to, value, window, cx);
+        }
+        let list = self.list.read(cx).value().to_string();
+        out.list.update(cx, |l, cx| l.set_value(list, window, cx));
+        out.kind = self.kind;
+        out.url_list = self.url_list;
+        out.url_tag = self.url_tag;
+        out.xss_category = self.xss_category;
+        out.xss_browser = self.xss_browser;
+        out.xss_no_interaction = self.xss_no_interaction;
+        out.process = self.process.clone();
+        out
     }
 
     /// The set as `job.start` takes it: an array, or a `num:` / `null:` / `url:` / `xss:`
@@ -378,15 +468,20 @@ impl PayloadSet {
                 Ok(json!(items))
             }
             1 => {
-                let (from, to, step) = (
+                let (from, to, step, width) = (
                     int(&self.from, "From")?,
                     int(&self.to, "To")?,
                     int(&self.step, "Step")?,
+                    int(&self.width, "Width")?,
                 );
                 if step <= 0 {
                     return Err("Step must be positive.".into());
                 }
-                Ok(json!(format!("num:{from}..{to}:{step}")))
+                if width > 0 {
+                    Ok(json!(format!("num:{from}..{to}:{step}:{width}")))
+                } else {
+                    Ok(json!(format!("num:{from}..{to}:{step}")))
+                }
             }
             2 => {
                 let n = int(&self.count, "Count")?;
@@ -413,16 +508,63 @@ impl PayloadSet {
                     URL_LISTS[self.url_list]
                 )))
             }
-            _ => Ok(json!(xss_spec(
+            4 => Ok(json!(xss_spec(
                 self.xss_category,
                 self.xss_browser,
                 self.xss_no_interaction
             ))),
+            5 => {
+                let path = self.path.read(cx).value().trim().to_owned();
+                if path.is_empty() {
+                    return Err("Pick a file.".into());
+                }
+                Ok(json!(format!("file:{path}")))
+            }
+            6 => {
+                let text = |f: &Entity<InputState>| f.read(cx).value().trim().to_owned();
+                let (from, to, format) = (
+                    text(&self.date_from),
+                    text(&self.date_to),
+                    text(&self.date_format),
+                );
+                let step = int(&self.date_step, "Step")?;
+                if step <= 0 {
+                    return Err("Step must be positive.".into());
+                }
+                if from.is_empty() || to.is_empty() {
+                    return Err("Enter the first and last dates as YYYY-MM-DD.".into());
+                }
+                let format = if format.is_empty() {
+                    "YYYY-MM-DD".to_owned()
+                } else {
+                    format
+                };
+                Ok(json!(format!("date:{from}..{to}:{format}/{step}d")))
+            }
+            _ => {
+                let charset = self.charset.read(cx).value().to_string();
+                let length = int(&self.length, "Length")?;
+                if charset.is_empty() || charset.contains(':') {
+                    return Err("Enter the characters (no ':').".into());
+                }
+                let length = u32::try_from(length)
+                    .ok()
+                    .filter(|l| (1..=32).contains(l))
+                    .ok_or_else(|| "Length must be 1 to 32.".to_owned())?;
+                if brute_count(&charset, length).is_none_or(|n| n > MAX_BRUTE) {
+                    return Err(format!(
+                        "More than {MAX_BRUTE} payloads: shorten the length or the characters."
+                    ));
+                }
+                Ok(json!(format!("chars:{charset}:{length}")))
+            }
         }
     }
 }
 
 struct Attack {
+    /// Stable identity: callbacks find the attack by it after tabs close or move.
+    key: usize,
     name: String,
     /// Index into [`MODES`].
     mode: usize,
@@ -443,17 +585,42 @@ struct Attack {
     editor: Entity<MessageView>,
     sets: Vec<PayloadSet>,
     position: usize,
-    process: Vec<String>,
     rule_kind: usize,
     rule_pick: usize,
     rule_arg: Entity<InputState>,
     rule_arg2: Entity<InputState>,
     url_encode: bool,
+    /// Settings: Grep - Match and Grep - Extract patterns, one per line.
+    grep: Entity<EditorState>,
+    extract: Entity<EditorState>,
+    /// Index into [`REDIRECT_MODES`].
+    redirects: usize,
+    max_hops: Entity<InputState>,
+    retries: Entity<InputState>,
+    settings_open: bool,
     job: Option<i64>,
     job_state: String,
     job_progress: (i64, i64),
     rows: Vec<JobRow>,
+    /// The last row read while the job runs (`job.rows --after`).
+    rows_after: Option<i64>,
+    /// Every row was read after the job ended (anomaly scores settle then).
+    rows_complete: bool,
     results: Entity<TableState<Grid>>,
+    /// Results filter: status and payload substrings, grep hits only, errors hidden, a
+    /// minimum anomaly score.
+    filter_status: Entity<InputState>,
+    filter_payload: Entity<InputState>,
+    filter_anomaly: Entity<InputState>,
+    grep_only: bool,
+    hide_errors: bool,
+    /// The exchange rows are compared against (Diff vs baseline).
+    baseline: Option<String>,
+    /// 0 request and response, 1 diff vs baseline.
+    detail: usize,
+    diff: Option<DiffView>,
+    diff_task: Option<Task<()>>,
+    export_task: Option<Task<()>>,
     result_request: Entity<MessageView>,
     result_response: Entity<MessageView>,
     /// WebSocket mode: the handshake headers, the frames sent before the payload frame, and
@@ -471,10 +638,29 @@ struct Attack {
     error: Option<String>,
 }
 
+/// An attack tab's name being edited.
+struct Rename {
+    key: usize,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+/// A `file.ls` row (Runtime file payloads).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct HostedFile {
+    name: String,
+    path: String,
+}
+
 pub(super) struct IntruderView {
     attacks: Vec<Attack>,
     active: usize,
     next: usize,
+    next_key: usize,
+    renaming: Option<Rename>,
+    hosted: Vec<HostedFile>,
+    hosted_task: Option<Task<()>>,
     file_task: Option<Task<()>>,
     /// Coalesces row refreshes of running attacks.
     debounce: Debounce,
@@ -494,6 +680,10 @@ impl IntruderView {
             attacks: Vec::new(),
             active: 0,
             next: 1,
+            next_key: 0,
+            renaming: None,
+            hosted: Vec::new(),
+            hosted_task: None,
             file_task: None,
             debounce: Debounce::default(),
             job_check: None,
@@ -509,12 +699,38 @@ impl IntruderView {
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.personas
             .load(|v: &mut Self| &mut v.personas, window, cx);
+        self.load_hosted(window, cx);
+    }
+
+    /// Lists the hosted files (Runtime file payloads).
+    fn load_hosted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hosted_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "file.ls",
+            json!({}),
+            |view: &mut Self, result: Result<Items<HostedFile>, String>, _, cx| {
+                view.hosted_task = None;
+                if let Ok(list) = result {
+                    view.hosted = list.items;
+                }
+                cx.notify();
+            },
+        ));
+    }
+
+    fn attack_mut(&mut self, key: usize) -> Option<&mut Attack> {
+        self.attacks.iter_mut().find(|a| a.key == key)
     }
 
     pub(super) fn reset(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.attacks.clear();
         self.active = 0;
         self.next = 1;
+        self.renaming = None;
+        self.hosted.clear();
+        self.hosted_task = None;
         self.file_task = None;
         self.debounce.cancel();
         self.job_check = None;
@@ -529,6 +745,11 @@ impl IntruderView {
     fn new_attack(&mut self, target: &str, window: &mut Window, cx: &mut Context<Self>) -> usize {
         let input = field("https://host:443", window, cx);
         fill(&input, target.to_owned(), window, cx);
+        let key = self.next_key;
+        self.next_key += 1;
+        let send = sender(cx);
+        let menu_send = send.clone();
+        let view = cx.weak_entity();
         let results = grid::state(
             Grid::new(&[
                 ("Request", 70.),
@@ -536,14 +757,81 @@ impl IntruderView {
                 ("Status code", 90.),
                 ("Length", 80.),
                 ("Words", 70.),
+                ("Lines", 70.),
                 ("Time ms", 80.),
                 ("Anomaly", 80.),
+                ("Grep", 160.),
+                ("Extract", 200.),
+                ("Redirects", 80.),
                 ("Error", 200.),
-            ]),
+            ])
+            .menu(Rc::new(move |row, mut menu, _, cx| {
+                let Some(this) = view.upgrade() else {
+                    return menu;
+                };
+                let this = this.read(cx);
+                let Some(a) = this.attacks.iter().find(|a| a.key == key) else {
+                    return menu;
+                };
+                let Some(r) = a.rows.get(row) else {
+                    return menu;
+                };
+                let (x, words) = (r.x.clone(), r.words_text());
+                let url = a.target.read(cx).value().to_string();
+                for tool in [Tool::Repeater, Tool::Comparer] {
+                    let send = menu_send.clone();
+                    let handoff = Handoff::Exchange {
+                        id: x.clone(),
+                        url: url.clone(),
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Send to {}", tool.label()))
+                            .disabled(x.is_empty())
+                            .on_click(move |_, window, cx| {
+                                send(ToolEvent::SendTo(tool, handoff.clone()), window, cx)
+                            }),
+                    );
+                }
+                let is_base = a.baseline.as_deref() == Some(x.as_str());
+                let (v1, v2, base) = (view.clone(), view.clone(), x.clone());
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Set as baseline")
+                            .disabled(x.is_empty() || is_base)
+                            .on_click(move |_, window, cx| {
+                                let base = base.clone();
+                                let _ = v1.update(cx, |v, cx| {
+                                    v.set_baseline(key, Some(base), window, cx)
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Clear baseline")
+                            .disabled(a.baseline.is_none())
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    v2.update(cx, |v, cx| v.set_baseline(key, None, window, cx));
+                            }),
+                    )
+                    .separator();
+                let x2 = x.clone();
+                menu.item(
+                    PopupMenuItem::new("Copy payload").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(words.clone()));
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("Copy exchange id")
+                        .disabled(x.is_empty())
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(x2.clone()));
+                        }),
+                )
+            })),
             window,
             cx,
         );
-        let send = sender(cx);
         let editor = cx.new(|cx| {
             let mut v = MessageView::new("Payload positions", Part::Req, true, window, cx);
             v.set_sender(send.clone());
@@ -565,13 +853,42 @@ impl IntruderView {
             window,
             move |view, table, e: &TableEvent, window, cx| {
                 if let TableEvent::SelectRow(row) = e
-                    && let Some(key) = table.read(cx).delegate().key(*row)
+                    && let Some(row) = table.read(cx).delegate().key(*row)
                 {
-                    view.select_result(ix, key, window, cx);
+                    view.select_result(key, row, window, cx);
                 }
             },
         ));
+        let filters: Vec<Entity<InputState>> = ["Status", "Payload", "Min anomaly"]
+            .into_iter()
+            .map(|p| field(p, window, cx))
+            .collect();
+        for f in &filters {
+            self._subscriptions
+                .push(cx.subscribe(f, move |view, _, e: &InputEvent, cx| {
+                    if matches!(e, InputEvent::Change) {
+                        view.update_results(key, cx);
+                    }
+                }));
+        }
+        let number = |placeholder: &'static str,
+                      value: &'static str,
+                      window: &mut Window,
+                      cx: &mut Context<Self>| {
+            let f = field(placeholder, window, cx);
+            fill(&f, value, window, cx);
+            f
+        };
+        let patterns = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .line_number(false)
+                    .soft_wrap(false)
+                    .placeholder(placeholder)
+            })
+        };
         self.attacks.push(Attack {
+            key,
             name: self.next.to_string(),
             mode: 0,
             script: cx.new(|cx| {
@@ -598,17 +915,34 @@ impl IntruderView {
             editor: editor.clone(),
             sets: vec![PayloadSet::new(window, cx)],
             position: 0,
-            process: Vec::new(),
             rule_kind: 0,
             rule_pick: 0,
             rule_arg: field("Value", window, cx),
             rule_arg2: field("Replacement", window, cx),
             url_encode: true,
+            grep: patterns("Regex per line: rows show which match", window, cx),
+            extract: patterns("Regex per line: rows show group 1", window, cx),
+            redirects: 0,
+            max_hops: number("Max hops", "10", window, cx),
+            retries: number("Retries", "3", window, cx),
+            settings_open: false,
             job: None,
             job_state: String::new(),
             job_progress: (0, 0),
             rows: Vec::new(),
+            rows_after: None,
+            rows_complete: false,
             results,
+            filter_status: filters[0].clone(),
+            filter_payload: filters[1].clone(),
+            filter_anomaly: filters[2].clone(),
+            grep_only: false,
+            hide_errors: false,
+            baseline: None,
+            detail: 0,
+            diff: None,
+            diff_task: None,
+            export_task: None,
             result_request: cx.new(|cx| {
                 let mut v = MessageView::new("Request", Part::Req, false, window, cx);
                 v.set_sender(send.clone());
@@ -666,6 +1000,7 @@ impl IntruderView {
             Handoff::Exchange { id, url } => {
                 let ix = self.new_attack(httpx::origin(&url), window, cx);
                 let editor = self.attacks[ix].editor.clone();
+                let key = self.attacks[ix].key;
                 editor.update(cx, |e, cx| e.set_status(Some("Loading…".into()), cx));
                 self.attacks[ix].task = Some(shared::request(
                     window,
@@ -680,7 +1015,7 @@ impl IntruderView {
                             }
                             Err(e) => editor.update(cx, |ed, cx| ed.set_status(Some(e), cx)),
                         }
-                        if let Some(a) = view.attacks.get_mut(ix) {
+                        if let Some(a) = view.attack_mut(key) {
                             a.task = None;
                         }
                     },
@@ -698,6 +1033,7 @@ impl IntruderView {
             return;
         };
         let editor = self.attacks[ix].editor.clone();
+        let key = self.attacks[ix].key;
         editor.update(cx, |e, cx| e.set_status(Some("Loading…".into()), cx));
         self.attacks[ix].task = Some(shared::request(
             window,
@@ -713,7 +1049,7 @@ impl IntruderView {
                     }),
                     Err(e) => editor.update(cx, |ed, cx| ed.set_status(Some(e), cx)),
                 }
-                if let Some(a) = view.attacks.get_mut(ix) {
+                if let Some(a) = view.attack_mut(key) {
                     a.task = None;
                 }
             },
@@ -789,23 +1125,75 @@ impl IntruderView {
             return;
         };
         let a = &self.attacks[ix];
-        let mut process = a.process.clone();
-        if a.url_encode {
-            process.push("encode:url".into());
-        }
+        let process: Vec<&str> = if a.url_encode {
+            vec!["encode:url"]
+        } else {
+            Vec::new()
+        };
         let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
         let offsets: Vec<[usize; 2]> = offsets.iter().map(|r| [r.start, r.end]).collect();
-        let args = json!({
+        let mut args = json!({
             "kind": "intruder",
             "raw": raw,
             "url": url,
             "offsets": offsets,
             "sets": sets,
+            "set_process": Self::set_process(a, sets.len()),
             "attack": ATTACK_KEYS[a.attack],
             "process": process,
             "label": format!("Intruder {}", a.name),
         });
+        if let Err(e) = Self::settings_args(a, &mut args, true, cx) {
+            self.attacks[ix].error = Some(e);
+            cx.notify();
+            return;
+        }
         self.launch(ix, args, window, cx);
+    }
+
+    /// Each used set's processing rules, in set order (`set_process`).
+    fn set_process(a: &Attack, sets: usize) -> Vec<Vec<String>> {
+        a.sets
+            .iter()
+            .take(sets)
+            .map(|s| s.process.clone())
+            .collect()
+    }
+
+    /// The Settings section's `grep` and `extract`, and with `http` the redirect and retry
+    /// options, added to `args`.
+    fn settings_args(a: &Attack, args: &mut Value, http: bool, cx: &App) -> Result<(), String> {
+        let grep = list_items(&a.grep.read(cx).value());
+        let extract = list_items(&a.extract.read(cx).value());
+        for re in grep.iter().chain(&extract) {
+            regex::Regex::new(re).map_err(|e| format!("Settings regex {re:?}: {e}"))?;
+        }
+        if !grep.is_empty() {
+            args["grep"] = json!(grep);
+        }
+        if !extract.is_empty() {
+            args["extract"] = json!(extract);
+        }
+        if !http {
+            return Ok(());
+        }
+        let int = |f: &Entity<InputState>, name: &str, range: std::ops::RangeInclusive<i64>| {
+            f.read(cx)
+                .value()
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|n| range.contains(n))
+                .ok_or_else(|| format!("{name} must be {} to {}.", range.start(), range.end()))
+        };
+        if a.redirects > 0 {
+            args["follow_redirects"] = json!(REDIRECT_KEYS[a.redirects]);
+            args["max_redirects"] = json!(int(&a.max_hops, "Max hops", 1..=10)?);
+        }
+        if args.get("script").is_none() {
+            args["retries"] = json!(int(&a.retries, "Retries", 0..=10)?);
+        }
+        Ok(())
     }
 
     /// The payload sets of attack `ix` for `positions` marked values, or the error shown.
@@ -886,7 +1274,7 @@ impl IntruderView {
             "offsets": offsets,
             "sets": sets,
             "attack": ATTACK_KEYS[a.attack],
-            "process": a.process,
+            "set_process": Self::set_process(a, sets.len()),
             "idle_ms": idle,
             "label": format!("Intruder {}", a.name),
         });
@@ -900,6 +1288,11 @@ impl IntruderView {
         let prelude = list_items(&a.prelude.read(cx).value());
         if !prelude.is_empty() {
             args["prelude"] = json!(prelude);
+        }
+        if let Err(e) = Self::settings_args(a, &mut args, false, cx) {
+            self.attacks[ix].error = Some(e);
+            cx.notify();
+            return;
         }
         self.launch(ix, args, window, cx);
     }
@@ -940,17 +1333,26 @@ impl IntruderView {
         if !payloads.is_empty() {
             args["payloads"] = json!(payloads);
         }
+        if let Err(e) = Self::settings_args(a, &mut args, true, cx) {
+            self.attacks[ix].error = Some(e);
+            cx.notify();
+            return;
+        }
         self.launch(ix, args, window, cx);
     }
 
     /// Starts attack `ix` as a `job.start` with `args` and the attack's persona.
     fn launch(&mut self, ix: usize, mut args: Value, window: &mut Window, cx: &mut Context<Self>) {
         let a = &mut self.attacks[ix];
+        let key = a.key;
         Personas::arg(&mut args, &a.persona);
         a.error = None;
         a.rows.clear();
+        a.rows_after = None;
+        a.rows_complete = false;
         a.selected = None;
         a.rows_task = None;
+        a.diff = None;
         a.task = Some(shared::request(
             window,
             cx,
@@ -958,7 +1360,7 @@ impl IntruderView {
             "job.start",
             args,
             move |view: &mut Self, result: Result<Value, String>, window, cx| {
-                let Some(a) = view.attacks.get_mut(ix) else {
+                let Some(a) = view.attack_mut(key) else {
                     return;
                 };
                 a.task = None;
@@ -967,30 +1369,42 @@ impl IntruderView {
                         a.job = v["job"].as_str().and_then(shared::job_number);
                         a.job_state = v["state"].as_str().unwrap_or("running").to_owned();
                         a.job_progress = (0, v["planned"].as_i64().unwrap_or(0));
-                        view.load_rows(ix, window, cx);
-                        view.check_job(ix, window, cx);
+                        view.load_rows(key, window, cx);
+                        view.check_job(key, window, cx);
                     }
                     Err(e) => a.error = Some(e),
                 }
             },
         ));
-        self.update_results(ix, cx);
+        self.update_results(key, cx);
         cx.notify();
     }
 
     fn control(&mut self, f: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        let ix = self.active;
-        let Some(job) = self.attacks.get(ix).and_then(|a| a.job) else {
+        let Some(key) = self.attacks.get(self.active).map(|a| a.key) else {
             return;
         };
-        self.attacks[ix].task = Some(shared::request(
+        self.control_key(key, f, window, cx);
+    }
+
+    fn control_key(
+        &mut self,
+        key: usize,
+        f: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.attack_mut(key).and_then(|a| a.job) else {
+            return;
+        };
+        let task = shared::request(
             window,
             cx,
             true,
             f,
             json!({"job": job.to_string()}),
             move |view: &mut Self, result: Result<Value, String>, _, _| {
-                let Some(a) = view.attacks.get_mut(ix) else {
+                let Some(a) = view.attack_mut(key) else {
                     return;
                 };
                 a.task = None;
@@ -1003,15 +1417,20 @@ impl IntruderView {
                     Err(e) => a.error = Some(e),
                 }
             },
-        ));
+        );
+        match self.attack_mut(key) {
+            Some(a) => a.task = Some(task),
+            // A closed attack's cancel still runs to the end.
+            None => task.detach(),
+        }
         cx.notify();
     }
 
     /// The job list changed: refresh the rows of attacks whose job moved.
     pub(super) fn jobs(&mut self, jobs: &[Job], window: &mut Window, cx: &mut Context<Self>) {
         let mut running = false;
-        for ix in 0..self.attacks.len() {
-            let a = &mut self.attacks[ix];
+        let mut reload = Vec::new();
+        for a in &mut self.attacks {
             let Some(job) = a.job.and_then(|id| jobs.iter().find(|j| j.id == id)) else {
                 continue;
             };
@@ -1025,26 +1444,33 @@ impl IntruderView {
                 running = true;
             } else {
                 // Paused, cancelled or done: rows of requests in flight still land.
-                self.load_rows(ix, window, cx);
+                reload.push(a.key);
             }
+        }
+        for key in reload {
+            self.load_rows(key, window, cx);
         }
         if running {
             self.debounce
                 .schedule(window, cx, 500, |view: &mut Self, window, cx| {
-                    for ix in 0..view.attacks.len() {
-                        if view.attacks[ix].job_state == "running" {
-                            view.load_rows(ix, window, cx);
-                        }
+                    let keys: Vec<usize> = view
+                        .attacks
+                        .iter()
+                        .filter(|a| a.job_state == "running")
+                        .map(|a| a.key)
+                        .collect();
+                    for key in keys {
+                        view.load_rows(key, window, cx);
                     }
                 });
         }
         cx.notify();
     }
 
-    /// Reads attack `ix`'s job once: a job that ended before its id was known emits no
+    /// Reads attack `key`'s job once: a job that ended before its id was known emits no
     /// later job list.
-    fn check_job(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(job) = self.attacks.get(ix).and_then(|a| a.job) else {
+    fn check_job(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.attack_mut(key).and_then(|a| a.job) else {
             return;
         };
         self.job_check = Some(shared::request(
@@ -1061,25 +1487,43 @@ impl IntruderView {
         ));
     }
 
-    fn load_rows(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(job) = self.attacks.get(ix).and_then(|a| a.job) else {
+    /// Reads attack `key`'s new rows while its job runs; once it ended, every row again (the
+    /// anomaly scores settle at the end).
+    fn load_rows(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.attack_mut(key) else {
             return;
         };
-        self.attacks[ix].rows_task = Some(shared::request(
+        let Some(job) = a.job else {
+            return;
+        };
+        let ended = !matches!(a.job_state.as_str(), "running" | "paused" | "");
+        if ended && a.rows_complete {
+            return;
+        }
+        let after = if ended { None } else { a.rows_after };
+        a.rows_task = Some(shared::spawn(
             window,
             cx,
-            false,
-            "job.rows",
-            json!({"job": job.to_string(), "sort": "n", "limit": 5000}),
-            move |view: &mut Self, result: Result<JobRows, String>, _, cx| {
-                let Some(a) = view.attacks.get_mut(ix) else {
+            move |mut api| async move {
+                let rows = fetch_rows(&mut api, job, after).await?;
+                Ok((rows, ended))
+            },
+            move |view: &mut Self, result: Result<(Vec<JobRow>, bool), String>, _, cx| {
+                let Some(a) = view.attack_mut(key) else {
                     return;
                 };
                 a.rows_task = None;
                 match result {
-                    Ok(rows) => {
-                        a.rows = rows.items;
-                        view.update_results(ix, cx);
+                    Ok((rows, full)) => {
+                        if full {
+                            a.rows = rows;
+                            a.rows_complete = true;
+                        } else {
+                            a.rows.extend(rows);
+                            a.rows.truncate(MAX_ROWS);
+                        }
+                        a.rows_after = a.rows.last().map(|r| r.n).or(a.rows_after);
+                        view.update_results(key, cx);
                     }
                     Err(e) => a.error = Some(e),
                 }
@@ -1087,32 +1531,28 @@ impl IntruderView {
         ));
     }
 
-    fn update_results(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let a = &self.attacks[ix];
-        let t = cx.theme();
+    fn update_results(&mut self, key: usize, cx: &mut Context<Self>) {
+        let Some(a) = self.attacks.iter().find(|a| a.key == key) else {
+            return;
+        };
+        let danger = cx.theme().danger;
+        let filter = RowFilter::of(a, cx);
         let rows: Vec<GridRow> = a
             .rows
             .iter()
             .enumerate()
+            .filter(|(_, r)| filter.keeps(r))
             .map(|(i, r)| {
-                GridRow::new(
-                    i,
-                    [
-                        r.n.to_string(),
-                        r.words_text(),
-                        if r.status == 0 {
-                            String::new()
-                        } else {
-                            r.status.to_string()
-                        },
-                        r.len.to_string(),
-                        r.wc.to_string(),
-                        r.ms.to_string(),
-                        format!("{:.2}", r.anomaly),
-                        r.error.clone(),
-                    ],
-                )
-                .tone((!r.error.is_empty()).then_some(t.danger))
+                GridRow::new(i, result_cells(r))
+                    .sort_key(0, r.n)
+                    .sort_key(2, r.status)
+                    .sort_key(3, r.len)
+                    .sort_key(4, r.wc)
+                    .sort_key(5, r.lc)
+                    .sort_key(6, r.ms)
+                    .sort_key(7, (r.anomaly * 1000.) as i64)
+                    .sort_key(10, r.extra["redirects"].as_i64().unwrap_or(0))
+                    .tone((!r.error.is_empty()).then_some(danger))
             })
             .collect();
         let selected = a
@@ -1125,24 +1565,25 @@ impl IntruderView {
                 None => cx.notify(),
             }
         });
+        cx.notify();
     }
 
     fn select_result(
         &mut self,
-        ix: usize,
         key: usize,
+        row: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(a) = self.attacks.get_mut(ix) else {
+        let Some(a) = self.attack_mut(key) else {
             return;
         };
-        let Some(row) = a.rows.get(key) else { return };
-        if a.selected == Some(row.n) {
+        let Some(r) = a.rows.get(row) else { return };
+        if a.selected == Some(r.n) {
             return;
         }
-        a.selected = Some(row.n);
-        let x = (!row.x.is_empty()).then(|| row.x.clone());
+        a.selected = Some(r.n);
+        let x = (!r.x.is_empty()).then(|| r.x.clone());
         a.result_request
             .update(cx, |v, cx| v.load(x.clone(), window, cx));
         if a.mode == WS_MODE {
@@ -1152,6 +1593,240 @@ impl IntruderView {
         } else {
             a.result_response.update(cx, |v, cx| v.load(x, window, cx));
         }
+        self.load_diff(key, window, cx);
+    }
+
+    /// Compares rows against `base` (an exchange), or stops comparing.
+    fn set_baseline(
+        &mut self,
+        key: usize,
+        base: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(a) = self.attack_mut(key) else {
+            return;
+        };
+        a.detail = usize::from(base.is_some());
+        a.baseline = base;
+        a.diff = None;
+        self.load_diff(key, window, cx);
+        cx.notify();
+    }
+
+    /// The selected row's response against the baseline's.
+    fn load_diff(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.attack_mut(key) else {
+            return;
+        };
+        a.diff = None;
+        let x = a
+            .selected
+            .and_then(|n| a.rows.iter().find(|r| r.n == n))
+            .map(|r| r.x.clone())
+            .filter(|x| !x.is_empty());
+        let (Some(base), Some(x)) = (a.baseline.clone(), x) else {
+            a.diff_task = None;
+            return;
+        };
+        a.diff_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "diff",
+            json!({"a": base, "b": x, "side": "res", "text_diff": "line", "context": 3}),
+            move |view: &mut Self, result: Result<Value, String>, _, cx| {
+                let Some(a) = view.attack_mut(key) else {
+                    return;
+                };
+                a.diff_task = None;
+                match result {
+                    Ok(v) => a.diff = Some(diff_view(&v)),
+                    Err(e) => a.error = Some(e),
+                }
+                cx.notify();
+            },
+        ));
+    }
+
+    /// Export CSV… / Export JSON…: every row of the active attack's job.
+    fn export(&mut self, csv: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.attacks.get(self.active) else {
+            return;
+        };
+        let (key, Some(job)) = (a.key, a.job) else {
+            return;
+        };
+        let name = format!(
+            "intruder-{}.{}",
+            shared::hosted_name(&a.name),
+            if csv { "csv" } else { "json" }
+        );
+        let choice = cx.prompt_for_new_path(&message::downloads_dir(), Some(&name));
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = choice.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |view, window, cx| {
+                let task = shared::spawn(
+                    window,
+                    cx,
+                    move |mut api| async move {
+                        let rows = fetch_rows(&mut api, job, None).await?;
+                        let text = if csv {
+                            rows_csv(&rows)
+                        } else {
+                            rows_json(&rows)
+                        };
+                        let n = rows.len();
+                        let dest = path.clone();
+                        tokio::task::spawn_blocking(move || std::fs::write(&dest, text))
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())?;
+                        Ok((n, path))
+                    },
+                    move |view: &mut Self,
+                          result: Result<(usize, std::path::PathBuf), String>,
+                          _,
+                          cx| {
+                        if let Some(a) = view.attack_mut(key) {
+                            a.export_task = None;
+                            if let Err(e) = result {
+                                a.error = Some(format!("Export: {e}"));
+                            }
+                        }
+                        cx.notify();
+                    },
+                );
+                if let Some(a) = view.attack_mut(key) {
+                    a.export_task = Some(task);
+                }
+            });
+        });
+        if let Some(a) = self.attack_mut(key) {
+            a.export_task = Some(task);
+        }
+    }
+
+    // MARK: Tabs
+
+    fn start_rename(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.attacks.get(ix) else {
+            return;
+        };
+        let key = a.key;
+        let input = cx.new(|cx| InputState::new(window, cx));
+        fill(&input, a.name.clone(), window, cx);
+        input.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        let subscription = cx.subscribe_in(&input, window, |view, _, e: &InputEvent, _, cx| {
+            if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                view.finish_rename(true, cx);
+            }
+        });
+        self.renaming = Some(Rename {
+            key,
+            input,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn finish_rename(&mut self, commit: bool, cx: &mut Context<Self>) {
+        let Some(rename) = self.renaming.take() else {
+            return;
+        };
+        let name = rename.input.read(cx).value().trim().to_owned();
+        if commit
+            && !name.is_empty()
+            && let Some(a) = self.attack_mut(rename.key)
+        {
+            a.name = name;
+        }
+        cx.notify();
+    }
+
+    /// A new attack with attack `ix`'s request, target, mode and settings (no results).
+    fn duplicate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.attacks.get(ix) else {
+            return;
+        };
+        let target = a.target.read(cx).value().to_string();
+        let text = a.editor.read(cx).text(cx);
+        let script = a.script.read(cx).value().to_string();
+        let script_payloads = a.script_payloads.read(cx).value().to_string();
+        let grep = a.grep.read(cx).value().to_string();
+        let extract = a.extract.read(cx).value().to_string();
+        let hops = a.max_hops.read(cx).value().to_string();
+        let retries = a.retries.read(cx).value().to_string();
+        let (mode, attack, persona, url_encode, redirects, ws_from) = (
+            a.mode,
+            a.attack,
+            a.persona.clone(),
+            a.url_encode,
+            a.redirects,
+            a.ws_from.clone(),
+        );
+        let sets: Vec<PayloadSet> = self.attacks[ix]
+            .sets
+            .iter()
+            .map(|s| s.copy(window, cx))
+            .collect();
+        let new = self.new_attack(&target, window, cx);
+        self.set_mode(mode, window, cx);
+        let b = &mut self.attacks[new];
+        b.attack = attack;
+        b.persona = persona;
+        b.url_encode = url_encode;
+        b.redirects = redirects;
+        b.ws_from = ws_from;
+        b.sets = sets;
+        let (editor, script_e, payloads_e, grep_e, extract_e) = (
+            b.editor.clone(),
+            b.script.clone(),
+            b.script_payloads.clone(),
+            b.grep.clone(),
+            b.extract.clone(),
+        );
+        let (hops_f, retries_f) = (b.max_hops.clone(), b.retries.clone());
+        editor.update(cx, |e, cx| e.set_text(&text, window, cx));
+        script_e.update(cx, |e, cx| e.set_value(script, window, cx));
+        payloads_e.update(cx, |e, cx| e.set_value(script_payloads, window, cx));
+        grep_e.update(cx, |e, cx| e.set_value(grep, window, cx));
+        extract_e.update(cx, |e, cx| e.set_value(extract, window, cx));
+        fill(&hops_f, hops, window, cx);
+        fill(&retries_f, retries, window, cx);
+        cx.notify();
+    }
+
+    /// Closes attack `ix`, cancelling its job when it runs; the last one closed leaves an
+    /// empty attack.
+    fn close_attack(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.attacks.get(ix) else {
+            return;
+        };
+        let key = a.key;
+        if matches!(a.job_state.as_str(), "running" | "paused") {
+            self.control_key(key, "job.cancel", window, cx);
+        }
+        if self.renaming.as_ref().is_some_and(|r| r.key == key) {
+            self.renaming = None;
+        }
+        self.attacks.remove(ix);
+        if self.active > ix {
+            self.active -= 1;
+        }
+        self.active = self.active.min(self.attacks.len().saturating_sub(1));
+        if self.attacks.is_empty() {
+            let new = self.new_attack("", window, cx);
+            self.attacks[new].editor.update(cx, |e, cx| {
+                e.set_text("GET /?q=§x§ HTTP/1.1\nHost: \n\n", window, cx)
+            });
+        }
+        cx.notify();
     }
 
     fn payloads(&self, a: &Attack, cx: &Context<Self>) -> Stateful<Div> {
@@ -1263,6 +1938,12 @@ impl IntruderView {
                         .w(px(60.))
                         .child(widgets::input(&set.step, "Step", cx)),
                 )
+                .child(widgets::label("Width", cx))
+                .child(
+                    div()
+                        .w(px(50.))
+                        .child(widgets::input(&set.width, "Zero-pad width", cx)),
+                )
                 .into_any_element(),
             (Some(set), 2) => h_flex()
                 .gap_2()
@@ -1333,6 +2014,121 @@ impl IntruderView {
                     cx,
                 ))
                 .into_any_element(),
+            (Some(set), 5) => {
+                let names: Vec<SharedString> = std::iter::once(SharedString::from("Hosted files…"))
+                    .chain(self.hosted.iter().map(|f| SharedString::from(f.name.clone())))
+                    .collect();
+                let chosen = set.path.read(cx).value();
+                let picked = self
+                    .hosted
+                    .iter()
+                    .position(|f| f.path == chosen.as_ref())
+                    .map_or(0, |i| i + 1);
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(widgets::choice_list(
+                                "runtime-file",
+                                names,
+                                picked,
+                                cx,
+                                move |view: &mut Self, i, window, cx| {
+                                    let Some(path) = i.checked_sub(1).and_then(|i| view.hosted.get(i)).map(|f| f.path.clone())
+                                    else {
+                                        return;
+                                    };
+                                    if let Some(s) = view.attacks.get(view.active).and_then(|a| a.sets.get(position)) {
+                                        fill(&s.path, path, window, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(widgets::button("runtime-browse", "Browse…", cx).on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.file_task = Some(shared::pick_path(window, cx, "Upload", move |view: &mut Self, path, window, cx| {
+                                        view.file_task = Some(shared::upload_hosted(window, cx, path, move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                                            view.file_task = None;
+                                            match result {
+                                                Ok(v) => {
+                                                    let path = v["path"].as_str().unwrap_or_default().to_owned();
+                                                    if let Some(s) = view.attacks.get(view.active).and_then(|a| a.sets.get(position)) {
+                                                        fill(&s.path, path, window, cx);
+                                                    }
+                                                    view.load_hosted(window, cx);
+                                                }
+                                                Err(e) => {
+                                                    if let Some(a) = view.attacks.get_mut(view.active) {
+                                                        a.error = Some(e);
+                                                    }
+                                                }
+                                            }
+                                        }));
+                                    }));
+                                },
+                            )))
+                            .child(
+                                widgets::button("runtime-reload", "Reload list", cx)
+                                    .ghost()
+                                    .on_click(cx.listener(|view, _, window, cx| view.load_hosted(window, cx))),
+                            ),
+                    )
+                    .child(widgets::input(&set.path, "File path", cx))
+                    .child(widgets::label(
+                        "kaged reads the file line by line when the attack starts (Scripts › Files hosts them).",
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            (Some(set), 6) => v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(widgets::label("From", cx))
+                        .child(div().w(px(110.)).child(widgets::input(&set.date_from, "First date", cx)))
+                        .child(widgets::label("To", cx))
+                        .child(div().w(px(110.)).child(widgets::input(&set.date_to, "Last date", cx))),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(widgets::label("Format", cx))
+                        .child(div().w(px(130.)).child(widgets::input(&set.date_format, "Date format", cx)))
+                        .child(widgets::label("Every", cx))
+                        .child(div().w(px(50.)).child(widgets::input(&set.date_step, "Step in days", cx)))
+                        .child(widgets::label("days", cx)),
+                )
+                .child(widgets::label("Format tokens: YYYY, MM, DD (e.g. DD/MM/YYYY).", cx))
+                .into_any_element(),
+            (Some(set), 7) => {
+                let charset = set.charset.read(cx).value().to_string();
+                let length = set.length.read(cx).value().trim().parse::<u32>().ok();
+                let count = match length.and_then(|l| brute_count(&charset, l)) {
+                    Some(n) if n > MAX_BRUTE => format!("{n} payloads: more than {MAX_BRUTE}, refused"),
+                    Some(n) => format!("{n} payloads"),
+                    None => "Too many payloads".to_owned(),
+                };
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(widgets::label("Characters", cx))
+                            .child(div().flex_1().child(widgets::input(&set.charset, "Character set", cx))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(widgets::label("Length", cx))
+                            .child(div().w(px(60.)).child(widgets::input(&set.length, "Length", cx)))
+                            .child(widgets::label(count, cx)),
+                    )
+                    .into_any_element()
+            }
+            (Some(_), 8..) => div().into_any_element(),
             (Some(set), _) => v_flex()
                 .gap_2()
                 .child(
@@ -1392,8 +2188,9 @@ impl IntruderView {
                 ))
                 .into_any_element(),
         };
-        let rules = a.process.iter().enumerate().map(|(i, rule)| {
-            let last = a.process.len() - 1;
+        let process: Vec<String> = set.map(|s| s.process.clone()).unwrap_or_default();
+        let rules = process.iter().enumerate().map(|(i, rule)| {
+            let last = process.len() - 1;
             h_flex()
                 .h(widgets::metrics(cx).row)
                 .gap_1()
@@ -1412,11 +2209,8 @@ impl IntruderView {
                         .icon(IconName::ArrowUp)
                         .accessibility_label("Move rule up")
                         .disabled(i == 0)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if let Some(a) = view.attacks.get_mut(view.active) {
-                                a.process.swap(i, i - 1);
-                            }
-                            cx.notify();
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.with_process(position, window, cx, |p| p.swap(i, i - 1));
                         })),
                 )
                 .child(
@@ -1426,11 +2220,8 @@ impl IntruderView {
                         .icon(IconName::ArrowDown)
                         .accessibility_label("Move rule down")
                         .disabled(i == last)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if let Some(a) = view.attacks.get_mut(view.active) {
-                                a.process.swap(i, i + 1);
-                            }
-                            cx.notify();
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.with_process(position, window, cx, |p| p.swap(i, i + 1));
                         })),
                 )
                 .child(
@@ -1439,11 +2230,10 @@ impl IntruderView {
                         .xsmall()
                         .icon(IconName::Close)
                         .accessibility_label("Remove rule")
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if let Some(a) = view.attacks.get_mut(view.active) {
-                                a.process.remove(i);
-                            }
-                            cx.notify();
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.with_process(position, window, cx, |p| {
+                                p.remove(i);
+                            });
                         })),
                 )
         });
@@ -1499,8 +2289,15 @@ impl IntruderView {
             )
             .child(set_body)
             .child(div().my_1().h(px(1.)).bg(t.border))
-            .child(widgets::heading("Payload processing", cx))
-            .when(a.process.is_empty(), |el| {
+            .child(widgets::heading(
+                if multi {
+                    format!("Payload processing · position {}", position + 1)
+                } else {
+                    "Payload processing".to_owned()
+                },
+                cx,
+            ))
+            .when(process.is_empty(), |el| {
                 el.child(widgets::label("No rules: payloads are sent as listed.", cx))
             })
             .children(rules)
@@ -1522,7 +2319,10 @@ impl IntruderView {
                         },
                     ))
                     .when(
-                        matches!(rule_kind, "Add prefix" | "Add suffix" | "Match/replace"),
+                        matches!(
+                            rule_kind,
+                            "Add prefix" | "Add suffix" | "Match/replace" | "Skip if matches regex"
+                        ),
                         |el| {
                             el.child(div().w(px(110.)).child(widgets::input(
                                 &a.rule_arg,
@@ -1567,7 +2367,7 @@ impl IntruderView {
                         ))
                     })
                     .child(widgets::button("rule-add", "Add", cx).on_click(cx.listener(
-                        |view, _, window, cx| {
+                        move |view, _, window, cx| {
                             let Some(a) = view.attacks.get_mut(view.active) else {
                                 return;
                             };
@@ -1575,11 +2375,11 @@ impl IntruderView {
                             let arg2 = a.rule_arg2.read(cx).value().to_string();
                             match rule_spec(a.rule_kind, &arg, &arg2, a.rule_pick) {
                                 Ok(rule) => {
-                                    a.process.push(rule);
                                     a.error = None;
                                     let (r1, r2) = (a.rule_arg.clone(), a.rule_arg2.clone());
                                     fill(&r1, "", window, cx);
                                     fill(&r2, "", window, cx);
+                                    view.with_process(position, window, cx, |p| p.push(rule));
                                 }
                                 Err(e) => a.error = Some(e),
                             }
@@ -1600,6 +2400,257 @@ impl IntruderView {
                             cx.notify();
                         })),
                 )
+            })
+            .child(self.settings(a, cx))
+    }
+
+    /// Edits the processing rules of set `position` of the active attack.
+    fn with_process(
+        &mut self,
+        position: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Vec<String>),
+    ) {
+        let ix = self.active;
+        if ix >= self.attacks.len() {
+            return;
+        }
+        self.ensure_sets(ix, position + 1, window, cx);
+        f(&mut self.attacks[ix].sets[position].process);
+        cx.notify();
+    }
+
+    /// Above the results: filters, the shown count and (with a baseline) the detail view.
+    fn filter_bar(&self, a: &Attack, cx: &Context<Self>) -> Div {
+        let filter = RowFilter::of(a, cx);
+        let shown = a.rows.iter().filter(|r| filter.keeps(r)).count();
+        let details: [SharedString; 2] = ["Request & response".into(), "Diff vs baseline".into()];
+        widgets::toolbar(cx)
+            .flex_wrap()
+            .py_1()
+            .child(
+                div()
+                    .w(px(80.))
+                    .child(widgets::input(&a.filter_status, "Status contains", cx).cleanable(true)),
+            )
+            .child(
+                div().w(px(140.)).child(
+                    widgets::input(&a.filter_payload, "Payload contains", cx).cleanable(true),
+                ),
+            )
+            .child(
+                div()
+                    .w(px(90.))
+                    .child(widgets::input(&a.filter_anomaly, "Minimum anomaly", cx)),
+            )
+            .child(
+                Checkbox::new("filter-grep")
+                    .label("Grep hits only")
+                    .checked(a.grep_only)
+                    .on_click(cx.listener(|view, on: &bool, _, cx| {
+                        if let Some(a) = view.attacks.get_mut(view.active) {
+                            a.grep_only = *on;
+                            let key = a.key;
+                            view.update_results(key, cx);
+                        }
+                    })),
+            )
+            .child(
+                Checkbox::new("filter-errors")
+                    .label("Hide errors")
+                    .checked(a.hide_errors)
+                    .on_click(cx.listener(|view, on: &bool, _, cx| {
+                        if let Some(a) = view.attacks.get_mut(view.active) {
+                            a.hide_errors = *on;
+                            let key = a.key;
+                            view.update_results(key, cx);
+                        }
+                    })),
+            )
+            .child(widgets::label(format!("{shown} of {}", a.rows.len()), cx))
+            .child(div().flex_1())
+            .when(a.baseline.is_some() && a.mode != WS_MODE, |el| {
+                el.child(widgets::tabs(
+                    "intruder-detail",
+                    &details,
+                    a.detail,
+                    true,
+                    cx,
+                    |view: &mut Self, i, _, cx| {
+                        if let Some(a) = view.attacks.get_mut(view.active) {
+                            a.detail = i;
+                        }
+                        cx.notify();
+                    },
+                ))
+            })
+    }
+
+    /// The selected row's response against the baseline's (`diff`).
+    fn diff_panel(&self, a: &Attack, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let body = match (&a.diff, a.selected) {
+            (_, None) => widgets::empty(
+                "No row selected",
+                "Select a row to compare it with the baseline.",
+                cx,
+            )
+            .into_any_element(),
+            (None, Some(_)) => widgets::empty(
+                "Comparing…",
+                "The line diff against the baseline response.",
+                cx,
+            )
+            .into_any_element(),
+            (Some(d), Some(_)) if d.lines.is_empty() => {
+                widgets::empty("Same body", "The response body equals the baseline's.", cx)
+                    .into_any_element()
+            }
+            (Some(d), Some(_)) => {
+                diff_lines("intruder-diff", d.lines.clone(), cx).into_any_element()
+            }
+        };
+        v_flex()
+            .size_full()
+            .border_t_1()
+            .border_color(t.border)
+            .child(
+                widgets::toolbar(cx)
+                    .child(widgets::heading("Diff vs baseline", cx))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(t.muted_foreground)
+                            .child(format!(
+                                "{} · baseline {}",
+                                a.diff
+                                    .as_ref()
+                                    .map(|d| d.header.clone())
+                                    .unwrap_or_default(),
+                                a.baseline.clone().unwrap_or_default()
+                            )),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    /// Settings: Grep - Match, Grep - Extract, Redirections and Retries.
+    fn settings(&self, a: &Attack, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let open = a.settings_open;
+        let ws = a.mode == WS_MODE;
+        let boxed = |e: &Entity<EditorState>, name: &'static str| {
+            div()
+                .h(px(72.))
+                .border_1()
+                .border_color(t.border)
+                .rounded(px(6.))
+                .overflow_hidden()
+                .child(
+                    Editor::new(e)
+                        .bordered(false)
+                        .aria_label(name)
+                        .h(relative(1.)),
+                )
+        };
+        v_flex()
+            .gap_2()
+            .child(div().my_1().h(px(1.)).bg(t.border))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("settings-toggle")
+                            .ghost()
+                            .xsmall()
+                            .icon(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .accessibility_label(if open {
+                                "Hide settings"
+                            } else {
+                                "Show settings"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(a) = view.attacks.get_mut(view.active) {
+                                    a.settings_open = !a.settings_open;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(widgets::heading("Settings", cx)),
+            )
+            .when(open, |el| {
+                el.child(widgets::label(
+                    "Grep - Match: flag responses matching a regex",
+                    cx,
+                ))
+                .child(boxed(&a.grep, "Grep - Match"))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(widgets::label("Grep - Extract: capture group 1", cx))
+                        .child(div().flex_1())
+                        .child(
+                            widgets::button("extract-location", "+ Location header", cx)
+                                .ghost()
+                                .small()
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    let Some(a) = view.attacks.get(view.active) else {
+                                        return;
+                                    };
+                                    let e = a.extract.clone();
+                                    let text = format!(
+                                        "{}{LOCATION_EXTRACT}",
+                                        with_newline(&e.read(cx).value())
+                                    );
+                                    e.update(cx, |e, cx| e.set_value(text, window, cx));
+                                })),
+                        ),
+                )
+                .child(boxed(&a.extract, "Grep - Extract"))
+                .when(!ws, |el| {
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(widgets::label("Redirections", cx))
+                            .child(widgets::choice(
+                                "redirects",
+                                REDIRECT_MODES,
+                                a.redirects,
+                                cx,
+                                |view: &mut Self, i, _, cx| {
+                                    if let Some(a) = view.attacks.get_mut(view.active) {
+                                        a.redirects = i;
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(widgets::label("Max hops", cx))
+                            .child(div().w(px(50.)).child(widgets::input(
+                                &a.max_hops,
+                                "Max hops",
+                                cx,
+                            ))),
+                    )
+                    .when(a.mode != SCRIPT_MODE, |el| {
+                        el.child(
+                            h_flex()
+                                .gap_2()
+                                .child(widgets::label("Retries per failed request", cx))
+                                .child(
+                                    div()
+                                        .w(px(50.))
+                                        .child(widgets::input(&a.retries, "Retries", cx)),
+                                ),
+                        )
+                    })
+                })
             })
     }
 
@@ -1921,7 +2972,159 @@ impl IntruderView {
                     .truncate()
                     .child("fn queue_requests(target, wordlists) · fn handle_response(req, interesting) · %s = payload slot"),
             )
+            .child(div().flex_none().px_3().pb_2().child(self.settings(a, cx)))
     }
+}
+
+/// Every row of `job` after row `after` (all with `None`), page by page.
+async fn fetch_rows(
+    api: &mut Api,
+    job: i64,
+    mut after: Option<i64>,
+) -> Result<Vec<JobRow>, String> {
+    let mut out = Vec::new();
+    loop {
+        let mut args = json!({"job": job.to_string(), "sort": "n", "limit": ROWS_PAGE});
+        if let Some(c) = after {
+            args["after"] = json!(c);
+        }
+        let page: JobRows = live::call(api, true, "job.rows", args).await?;
+        let n = page.items.len();
+        out.extend(page.items);
+        let next = match &page.meta["next"] {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        };
+        match next {
+            Some(next) if n > 0 && out.len() < MAX_ROWS => after = Some(next),
+            _ => return Ok(out),
+        }
+    }
+}
+
+/// The results filter bar's conditions.
+struct RowFilter {
+    status: String,
+    payload: String,
+    min_anomaly: Option<f64>,
+    grep_only: bool,
+    hide_errors: bool,
+}
+
+impl RowFilter {
+    fn of(a: &Attack, cx: &App) -> Self {
+        let text = |f: &Entity<InputState>| f.read(cx).value().trim().to_owned();
+        Self {
+            status: text(&a.filter_status),
+            payload: text(&a.filter_payload),
+            min_anomaly: text(&a.filter_anomaly).parse().ok(),
+            grep_only: a.grep_only,
+            hide_errors: a.hide_errors,
+        }
+    }
+
+    fn keeps(&self, r: &JobRow) -> bool {
+        (self.status.is_empty() || r.status.to_string().contains(&self.status))
+            && (self.payload.is_empty() || contains_ci(&r.words_text(), &self.payload))
+            && (!self.grep_only || r.extra["grep"].as_array().is_some_and(|g| !g.is_empty()))
+            && (!self.hide_errors || r.error.is_empty())
+            && self.min_anomaly.is_none_or(|m| r.anomaly >= m)
+    }
+}
+
+/// `extra[key]`, an array of strings, joined by `sep`.
+fn extra_list(r: &JobRow, key: &str, sep: &str) -> String {
+    r.extra[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+/// A results row: Request, Payload, Status, Length, Words, Lines, Time, Anomaly, Grep,
+/// Extract, Redirects, Error.
+fn result_cells(r: &JobRow) -> [String; 12] {
+    let redirects = r.extra["redirects"].as_i64().unwrap_or(0);
+    [
+        r.n.to_string(),
+        r.words_text(),
+        if r.status == 0 {
+            String::new()
+        } else {
+            r.status.to_string()
+        },
+        r.len.to_string(),
+        r.wc.to_string(),
+        r.lc.to_string(),
+        r.ms.to_string(),
+        format!("{:.2}", r.anomaly),
+        extra_list(r, "grep", ", "),
+        extra_list(r, "extract", " | "),
+        if redirects == 0 {
+            String::new()
+        } else {
+            redirects.to_string()
+        },
+        r.error.clone(),
+    ]
+}
+
+const CSV_HEADER: [&str; 13] = [
+    "n",
+    "payload",
+    "status",
+    "len",
+    "words",
+    "lines",
+    "ms",
+    "anomaly",
+    "grep",
+    "extract",
+    "redirects",
+    "error",
+    "exchange",
+];
+
+fn rows_csv(rows: &[JobRow]) -> String {
+    let mut out = csv_line(&CSV_HEADER);
+    for r in rows {
+        let [
+            n,
+            payload,
+            status,
+            len,
+            words,
+            lines,
+            ms,
+            anomaly,
+            grep,
+            extract,
+            redirects,
+            error,
+        ] = result_cells(r);
+        out.push_str(&csv_line(&[
+            &n, &payload, &status, &len, &words, &lines, &ms, &anomaly, &grep, &extract,
+            &redirects, &error, &r.x,
+        ]));
+    }
+    out
+}
+
+fn rows_json(rows: &[JobRow]) -> String {
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "n": r.n, "payload": r.words, "status": r.status, "len": r.len, "words": r.wc,
+                "lines": r.lc, "ms": r.ms, "anomaly": r.anomaly, "extra": r.extra,
+                "error": r.error, "exchange": r.x,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&items).unwrap_or_default()
 }
 
 /// Auto § for a WebSocket frame: the values of a JSON frame; other text stays as is.
@@ -1948,12 +3151,31 @@ impl Render for IntruderView {
             .iter()
             .map(|a| SharedString::from(a.name.clone()))
             .collect();
+        let menu_view = cx.weak_entity();
+        let running_tabs: Vec<bool> = self
+            .attacks
+            .iter()
+            .map(|a| matches!(a.job_state.as_str(), "running" | "paused"))
+            .collect();
+        let rename = self.renaming.as_ref().map(|r| {
+            div()
+                .id("intruder-rename")
+                .w(px(160.))
+                .capture_key_down(cx.listener(|view, e: &KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        view.finish_rename(false, cx);
+                    }
+                }))
+                .child(widgets::input(&r.input, "Attack name", cx))
+        });
         let strip = h_flex()
             .flex_none()
             .px_2()
             .py_1()
             .gap_2()
-            .child(widgets::tabs(
+            .children(rename)
+            .child(widgets::tabs_with_menu(
                 "intruder-tab",
                 &labels,
                 self.active,
@@ -1962,6 +3184,26 @@ impl Render for IntruderView {
                 |view: &mut Self, i, _, cx| {
                     view.active = i;
                     cx.notify();
+                },
+                move |i, menu, _, _| {
+                    let (v1, v2, v3) = (menu_view.clone(), menu_view.clone(), menu_view.clone());
+                    let close = if running_tabs.get(i).copied().unwrap_or(false) {
+                        "Close (cancels the attack)"
+                    } else {
+                        "Close"
+                    };
+                    menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
+                        let _ = v1.update(cx, |v, cx| v.start_rename(i, window, cx));
+                    }))
+                    .item(
+                        PopupMenuItem::new("Duplicate").on_click(move |_, window, cx| {
+                            let _ = v2.update(cx, |v, cx| v.duplicate(i, window, cx));
+                        }),
+                    )
+                    .separator()
+                    .item(PopupMenuItem::new(close).on_click(move |_, window, cx| {
+                        let _ = v3.update(cx, |v, cx| v.close_attack(i, window, cx));
+                    }))
                 },
             ))
             .child(
@@ -2128,6 +3370,23 @@ impl Render for IntruderView {
                                                 ))
                                             })
                                             .child(div().flex_1())
+                                            .child({
+                                                let view = cx.weak_entity();
+                                                widgets::button("attack-export", "Export", cx)
+                                                    .ghost()
+                                                    .loading(a.export_task.is_some())
+                                                    .disabled(a.job.is_none() || a.export_task.is_some())
+                                                    .child(Icon::new(IconName::ChevronDown).xsmall())
+                                                    .dropdown_menu(move |menu, _, _| {
+                                                        let (v1, v2) = (view.clone(), view.clone());
+                                                        menu.item(PopupMenuItem::new("Export CSV…").on_click(move |_, window, cx| {
+                                                            let _ = v1.update(cx, |v, cx| v.export(true, window, cx));
+                                                        }))
+                                                        .item(PopupMenuItem::new("Export JSON…").on_click(move |_, window, cx| {
+                                                            let _ = v2.update(cx, |v, cx| v.export(false, window, cx));
+                                                        }))
+                                                    })
+                                            })
                                             .child(
                                                 widgets::button("attack-pause", if paused { "Resume" } else { "Pause" }, cx)
                                                     .ghost()
@@ -2145,6 +3404,7 @@ impl Render for IntruderView {
                                                     })),
                                             ),
                                     )
+                                    .when(a.job.is_some(), |el| el.child(self.filter_bar(a, cx)))
                                     .child(
                                         div().flex_1().min_h_0().overflow_hidden().child(
                                             v_resizable("intruder-results")
@@ -2166,6 +3426,9 @@ impl Render for IntruderView {
                                                 )
                                                 .child(
                                                     resizable_panel().child(
+                                                        if a.detail == 1 && a.baseline.is_some() && !ws_mode {
+                                                            self.diff_panel(a, cx).into_any_element()
+                                                        } else {
                                                         div().size_full().overflow_hidden().border_t_1().border_color(t.border).child(
                                                             h_resizable("intruder-result-split")
                                                                 .child(
@@ -2184,7 +3447,8 @@ impl Render for IntruderView {
                                                                             a.result_response.clone().into_any_element()
                                                                         }),
                                                                 )),
-                                                        ),
+                                                        ).into_any_element()
+                                                        },
                                                     ),
                                                 ),
                                         ),
@@ -2250,5 +3514,47 @@ mod tests {
         assert_eq!(with_newline("a"), "a\n");
         assert_eq!(xss_spec(7, 1, true), "xss:events:chrome:none");
         assert_eq!(xss_spec(0, 0, false), "xss:all::");
+        assert_eq!(rule_spec(8, "^a", "", 0).unwrap(), "skip:^a");
+        assert!(
+            rule_spec(8, "(", "", 0).is_err(),
+            "a bad regex is refused here"
+        );
+        assert_eq!(brute_count("ab", 3), Some(8));
+        assert_eq!(brute_count(&"x".repeat(36), 20), None);
+    }
+
+    #[test]
+    fn result_rows_export_as_csv() {
+        let row = JobRow {
+            n: 3,
+            words: json!("a,b"),
+            status: 200,
+            lc: 2,
+            extra: json!({"grep": ["ok"], "extract": ["x", "y"], "redirects": 1}),
+            x: "kage://ex/1".into(),
+            ..JobRow::default()
+        };
+        let cells = result_cells(&row);
+        assert_eq!(
+            (
+                cells[5].as_str(),
+                cells[8].as_str(),
+                cells[9].as_str(),
+                cells[10].as_str()
+            ),
+            ("2", "ok", "x | y", "1")
+        );
+        let csv = rows_csv(&[row]);
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next(),
+            Some(
+                "n,payload,status,len,words,lines,ms,anomaly,grep,extract,redirects,error,exchange"
+            )
+        );
+        assert_eq!(
+            lines.next(),
+            Some("3,\"a,b\",200,0,0,2,0,0.00,ok,x | y,1,,kage://ex/1")
+        );
     }
 }
