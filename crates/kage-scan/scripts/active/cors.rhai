@@ -84,10 +84,13 @@ fn check(ex) {
     // the server reflects any origin (already reported) or a bypass was found above.
     if acao != sent && !bypassed {
         for o in kg_url_bypass("all", #{tag: "CORS", attacker: t + ".example", allowed: host, scheme: scheme + "://"}, 15) {
-            if o == "null" {
+            // An Origin has no path: `http://s<allowed>/` is sent as `http://s<allowed>`.
+            let base = if o.ends_with("/") { o.sub_string(0, o.len() - 1) } else { o };
+            let sent_o = base + port_part;
+            // `null` was probed above; loopback entries can equal the target's own origin.
+            if o == "null" || sent_o == scheme + "://" + authority {
                 continue;
             }
-            let sent_o = o + port_part;
             let ro = scan.probe(ex.id, "", "", #{set_header: ["Origin: " + sent_o]});
             if kg_header(ro, "access-control-allow-origin") == sent_o {
                 found.push(kg_req_issue("cors-origin-bypass", "CORS: origin allow-list bypassed", sev_of(ro), "firm", ro,

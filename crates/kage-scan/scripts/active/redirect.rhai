@@ -14,14 +14,21 @@ fn check(ex) {
         if !(names.contains(n) || p.value.starts_with("http") || p.value.starts_with("/")) {
             continue;
         }
-        for q in kg_take(["https://kage-redirect.example/", "//kage-redirect.example/", "https:kage-redirect.example", "/\\kage-redirect.example"]) + extra {
+        let own = kg_take(["https://kage-redirect.example/", "//kage-redirect.example/", "https:kage-redirect.example", "/\\kage-redirect.example"]);
+        let n_own = own.len();
+        for (q, i) in own + extra {
             let r = scan.probe(ex.id, p.id, q);
             let loc = kg_header(r, "location");
-            let meta = regex_find("(?i)(http-equiv=.refresh[^>]*url=|location(\\.href)?\\s*=\\s*['\"])[^'\"]*kage-redirect\\.example", r.body);
             // Where a browser following the Location lands.
             let lands = url_host(ex.url, loc);
-            let redirected = r.status >= 300 && r.status < 400 && (regex_is_match("^(https?:[/\\\\]*|[/\\\\]{2}|/\\\\)kage-redirect\\.example", loc) || lands == attacker || lands.ends_with("." + attacker));
-            if redirected || meta != () {
+            let redirected = r.status >= 300 && r.status < 400 && (lands == attacker || lands.ends_with("." + attacker));
+            // The text matches suit only the own payloads, whose host is the attacker's: many
+            // cheat-sheet payloads name it but land on the trusted host (`<attacker>@<allowed>`).
+            if i < n_own {
+                let meta = regex_find("(?i)(http-equiv=.refresh[^>]*url=|location(\\.href)?\\s*=\\s*['\"])[^'\"]*kage-redirect\\.example", r.body);
+                redirected = redirected || meta != () || (r.status >= 300 && r.status < 400 && regex_is_match("^(https?:[/\\\\]*|[/\\\\]{2}|/\\\\)kage-redirect\\.example", loc));
+            }
+            if redirected {
                 found.push(kg_issue("open-redirect", "Open redirect", "medium", "firm", p, r,
                     "payload " + q + " → " + r.status + " Location: " + loc,
                     "The value chooses where the user is redirected, so links on this site can send victims to any host.",
