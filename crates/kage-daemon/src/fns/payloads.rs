@@ -35,7 +35,8 @@ pub(super) fn file_reader(
 /// (FORMAT tokens YYYY, MM, DD; e.g. `date:2024-01-01..2024-01-31:DD/MM/YYYY/7d`),
 /// `null:N` (N empty payloads), `file:PATH` (one per line), `list:a,b,c`, `chars:SET:LEN`
 /// (every string of LEN characters from SET), `url:LIST[:TAG[:ATTACKER[:ALLOWED]]]`
-/// (PortSwigger URL cheat sheet; LIST `all` or a list name).
+/// (PortSwigger URL cheat sheet; LIST `all` or a list name; CR, LF and \x1f written as
+/// `%0D`, `%0A`, `%1F`).
 pub(super) fn set_of(
     spec: &serde_json::Value,
     read: ReadFile<'_>,
@@ -241,9 +242,20 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
                 .ok_or_else(|| bad("TAG is URL, HOST, CORS or empty"))?;
             let attacker = parts.next().filter(|s| !s.is_empty());
             let allowed = parts.next().filter(|s| !s.is_empty());
+            // A marker payload cannot carry CR, LF or \x1f raw (they would split the request or
+            // the combo), so those few URL-splitting payloads go out in their URL form.
             Ok(kage_scan::url_bypass::select(list, tag)
                 .map_err(|e| bad(&e))?
-                .map(|p| p.render(attacker, allowed, ""))
+                .map(|p| {
+                    let s = p.render(attacker, allowed, "");
+                    if s.contains(['\r', '\n', '\x1f']) {
+                        s.replace('\r', "%0D")
+                            .replace('\n', "%0A")
+                            .replace('\x1f', "%1F")
+                    } else {
+                        s
+                    }
+                })
                 .collect())
         }
         _ => Err(bad(
@@ -528,6 +540,10 @@ mod tests {
             filled.iter().any(|p| p == "shop.example:@evil.example"),
             "{filled:?}"
         );
+        // Intruder refuses raw CR/LF/\x1f payloads: URL-splitting entries come percent-encoded.
+        let all = set_of(&json!("url:all")).unwrap();
+        assert!(all.iter().all(|p| !p.contains(['\r', '\n', '\x1f'])));
+        assert!(all.iter().any(|p| p.contains("%0D%0A")), "{all:?}");
         assert!(set_of(&json!("url:nope")).is_err());
         assert!(set_of(&json!("url:loopback:BAD")).is_err());
     }
