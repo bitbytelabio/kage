@@ -154,7 +154,7 @@ impl PackExportForm {
                 let shown = dest.display().to_string();
                 transfer::export_staged(data, "kpack", dest, |out| async move {
                     args["out"] = json!(out);
-                    super::live::call::<Value>(&mut api, true, "pack.export", args).await
+                    super::live::call::<Value>(&mut api, false, "pack.export", args).await
                 })
                 .await?;
                 Ok(Some(shown))

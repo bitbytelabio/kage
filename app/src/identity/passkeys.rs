@@ -33,12 +33,33 @@ struct Passkey {
     handle: String,
     id: Value,
     rp: String,
-    alg: String,
+    /// COSE algorithm number (`-7`), or a name.
+    alg: Value,
     credential_id: String,
     sign_count: Option<i64>,
     be: bool,
     bs: bool,
     discoverable: bool,
+}
+
+/// An algorithm as `passkey.ls`/`passkey.export` give it (COSE number or name) as text
+/// `passkey.import` takes back.
+fn alg_arg(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// An algorithm's display name.
+fn alg_name(v: &Value) -> String {
+    match alg_arg(v).as_str() {
+        "-7" => "ES256".to_owned(),
+        "-8" => "EdDSA".to_owned(),
+        "-257" => "RS256".to_owned(),
+        other => other.to_ascii_uppercase(),
+    }
 }
 
 impl Passkey {
@@ -210,7 +231,7 @@ fn import_fields(v: &Value) -> Result<ImportFields, String> {
     Ok((
         vec![
             ("rp", text("rp_id")),
-            ("alg", text("alg")),
+            ("alg", alg_arg(&v["alg"])),
             ("cred_id", text("credential_id")),
             ("user_handle", text("user_handle")),
             ("counter", counter),
@@ -370,7 +391,7 @@ impl PasskeysPanel {
                     [
                         p.account().to_owned(),
                         p.rp.clone(),
-                        p.alg.clone(),
+                        alg_name(&p.alg),
                         p.credential_id.clone(),
                         p.sign_count
                             .map_or_else(|| "none".to_owned(), |n| n.to_string()),
@@ -660,7 +681,7 @@ impl PasskeysPanel {
                     .gap_1()
                     .child(widgets::prop("Account", p.account().to_owned(), cx))
                     .child(widgets::prop("RP", p.rp.clone(), cx))
-                    .child(widgets::prop("Algorithm", p.alg.clone(), cx))
+                    .child(widgets::prop("Algorithm", alg_name(&p.alg), cx))
                     .child(widgets::prop("Credential id", p.credential_id.clone(), cx))
                     .child(widgets::prop(
                         "Sign count",
@@ -822,11 +843,16 @@ mod tests {
     #[test]
     fn passkey_forms_and_import_files() {
         let p: Passkey = serde_json::from_value(json!({
-            "handle": "kage://acct/alice/passkey/3", "id": 3, "rp": "a.test", "alg": "es256",
+            "handle": "kage://acct/alice/passkey/3", "id": 3, "rp": "a.test", "alg": -7,
             "credential_id": "AQ==", "sign_count": null, "be": false, "bs": false, "discoverable": true
         }))
         .unwrap();
         assert_eq!((p.account(), p.id().as_str()), ("alice", "3"));
+        assert_eq!(
+            alg_name(&p.alg),
+            "ES256",
+            "passkey.ls gives the COSE number"
+        );
         assert_eq!(
             form_args(
                 &[("rp", " a.test ".into()), ("alg", String::new())],
@@ -835,13 +861,17 @@ mod tests {
             json!({"rp": "a.test", "be": true})
         );
         let (fields, key) = import_fields(&json!({
-            "format": "pkcs8", "alg": "es256", "pkcs8": "KEY", "credential_id": "CID",
+            "format": "pkcs8", "alg": -8, "pkcs8": "KEY", "credential_id": "CID",
             "rp_id": "a.test", "user_handle": "UH", "sign_count": 4
         }))
         .unwrap();
         assert_eq!(key, "KEY");
         assert!(fields.contains(&("counter", "4".to_owned())));
         assert!(fields.contains(&("rp", "a.test".to_owned())));
+        assert!(
+            fields.contains(&("alg", "-8".to_owned())),
+            "EdDSA keys import as EdDSA"
+        );
         assert!(import_fields(&json!({"format": "jwk"})).is_err());
     }
 }

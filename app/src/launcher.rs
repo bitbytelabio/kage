@@ -418,7 +418,7 @@ impl Desktop {
     fn labeled(&self, label: &'static str, field: impl IntoElement) -> Div {
         h_flex()
             .gap_2()
-            .child(div().w(rems(4.)).flex_none().text_right().child(label))
+            .child(div().w(rems(5.5)).flex_none().text_right().child(label))
             .child(div().flex_1().min_w_0().child(field))
     }
 

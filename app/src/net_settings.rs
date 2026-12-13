@@ -85,6 +85,9 @@ enum CertFile {
 pub(super) struct NetForms {
     pub listeners: Vec<ListenerRow>,
     listen_task: Option<Task<()>>,
+    /// `listen.ls`: apart from `listen_task`, so a listener event's reload never drops an
+    /// add or remove in flight.
+    ls_task: Option<Task<()>>,
     listen_error: Option<String>,
     /// What a started listener still needs (pf rules), shown copyable.
     hint: Option<Entity<EditorState>>,
@@ -118,6 +121,7 @@ impl NetForms {
         Self {
             listeners: Vec::new(),
             listen_task: None,
+            ls_task: None,
             listen_error: None,
             hint: None,
             adding: false,
@@ -165,7 +169,7 @@ impl Desktop {
         if cx.global::<Shared>().api.is_none() {
             return;
         }
-        self.settings.net.listen_task = Some(shared::request(
+        self.settings.net.ls_task = Some(shared::request(
             window,
             cx,
             false,
@@ -173,7 +177,7 @@ impl Desktop {
             json!({}),
             |app: &mut Self, r: Result<shared::Items<ListenerRow>, String>, _, cx| {
                 let n = &mut app.settings.net;
-                n.listen_task = None;
+                n.ls_task = None;
                 match r {
                     Ok(items) => n.listeners = items.items,
                     Err(e) => n.listen_error = Some(e),

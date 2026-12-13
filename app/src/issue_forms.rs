@@ -379,7 +379,7 @@ impl ReportForm {
                 let shown = dest.display().to_string();
                 transfer::export_staged(data, &ext, dest, |out| async move {
                     args["out"] = json!(out);
-                    super::live::call::<Value>(&mut api, true, "issue.report", args).await
+                    super::live::call::<Value>(&mut api, false, "issue.report", args).await
                 })
                 .await?;
                 Ok(Some(shown))

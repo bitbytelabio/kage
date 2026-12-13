@@ -155,9 +155,8 @@ pub(super) fn shortcuts(prefs: &Preferences) -> Vec<Shortcut> {
     out
 }
 
-/// A keystroke as the menus show it: `cmd-alt-1` → `⌘⌥1`.
+/// A keystroke as macOS menus show it, modifiers in ⌃⌥⇧⌘ order: `cmd-alt-1` → `⌥⌘1`.
 pub(super) fn hint(keys: &str) -> String {
-    let mut out = String::new();
     let parts: Vec<&str> = keys.split('-').collect();
     let (key, mods) = match parts.split_last() {
         // `cmd--`: the minus key.
@@ -165,15 +164,17 @@ pub(super) fn hint(keys: &str) -> String {
         Some((k, rest)) => (*k, rest),
         None => return String::new(),
     };
-    for m in mods {
-        out.push_str(match *m {
-            "ctrl" => "⌃",
-            "alt" => "⌥",
-            "shift" => "⇧",
-            "cmd" => "⌘",
-            "fn" => "fn ",
-            other => other,
-        });
+    let mut out = String::new();
+    for (name, sign) in [
+        ("fn", "fn "),
+        ("ctrl", "⌃"),
+        ("alt", "⌥"),
+        ("shift", "⇧"),
+        ("cmd", "⌘"),
+    ] {
+        if mods.contains(&name) {
+            out.push_str(sign);
+        }
     }
     out.push_str(&key.to_uppercase());
     out
@@ -1163,8 +1164,9 @@ mod tests {
                 .expect("every default tab and shell action has a key");
             assert!(valid_keys(&k), "{k}");
         }
-        assert_eq!(hint("cmd-alt-1"), "⌘⌥1");
-        assert_eq!(hint("cmd-shift-f"), "⌘⇧F");
+        assert_eq!(hint("cmd-alt-1"), "⌥⌘1");
+        assert_eq!(hint("alt-cmd-y"), "⌥⌘Y", "recorded and default order agree");
+        assert_eq!(hint("cmd-shift-f"), "⇧⌘F");
         assert_eq!(hint("cmd-,"), "⌘,");
         assert!(!valid_keys("cmd-nonsense-key-x"));
         for tool in Tool::ALL {

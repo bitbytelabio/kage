@@ -258,6 +258,7 @@ impl Desktop {
             let _ = this.update(cx, |app, cx| {
                 app.settings.project.picker = None;
                 app.settings.project.save_folder = paths.into_iter().next();
+                app.settings.project.save_error = None;
                 cx.notify();
             });
         }));
@@ -551,7 +552,7 @@ impl Desktop {
             .gap_1()
             .child(heading("Keyboard shortcuts", cx))
             .child(widgets::label(
-                "Go to shortcuts follow the tab order: ⌘1…⌘9, then ⌘⌥1…⌘⌥6. Record sets a key; Reset returns to the default.",
+                "Go to shortcuts follow the tab order: ⌘1…⌘9, then ⌥⌘1…⌥⌘6. Record sets a key; Reset returns to the default.",
                 cx,
             ))
             .children(rows)

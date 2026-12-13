@@ -861,7 +861,7 @@ impl Desktop {
             for id in ids {
                 let mut args = fields.clone();
                 args["id"] = json!(id.to_string());
-                live::call::<Value>(&mut api, true, "issue.set", args).await?;
+                live::call::<Value>(&mut api, false, "issue.set", args).await?;
             }
             Ok::<(), String>(())
         });

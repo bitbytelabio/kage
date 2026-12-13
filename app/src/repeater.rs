@@ -1812,6 +1812,7 @@ impl RepeaterView {
                 };
                 tab.summary = Some(match sent.redirects.len() {
                     0 | 1 => send_summary(&summary),
+                    2 => format!("↪ 1 redirect · {}", send_summary(&summary)),
                     n => format!("↪ {} redirects · {}", n - 1, send_summary(&summary)),
                 });
                 tab.history.push(summary);

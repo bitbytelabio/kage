@@ -576,7 +576,7 @@ impl RecorderPanel {
                         }
                     }
                 }
-                super::super::live::call::<Value>(&mut api, true, "persona.set", args).await
+                super::super::live::call::<Value>(&mut api, false, "persona.set", args).await
             },
             move |view: &mut Self, result: Result<Value, String>, _, cx| {
                 view.action_task = None;
