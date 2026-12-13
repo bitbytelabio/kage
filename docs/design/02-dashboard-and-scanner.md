@@ -1,7 +1,7 @@
 # 02 — Dashboard, Scanner & Crawl Workbench
 
 > **Burp Suite Parity Target:** Exact Burp Suite Professional v2026.11.x Dashboard architecture (`Tasks` sidebar + full-width Live Task Detail workspace with `Summary`, `Audit items`, `Issues`, `Event log`, `Logger`, `Audit log`), plus the multi-step `New scan` wizard (`Crawl and audit`, `Crawl`, `API-only scan`), `New live task` modal, and global Issue Advisory / Report Export workflows.
-> **Kage Backend Coverage:** Live passive scan, 48 built-in active checks across 86 rules, custom Rhai scan checks, static & live-DOM/SPA browser crawl, Intruder/Sequencer/Authz/Script job tracking, and SARIF/JSON/Markdown/HTML reporting.
+> **Kage Backend Coverage:** Live passive scan, 52 built-in active checks across 91 rules, custom Rhai scan checks, static & live-DOM/SPA browser crawl, Intruder/Sequencer/Authz/Script job tracking, and SARIF/JSON/Markdown/HTML reporting.
 
 ---
 
@@ -18,7 +18,7 @@ Following Burp Suite 2026's clean master-detail architecture, the Dashboard cons
 |-----------------------|       |--------------------------------------------------|
 | +-------------------+ |       | +-----------------------+ +--------------------+ |
 | | 2. Live audit..⏸⋮ | |       | | Most serious vulns    | | Task configuration | |
-| | Passive · 86 rules| |       | | found (live)  View all| | [View config]      | |
+| | Passive · 111 rules| |       | | found (live)  View all| | [View config]      | |
 | | Capturing   (●  ) | |       | |-----------------------| | Type: Live audit   | |
 | | Issues:           | |       | | Issue ^ | Host | Time | | Scope: Proxy (all) | |
 | | [1][3][5][12]     | |       | |-----------------------| | Policy: Passive    | |
@@ -34,7 +34,7 @@ Following Burp Suite 2026's clean master-detail architecture, the Dashboard cons
 | | 3. Active Scan ⏸⋮ | |       | |                       | | Errors:          1 | |
 | | app.target.com    | |       | |                       | | [=== RPS Chart ==] | |
 | | [======>    ] 64% | |       | |                       | +--------------------+ |
-| | 48 checks · Med   | |       | |                       | | Task log           | |
+| | 52 checks · Med   | |       | |                       | | Task log           | |
 | | [2][4][1][0]      | |       | |                       | | 22:04 Active probe | |
 | +-------------------+ |       | +-----------------------+ +--------------------+ |
 +-----------------------+       +--------------------------------------------------+
@@ -145,7 +145,7 @@ Three large selectable cards (`180 × 150 px`, `10 px` radius, `border.focus` wh
   - `Attack Strength`: Segmented pills `Low` | `Medium` *(default)* | `High`.
   - `Minimum Confidence to File`: Segmented pills `Tentative` *(default)* | `Firm` | `Certain`.
   - `OAST Blind Probes`: Status pill showing active Collaborator server (or warning link to Settings if OAST is unconfigured per DR-2).
-- **Built-in Active Checks Matrix (`48 checks / 86 rules`)**: Searchable grouped checkbox list by category:
+- **Built-in Active Checks Matrix (`52 checks / 91 rules`)**: Searchable grouped checkbox list by category:
   - *Injection* (`sqli`, `cmdi`, `ssti`, `ldap`, `xpath`, `nosql`, `crlf`, `header-injection`)
   - *Cross-Site & Client* (`xss`, `xss-stored`, `xss-blind`, `dangling-markup`, `open-redirect`, `cors`)
   - *Server-Side & Files* (`ssrf`, `xxe`, `path-traversal`, `hidden-files`, `backup-files`)

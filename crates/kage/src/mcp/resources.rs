@@ -76,6 +76,11 @@ pub(super) fn templates() -> Vec<ResourceTemplate> {
             "job",
             "One job: state, progress and top anomalies (job.show).",
         ),
+        t(
+            "kage://out/{id}",
+            "out",
+            "A spilled exec result (out.read).",
+        ),
     ]
 }
 
@@ -92,6 +97,7 @@ pub(super) fn resource_call(uri: &str) -> Option<(&'static str, Value)> {
         ("ex", false) => ("history.show", json!({"id": uri})),
         ("iss", false) => ("issue.show", json!({"id": id})),
         ("job", false) => ("job.show", json!({"job": id})),
+        ("out", false) => ("out.read", json!({"id": uri})),
         _ => return None,
     })
 }

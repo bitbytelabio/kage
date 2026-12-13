@@ -408,6 +408,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     ];
     r.register(
         FnDesc::new("grpc.ls", Effect::Sends)
+            .takes_secrets()
             .doc("Services and methods through server reflection. Each reflection RPC is paced, counted against the budget and recorded (origin api).")
             .arg("endpoint", "string", "https://host:port")
             .returns("map")
@@ -555,6 +556,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     describe_opts.extend_from_slice(grpc_common);
     r.register(
         FnDesc::new("grpc.describe", Effect::Sends)
+            .takes_secrets()
             .doc("The proto of a symbol (service, pkg.Svc/Method, message or enum), from server reflection or a descriptor set. Each reflection RPC is paced, counted against the budget and recorded (origin api). Returns {symbol, proto, schema}.")
             .arg("symbol", "string", "service, pkg.Svc/Method, message or enum")
             .returns("map")

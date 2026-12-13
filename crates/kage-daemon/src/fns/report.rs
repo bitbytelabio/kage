@@ -284,6 +284,13 @@ fn html(rows: &[IssueRow]) -> String {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("issue.report", Effect::Mutates)
+            .dynamic_effect(|v| {
+                if v.get("out").is_some_and(|o| !o.is_null()) {
+                    Effect::Mutates
+                } else {
+                    Effect::Reads
+                }
+            })
             .doc("A findings report: sarif (2.1.0, CWE tags and security-severity for code-scanning tools), json, md or html (self-contained). Most severe first; false positives are left out unless fp=true. Written to `out` (a local file) or returned as `text`.")
             .returns("map")
             .opts(&[

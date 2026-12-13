@@ -3,10 +3,10 @@
 //! ```yaml
 //! scope: { include: [rule…], exclude: [rule…], enforce: bool }   # all optional
 //! personas: { <key>: { <persona.set options> } }
-//! import: [ { spec: path, base_url: url, vars: { … }, max: n } | { har: path } ]
+//! import: [ { spec: path, <import.spec options> } | { har: path, <import.har options> } ]
 //! jobs:                                                           # in order, each waited for
-//!   - { kind: crawl|scan|intruder|sequencer|script, opts: { … } }
-//! report: { format: sarif|json|md|html, out: path, severity: info… }
+//!   - { kind: crawl|scan|intruder|ws_intruder|sequencer|script|authz, opts: { … } }
+//! report: { <issue.report options: format, out, host, severity, state, source, scope, fp> }
 //! fail_on: high      # info|low|medium|high|critical|none (default high)
 //! timeout: 30m       # whole-plan deadline (default 60m)
 //! ```
@@ -15,7 +15,8 @@
 //! goes to stderr; stdout gets one JSON summary `{jobs, report, failed}`.
 //!
 //! Exit codes: 0 ok; 1 a finding at or above `fail_on` (in scope) or a failed job; 2 a bad
-//! plan; 4 kaged unavailable or a refused call; 8 the deadline passed.
+//! plan; 8 the deadline passed. A failing call keeps its own code (2 usage, 3 not found,
+//! 4 kaged unavailable or refused, …).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -45,11 +46,11 @@ struct Plan {
     #[serde(default)]
     personas: BTreeMap<String, Map<String, Value>>,
     #[serde(default)]
-    import: Vec<ImportSpec>,
+    import: Vec<Map<String, Value>>,
     #[serde(default)]
     jobs: Vec<JobSpec>,
     #[serde(default)]
-    report: Option<ReportSpec>,
+    report: Option<Map<String, Value>>,
     #[serde(default)]
     fail_on: Option<String>,
     #[serde(default)]
@@ -68,31 +69,6 @@ struct ScopeSpec {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum ImportSpec {
-    Spec(SpecImport),
-    Har(HarImport),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SpecImport {
-    spec: String,
-    #[serde(default)]
-    base_url: Option<String>,
-    #[serde(default)]
-    vars: Option<Map<String, Value>>,
-    #[serde(default)]
-    max: Option<i64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HarImport {
-    har: String,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobSpec {
     kind: String,
@@ -100,27 +76,7 @@ struct JobSpec {
     opts: Map<String, Value>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReportSpec {
-    #[serde(default)]
-    format: Option<String>,
-    #[serde(default)]
-    out: Option<String>,
-    #[serde(default)]
-    severity: Option<String>,
-}
-
 const FAIL_ON: &[&str] = &["info", "low", "medium", "high", "critical", "none"];
-const JOB_KINDS: &[&str] = &[
-    "crawl",
-    "scan",
-    "intruder",
-    "ws_intruder",
-    "sequencer",
-    "script",
-    "authz",
-];
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// One daemon call of a plan, in order.
@@ -166,6 +122,10 @@ fn parse_timeout(s: &str) -> Result<Duration, RpcError> {
 
 /// `args` with every relative value of a `path`-typed parameter joined onto `dir`.
 fn resolve_paths(d: &FnDesc, mut args: Value, dir: &Path) -> Value {
+    // A remote kaged resolves paths in its own project.
+    if client::remote().is_some() {
+        return args;
+    }
     let Some(map) = args.as_object_mut() else {
         return args;
     };
@@ -235,28 +195,30 @@ fn load(file: &Path) -> Result<Loaded, RpcError> {
         args.insert("key".into(), json!(key));
         push("persona.set", Value::Object(args))?;
     }
-    for i in plan.import {
-        match i {
-            ImportSpec::Spec(s) => {
-                let mut args = json!({"file": s.spec});
-                if let Some(b) = s.base_url {
-                    args["base_url"] = json!(b);
-                }
-                if let Some(v) = s.vars {
-                    args["vars"] = Value::Object(v);
-                }
-                if let Some(m) = s.max {
-                    args["max"] = json!(m);
-                }
-                push("import.spec", args)?
+    for mut i in plan.import {
+        let func = match (i.remove("spec"), i.remove("har")) {
+            (Some(f), None) => {
+                i.insert("file".into(), f);
+                "import.spec"
             }
-            ImportSpec::Har(h) => push("import.har", json!({"file": h.har}))?,
-        }
+            (None, Some(f)) => {
+                i.insert("file".into(), f);
+                "import.har"
+            }
+            _ => return Err(bad("import entry needs exactly one of spec or har")),
+        };
+        push(func, Value::Object(i))?;
     }
+    let kinds = desc("job.start")?
+        .enums
+        .iter()
+        .find(|(k, _)| *k == "kind")
+        .map(|(_, v)| *v)
+        .unwrap_or_default();
     for j in plan.jobs {
-        if !JOB_KINDS.contains(&j.kind.as_str()) {
+        if !kinds.contains(&j.kind.as_str()) {
             return Err(bad(format!(
-                "job kind must be one of {JOB_KINDS:?}, got {:?}",
+                "job kind must be one of {kinds:?}, got {:?}",
                 j.kind
             )));
         }
@@ -266,17 +228,7 @@ fn load(file: &Path) -> Result<Loaded, RpcError> {
     }
     let report = plan.report.is_some();
     if let Some(r) = plan.report {
-        let mut args = Map::new();
-        for (k, v) in [
-            ("format", r.format),
-            ("out", r.out),
-            ("severity", r.severity),
-        ] {
-            if let Some(v) = v {
-                args.insert(k.into(), json!(v));
-            }
-        }
-        push("issue.report", Value::Object(args))?;
+        push("issue.report", Value::Object(r))?;
     }
     if fail_on != "none" {
         push(

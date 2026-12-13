@@ -82,20 +82,30 @@ fn group_help(group: &str) -> String {
     s
 }
 
-/// `kage --help`'s footer: the registry groups, exit codes and CI.
-pub(crate) fn after_help() -> String {
+/// `kage --help`'s footer: the registry groups (minus those a built-in command `shadowed`),
+/// exit codes and CI.
+pub(crate) fn after_help(shadowed: &[&str]) -> String {
     format!(
         "Registry verbs (kage <group> --help): send, diff, {}. \
          Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon, 5 pending (wait again), \
          6 script error, 7 budget, 8 cancelled, 9 vault sealed. \
          CI: kage plan run ci.yaml.",
-        groups().join(", ")
+        groups()
+            .into_iter()
+            .filter(|g| !shadowed.contains(g))
+            .collect::<Vec<_>>()
+            .join(", ")
     )
 }
 
 fn fn_help(d: &FnDesc, verb: &str) -> String {
     let mut s = format!("kage {verb}");
-    for p in d.params.iter().filter(|p| !p.flatten) {
+    // `kage send [ID]`: the positional is the exchange (--from), not http.send's `req`.
+    let send = verb == "send";
+    if send {
+        s.push_str(" [ID]");
+    }
+    for p in d.params.iter().filter(|p| !p.flatten && !send) {
         s.push_str(&if p.required {
             format!(" <{}>", p.name)
         } else {
@@ -103,7 +113,10 @@ fn fn_help(d: &FnDesc, verb: &str) -> String {
         });
     }
     s.push_str(&format!("\n\n{}\n", d.doc));
-    let pos: Vec<_> = d.params.iter().filter(|p| !p.flatten).collect();
+    let pos: Vec<_> = d.params.iter().filter(|p| !p.flatten && !send).collect();
+    if send {
+        s.push_str("\nArguments:\n  ID = --from (an exchange id or handle)\n");
+    }
     if !pos.is_empty() {
         s.push_str("\nArguments:\n");
         for p in pos {
@@ -117,7 +130,7 @@ fn fn_help(d: &FnDesc, verb: &str) -> String {
         }
     }
     s.push_str(
-        "\nValues: @FILE reads a file, @- stdin, @b64:FILE a file as base64; JSON is accepted for map/array arguments; plain words joined by commas are a list.\n",
+        "\nValues: @FILE reads a file, @- stdin, @b64:FILE a file as base64. Arrays: JSON [..] (wrap objects: [{..}]), @FILE one item per line, a,b a plain word list, or repeat the flag; headers are never split. Maps: JSON {..} or k=v,k=v. Bools: --NAME, --NAME true|false, --no-NAME.\n",
     );
     if !d.example.is_empty() {
         s.push_str(&format!("\nExample (Rhai): {}\n", d.example));
@@ -159,6 +172,24 @@ fn read_b64(path: &str) -> Result<String, RpcError> {
 fn is_word_list(text: &str) -> bool {
     text.chars()
         .all(|c| c.is_ascii_alphanumeric() || "_.:/@%#~=-,".contains(c))
+}
+
+/// A word `--flag` of a bool option takes as its value.
+fn is_bool_word(w: &str) -> bool {
+    matches!(
+        w,
+        "true" | "false" | "0" | "1" | "yes" | "no" | "on" | "off"
+    )
+}
+
+/// An intruder payload set spec (`list:a,b`, `num:1..9`): one item, commas included.
+fn is_set_spec(text: &str) -> bool {
+    text.split_once(':').is_some_and(|(k, _)| {
+        matches!(
+            k,
+            "num" | "date" | "null" | "chars" | "list" | "file" | "url" | "xss"
+        )
+    })
 }
 
 /// Types a CLI string by the parameter type.
@@ -229,6 +260,12 @@ fn coerce(name: &str, ty: &str, raw: &str) -> Result<Value, RpcError> {
                         .map(str::to_owned)
                         .collect::<Vec<_>>(),
                 )
+            } else if matches!(name, "set_header" | "headers")
+                || (name == "sets" && is_set_spec(&text))
+            {
+                // Header lines may hold commas (`Accept-Encoding: gzip, br`); payload set
+                // specs too (`list:a,b`): one item per flag.
+                Value::from(vec![text])
             } else if is_word_list(&text) {
                 Value::from(
                     text.split(',')
@@ -241,6 +278,23 @@ fn coerce(name: &str, ty: &str, raw: &str) -> Result<Value, RpcError> {
                 // A header line, cookie string, regex or JSON value is one item; repeat the
                 // flag for more.
                 Value::from(vec![text])
+            }
+        }
+        "map" => {
+            let text = read_at(raw)?;
+            let bad = || usage(format!("--{name} wants a JSON object or k=v pairs"));
+            if text.trim_start().starts_with('{') {
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(v @ Value::Object(_)) => v,
+                    _ => return Err(bad()),
+                }
+            } else {
+                let mut m = Map::new();
+                for pair in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    let (k, v) = pair.split_once('=').ok_or_else(bad)?;
+                    m.insert(k.trim().to_owned(), Value::String(v.trim().to_owned()));
+                }
+                Value::Object(m)
             }
         }
         _ => {
@@ -307,11 +361,7 @@ pub(crate) fn bind(d: &FnDesc, words: &[String]) -> Result<Value, RpcError> {
                 "false".to_owned()
             } else if let Some(v) = inline {
                 v
-            } else if ty == "bool"
-                && words
-                    .get(i + 1)
-                    .is_none_or(|n| !matches!(n.as_str(), "true" | "false" | "0" | "1"))
-            {
+            } else if ty == "bool" && words.get(i + 1).is_none_or(|n| !is_bool_word(n)) {
                 String::new()
             } else {
                 i += 1;
@@ -416,12 +466,12 @@ pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value
                         .split_once('=')
                         .map_or(flag, |(n, _)| n)
                         .replace('-', "_");
-                    let takes_value = !flag.contains('=')
-                        && d.options
-                            .iter()
-                            .find(|(k, _, _)| *k == name)
-                            .is_some_and(|(_, t, _)| *t != "bool");
-                    i += if takes_value { 2 } else { 1 };
+                    let ty = d.type_of(&name);
+                    let takes_value = !flag.contains('=') && ty.is_some_and(|t| t != "bool");
+                    let bool_value = !flag.contains('=')
+                        && ty == Some("bool")
+                        && rest.get(i + 1).is_some_and(|n| is_bool_word(n));
+                    i += if takes_value || bool_value { 2 } else { 1 };
                     continue;
                 }
                 let id = rest.remove(i);
@@ -521,6 +571,15 @@ pub(crate) struct Globals {
     pub(crate) data: Option<std::path::PathBuf>,
     pub(crate) session: Option<String>,
     pub(crate) idempotency_key: Option<String>,
+    pub(crate) remote: Option<String>,
+    pub(crate) token_file: Option<std::path::PathBuf>,
+    pub(crate) project: Option<String>,
+}
+
+/// Where a trailing global flag's value goes.
+enum Slot<'a> {
+    Path(&'a mut Option<std::path::PathBuf>),
+    Text(&'a mut Option<String>),
 }
 
 /// Splits global flags out of an external verb's words.
@@ -535,12 +594,18 @@ pub(crate) fn globals(words: Vec<String>) -> Result<(Vec<String>, Globals), RpcE
     while let Some(w) = it.next() {
         let own = |flag: &str| {
             w.strip_prefix("--")
-                .map(|f| f.split_once('=').map_or(f, |(n, _)| n))
+                .map(|f| f.split_once('=').map_or(f, |(n, _)| n).replace('-', "_"))
                 .is_some_and(|f| f == flag)
                 && !global(flag)
         };
-        if own("data") || own("session") || own("text") {
-            let flag = w.trim_start_matches('-').to_owned();
+        if own("data")
+            || own("session")
+            || own("text")
+            || own("remote")
+            || own("token_file")
+            || own("project")
+        {
+            let flag = w.trim_start_matches('-').replace('-', "_");
             let is_bool = desc.and_then(|d| d.type_of(&flag)) == Some("bool");
             let has_value = w.contains('=') || is_bool;
             out.push(w);
@@ -552,31 +617,36 @@ pub(crate) fn globals(words: Vec<String>) -> Result<(Vec<String>, Globals), RpcE
         match w.as_str() {
             "--json" => g.json = true,
             "--text" => g.text = true,
-            "--data" => {
-                g.data = Some(
-                    it.next()
-                        .ok_or_else(|| usage("--data needs a value"))?
-                        .into(),
-                )
-            }
-            "--session" => {
-                g.session = Some(it.next().ok_or_else(|| usage("--session needs a value"))?)
-            }
-            "--idempotency-key" => {
-                g.idempotency_key = Some(
-                    it.next()
-                        .ok_or_else(|| usage("--idempotency-key needs a value"))?,
-                )
-            }
             _ => {
-                if let Some(v) = w.strip_prefix("--data=") {
-                    g.data = Some(v.into());
-                } else if let Some(v) = w.strip_prefix("--session=") {
-                    g.session = Some(v.to_owned());
-                } else if let Some(v) = w.strip_prefix("--idempotency-key=") {
-                    g.idempotency_key = Some(v.to_owned());
-                } else {
+                let Some(flag) = w.strip_prefix("--") else {
                     out.push(w);
+                    continue;
+                };
+                let (name, inline) = match flag.split_once('=') {
+                    Some((n, v)) => (n, Some(v.to_owned())),
+                    None => (flag, None),
+                };
+                let slot = match name {
+                    "data" => Slot::Path(&mut g.data),
+                    "session" => Slot::Text(&mut g.session),
+                    "idempotency-key" => Slot::Text(&mut g.idempotency_key),
+                    "remote" => Slot::Text(&mut g.remote),
+                    "token-file" => Slot::Path(&mut g.token_file),
+                    "project" => Slot::Text(&mut g.project),
+                    _ => {
+                        out.push(w);
+                        continue;
+                    }
+                };
+                let v = match inline {
+                    Some(v) => v,
+                    None => it
+                        .next()
+                        .ok_or_else(|| usage(format!("--{name} needs a value")))?,
+                };
+                match slot {
+                    Slot::Path(p) => *p = Some(v.into()),
+                    Slot::Text(t) => *t = Some(v),
                 }
             }
         }
@@ -781,6 +851,8 @@ mod tests {
             help.contains(&format!("  {:<16} = kage ws open", "connect")),
             "{help}"
         );
-        assert!(after_help().contains("ws"));
+        let help = after_help(&["session"]);
+        assert!(help.contains("ws"));
+        assert!(!help.contains(" session,"), "{help}");
     }
 }

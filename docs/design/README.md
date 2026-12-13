@@ -72,7 +72,7 @@ Every Burp Suite Professional workflow and every native `kage-daemon` backend ca
 | Burp Suite Concept | Kage UI Location | Kage Native Capabilities Exposed |
 | --- | --- | --- |
 | **Project Startup Wizard** | Startup Modal & Title Bar Project Switcher | Project data directory (`kage-data/`), Temporary project, Recent projects, `.kpack` import, Read-Only Linked Projects (`@project`), `kaged` auto-attach |
-| **Dashboard (Tasks, Summary, Audit Items, Issues)** | `Dashboard` tab + Bottom `Event log` & `All issues` drawers | Live passive scan, Active scans (48 checks / 86 rules), Crawl (static + live DOM/SPA browser), Intruder, Sequencer, Authz, Script jobs; SARIF/JSON/MD/HTML reports |
+| **Dashboard (Tasks, Summary, Audit Items, Issues)** | `Dashboard` tab + Bottom `Event log` & `All issues` drawers | Live passive scan, Active scans (52 checks / 91 rules), Crawl (static + live DOM/SPA browser), Intruder, Sequencer, Authz, Script jobs; SARIF/JSON/MD/HTML reports |
 | **Target → Site map** | `Target → Site map` (`URL view` & `Crawl paths view`) | Host/path hierarchy, discovered vs requested nodes, status/severity dots, branch Scan/Crawl, OpenAPI/Swagger/Postman/GraphQL/WSDL import |
 | **Target → Scope** | `Target → Scope` | Basic & Advanced include/exclude rules + `scope.enforce` egress shield, private/metadata IP block, live `Scope Check` tester, `Scope Audit`, hidden hosts drawer |
 | **Target → Issue definitions** | `Target → Issues` | All 86 built-in + custom Rhai passive/active rules, per-rule enable/disable, Alert Filters (`drop`/severity override), scan strength & confidence threshold |

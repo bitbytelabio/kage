@@ -44,13 +44,13 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt as _};
 /// Cache lifetime of the tool and resource lists: they only change with a new `kage mcp`.
 const LIST_TTL_MS: u64 = 3_600_000;
 
-const INSTRUCTIONS: &str = "kage: a Burp Suite for agents. Typed tools cover the core API (history_ls, http_send, issue_ls, job_start, scan_probe…); `ref` finds the rest, `exec` runs Rhai, `call` runs any function. Resources: kage://issues, kage://jobs, kage://map, kage://ex/{id}, kage://events. Events (held, oast, issue, job-progress, job-done) arrive as log notifications. Handles are kage:// URIs; target data comes fenced as untrusted. Subscribe to kage://events (or kage://jobs, kage://job/{id}) for change notifications; job_start/job_resume return MCP tasks when the client supports them.";
+const INSTRUCTIONS: &str = "kage: a Burp Suite for agents. Typed tools cover the core API (history_ls, http_send, issue_ls, job_start, scan_probe…); `ref` finds the rest, `exec` runs Rhai, `call` runs any function. Resources: kage://issues, kage://jobs, kage://map, kage://ex/{id}, kage://out/{id} (spilled exec results), kage://events. Events (held, oast, issue, job-progress, job-done) arrive as log notifications. Handles are kage:// URIs; target data comes fenced as untrusted. Subscribe to kage://events (or kage://jobs, kage://job/{id}) for change notifications; job_start/job_resume return MCP tasks when the client supports them.";
 
 #[derive(clap::Args)]
 pub(crate) struct McpArgs {
     /// Typed tools, one per registry function: core (history, http, issue, job, scan, scope,
-    /// oast, export, import, audit, ws, icpt, diff, codec), all, none, or comma-separated
-    /// namespaces.
+    /// oast, export, import, audit, ws, icpt, diff, codec, rewrite, hook, persona, out), all,
+    /// none, or comma-separated namespaces.
     #[arg(long, default_value = "core", env = "KAGE_MCP_TOOLS")]
     tools: String,
     /// Confirm calls with the user (MCP elicitation) before they run: auto (sends, when the
@@ -346,6 +346,7 @@ impl ServerHandler for KageMcp {
 
 /// Serves MCP over stdin/stdout until the client hangs up.
 pub(crate) async fn serve(data: PathBuf, args: McpArgs) -> Result<u8, RpcError> {
+    tools::check_tools(&args.tools)?;
     let io = |e: &dyn std::fmt::Display| RpcError::new("io", e.to_string(), exit::RUNTIME);
     let server = KageMcp::new(data, &args)?
         .serve(rmcp::transport::stdio())

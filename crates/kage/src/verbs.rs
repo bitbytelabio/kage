@@ -170,7 +170,8 @@ pub(crate) struct LsArgs {
     /// With --regex: req, res or any.
     #[arg(long = "in")]
     side: Option<String>,
-    /// Id, URL, method, content type or body text (`--text` is the output format flag).
+    /// URL, heads or body text (a scan of the newest rows; with --reveal: id, URL, method,
+    /// content type or body via the unredacted FTS index). `--text` is the output format flag.
     #[arg(long)]
     query: Option<String>,
     #[arg(long, visible_alias = "size", default_value_t = 20)]
@@ -199,6 +200,12 @@ pub(crate) struct LsArgs {
     /// Query: host:a status:4xx resp:"token" hl:red … with AND OR NOT ( ) (see `kage ref history.ls`).
     #[arg(long)]
     q: Option<String>,
+    /// How bare words in --q match: a JSON object {regex, case, negative, deep}.
+    #[arg(long)]
+    q_opts: Option<String>,
+    /// Skip totals (faster paging).
+    #[arg(long)]
+    no_count: bool,
 }
 
 #[derive(clap::Args)]
@@ -475,6 +482,7 @@ pub(crate) async fn run(fmt: Fmt, data: &Path, key: String, cmd: Cmd) -> Result<
         }
         Cmd::Env { shell } => env(&mut c, shell).await,
         Cmd::Ls(a) => {
+            let a = *a;
             let mut m = Map::new();
             put(&mut m, "host", a.host);
             put(&mut m, "method", a.method);
@@ -493,6 +501,17 @@ pub(crate) async fn run(fmt: Fmt, data: &Path, key: String, cmd: Cmd) -> Result<
             put(&mut m, "hl", a.hl);
             put(&mut m, "note", a.note);
             put(&mut m, "q", a.q);
+            if let Some(o) = a.q_opts {
+                match serde_json::from_str::<Value>(&o) {
+                    Ok(v @ Value::Object(_)) => {
+                        m.insert("q_opts".into(), v);
+                    }
+                    _ => return Err(usage("--q-opts wants a JSON object")),
+                }
+            }
+            if a.no_count {
+                m.insert("count".into(), false.into());
+            }
             if a.exclude_probes {
                 m.insert("exclude_probes".into(), true.into());
             }
@@ -651,10 +670,12 @@ async fn session(fmt: Fmt, c: &mut Conn, s: SessionCmd) -> Result<u8, RpcError> 
                 &v,
                 &[
                     ("handle", "HANDLE"),
+                    ("name", "NAME"),
                     ("tag", "TAG"),
                     ("key", "KEY"),
                     ("scope", "SCOPE"),
                     ("parent", "PARENT"),
+                    ("expires_at", "EXPIRES"),
                 ],
             );
         }
@@ -822,8 +843,13 @@ async fn show(fmt: Fmt, c: &mut Conn, mut a: ShowArgs) -> Result<u8, RpcError> {
     m.insert("raw".into(), a.encoded.into());
     m.insert("plain".into(), a.plain.into());
     if let Some(p) = a.proto {
-        let abs = std::path::absolute(&p).unwrap_or(p);
-        m.insert("proto".into(), abs.display().to_string().into());
+        // A remote kaged reads its own files: the path goes as written.
+        let p = if crate::client::remote().is_some() {
+            p
+        } else {
+            std::path::absolute(&p).unwrap_or(p)
+        };
+        m.insert("proto".into(), p.display().to_string().into());
     }
     put(&mut m, "message", a.message);
     let v = c.call("history.show", Value::Object(m)).await?;

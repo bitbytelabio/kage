@@ -137,7 +137,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("import.spec", Effect::Mutates)
-            .doc("Imports an API description, OpenAPI 3 or Swagger 2 (JSON or YAML) or a Postman v2 collection: each operation becomes a request-only exchange (origin import) with example values, ready for repeater, intruder or `job start scan`. Returns {format, imported, skipped, failed, truncated, ids, errors}.")
+            .doc("Imports an API description: OpenAPI 3 or Swagger 2 (JSON or YAML), a Postman v2 collection, a GraphQL schema (SDL or an introspection result) or a WSDL document. Each operation becomes a request-only exchange (origin import) with example values, ready for repeater, intruder or `job start scan`. Returns {format, imported, skipped, failed, truncated, ids, errors}.")
             .arg("file", "path", "the spec or collection (inside the project)")
             .returns("map")
             .opts(&[

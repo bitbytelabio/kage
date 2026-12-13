@@ -104,7 +104,7 @@ pub(crate) enum Cmd {
     #[command(subcommand)]
     Skill(skill::SkillCmd),
     /// List recorded exchanges (NDJSON rows + a meta line; out-of-scope hidden by default).
-    Ls(verbs::LsArgs),
+    Ls(Box<verbs::LsArgs>),
     /// Clipped view of an exchange (or a spilled exec output).
     Show(verbs::ShowArgs),
     /// Full-text search with snippets.
@@ -176,9 +176,14 @@ fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
-    let matches = Cli::command()
-        .after_help(domain::after_help())
-        .get_matches();
+    let cmd = Cli::command();
+    let builtins: Vec<String> = cmd
+        .get_subcommands()
+        .map(|c| c.get_name().to_owned())
+        .collect();
+    let builtins: Vec<&str> = builtins.iter().map(String::as_str).collect();
+    let help = domain::after_help(&builtins);
+    let matches = cmd.after_help(help).get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // Before any runtime thread exists: unshare(CLONE_NEWUSER) refuses a multithreaded process.
     if let Cmd::NetnsRun(a) = &cli.cmd {
@@ -233,13 +238,37 @@ fn local_only(cli: &Cli) -> Option<&'static str> {
         Cmd::Daemon(DaemonCmd::Ls) => Some("daemon ls"),
         Cmd::Daemon(DaemonCmd::Stop { .. }) => Some("daemon stop"),
         Cmd::Show(a) if a.raw_local() => Some("show --raw --local"),
-        Cmd::External(words)
-            if words.len() >= 2 && words[0] == "account" && words[1] == "share" =>
-        {
-            Some("account share")
-        }
+        Cmd::External(words) => local_verb(words),
         _ => None,
     }
+}
+
+/// Registry-looking verbs that run on this machine: `account share` (reads two local projects)
+/// and `oast listen` (a standalone listener).
+fn local_verb(words: &[String]) -> Option<&'static str> {
+    match (
+        words.first().map(String::as_str),
+        words.get(1).map(String::as_str),
+    ) {
+        (Some("account"), Some("share")) => Some("account share"),
+        (Some("oast"), Some("listen")) => Some("oast listen"),
+        _ => None,
+    }
+}
+
+fn usage(msg: impl Into<String>) -> RpcError {
+    RpcError::new("usage", msg, exit::USAGE)
+}
+
+fn remote_refused(name: &str) -> RpcError {
+    usage(format!(
+        "kage {name} works on the local machine only; drop --remote"
+    ))
+}
+
+fn read_only_refused(link: &str) -> RpcError {
+    RpcError::new("read_only", format!("this verb cannot run against linked project {link}"), exit::DAEMON)
+        .with_hint("linked projects are read-only: ls, show, search, map, call, watch, session info|ls, scope show|check|audit, daemon status and registry reads")
 }
 
 /// The control token of `--remote`: `--token-file` (trimmed), else `KAGE_REMOTE_TOKEN`.
@@ -278,19 +307,14 @@ fn data_dir(flag: Option<&std::path::Path>) -> Result<PathBuf, RpcError> {
 async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
     if let Some(addr) = cli.remote.clone().filter(|a| !a.is_empty()) {
         if let Some(name) = local_only(&cli) {
-            return Err(RpcError::new(
-                "usage",
-                format!("kage {name} works on the local machine only; drop --remote"),
-                exit::USAGE,
-            ));
+            return Err(remote_refused(name));
         }
         client::set_remote(addr, remote_token(cli.token_file.as_deref())?);
     }
     let mut data_flag = cli.data.clone();
     if let Some(p) = &cli.project {
         if !read_only_ok(&cli.cmd) {
-            return Err(RpcError::new("read_only", format!("this verb cannot run against linked project {p}"), exit::DAEMON)
-                .with_hint("linked projects are read-only: ls, show, search, map, call, watch, session info|ls, scope show|check|audit, daemon status and registry reads"));
+            return Err(read_only_refused(p));
         }
         let here = client::resolve_data(data_flag.as_deref())?;
         data_flag = Some(links::resolve(&here, p)?);
@@ -318,8 +342,44 @@ async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
             } else {
                 fmt
             };
-            let data =
-                data_dir(external_data(cli.project.as_deref(), g.data, data_flag)?.as_deref())?;
+            // Trailing `--remote`/`--token-file`/`--project` act like the leading ones.
+            if let Some(addr) = g.remote.filter(|a| !a.is_empty()) {
+                match cli.remote.as_deref().filter(|a| !a.is_empty()) {
+                    Some(r) if r != addr => {
+                        return Err(usage("--remote given twice with different addresses"));
+                    }
+                    Some(_) => {}
+                    None => {
+                        if let Some(name) = local_verb(&words) {
+                            return Err(remote_refused(name));
+                        }
+                        let file = g.token_file.as_deref().or(cli.token_file.as_deref());
+                        client::set_remote(addr, remote_token(file)?);
+                    }
+                }
+            }
+            let project = g.project.as_deref().or(cli.project.as_deref());
+            let trailing = external_data(project, g.data, None)?;
+            if let Some(p) = g.project.as_deref() {
+                match cli.project.as_deref() {
+                    Some(c) if c != p => {
+                        return Err(usage("--project given twice with different links"));
+                    }
+                    Some(_) => {}
+                    None => {
+                        if client::remote().is_some() {
+                            return Err(remote_refused("--project"));
+                        }
+                        if local_verb(&words).is_some() {
+                            return Err(read_only_refused(p));
+                        }
+                        let here = client::resolve_data(data_flag.as_deref())?;
+                        data_flag = Some(links::resolve(&here, p)?);
+                        client::set_read_only();
+                    }
+                }
+            }
+            let data = data_dir(trailing.or(data_flag).as_deref())?;
             let key = client::session_key(g.session.as_deref().or(cli.session.as_deref()));
             domain::run(fmt, &data, key, words).await
         }
@@ -371,7 +431,7 @@ fn read_only_ok(cmd: &Cmd) -> bool {
             ScopeCmd::Show | ScopeCmd::Check { .. } | ScopeCmd::Audit { .. }
         ),
         Cmd::Daemon(d) => matches!(d, DaemonCmd::Status),
-        Cmd::External(words) => !(words.len() >= 2 && words[0] == "account" && words[1] == "share"),
+        Cmd::External(words) => local_verb(words).is_none(),
         _ => false,
     }
 }
@@ -453,7 +513,7 @@ fn external_data(
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, Cmd, external_data};
+    use super::{Cli, Cmd, external_data, local_only};
     use crate::verbs::ScopeCmd;
 
     #[test]
@@ -468,6 +528,15 @@ mod tests {
             external_data(None, None, Some("/d".into())).unwrap(),
             Some("/d".into())
         );
+    }
+
+    #[test]
+    fn oast_listen_is_local_only() {
+        let cli = Cli::try_parse_from(["kage", "--remote", "127.0.0.1:9", "oast", "listen"])
+            .expect("parses");
+        assert_eq!(local_only(&cli), Some("oast listen"));
+        let cli = Cli::try_parse_from(["kage", "oast", "listen"]).expect("parses");
+        assert!(!super::read_only_ok(&cli.cmd));
     }
 
     #[test]

@@ -68,7 +68,7 @@ Kage stores its index, blobs, vault and daemon state in the nearest `kage-data/`
 ## Work with traffic
 
 ```sh
-# NDJSON rows, then a {"meta": {"total", "hidden", "next"}} line; pass meta.next as --cursor.
+# NDJSON rows, then a {"meta": {"total", "hidden", "hidden_hosts", "scope", "next"}} line; pass meta.next as --cursor.
 kage ls
 kage ls --host example.com --method GET --status 2xx --limit 20
 kage show 1796880000-0000002a --part resp --grep token

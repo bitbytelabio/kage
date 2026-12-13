@@ -114,6 +114,9 @@ impl RpcError {
             Code::Unimplemented => ("protocol", exit::DAEMON),
             Code::ResourceExhausted => ("budget", exit::BUDGET),
             Code::Cancelled => ("cancelled", exit::CANCELLED),
+            Code::FailedPrecondition => ("failed_precondition", exit::DAEMON),
+            Code::PermissionDenied => ("permission_denied", exit::DAEMON),
+            Code::DeadlineExceeded => ("deadline", exit::CANCELLED),
             _ => ("runtime", exit::RUNTIME),
         };
         Self::new(code, st.message(), exit_code)

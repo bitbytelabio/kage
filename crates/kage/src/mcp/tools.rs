@@ -23,7 +23,7 @@ use crate::client::connect;
 /// Namespaces (and bare functions) typed by default.
 pub(super) const CORE: &[&str] = &[
     "history", "http", "issue", "job", "scan", "scope", "oast", "export", "import", "audit", "ws",
-    "icpt", "diff", "codec",
+    "icpt", "diff", "codec", "rewrite", "hook", "persona", "out",
 ];
 
 /// Names of the generic tools, in `tools/list` order; a typed tool never shadows one.
@@ -139,6 +139,30 @@ fn generic_tools() -> Vec<Tool> {
                 .open_world(true),
         ),
     ]
+}
+
+/// Refuses a `--tools` list naming something that is not a registry namespace.
+pub(super) fn check_tools(sel: &str) -> Result<(), RpcError> {
+    if matches!(sel.trim(), "none" | "" | "core" | "all") {
+        return Ok(());
+    }
+    let mut known: Vec<&str> = kage_daemon::functions()
+        .iter()
+        .map(|d| d.name.split('.').next().unwrap_or_default())
+        .collect();
+    known.sort_unstable();
+    known.dedup();
+    for n in sel.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if !known.contains(&n) {
+            return Err(RpcError::new(
+                "usage",
+                format!("--tools: unknown namespace {n:?}"),
+                kage_rpc::exit::USAGE,
+            )
+            .with_hint(format!("core, all, none or: {}", known.join(", "))));
+        }
+    }
+    Ok(())
 }
 
 /// The typed tools selected by `--tools`.
@@ -696,6 +720,15 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert!(desc.contains("session id, or all"), "{desc}");
+    }
+
+    #[test]
+    fn tools_selection_is_checked() {
+        assert!(check_tools("history,nope").is_err());
+        for ok in ["core", "all", "history,diff"] {
+            assert!(check_tools(ok).is_ok(), "{ok}");
+        }
+        assert!(typed_tools("core").contains_key("rewrite_test"));
     }
 
     #[test]

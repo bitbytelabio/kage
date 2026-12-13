@@ -892,7 +892,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("rewrite.test", Effect::Mutates)
+        FnDesc::new("rewrite.test", Effect::Reads)
+            .escalates("reveal", Effect::Mutates)
             .doc("Dry-runs one rule (a stored --id, or an inline rule from the rewrite.add options) on a recorded exchange, enabled or not: what it would change and its trace. Nothing is sent or stored.")
             .arg("from", "string", "exchange id or handle")
             .returns("map")

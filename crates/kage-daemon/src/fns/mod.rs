@@ -55,6 +55,9 @@ const REVEALS: &[&str] = &[
     "export.snippet",
     // Un-masks recorded traffic holding what scripts derived from secrets.
     "secret.forget_derived",
+    // Page script and raw CDP results carry unredacted cookies and storage.
+    "browser.eval",
+    "browser.cdp",
 ];
 
 /// Whether calling `fn_name` with `args` reveals vault or credential plaintext.
@@ -162,4 +165,16 @@ where
     tokio::task::spawn_blocking(move || f(cx))
         .await
         .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn browser_eval_and_cdp_are_reveals() {
+        assert!(super::is_reveal("browser.eval", &json!({})));
+        assert!(super::is_reveal("browser.cdp", &json!({})));
+        assert!(!super::is_reveal("browser.ls", &json!({})));
+    }
 }

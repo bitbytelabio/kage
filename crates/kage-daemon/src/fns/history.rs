@@ -1831,7 +1831,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("host", "string", "host substring"),
                 ("prefix", "string", "path prefix of directories/endpoints"),
                 ("scope", "string", "in (default view), out or all"),
-            ]),
+            ])
+            .enum_values("scope", SCOPES),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.map", &v);

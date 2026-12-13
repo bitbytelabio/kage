@@ -29,7 +29,8 @@ struct Args {
     #[arg(long, default_value = "2h", value_parser = parse_duration)]
     lease_ttl: Duration,
     /// Also serve the API on this loopback TCP address for a browser UI (gRPC-Web or gRPC;
-    /// bearer token in `_kaged/control.token`).
+    /// bearer token in `_kaged/control.token`). Loopback only; reach it from another machine
+    /// with `ssh -L PORT:127.0.0.1:PORT host` and `kage --remote 127.0.0.1:PORT --token-file …`.
     #[arg(long, value_name = "127.0.0.1:PORT")]
     control_tcp: Option<std::net::SocketAddr>,
     /// A browser origin allowed to call --control-tcp (repeatable), e.g. http://localhost:5173.
