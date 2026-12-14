@@ -1,4 +1,5 @@
-//! Evidence reads: `exchange_exists`, `read_evidence`, `latest_probe_response`.
+//! Evidence reads: `exchange_exists`, `read_evidence`, `latest_probe_response`,
+//! `probe_responses_since`.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read};
@@ -6,7 +7,7 @@ use std::path::{Component, Path};
 
 use http::Uri;
 use percent_encoding::percent_decode_str;
-use rusqlite::params;
+use rusqlite::{Params, params};
 use sha2::{Digest, Sha256};
 
 use crate::error::{BoxError, Error, Result};
@@ -46,7 +47,7 @@ pub struct ScanView {
     pub resp_body: Vec<u8>,
 }
 
-/// Result of [`Traffic::latest_probe_response`].
+/// Result of [`Traffic::latest_probe_response`] and [`Traffic::probe_responses_since`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeResponse {
     pub status: i32,
@@ -259,20 +260,56 @@ impl Traffic {
         since_ts: i64,
     ) -> Result<Option<ProbeResponse>> {
         self.flush();
-        let host = host
-            .trim()
-            .strip_suffix('.')
-            .unwrap_or(host.trim())
-            .to_lowercase();
-        let path = path.trim();
-        if host.is_empty() || path.is_empty() {
+        let Some((host, want)) = probe_key(host, path) else {
             return Ok(None);
-        }
-        let candidates = self.db.with_conn(|c| {
-            let mut stmt = c.prepare(
-                "SELECT id, url, status, resp_len FROM exchanges WHERE lower(host)=? AND ts>=? ORDER BY ts DESC LIMIT 25",
-            )?;
-            let mut rows = stmt.query(params![host, since_ts])?;
+        };
+        let candidates = self.probe_candidates(
+            "SELECT id, url, status, resp_len FROM exchanges WHERE lower(host)=? AND ts>=? ORDER BY ts DESC LIMIT 25",
+            params![host, since_ts],
+        )?;
+        let matched = candidates
+            .into_iter()
+            .find(|(_, raw_url, _, _)| path_matches(raw_url, &want));
+        Ok(matched.map(|(id, _, status, length)| self.probe_response_for(&id, status, length)))
+    }
+
+    /// Returns up to `limit` captured exchanges for `(host, path)` since `since_ts`, oldest
+    /// first, attributed to source `tag` (empty = any tag), so a caller can pair each of its
+    /// probes with its own response.
+    pub fn probe_responses_since(
+        &self,
+        host: &str,
+        path: &str,
+        since_ts: i64,
+        tag: &str,
+        limit: usize,
+    ) -> Result<Vec<ProbeResponse>> {
+        self.flush();
+        let Some((host, want)) = probe_key(host, path) else {
+            return Ok(Vec::new());
+        };
+        let tag = tag.trim();
+        let candidates = self.probe_candidates(
+            "SELECT id, url, status, resp_len FROM exchanges WHERE lower(host)=? AND ts>=? AND (?='' OR tag=?) ORDER BY ts ASC, rowid ASC LIMIT 200",
+            params![host, since_ts, tag, tag],
+        )?;
+        Ok(candidates
+            .into_iter()
+            .filter(|(_, raw_url, _, _)| path_matches(raw_url, &want))
+            .take(limit)
+            .map(|(id, _, status, length)| self.probe_response_for(&id, status, length))
+            .collect())
+    }
+
+    /// `(id, url, status, resp_len)` rows of a probe query.
+    fn probe_candidates(
+        &self,
+        sql: &str,
+        args: impl Params,
+    ) -> Result<Vec<(String, String, i32, i64)>> {
+        Ok(self.db.with_conn(|c| {
+            let mut stmt = c.prepare(sql)?;
+            let mut rows = stmt.query(args)?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 out.push((
@@ -283,37 +320,24 @@ impl Traffic {
                 ));
             }
             Ok(out)
-        })?;
+        })?)
+    }
 
-        // Paths compare percent-decoded: the recorded target keeps the bytes the client sent,
-        // the caller's path may be encoded differently.
-        let want: Vec<u8> = percent_decode_str(path).collect();
-        let mut matched: Option<(String, i32, i64)> = None;
-        for (id, raw_url, st, ln) in candidates {
-            let Ok(u) = raw_url.parse::<Uri>() else {
-                continue;
-            };
-            if percent_decode_str(u.path()).eq(want.iter().copied()) {
-                matched = Some((id, st, ln));
-                break;
-            }
-        }
-        let Some((match_id, status, length)) = matched else {
-            return Ok(None);
-        };
-
+    /// The probe view of exchange `id`: its body hash and `Location` header (empty when the
+    /// body row is gone).
+    fn probe_response_for(&self, id: &str, status: i32, length: i64) -> ProbeResponse {
         let body_row = self.db.query_row(
             "SELECT resp_body, resp_blob, resp_head FROM exchange_bodies WHERE id=?",
-            params![match_id],
+            params![id],
             |r| Ok((row_bytes(r, 0)?, row_opt_string(r, 1)?, row_string(r, 2)?)),
         );
         let Ok((resp, resp_blob, head)) = body_row else {
-            return Ok(Some(ProbeResponse {
+            return ProbeResponse {
                 status,
                 length,
                 body_hash: String::new(),
                 location: String::new(),
-            }));
+            };
         };
         let (_, _, headers) = crate::export::har::parse_stored_response_head(&head);
         let location = crate::export::har::find_header_value(&headers, "Location");
@@ -328,20 +352,43 @@ impl Traffic {
                 }
                 hasher.update(&buf[..n]);
             }
-            return Ok(Some(ProbeResponse {
+            return ProbeResponse {
                 status,
                 length,
                 body_hash: hex::encode(hasher.finalize()),
                 location,
-            }));
+            };
         }
-        Ok(Some(ProbeResponse {
+        ProbeResponse {
             status,
             length,
             body_hash: sha256_hex(&resp),
             location,
-        }))
+        }
     }
+}
+
+/// The lowercase host (trailing dot dropped) and percent-decoded path of a probe lookup;
+/// `None` when either is empty.
+fn probe_key(host: &str, path: &str) -> Option<(String, Vec<u8>)> {
+    let host = host
+        .trim()
+        .strip_suffix('.')
+        .unwrap_or(host.trim())
+        .to_lowercase();
+    let path = path.trim();
+    if host.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some((host, percent_decode_str(path).collect()))
+}
+
+/// Paths compare percent-decoded: the recorded target keeps the bytes the client sent, the
+/// caller's path may be encoded differently.
+fn path_matches(raw_url: &str, want: &[u8]) -> bool {
+    raw_url
+        .parse::<Uri>()
+        .is_ok_and(|u| percent_decode_str(u.path()).eq(want.iter().copied()))
 }
 
 pub(crate) fn is_local_path(p: &Path) -> bool {
