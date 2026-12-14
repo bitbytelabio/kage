@@ -1198,6 +1198,18 @@ impl MessageView {
     ) {
         let facts = self.facts.clone();
         let response = facts.as_ref().is_some_and(|f| !f.request && !f.frame);
+        // A multipart part edits its raw content (or a file part's filename), not the
+        // shortened text the row shows.
+        let value = match (key, index, facts.as_deref()) {
+            ("body", Some(i), Some(f)) if f.body_kind == "Multipart" => {
+                let text = self.text(cx);
+                f.fields
+                    .get(i)
+                    .and_then(|field| self.body_of(&text).get(field.value.clone()))
+                    .map_or(value, str::to_owned)
+            }
+            _ => value,
+        };
         let rename = !(key == "attrs"
             || (key == "body" && facts.as_ref().is_some_and(|f| f.body_kind == "XML")));
         let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));

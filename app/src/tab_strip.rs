@@ -509,6 +509,9 @@ fn rename_width(len: usize) -> Pixels {
     px((len as f32 * 7.5 + 40.).clamp(120., 360.))
 }
 
+/// Lucide's pin: the default icon bundle has none.
+const PIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>"#;
+
 /// Pinned tabs show this many characters of their name.
 const PINNED_CHARS: usize = 12;
 
@@ -662,9 +665,9 @@ pub(super) fn strip<V: TabHost>(
         }
         items.push(tab_chip(chip, i, i == active, group_color, cx));
     }
+    // Shrinks (and scrolls) only when the tabs do not fit: the new-tab button follows them.
     h_flex()
         .id(V::STRIP)
-        .flex_1()
         .min_w_0()
         .overflow_x_scroll()
         .gap_1()
@@ -708,8 +711,18 @@ fn tab_chip<V: TabHost>(
             el.child(div().flex_none().size(px(8.)).rounded_full().bg(color))
         })
         .when(pinned, |el| {
-            // The bundled Lucide pin; the component IconName set has none.
-            el.child(Icon::empty().path("icons/pin.svg").xsmall().flex_none())
+            // The label's colour, at full strength: a muted pin is hard to see.
+            el.child(
+                Icon::default()
+                    .data(PIN_SVG)
+                    .small()
+                    .flex_none()
+                    .text_color(if active {
+                        t.accent_foreground
+                    } else {
+                        t.foreground
+                    }),
+            )
         })
         .child(
             div()
