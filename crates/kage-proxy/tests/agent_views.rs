@@ -252,6 +252,36 @@ fn latest_probe_response_reports_location() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn probe_responses_since_filters_by_tag_oldest_first() {
+    let dir = tmp("probe-tags");
+    let tr = open(&dir);
+    for (tag, status) in [("a", 200), ("b", 201), ("a", 403)] {
+        tr.record_raw(RawExchange {
+            method: "GET".into(),
+            url: "https://p.t/item?id=1".into(),
+            status,
+            tag: tag.into(),
+            ..RawExchange::default()
+        })
+        .unwrap();
+    }
+    let got = tr
+        .probe_responses_since("p.t", "/item", 0, "a", 10)
+        .unwrap();
+    let statuses: Vec<i32> = got.iter().map(|p| p.status).collect();
+    assert_eq!(statuses, [200, 403], "tag a, oldest first");
+    assert_eq!(
+        tr.probe_responses_since("p.t", "/item", 0, "", 2)
+            .unwrap()
+            .len(),
+        2,
+        "no tag filter, capped by limit"
+    );
+    tr.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 fn scope_of(include: &[&str], exclude: &[&str]) -> ScopeRules {
     ScopeRules::parse(&ScopeFile {
         include: include.iter().map(|s| (*s).to_owned()).collect(),
