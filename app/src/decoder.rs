@@ -591,20 +591,28 @@ impl DecoderView {
                     .children(
                         [(Tool::Repeater, "Repeater"), (Tool::Comparer, "Comparer")].map(
                             |(tool, name)| {
+                                let non_utf8 = tool == Tool::Repeater
+                                    && std::str::from_utf8(&panel.data).is_err();
+                                let tooltip = if non_utf8 {
+                                    "Binary bytes are not valid UTF-8 for Repeater — encode first or send to Comparer".to_owned()
+                                } else {
+                                    format!("Send to {name}")
+                                };
                                 widgets::button((name, ix), name, cx)
                                     .ghost()
                                     .small()
-                                    .disabled(panel.data.is_empty())
-                                    .tooltip(format!("Send to {name}"))
+                                    .disabled(panel.data.is_empty() || non_utf8)
+                                    .tooltip(tooltip)
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         if let Some(panel) = view.panels.get(ix) {
                                             let handoff = if tool == Tool::Comparer {
                                                 Handoff::Bytes(panel.data.clone())
+                                            } else if let Ok(text) =
+                                                std::str::from_utf8(&panel.data)
+                                            {
+                                                Handoff::Text(text.to_owned())
                                             } else {
-                                                Handoff::Text(
-                                                    String::from_utf8_lossy(&panel.data)
-                                                        .into_owned(),
-                                                )
+                                                return;
                                             };
                                             cx.emit(ToolEvent::SendTo(tool, handoff));
                                         }

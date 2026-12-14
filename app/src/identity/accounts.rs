@@ -569,7 +569,7 @@ impl AccountsPanel {
     fn copy_password(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         self.copy(
             "account.reveal",
-            json!({"name": name, "field": "password"}),
+            json!({"name": name, "field": "password", "kind": "password"}),
             move |r| {
                 let value = r["value"].as_str()?.to_owned();
                 Some((value, format!("Copied the password of {name}")))

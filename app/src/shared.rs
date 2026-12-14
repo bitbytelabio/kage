@@ -456,7 +456,7 @@ pub(super) async fn read_raw_message(
         serde_json::json!({"id": id, "part": part}),
     )
     .await?;
-    let body = if msg.binary || msg.truncated {
+    let body = if msg.binary || msg.truncated || msg.non_utf8 {
         read_blob(api, id, part, max).await?
     } else {
         let mut bytes = msg.body.into_bytes();

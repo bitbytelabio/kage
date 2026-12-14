@@ -131,6 +131,7 @@ pub(super) struct Message {
     pub status: i64,
     pub body: String,
     pub binary: bool,
+    pub non_utf8: bool,
     pub truncated: bool,
     pub body_total: u64,
 }
@@ -1594,7 +1595,7 @@ impl MessageView {
                 return;
             }
             if let (Some(id), Some(msg)) = (self.exchange.clone(), self.msg.as_ref())
-                && (msg.binary || msg.truncated)
+                && (msg.binary || msg.truncated || msg.non_utf8)
             {
                 let part = self.part.as_str();
                 self.action = Some(shared::spawn(

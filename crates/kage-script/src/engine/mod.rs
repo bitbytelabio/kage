@@ -446,7 +446,7 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
                     if tainted {
                         return Ok(from_json(taint_json(out)));
                     }
-                    Ok(wrap_ret(desc.returns, out))
+                    Ok(wrap_ret(desc.returns, desc.returns_secrets, out))
                 });
             }
         }
@@ -488,7 +488,7 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
                     if tainted {
                         return Ok(from_json(taint_json(out)));
                     }
-                    Ok(wrap_ret(desc.returns, out))
+                    Ok(wrap_ret(desc.returns, desc.returns_secrets, out))
                 });
             }
         }

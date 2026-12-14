@@ -357,10 +357,18 @@ impl Jobs {
         dones
     }
 
-    /// Ends a job: final state, error and result, then wakes waiters. A job cancelled by the
-    /// shutdown ends `paused` (it was paused) or `interrupted`, both resumable.
-    pub(crate) fn finish(&self, db: &StateDb, id: i64, state: &str, error: &str, result: &Value) {
-        let removed = {
+    /// Ends a job in `state.sqlite` and returns the effective final state together with a
+    /// drop guard that wakes `done` waiters once post-finish work (ranking, `job-done` event)
+    /// completes. A job cancelled by shutdown ends `paused` or `interrupted`, both resumable.
+    pub(crate) fn finish(
+        &self,
+        db: &StateDb,
+        id: i64,
+        state: &str,
+        error: &str,
+        result: &Value,
+    ) -> (String, FinishNotify) {
+        let (final_state, removed) = {
             let mut map = self.live.lock().unwrap_or_else(|e| e.into_inner());
             let state = if state == "cancelled" && self.shutting_down.load(Ordering::Relaxed) {
                 let paused = map.get(&id).is_some_and(|(l, _)| l.ctl.is_paused());
@@ -372,9 +380,26 @@ impl Jobs {
                 "UPDATE jobs SET state=?2, error=?3, result=?4, finished=?5 WHERE id=?1",
                 params![id, state, error, result.to_string(), now()],
             );
-            map.remove(&id)
+            (state.to_owned(), map.remove(&id))
         };
-        if let Some((_, tx)) = removed {
+        (
+            final_state,
+            FinishNotify {
+                tx: removed.map(|(_, tx)| tx),
+            },
+        )
+    }
+}
+
+/// Signals a finished job's `done` watch channel on drop so shutdown awaits `job-done` event
+/// persistence without risking a permanent hang on unwind.
+pub(crate) struct FinishNotify {
+    tx: Option<watch::Sender<bool>>,
+}
+
+impl Drop for FinishNotify {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
             let _ = tx.send(true);
         }
     }
@@ -769,5 +794,31 @@ mod tests {
         ctl.cancel.cancel();
         assert_eq!(ctl.gate().await.expect_err("cancelled").code, "cancelled");
         assert_eq!(ctl.gate_blocking(), Err("cancelled".to_owned()));
+    }
+
+    #[test]
+    fn finish_holds_done_signal_until_notify_drops_and_reports_shutdown_state() {
+        let db = db("finish-notify");
+        let jobs = Jobs::default();
+        let (id, _live) = jobs
+            .create(&db, "scan", "s", "", 5, &json!({}), "default")
+            .expect("create");
+        let dones = jobs.cancel_all();
+        assert_eq!(dones.len(), 1);
+        assert!(!*dones[0].borrow());
+
+        let (final_state, notify) = jobs.finish(&db, id, "cancelled", "", &json!({}));
+        assert_eq!(final_state, "interrupted");
+        assert_eq!(state(&db, id), "interrupted");
+        assert!(
+            !*dones[0].borrow(),
+            "done signal must wait until job-done event emits"
+        );
+
+        drop(notify);
+        assert!(
+            *dones[0].borrow(),
+            "dropping FinishNotify must wake shutdown waiter"
+        );
     }
 }

@@ -310,6 +310,16 @@ impl ToolEntity {
         }
     }
 
+    /// Syncs open views' cached [`ViewPrefs`] (columns, Logger capture query/filter).
+    pub(super) fn sync_view_prefs(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Proxy(v) => v.update(cx, |v, cx| v.sync_view_prefs(cx)),
+            Self::SiteMap(v) => v.update(cx, |v, cx| v.sync_view_prefs(cx)),
+            Self::Logger(v) => v.update(cx, |v, cx| v.sync_view_prefs(window, cx)),
+            _ => {}
+        }
+    }
+
     /// A Repeater view's tabs, as saved; empty for other tools.
     pub(super) fn repeater_tabs(&self, cx: &App) -> Vec<SavedTab> {
         match self {
@@ -482,6 +492,14 @@ impl Views {
         cx: &mut App,
     ) {
         ToolEntity::Proxy(self.proxy.clone()).apply_prefs(from, prefs, window, cx);
+    }
+
+    /// Syncs open views' cached [`ViewPrefs`] (columns, Logger capture query/filter).
+    pub(super) fn sync_view_prefs(&self, window: &mut Window, cx: &mut App) {
+        self.proxy.update(cx, |v, cx| v.sync_view_prefs(cx));
+        self.sitemap.update(cx, |v, cx| v.sync_view_prefs(cx));
+        self.logger
+            .update(cx, |v, cx| v.sync_view_prefs(window, cx));
     }
 
     /// Intercept was turned on or off in a Proxy view (`from`).

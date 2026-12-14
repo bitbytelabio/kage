@@ -1164,6 +1164,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("from_server", "bool", "ws_message: the message comes from the server"),
                 ("reveal", "bool", "feed unredacted credential headers and unmasked vault values (audited)"),
             ])
+            .opts(MATCH_OPTS)
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             blocking(cx, move |cx| {
@@ -1261,6 +1262,28 @@ mod tests {
         .unwrap();
         assert_eq!(h.matchers.methods, ["POST"]);
         assert_eq!(h.matchers.host, "b.com");
+    }
+
+    #[test]
+    fn hook_test_fn_desc_accepts_match_opts() {
+        let reg = crate::fns::build();
+        let desc = reg.get("hook.test").expect("hook.test registered");
+        desc.check_args(&json!({
+            "from": "1-1",
+            "phase": "request",
+            "source": "fn on_request(req) {}",
+            "host": "example.com",
+            "methods": ["POST"],
+            "url_regex": "^/api/",
+            "header": ["X-Test"],
+            "body_regex": "foo",
+            "status": ["2xx"],
+            "resp_header": ["Content-Type: json"],
+            "resp_body_regex": "ok",
+            "direction": "c2s",
+            "scope": "in",
+        }))
+        .expect("hook.test should accept MATCH_OPTS");
     }
 
     #[test]

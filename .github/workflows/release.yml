@@ -250,13 +250,15 @@ jobs:
           key: desktop-aarch64-apple-darwin
 
       - name: Build
-        run: cargo build --release --locked -p kage -p kage-daemon -p kage-desktop --target "$TARGET"
+        run: cargo build --release --locked -p kage -p kage-daemon -p kage-desktop --features kage/browser-fingerprint,kage-daemon/browser-fingerprint --target "$TARGET"
 
       - name: Smoke test
         run: |
           set -euo pipefail
           "target/$TARGET/release/kage-desktop" --version | grep -Fx "Kage Proxy $VERSION"
           "target/$TARGET/release/kage" --version | grep -Fx "kage $VERSION"
+          "target/$TARGET/release/kage" fp profiles | grep -q .
+          test -x "target/$TARGET/release/kaged"
 
       - name: Import the Developer ID identity
         env:

@@ -104,7 +104,7 @@ fn pool_observer(
 
 /// Ends a job with a `job` event summarising its rows.
 pub(super) fn finish(d: &Daemon, id: i64, session: &str, state: &str, error: &str, result: Value) {
-    d.jobs.finish(&d.state, id, state, error, &result);
+    let (final_state, _done) = d.jobs.finish(&d.state, id, state, error, &result);
     let (rows, anomalies) = jobs::ranked(&d.state, id).map_or((0, 0), |r| {
         (
             r.len(),
@@ -119,8 +119,8 @@ pub(super) fn finish(d: &Daemon, id: i64, session: &str, state: &str, error: &st
     d.events.emit(
         "job-done",
         session,
-        &format!("kage://job/{id} {state} rows={rows} anomalies={anomalies}{err} (kage job rows {id} --sort anomaly)"),
-        json!({"job": id, "state": state, "rows": rows, "anomalies": anomalies, "error": error}),
+        &format!("kage://job/{id} {final_state} rows={rows} anomalies={anomalies}{err} (kage job rows {id} --sort anomaly)"),
+        json!({"job": id, "state": final_state, "rows": rows, "anomalies": anomalies, "error": error}),
     );
 }
 

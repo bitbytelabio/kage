@@ -55,13 +55,43 @@ pub enum Encoding {
 
 impl Encoding {
     /// Whether every bit pattern of a character can occur, so the bit-level result is exact.
-    fn exact(self, alphabet: usize, varying: usize) -> bool {
+    fn exact(self, alphabet: usize, varying: usize, cols: &[BTreeMap<char, usize>]) -> bool {
         match self {
-            Encoding::Hex | Encoding::Base64 | Encoding::Base64url => true,
+            Encoding::Hex => columns_share_alphabet(cols, 16),
+            Encoding::Base64 | Encoding::Base64url => true,
             Encoding::Decimal => false,
-            Encoding::Raw => alphabet.is_power_of_two() && varying == alphabet,
+            Encoding::Raw => {
+                alphabet.is_power_of_two()
+                    && varying == alphabet
+                    && columns_share_alphabet(cols, alphabet)
+            }
         }
     }
+}
+
+/// Whether at least half of the varying columns plausibly draw from a full `k`-symbol
+/// alphabet rather than disjoint smaller sub-alphabets (e.g., a 6-letter varying prefix
+/// paired with 15 random decimal digits whose union happens to have size 16).
+fn columns_share_alphabet(cols: &[BTreeMap<char, usize>], k: usize) -> bool {
+    if k <= 1 {
+        return false;
+    }
+    let mut total_varying = 0usize;
+    let mut full = 0usize;
+    let kf = k as f64;
+    for col in cols {
+        if col.len() <= 1 {
+            continue;
+        }
+        total_varying += 1;
+        let samples: usize = col.values().sum();
+        let expected = kf * (1.0 - (1.0 - 1.0 / kf).powf(samples as f64));
+        let floor = (expected * 0.85).floor().max(2.0) as usize;
+        if col.len() >= k || col.len() >= floor {
+            full += 1;
+        }
+    }
+    total_varying > 0 && full * 2 >= total_varying
 }
 
 /// Token lengths, in characters.
@@ -222,7 +252,7 @@ pub fn analyze_tokens_with<S: AsRef<str>>(tokens: &[S], all_bits: bool) -> Token
         .filter(|c| c.len() > 1)
         .flat_map(|c| c.keys().copied())
         .collect();
-    let encoding = detect_encoding(&alphabet, &varying_alphabet, &toks);
+    let encoding = detect_encoding(&alphabet, &varying_alphabet, &varying_cols, &toks);
     let alphabet_vec: Vec<char> = alphabet.iter().copied().collect();
 
     let padded = matches!(encoding, Encoding::Base64 | Encoding::Base64url);
@@ -237,6 +267,7 @@ pub fn analyze_tokens_with<S: AsRef<str>>(tokens: &[S], all_bits: bool) -> Token
         encoding,
         &alphabet_vec,
         varying_alphabet.len(),
+        &char_cols,
         all_bits,
     );
     let fips = (stream.len() >= FIPS_BLOCK_BITS).then(|| fips(&stream));
@@ -344,30 +375,41 @@ fn base64_shaped(t: &[char]) -> bool {
 fn detect_encoding(
     alphabet: &BTreeSet<char>,
     varying: &BTreeSet<char>,
+    cols: &[BTreeMap<char, usize>],
     toks: &[Vec<char>],
 ) -> Encoding {
     if alphabet.is_empty() {
         return Encoding::Raw;
     }
     let all = |set: &str| alphabet.iter().all(|c| *c == '=' || set.contains(*c));
-    let symbols = alphabet.iter().filter(|c| **c != '=').count();
+    let varying_symbols = varying.iter().filter(|c| **c != '=').count();
     if alphabet.iter().all(char::is_ascii_digit) {
         return Encoding::Decimal;
     }
-    let lower_hex = alphabet
+    let alpha_lower_hex = alphabet
         .iter()
         .all(|c| c.is_ascii_digit() || ('a'..='f').contains(c));
-    let upper_hex = alphabet
+    let alpha_upper_hex = alphabet
         .iter()
         .all(|c| c.is_ascii_digit() || ('A'..='F').contains(c));
-    if (lower_hex || upper_hex) && symbols >= 12 {
+    let varying_lower_hex = !varying.is_empty()
+        && varying
+            .iter()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(c));
+    let varying_upper_hex = !varying.is_empty()
+        && varying
+            .iter()
+            .all(|c| c.is_ascii_digit() || ('A'..='F').contains(c));
+    if ((alpha_lower_hex && varying_lower_hex) || (alpha_upper_hex && varying_upper_hex))
+        && varying_symbols >= 12
+        && columns_share_alphabet(cols, 16)
+    {
         return Encoding::Hex;
     }
     // An alphanumeric alphabet is base64 only when the varying positions show the extra
     // symbols, use most of the alphabet, and every token is shaped like one encoded value
     // (so paths such as `a/b` and prefixed base62 such as `sid_<base62>` stay raw).
     let varying_has = |c: char| varying.contains(&c);
-    let varying_symbols = varying.iter().filter(|c| **c != '=').count();
     let shaped = toks.iter().all(|t| base64_shaped(t));
     if shaped && all(B64_STD) && (varying_has('+') || varying_has('/')) && varying_symbols >= 32 {
         return Encoding::Base64;
@@ -605,6 +647,7 @@ fn bit_level(
     enc: Encoding,
     alphabet: &[char],
     varying_len: usize,
+    cols: &[BTreeMap<char, usize>],
     all_bits: bool,
 ) -> (BitLevel, Vec<bool>) {
     let cap = FIPS_BLOCK_BITS * MAX_FIPS_BLOCKS;
@@ -671,7 +714,7 @@ fn bit_level(
         BitLevel {
             bits: width,
             effective_bits: effective,
-            exact: enc.exact(alphabet.len(), varying_len),
+            exact: enc.exact(alphabet.len(), varying_len, cols),
             failing,
             all,
         },
@@ -1339,6 +1382,56 @@ mod tests {
         assert!(r.bit_level.exact);
         assert!(r.entropy_bits >= 115.0, "{}", r.entropy_bits);
         assert_eq!(r.rating, "excellent");
+
+        // Constant hex prefix `cafe` + 15 random digits -> full alphabet is 14 hex chars,
+        // varying is only 10 digits: must not misclassify as Hex.
+        let cafe_digits: Vec<String> = (0..1000)
+            .map(|_| {
+                let body: String = (0..15)
+                    .map(|_| char::from(b'0' + (splitmix(&mut s) % 10) as u8))
+                    .collect();
+                format!("cafe{body}")
+            })
+            .collect();
+        let r = analyze_tokens(&cafe_digits);
+        assert_eq!(r.encoding, Encoding::Raw);
+        assert!(!r.bit_level.exact);
+        assert!(r.entropy_bits >= 45.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "reasonable");
+
+        // Varying prefix `a..f` (6 chars) + 15 random digits (10 chars) -> pooled varying is
+        // 16 hex chars, but per-column alphabets are disjoint (6 vs 10): must not use Hex/exact.
+        let hex_prefix_digits: Vec<String> = (0..1000)
+            .map(|_| {
+                let p = char::from(b'a' + (splitmix(&mut s) % 6) as u8);
+                let body: String = (0..15)
+                    .map(|_| char::from(b'0' + (splitmix(&mut s) % 10) as u8))
+                    .collect();
+                format!("{p}{body}")
+            })
+            .collect();
+        let r = analyze_tokens(&hex_prefix_digits);
+        assert_eq!(r.encoding, Encoding::Raw);
+        assert!(!r.bit_level.exact);
+        assert!(r.entropy_bits >= 47.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "reasonable");
+
+        // Varying non-hex prefix `g..l` (6 chars) + 15 random digits (10 chars) -> alphabet ==
+        // varying == 16 (power of 2), but per-column alphabets are disjoint: Raw must stay lossy.
+        let raw_prefix_digits: Vec<String> = (0..1000)
+            .map(|_| {
+                let p = char::from(b'g' + (splitmix(&mut s) % 6) as u8);
+                let body: String = (0..15)
+                    .map(|_| char::from(b'0' + (splitmix(&mut s) % 10) as u8))
+                    .collect();
+                format!("{p}{body}")
+            })
+            .collect();
+        let r = analyze_tokens(&raw_prefix_digits);
+        assert_eq!(r.encoding, Encoding::Raw);
+        assert!(!r.bit_level.exact);
+        assert!(r.entropy_bits >= 47.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "reasonable");
     }
 
     #[test]

@@ -347,8 +347,10 @@ impl Desktop {
         self.close_drawer();
         self.previous = Some(self.root.clone());
         self.apply_preferences(cx);
-        // Tables read the view prefs global; shortcuts need their default bindings back.
+        // Tables and Logger cache global ViewPrefs at creation; shortcuts need default bindings.
         cx.set_global(self.store.prefs.view.clone());
+        self.views.sync_view_prefs(window, cx);
+        self.each_detached(cx, |v, w, cx| v.sync_view_prefs(w, cx));
         self.rebind(cx);
         cx.refresh_windows();
         self.sync_fields(window, cx);

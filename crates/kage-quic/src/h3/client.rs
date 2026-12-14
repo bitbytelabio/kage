@@ -633,20 +633,6 @@ impl SendRequest {
                 return Err(e.into());
             }
         }
-        let block = qpack::encode_fields(&fields, self.inner.huffman);
-        send.write_all(&frame::frame(frame::HEADERS, &block))
-            .await?;
-        // Drive the request body concurrently with reading response headers so early server
-        // responses (e.g. 401/413 + STOP_SENDING) are never lost and full-duplex streams cannot
-        // deadlock on flow-control windows.
-        let huffman = self.inner.huffman;
-        tokio::spawn(async move {
-            if body::send_body(&mut send, req_body, huffman).await.is_ok() {
-                let _ = send.finish();
-            } else {
-                let _ = send.reset(frame::code(frame::H3_REQUEST_CANCELLED));
-            }
-        });
         struct HeadGuard<'a> {
             reader: Option<StreamReader>,
             decoder: &'a Decoder,
@@ -669,6 +655,31 @@ impl SendRequest {
             stream_id,
             close_conn: false,
         };
+        let block = qpack::encode_fields(&fields, self.inner.huffman);
+        if let Err(e) = send
+            .write_all(&frame::frame(frame::HEADERS, &block))
+            .await
+            .map_err(H3Error::from)
+        {
+            if e.connection_error().is_some()
+                || matches!(e, H3Error::Connection(_) | H3Error::Closed)
+            {
+                close(&self.inner.conn, &e);
+                guard.close_conn = true;
+            }
+            return Err(e);
+        }
+        // Drive the request body concurrently with reading response headers so early server
+        // responses (e.g. 401/413 + STOP_SENDING) are never lost and full-duplex streams cannot
+        // deadlock on flow-control windows.
+        let huffman = self.inner.huffman;
+        tokio::spawn(async move {
+            if body::send_body(&mut send, req_body, huffman).await.is_ok() {
+                let _ = send.finish();
+            } else {
+                let _ = send.reset(frame::code(frame::H3_REQUEST_CANCELLED));
+            }
+        });
         let (status, head) = match read_head(
             guard.reader.as_mut().expect("reader held until RecvBody"),
             &self.inner.decoder,

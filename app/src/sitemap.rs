@@ -516,6 +516,11 @@ impl SiteMapView {
         self.pane.update(cx, |p, cx| p.clear(window, cx));
         self.apply_filter(cx);
     }
+
+    /// Syncs open table columns with global [`ViewPrefs`] (e.g. after Reset preferences).
+    pub(super) fn sync_view_prefs(&mut self, cx: &mut Context<Self>) {
+        self.pane.update(cx, |p, cx| p.sync_columns(cx));
+    }
 }
 
 impl SiteMapView {

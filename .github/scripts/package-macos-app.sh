@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds Kage.app from release binaries and packs it into a DMG. The release workflow's desktop job runs it
-# after `cargo build --release -p kage -p kage-daemon -p kage-desktop`:
+# after `cargo build --release -p kage -p kage-daemon -p kage-desktop --features kage/browser-fingerprint,kage-daemon/browser-fingerprint`:
 #
 #   SIGN_IDENTITY="Developer ID Application: …" .github/scripts/package-macos-app.sh <version> <bin-dir> <dmg-path>
 #

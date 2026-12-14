@@ -170,6 +170,8 @@ pub(super) struct BrowserView {
     table: Entity<TableState<Grid>>,
     /// The selected profile's name.
     selected: Option<String>,
+    /// Profile name created by `create()`, picked once the follow-up `refresh()` arrives.
+    pending_select: Option<String>,
     /// The profile "Open browser" starts.
     default: String,
     templates: Vec<Template>,
@@ -221,7 +223,10 @@ pub(super) struct BrowserView {
     /// The Engine… card: `browser.engine_check`, and the install options.
     engine: Option<Value>,
     engine_open: bool,
-    engine_widevine: bool,
+    /// Explicit per-click override for the Widevine checkbox (`None` follows `config.browser.widevine`).
+    engine_widevine: Option<bool>,
+    /// `config.browser.widevine` last observed from the daemon, used as the default checkbox state.
+    config_widevine: bool,
     engine_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -292,6 +297,7 @@ impl BrowserView {
             profiles: Vec::new(),
             table,
             selected: None,
+            pending_select: None,
             default,
             templates: Vec::new(),
             templates_task: None,
@@ -346,7 +352,8 @@ impl BrowserView {
             webauthn_reply: None,
             engine: None,
             engine_open: false,
-            engine_widevine: false,
+            engine_widevine: None,
+            config_widevine: false,
             engine_task: None,
             _subscriptions: subscriptions,
         }
@@ -620,16 +627,27 @@ impl BrowserView {
 
     fn engine_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.engine_open = true;
-        self.engine_task = Some(shared::request(
+        self.engine_task = Some(shared::spawn(
             window,
             cx,
-            false,
-            "browser.engine_check",
-            json!({}),
-            |view: &mut Self, result: Result<Value, String>, _, _| {
+            |mut api| async move {
+                let info: Value =
+                    live::call(&mut api, false, "browser.engine_check", json!({})).await?;
+                let cfg_widevine = live::call::<Value>(&mut api, false, "config.get", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v.pointer("/browser/widevine").and_then(Value::as_bool));
+                Ok((info, cfg_widevine))
+            },
+            |view: &mut Self, result: Result<(Value, Option<bool>), String>, _, _| {
                 view.engine_task = None;
                 match result {
-                    Ok(v) => view.engine = Some(v),
+                    Ok((v, w)) => {
+                        view.engine = Some(v);
+                        if let Some(w) = w {
+                            view.config_widevine = w;
+                        }
+                    }
                     Err(e) => view.error = Some(e),
                 }
             },
@@ -639,13 +657,17 @@ impl BrowserView {
 
     fn engine_install(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
+        let mut args = json!({"force": force});
+        if let Some(widevine) = self.engine_widevine {
+            args["widevine"] = json!(widevine);
+        }
         // Not abortable: a cut download leaves a half-written cache.
         self.engine_task = Some(shared::request(
             window,
             cx,
             true,
             "browser.engine_install",
-            json!({"force": force, "widevine": self.engine_widevine}),
+            args,
             |view: &mut Self, result: Result<Value, String>, window, cx| {
                 view.engine_task = None;
                 match result {
@@ -675,6 +697,7 @@ impl BrowserView {
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.profiles.clear();
         self.selected = None;
+        self.pending_select = None;
         self.templates.clear();
         self.templates_task = None;
         self.templates_error = None;
@@ -695,6 +718,8 @@ impl BrowserView {
         self.accounts_task = None;
         self.engine = None;
         self.engine_open = false;
+        self.engine_widevine = None;
+        self.config_widevine = false;
         self.engine_task = None;
         for f in [
             &self.url,
@@ -708,7 +733,7 @@ impl BrowserView {
         for e in [&self.js, &self.cdp_params] {
             e.update(cx, |e, cx| e.set_value("", window, cx));
         }
-        self.rebuild_table(cx);
+        self.rebuild_table(Some(window), cx);
         cx.notify();
     }
 
@@ -719,13 +744,13 @@ impl BrowserView {
             false,
             "browser.ls",
             json!({}),
-            |view: &mut Self, result: Result<Items<Profile>, String>, _, cx| {
+            |view: &mut Self, result: Result<Items<Profile>, String>, window, cx| {
                 view.list_task = None;
                 match result {
                     Ok(list) => {
                         view.list_error = None;
                         view.profiles = list.items;
-                        view.rebuild_table(cx);
+                        view.rebuild_table(Some(window), cx);
                     }
                     Err(e) => view.list_error = Some(e),
                 }
@@ -733,7 +758,7 @@ impl BrowserView {
         ));
     }
 
-    fn rebuild_table(&mut self, cx: &mut Context<Self>) {
+    fn rebuild_table(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let rows: Vec<GridRow> = self
             .profiles
             .iter()
@@ -762,13 +787,25 @@ impl BrowserView {
                 .sort_key(9, p.created)
             })
             .collect();
-        let key = self
-            .selected
+        let prev = self.selected.clone();
+        let wanted = self.pending_select.take().or_else(|| self.selected.clone());
+        let key = wanted
             .as_ref()
             .and_then(|name| self.profiles.iter().position(|p| &p.name == name))
             .or_else(|| (!self.profiles.is_empty()).then_some(0));
         // Set before the table selects, so its SelectRow event is a no-op.
-        self.selected = key.map(|k| self.profiles[k].name.clone());
+        let next = key.map(|k| self.profiles[k].name.clone());
+        self.selected = next.clone();
+        if prev != next
+            && let Some(window) = window
+        {
+            self.form = None;
+            self.confirm_delete = None;
+            self.clear_inspect(window, cx);
+            if next.is_some() && SECTIONS.get(self.section) == Some(&"WebAuthn") {
+                self.load_passkeys(window, cx);
+            }
+        }
         self.table.update(cx, |t, cx| {
             t.delegate_mut().set_rows(rows);
             match key.and_then(|key| t.delegate().index_of(key)) {
@@ -844,14 +881,14 @@ impl BrowserView {
     pub(super) fn set_default_browser(&mut self, name: &str, cx: &mut Context<Self>) {
         if self.default != name {
             name.clone_into(&mut self.default);
-            self.rebuild_table(cx);
+            self.rebuild_table(None, cx);
         }
     }
 
     fn set_default(&mut self, name: String, cx: &mut Context<Self>) {
         self.default = name.clone();
         cx.emit(ToolEvent::DefaultBrowser(name));
-        self.rebuild_table(cx);
+        self.rebuild_table(None, cx);
     }
 
     fn delete(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -982,7 +1019,7 @@ impl BrowserView {
             args,
             move |view, reply, cx| {
                 view.form = None;
-                view.selected = Some(name.clone());
+                view.pending_select = Some(name.clone());
                 let template = reply["template"].as_str().unwrap_or_default();
                 cx.emit(ToolEvent::Info(format!(
                     "Created browser profile {name} ({template})"
@@ -1745,10 +1782,10 @@ impl BrowserView {
                     .child(
                         Checkbox::new("browser-engine-widevine")
                             .label("Widevine")
-                            .checked(self.engine_widevine)
+                            .checked(self.engine_widevine.unwrap_or(self.config_widevine))
                             .tooltip("Also fetch the Widevine CDM")
                             .on_click(cx.listener(|view, on: &bool, _, cx| {
-                                view.engine_widevine = *on;
+                                view.engine_widevine = Some(*on);
                                 cx.notify();
                             })),
                     ),

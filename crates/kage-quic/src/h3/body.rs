@@ -58,6 +58,8 @@ impl RecvBody {
                         } else if let H3Error::Protocol { code, .. } = e {
                             let _ = reader.recv.stop(frame::code(code));
                             decoder.cancel_stream(stream_id);
+                        } else if matches!(e, H3Error::StreamReset(_)) {
+                            decoder.cancel_stream(stream_id);
                         }
                         let _ = tx.send(Err(e)).await;
                     }

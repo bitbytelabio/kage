@@ -1501,6 +1501,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     ),
                 );
                 let body = cx.d.traffic.read_body(&h.id, side, true, 0, MESSAGE_BODY).map_err(proxy_err)?;
+                let non_utf8 = std::str::from_utf8(&body.data).is_err();
                 let body_text = masked(&cx, String::from_utf8_lossy(&body.data).into_owned());
                 Ok(json!({
                     "id": h.id,
@@ -1512,6 +1513,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     "body_total": body.total,
                     "truncated": (body.data.len() as u64) < body.total,
                     "binary": body.binary,
+                    "non_utf8": non_utf8,
                 }))
             })
         },

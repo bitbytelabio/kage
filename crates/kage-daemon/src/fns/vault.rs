@@ -37,7 +37,7 @@ fn secret_value(cx: &Cx, kind: &str, reference: &str, value: &[u8], reveal: bool
         // Anything the script outputs or sends is masked by it, even when the vault's own mask
         // table skips short values.
         cx.s.remember_secrets(&[(plain.clone(), masked.clone())]);
-        json!({"$secret": {"masked": masked, "value": plain, "ref": reference}})
+        json!({"$secret": {"masked": masked, "value": plain, "ref": reference, "kind": kind}})
     } else if reveal {
         json!(plain)
     } else {
@@ -522,7 +522,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("account.get", Effect::Reads)
             .doc("One account with its masked secrets, OTP parameters and passkeys. In scripts `.password` is a Secret (sent in plaintext, printed masked).")
             .arg("name", "string", "account name or kage://acct/ handle")
-            .returns("map"),
+            .returns("map")
+            .returns_secrets(),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.get", &v);
@@ -742,6 +743,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("The next unused recovery code (marked used). A Secret in scripts; masked from Call unless reveal.")
             .arg("name", "string", "account name")
             .returns("any")
+            .returns_secrets()
             .opts(&[("reveal", "bool", "show the code (audited)")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -793,6 +795,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("A secret: a Secret in scripts (usable without revealing), masked from Call unless `reveal` (audited).")
             .arg("label", "string", "label")
             .returns("any")
+            .returns_secrets()
             .opts(&[("account", "string", "account name"), ("kind", "string", "secret kind"), ("reveal", "bool", "show the value (audited)")])
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
@@ -878,16 +881,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("vault.reveal", Effect::Mutates)
             .doc("The plaintext of a vault reference (`acct:NAME.password`, `secret:LABEL`, `secret:ACCOUNT/LABEL`). Audited. This is what Secret.reveal() calls.")
             .arg("ref", "string", "vault reference")
+            .opts(&[("kind", "string", "secret kind (disambiguates duplicate labels)")])
             .returns("map"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("vault.reveal", &v);
                 let r = a.req_str("ref")?;
+                let secret_kind = a.str("kind");
                 let (kind, arg) = r.split_once(':').ok_or_else(|| CallError::usage("ref: acct:NAME.FIELD or secret:LABEL"))?;
                 let resolved = cx
                     .d
                     .vault
-                    .resolve_vault(kind, arg)
+                    .resolve_vault_kind(kind, arg, secret_kind.as_deref())
                     .ok_or_else(|| CallError::usage("ref: acct:… or secret:…"))?
                     .map_err(vault_err)?;
                 audit_reveal(&cx, &r);
@@ -1628,5 +1633,41 @@ mod tests {
                 .code,
             "usage"
         );
+    }
+
+    #[tokio::test]
+    async fn secret_get_and_vault_reveal_disambiguate_duplicate_labels_by_kind() {
+        let env = TestEnv::new("vault-dup-kind-reveal");
+        env.call(
+            "secret.set",
+            json!({"label": "api", "kind": "token", "value": "tok-old"}),
+        )
+        .await
+        .unwrap();
+        env.call(
+            "secret.set",
+            json!({"label": "api", "kind": "note", "value": "note-new"}),
+        )
+        .await
+        .unwrap();
+
+        let sec = env
+            .call_exec("secret.get", json!({"label": "api", "kind": "token"}))
+            .await
+            .unwrap();
+        assert_eq!(sec["$secret"]["ref"], "secret:api");
+        assert_eq!(sec["$secret"]["kind"], "token");
+
+        let revealed = env
+            .call(
+                "vault.reveal",
+                json!({
+                    "ref": sec["$secret"]["ref"],
+                    "kind": sec["$secret"]["kind"],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revealed["value"], "tok-old");
     }
 }

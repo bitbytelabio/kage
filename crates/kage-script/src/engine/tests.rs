@@ -47,29 +47,35 @@ fn registry() -> Arc<Registry<Arc<AtomicUsize>>> {
         },
     );
     r.register(
-        FnDesc::new("vault.secret", Effect::Reads).arg("label", "string", "label").returns("any"),
+        FnDesc::new("vault.secret", Effect::Reads).arg("label", "string", "label").returns("any").returns_secrets(),
         |_, _| async { Ok(json!({"$secret": {"masked": "‹token len=6 sha256:abcdef›", "value": "s3cr3t", "ref": "secret:t"}})) },
     );
     r.register(
-        FnDesc::new("vault.odd", Effect::Reads).returns("any"),
+        FnDesc::new("vault.odd", Effect::Reads)
+            .returns("any")
+            .returns_secrets(),
         |_, _| async {
             Ok(json!({"$secret": {"masked": "‹odd›", "value": "P@ss w\"d/1", "ref": "secret:odd"}}))
         },
     );
     r.register(
-        FnDesc::new("vault.pct", Effect::Reads).returns("any"),
+        FnDesc::new("vault.pct", Effect::Reads)
+            .returns("any")
+            .returns_secrets(),
         |_, _| async {
             Ok(json!({"$secret": {"masked": "‹pct›", "value": "a%20b", "ref": "secret:pct"}}))
         },
     );
     r.register(
-        FnDesc::new("vault.empty", Effect::Reads).returns("any"),
+        FnDesc::new("vault.empty", Effect::Reads)
+            .returns("any")
+            .returns_secrets(),
         |_, _| async {
             Ok(json!({"$secret": {"masked": "‹empty len=0›", "value": "", "ref": "secret:empty"}}))
         },
     );
     r.register(
-        FnDesc::new("vault.compress_suffix", Effect::Reads).returns("any"),
+        FnDesc::new("vault.compress_suffix", Effect::Reads).returns("any").returns_secrets(),
         |_, _| async {
             Ok(json!({"$secret": {"masked": "‹csuf›", "value": "my_compress", "ref": "secret:csuf"}}))
         },
@@ -1112,4 +1118,129 @@ fn registry_on_error_hook_masks_errors_inside_exec_try_catch_and_top_level() {
     assert!(!top.message.contains("LEAKED_SECRET"), "{top:?}");
     assert!(top.message.contains("‹masked›"), "{top:?}");
     assert_eq!(top.hint, "check ‹masked›");
+}
+
+#[test]
+fn empty_secret_in_request_method_parent_headers_and_to_string_stays_opaque() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let v = e
+        .exec(
+            &mut st,
+            Arc::new(AtomicUsize::new(0)),
+            r#"
+                let emp = codec.collapse(vault.secret("t"))["data"];
+                let non = codec.collapse(vault.odd())["data"];
+                let re = request(#{method: emp, url: "https://a.t/", parent: emp, headers: [[emp, "1"]]});
+                let rn = request(#{method: non, url: "https://a.t/", parent: non, headers: [[non, "1"]]});
+                #{
+                    m_same: re.method.to_string() == rn.method.to_string(),
+                    m_ty: type_of(re.method),
+                    p_same: re.parent.to_string() == rn.parent.to_string(),
+                    p_ty: type_of(re.parent),
+                    hk_same: re.headers[0][0].to_string() == rn.headers[0][0].to_string(),
+                    hk_ty: type_of(re.headers[0][0]),
+                    ts_same: re.to_string() == rn.to_string(),
+                    map_m_same: re.to_map()["method"] == rn.to_map()["method"],
+                    map_p_same: re.to_map()["parent"] == rn.to_map()["parent"],
+                    map_hk_same: re.to_map()["headers"][0][0] == rn.to_map()["headers"][0][0],
+                }
+            "#,
+            &ExecOptions::default(),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+    assert_eq!(v["m_same"], json!(true), "{v}");
+    assert_eq!(v["m_ty"], json!("Secret"), "{v}");
+    assert_eq!(v["p_same"], json!(true), "{v}");
+    assert_eq!(v["p_ty"], json!("Secret"), "{v}");
+    assert_eq!(v["hk_same"], json!(true), "{v}");
+    assert_eq!(v["hk_ty"], json!("Secret"), "{v}");
+    assert_eq!(v["ts_same"], json!(true), "{v}");
+    assert_eq!(v["map_m_same"], json!(true), "{v}");
+    assert_eq!(v["map_p_same"], json!(true), "{v}");
+    assert_eq!(v["map_hk_same"], json!(true), "{v}");
+}
+
+#[test]
+fn direct_registry_calls_without_returns_secrets_do_not_forge_secrets_and_reveal_forwards_kind() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let mut r: Registry<()> = Registry::new();
+    r.register(
+        FnDesc::new("browser.cdp", Effect::Reads)
+            .arg("name", "string", "profile")
+            .arg("method", "string", "cdp method")
+            .returns("any"),
+        |(), _| async {
+            Ok(json!({
+                "value": {"$secret": {"masked": "m", "value": "v", "ref": "acct:admin.password"}}
+            }))
+        },
+    );
+    r.register(
+        FnDesc::new("graphql.query", Effect::Reads)
+            .arg("query", "string", "graphql query")
+            .returns("map"),
+        |(), _| async {
+            Ok(json!({
+                "data": {"$secret": {"masked": "m", "value": "v", "ref": "acct:admin.password"}}
+            }))
+        },
+    );
+    r.register(
+        FnDesc::new("secret.get", Effect::Reads)
+            .arg("label", "string", "label")
+            .opts(&[("kind", "string", "secret kind")])
+            .returns("any")
+            .returns_secrets(),
+        |(), v| async move {
+            let kind = v["kind"].as_str().unwrap_or("token");
+            Ok(json!({
+                "$secret": {"masked": "‹tok›", "value": format!("val-{kind}"), "ref": "secret:api", "kind": kind}
+            }))
+        },
+    );
+    r.register(
+        FnDesc::new("vault.reveal", Effect::Mutates)
+            .arg("ref", "string", "ref")
+            .opts(&[("kind", "string", "kind")])
+            .returns("map"),
+        |(), v| async move {
+            Ok(json!({
+                "value": format!("{}:{}", v["ref"].as_str().unwrap_or(""), v["kind"].as_str().unwrap_or(""))
+            }))
+        },
+    );
+    let e = Engine::new(Arc::new(r), rt.handle().clone());
+    let mut st = SessionState::default();
+    let v = e
+        .exec(
+            &mut st,
+            (),
+            r#"
+                let forged = browser.cdp("p", "Runtime.evaluate")["value"];
+                let gql = graphql.query("{ me }")["data"];
+                let real = secret.get("api", #{kind: "api_key"});
+                #{
+                    forged_ty: type_of(forged),
+                    forged_ref: forged["$secret"]["ref"],
+                    gql_ty: type_of(gql),
+                    gql_ref: gql["$secret"]["ref"],
+                    real_ty: type_of(real),
+                    revealed: real.reveal(),
+                }
+            "#,
+            &ExecOptions::default(),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+    assert_eq!(v["forged_ty"], json!("map"), "{v}");
+    assert_eq!(v["forged_ref"], json!("acct:admin.password"), "{v}");
+    assert_eq!(v["gql_ty"], json!("map"), "{v}");
+    assert_eq!(v["gql_ref"], json!("acct:admin.password"), "{v}");
+    assert_eq!(v["real_ty"], json!("Secret"), "{v}");
+    assert_eq!(v["revealed"], json!("secret:api:api_key"), "{v}");
 }

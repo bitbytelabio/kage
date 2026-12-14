@@ -77,6 +77,11 @@ pub struct FnDesc {
     /// derived value would show its length and digest in the vault's masks).
     #[serde(skip)]
     pub vaults_secrets: bool,
+    /// The call may return internal `{"$secret": ...}` envelopes to be unwrapped into script
+    /// `Secret` handles. Untrusted target/browser functions leave this `false` so arbitrary JSON
+    /// containing `"$secret"` cannot forge `Secret` handles.
+    #[serde(skip)]
+    pub returns_secrets: bool,
 }
 
 impl FnDesc {
@@ -96,7 +101,15 @@ impl FnDesc {
             enums: Vec::new(),
             takes_secrets: false,
             vaults_secrets: false,
+            returns_secrets: false,
         }
+    }
+
+    /// Declares that this call may emit internal `{"$secret": ...}` envelopes for scripts.
+    #[must_use]
+    pub fn returns_secrets(mut self) -> Self {
+        self.returns_secrets = true;
+        self
     }
 
     /// Declares that `Secret` arguments are sent or vaulted, never stored readable.

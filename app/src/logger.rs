@@ -311,6 +311,16 @@ impl LoggerView {
         self.pane.update(cx, |p, cx| p.retry_server(cx));
     }
 
+    /// Syncs table columns and capture filter controls with global [`ViewPrefs`] (e.g. after
+    /// Reset preferences).
+    pub(super) fn sync_view_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = cx.global::<ViewPrefs>().logger_capture.query.clone();
+        fill(&self.capture_query, query, window, cx);
+        self.preset = None;
+        self.pane.update(cx, |p, cx| p.sync_columns(cx));
+        self.apply_filter(cx);
+    }
+
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
         let capture = cx.global::<ViewPrefs>().logger_capture.clone();
         let needle = logger_query(&capture, self.search.read(cx).value().trim());

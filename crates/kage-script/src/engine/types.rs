@@ -68,11 +68,15 @@ pub struct Request {
     pub foreign: Vec<String>,
     /// Whether any [`Secret`] (even an empty one) was put into the request.
     pub has_secret: bool,
-    /// The URL / body / headers were re-encoded or built from a compound/opaque secret value:
-    /// a secret inside them may now be in a form masking cannot match, so they read back opaque.
+    /// The URL / body / headers / method / parent were re-encoded or built from a
+    /// compound/opaque secret value: a secret inside them may now be in a form masking cannot
+    /// match (or empty), so they read back opaque.
+    pub opaque_method: bool,
     pub opaque_url: bool,
     pub opaque_body: bool,
     pub opaque_headers: bool,
+    pub opaque_header_keys: bool,
+    pub opaque_parent: bool,
 }
 
 /// A `{{kind}}` / `{{kind:arg}}` placeholder (as kage-vault's template reads them).
@@ -87,6 +91,8 @@ pub struct Secret {
     pub value: String,
     /// Vault reference (`acct:alice.password`, `secret:<label>`); empty for derived values.
     pub reference: String,
+    /// Optional secret kind (for disambiguating duplicate-label `secret:` lookups on `reveal()`).
+    pub kind: String,
 }
 
 impl std::fmt::Debug for Secret {
@@ -107,6 +113,7 @@ impl Secret {
             masked: s("masked"),
             value: s("value"),
             reference: s("ref"),
+            kind: s("kind"),
         }
     }
 }
@@ -147,9 +154,12 @@ impl Request {
     pub(crate) fn is_tainted(&self) -> bool {
         self.has_secret
             || !self.secrets.is_empty()
+            || self.opaque_method
             || self.opaque_url
             || self.opaque_body
             || self.opaque_headers
+            || self.opaque_header_keys
+            || self.opaque_parent
     }
 
     pub(crate) fn from_json(m: &Map<String, Value>) -> Self {
@@ -183,29 +193,20 @@ impl Request {
             Some(Value::Array(a)) => a
                 .iter()
                 .filter_map(|h| match h {
-                    Value::Array(kv) if kv.len() == 2 => Some((
-                        kv[0].as_str().unwrap_or_default().to_owned(),
-                        text(kv.get(1)),
-                    )),
-                    Value::Object(o) => Some((s_of(o, &["name"]), s_of(o, &["value"]))),
+                    Value::Array(kv) if kv.len() == 2 => Some((text(kv.first()), text(kv.get(1)))),
+                    Value::Object(o) => Some((text(o.get("name")), text(o.get("value")))),
                     _ => None,
                 })
                 .collect(),
-            Some(Value::Object(o)) => o
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        v.as_str().map_or_else(|| v.to_string(), str::to_owned),
-                    )
-                })
-                .collect(),
+            Some(Value::Object(o)) => o.iter().map(|(k, v)| (k.clone(), text(Some(v)))).collect(),
             _ => Vec::new(),
         };
+        let method = text(m.get("method")).to_uppercase();
         let url = text(m.get("url"));
         let body = text(m.get("body"));
+        let parent = text(m.get("parent").or_else(|| m.get("parent_id")));
         let mut r = Self {
-            method: s_of(m, &["method"]).to_uppercase(),
+            method,
             url,
             headers,
             body,
@@ -213,7 +214,7 @@ impl Request {
                 .get("body_base64")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            parent: s_of(m, &["parent", "parent_id"]),
+            parent,
             recorded: m.get("recorded").and_then(Value::as_bool).unwrap_or(false),
             secrets: Vec::new(),
             placeholders: m
@@ -228,9 +229,12 @@ impl Request {
                 .unwrap_or_default(),
             foreign: Vec::new(),
             has_secret,
+            opaque_method: false,
             opaque_url: false,
             opaque_body: false,
             opaque_headers: false,
+            opaque_header_keys: false,
+            opaque_parent: false,
         };
         if r.recorded {
             let fields = std::iter::once(r.url.as_str())
@@ -318,17 +322,34 @@ impl Request {
     pub(crate) fn to_json_masked(&self) -> Value {
         let mut v = self.to_json();
         mask_strings(&mut v, &|t| self.masked(t));
+        if self.opaque_method {
+            v["method"] = json!(opaque(&self.method));
+        }
         if self.opaque_url {
             v["url"] = json!(opaque(&self.url));
         }
         if self.opaque_body {
             v["body"] = json!(opaque(&self.body));
         }
-        if self.opaque_headers {
+        if self.opaque_parent {
+            v["parent"] = json!(opaque(&self.parent));
+        }
+        if self.opaque_headers || self.opaque_header_keys {
             v["headers"] = json!(
                 self.headers
                     .iter()
-                    .map(|(k, val)| json!([self.masked(k), opaque(val)]))
+                    .map(|(k, val)| json!([
+                        if self.opaque_header_keys {
+                            opaque(k)
+                        } else {
+                            self.masked(k)
+                        },
+                        if self.opaque_headers {
+                            opaque(val)
+                        } else {
+                            self.masked(val)
+                        }
+                    ]))
                     .collect::<Vec<_>>()
             );
         }
@@ -342,6 +363,7 @@ impl Request {
                 masked: opaque(text),
                 value: text.to_owned(),
                 reference: String::new(),
+                kind: String::new(),
             })
         } else {
             self.masked(text).into()
@@ -1005,31 +1027,48 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     });
     engine.register_fn("request", |m: RMap| {
         let mut r = Request::from_json(&super::convert::map_to_json(&m, Mode::Arg));
+        if m.get("method").is_some_and(needs_opaque) {
+            r.opaque_method = true;
+        }
         if m.get("url").is_some_and(needs_opaque) {
             r.opaque_url = true;
         }
         if m.get("body").is_some_and(needs_opaque) {
             r.opaque_body = true;
         }
+        if m.get("parent").is_some_and(needs_opaque) || m.get("parent_id").is_some_and(needs_opaque)
+        {
+            r.opaque_parent = true;
+        }
         if let Some(h) = m.get("headers") {
-            let hdr_opaque = if let Some(a) = h.read_lock::<Array>() {
-                a.iter().any(|item| {
+            let mut hdr_key_opaque = false;
+            let mut hdr_val_opaque = false;
+            if let Some(a) = h.read_lock::<Array>() {
+                for item in a.iter() {
                     if let Some(kv) = item.read_lock::<Array>()
                         && kv.len() == 2
                     {
-                        needs_opaque(&kv[0]) || needs_opaque(&kv[1])
+                        hdr_key_opaque |= needs_opaque(&kv[0]);
+                        hdr_val_opaque |= needs_opaque(&kv[1]);
                     } else if let Some(o) = item.read_lock::<RMap>() {
-                        o.values().any(needs_opaque)
-                    } else {
-                        holds_secret(item)
+                        hdr_key_opaque |= o.get("name").is_some_and(needs_opaque);
+                        hdr_val_opaque |= o.get("value").is_some_and(needs_opaque)
+                            || o.values().any(needs_opaque);
+                    } else if holds_secret(item) {
+                        hdr_key_opaque = true;
+                        hdr_val_opaque = true;
                     }
-                })
+                }
             } else if let Some(o) = h.read_lock::<RMap>() {
-                o.values().any(needs_opaque)
-            } else {
-                holds_secret(h)
-            };
-            if hdr_opaque {
+                hdr_val_opaque |= o.values().any(needs_opaque);
+            } else if holds_secret(h) {
+                hdr_key_opaque = true;
+                hdr_val_opaque = true;
+            }
+            if hdr_key_opaque {
+                r.opaque_header_keys = true;
+            }
+            if hdr_val_opaque {
                 r.opaque_headers = true;
             }
         }
@@ -1037,19 +1076,26 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
         r
     });
     // Getters mask the secrets put into the request: a Secret is sent, never read back.
-    engine.register_get("method", |r: &mut Request| r.masked(&r.method));
+    engine.register_get("method", |r: &mut Request| {
+        r.read_field(&r.method, r.opaque_method)
+    });
     engine.register_get("url", |r: &mut Request| r.read_field(&r.url, r.opaque_url));
     engine.register_get("body", |r: &mut Request| {
         r.read_field(&r.body, r.opaque_body)
     });
-    engine.register_get("parent", |r: &mut Request| r.masked(&r.parent));
+    engine.register_get("parent", |r: &mut Request| {
+        r.read_field(&r.parent, r.opaque_parent)
+    });
     engine.register_get("body_base64", |r: &mut Request| r.body_base64);
     engine.register_get("headers", |r: &mut Request| {
         Dynamic::from_array(
             r.headers
                 .iter()
                 .map(|(k, v)| {
-                    Dynamic::from_array(vec![r.masked(k).into(), r.read_field(v, r.opaque_headers)])
+                    Dynamic::from_array(vec![
+                        r.read_field(k, r.opaque_header_keys),
+                        r.read_field(v, r.opaque_headers),
+                    ])
                 })
                 .collect::<Array>(),
         )
@@ -1164,14 +1210,22 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
             masked: opaque(&raw),
             value: raw,
             reference: String::new(),
+            kind: String::new(),
         }))
     });
     engine.register_fn("to_map", |r: &mut Request| from_json(r.to_json_masked()));
     engine.register_fn("to_string", |r: &mut Request| {
-        if r.opaque_url {
-            return format!("{} {}", r.masked(&r.method), opaque(&r.url));
-        }
-        r.masked(&format!("{} {}", r.method, r.url))
+        let method = if r.opaque_method {
+            opaque(&r.method)
+        } else {
+            r.masked(&r.method)
+        };
+        let url = if r.opaque_url {
+            opaque(&r.url)
+        } else {
+            r.masked(&r.url)
+        };
+        format!("{method} {url}")
     });
 
     // Secret
@@ -1203,11 +1257,13 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
         masked: format!("{a}{}", s.masked),
         value: format!("{a}{}", s.value),
         reference: String::new(),
+        kind: String::new(),
     });
     engine.register_fn("+", |s: Secret, b: &str| Secret {
         masked: format!("{}{b}", s.masked),
         value: format!("{}{b}", s.value),
         reference: String::new(),
+        kind: String::new(),
     });
     let c = Arc::clone(caller);
     engine.register_fn("reveal", move |s: &mut Secret| -> RResult<String> {
@@ -1216,7 +1272,11 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
                 "reveal: a derived secret has no vault reference; reveal its parts",
             ));
         }
-        let v = c("vault.reveal", json!({"ref": s.reference})).map_err(rhai_err)?;
+        let mut args = json!({"ref": s.reference});
+        if !s.kind.is_empty() && s.reference.starts_with("secret:") {
+            args["kind"] = json!(s.kind);
+        }
+        let v = c("vault.reveal", args).map_err(rhai_err)?;
         Ok(v.get("value")
             .and_then(Value::as_str)
             .unwrap_or_default()

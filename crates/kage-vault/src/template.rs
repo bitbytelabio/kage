@@ -130,6 +130,17 @@ impl Vault {
 
     /// Like [`Self::resolve`], preserving typed [`VaultError`] failures.
     pub fn resolve_vault(&self, kind: &str, arg: &str) -> Option<Result<Resolved, VaultError>> {
+        self.resolve_vault_kind(kind, arg, None)
+    }
+
+    /// Like [`Self::resolve_vault`], pinning `secret:` lookups to `secret_kind` when provided so
+    /// duplicate-label secrets across kinds disambiguate cleanly.
+    pub fn resolve_vault_kind(
+        &self,
+        kind: &str,
+        arg: &str,
+        secret_kind: Option<&str>,
+    ) -> Option<Result<Resolved, VaultError>> {
         match kind {
             "acct" => Some((|| {
                 let (name, field) = arg
@@ -170,7 +181,7 @@ impl Vault {
                     Some((a, l)) => (Some(a), l),
                     None => (None, arg),
                 };
-                let (info, value) = self.secret_get(account, None, label)?;
+                let (info, value) = self.secret_get(account, secret_kind, label)?;
                 Ok(Resolved::secret(
                     &info.kind,
                     String::from_utf8_lossy(&value),

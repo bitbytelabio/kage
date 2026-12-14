@@ -2618,6 +2618,29 @@ impl HistoryPane {
         cx.notify();
     }
 
+    /// Syncs the table's visible columns and order with global [`ViewPrefs::columns`] (e.g.
+    /// after "Reset preferences") without re-emitting a persistence event.
+    pub(in crate::desktop) fn sync_columns(&mut self, cx: &mut Context<Self>) {
+        let shown = cx.global::<ViewPrefs>().columns.get(self.id).cloned();
+        let sort_changed = self.table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            let before = d.sort_by();
+            d.cols = shown_cols(d.all_cols, shown.as_deref());
+            d.sort = None;
+            let changed = d.sort_by() != before;
+            if changed {
+                d.apply_sort(cx);
+            }
+            t.refresh(cx);
+            cx.notify();
+            changed
+        });
+        if sort_changed {
+            self.reselect(cx);
+        }
+        cx.notify();
+    }
+
     /// The table's columns moved or were shown/hidden: persisted per pane.
     fn columns_changed(&mut self, cx: &mut Context<Self>) {
         let names = self.table.read(cx).delegate().col_names();

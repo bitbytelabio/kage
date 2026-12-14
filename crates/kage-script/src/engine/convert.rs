@@ -146,8 +146,15 @@ pub(crate) fn derived(text: String) -> Value {
     serde_json::json!({"$secret": {"masked": "‹derived›", "value": text, "ref": ""}})
 }
 
-/// Wraps a function result by its declared return type.
-pub(crate) fn wrap_ret(returns: &str, v: Value) -> Dynamic {
+/// Wraps a function result by its declared return type. Only functions opted in via
+/// `returns_secrets` unwrap `{"$secret": ...}` envelopes into [`Secret`] handles; all other
+/// JSON values use [`from_json_plain`] so untrusted target/browser JSON cannot forge `Secret`s.
+pub(crate) fn wrap_ret(returns: &str, returns_secrets: bool, v: Value) -> Dynamic {
+    let decode = if returns_secrets {
+        from_json
+    } else {
+        from_json_plain
+    };
     match (returns, v) {
         ("Exchange", Value::Object(m)) => Dynamic::from(Exchange(m)),
         ("Message", Value::Object(m)) => Dynamic::from(Message(m)),
@@ -166,24 +173,24 @@ pub(crate) fn wrap_ret(returns: &str, v: Value) -> Dynamic {
                 Some(Value::Array(a)) => {
                     Dynamic::from_array(a.into_iter().map(exchange_or_plain).collect())
                 }
-                Some(other) => from_json(other),
+                Some(other) => decode(other),
                 None => Dynamic::from_array(Vec::new()),
             };
             let mut out = RMap::new();
             out.insert("items".into(), items);
             for (k, v) in m {
-                out.insert(k.into(), from_json(v));
+                out.insert(k.into(), decode(v));
             }
             Dynamic::from_map(out)
         }
-        (_, v) => from_json(v),
+        (_, v) => decode(v),
     }
 }
 
 fn exchange_or_plain(v: Value) -> Dynamic {
     match v {
         Value::Object(m) if m.contains_key("id") => Dynamic::from(Exchange(m)),
-        other => from_json(other),
+        other => from_json_plain(other),
     }
 }
 

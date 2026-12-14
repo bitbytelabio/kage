@@ -501,7 +501,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("icpt.show", Effect::Reads)
-            .doc("A held item as raw HTTP (or a WebSocket message) in an untrusted fence (credentials redacted unless reveal).")
+            .doc("A held item as raw HTTP (or a WebSocket message) in an untrusted fence (credential headers redacted unless reveal; vault values masked unless vault.reveal=always).")
             .arg("id", "string", "item id or kage://ic/ handle")
             .returns("map")
             .opts(&[("reveal", "bool", "show credential headers")])
@@ -529,12 +529,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let pairs = (!cx.s.reveal_always())
                 .then(|| cx.d.mask_pairs(&cx.s))
                 .filter(|p| !p.is_empty());
-            if !reveal && let Some(p) = &pairs {
+            if let Some(p) = &pairs {
                 head = crate::daemon::mask_text_with_url(&head, p);
             }
             let body: String = if i.body_base64 {
                 format!("[base64 body, {} chars]", i.body.len())
-            } else if !reveal && let Some(p) = &pairs {
+            } else if let Some(p) = &pairs {
                 crate::daemon::mask_text(&i.body, p).chars().take(8192).collect()
             } else {
                 i.body.chars().take(8192).collect()
@@ -550,7 +550,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("icpt.get", Effect::Reads)
-            .doc("A held item as structured fields for editing: method, url, status, headers [[name, value]], the whole body (body_base64: base64 text); dir and binary for a WebSocket message. Credentials redacted unless reveal (audited).")
+            .doc("A held item as structured fields for editing: method, url, status, headers [[name, value]], the whole body (body_base64: base64 text); dir and binary for a WebSocket message. Credential headers redacted unless reveal (audited); vault values masked unless vault.reveal=always.")
             .arg("id", "string", "item id or kage://ic/ handle")
             .returns("map")
             .opts(&[("reveal", "bool", "credential headers unredacted (audited)")])
@@ -576,8 +576,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let pairs = (!cx.s.reveal_always())
                 .then(|| cx.d.mask_pairs(&cx.s))
                 .filter(|p| !p.is_empty());
-            let (url, body) = if !reveal && let Some(p) = &pairs {
-                head = crate::daemon::mask_text(&head, p);
+            let (url, body) = if let Some(p) = &pairs {
+                head = crate::daemon::mask_text_with_url(&head, p);
                 let url = crate::daemon::mask_text_with_url(&i.url, p);
                 let body = if i.body_base64 {
                     match base64::engine::general_purpose::STANDARD.decode(i.body.trim()) {
@@ -1243,6 +1243,45 @@ mod tests {
         assert!(
             decoded.windows("‹".len()).any(|w| w == "‹".as_bytes()),
             "icpt.get binary body missing mask"
+        );
+
+        // In a default writable session (vault.reveal unset), even with reveal=true in exec or
+        // direct calls, vault values stay masked unless vault.reveal=always.
+        td.cx.s.settings.lock().unwrap().remove("vault.reveal");
+        let show_rev = td
+            .cx
+            .d
+            .registry()
+            .call(
+                exec_cx.clone(),
+                "icpt.show",
+                json!({"id": text_item.id.to_string(), "reveal": true}),
+            )
+            .await
+            .expect("icpt.show reveal=true");
+        assert!(
+            !show_rev["text"].as_str().unwrap().contains(secret),
+            "icpt.show reveal=true leaked vault secret: {show_rev}"
+        );
+        let get_rev = td
+            .cx
+            .d
+            .registry()
+            .call(
+                exec_cx.clone(),
+                "icpt.get",
+                json!({"id": bin_item.id.to_string(), "reveal": true}),
+            )
+            .await
+            .expect("icpt.get bin reveal=true");
+        let rev_decoded = base64::engine::general_purpose::STANDARD
+            .decode(get_rev["body"].as_str().unwrap())
+            .expect("valid base64");
+        assert!(
+            !rev_decoded
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "icpt.get reveal=true leaked binary vault secret"
         );
 
         // Under vault.reveal=always, icpt.get returns plaintext.

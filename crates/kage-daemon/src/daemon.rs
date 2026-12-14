@@ -329,23 +329,65 @@ pub(crate) fn mask_text(text: &str, pairs: &[(String, String)]) -> String {
     out
 }
 
-/// `text` with every plaintext of `pairs` replaced, in its JSON-escaped, URL-encoded, and
-/// plain forms.
+/// `text` with every plaintext of `pairs` replaced in a single non-overlapping pass (longest
+/// match first, so emitted `‹…›` masks are never re-matched), covering plain, JSON-escaped,
+/// URL-encoded, and WHATWG URL-normalized forms (ASCII-lowercased hosts and `\` → `/` paths).
 pub(crate) fn mask_text_with_url(text: &str, pairs: &[(String, String)]) -> String {
-    let mut out = text.to_owned();
+    fn push<'a>(needles: &mut Vec<(String, &'a str)>, needle: String, masked: &'a str) {
+        if !needle.is_empty() && !needles.iter().any(|(n, _)| *n == needle) {
+            needles.push((needle, masked));
+        }
+    }
+    let mut needles: Vec<(String, &str)> = Vec::new();
     for (plain, masked) in pairs {
-        if let Some(escaped) = json_escaped(plain)
-            && out.contains(escaped.as_str())
-        {
-            out = out.replace(escaped.as_str(), masked);
+        if plain.is_empty() {
+            continue;
+        }
+        let m = masked.as_str();
+        if let Some(escaped) = json_escaped(plain) {
+            push(&mut needles, escaped, m);
         }
         for encoded in url_encoded_variants(plain) {
-            if out.contains(encoded.as_str()) {
-                out = out.replace(encoded.as_str(), masked);
-            }
+            push(&mut needles, encoded, m);
         }
-        if out.contains(plain.as_str()) {
-            out = out.replace(plain.as_str(), masked);
+        push(&mut needles, plain.clone(), m);
+        let slash = plain.replace('\\', "/");
+        if slash != *plain {
+            for encoded in url_encoded_variants(&slash) {
+                push(&mut needles, encoded, m);
+            }
+            push(&mut needles, slash.clone(), m);
+        }
+        let lower = plain.to_ascii_lowercase();
+        if lower != *plain {
+            for encoded in url_encoded_variants(&lower) {
+                push(&mut needles, encoded, m);
+            }
+            push(&mut needles, lower, m);
+        }
+        let slash_lower = slash.to_ascii_lowercase();
+        if slash_lower != slash && slash_lower != *plain {
+            for encoded in url_encoded_variants(&slash_lower) {
+                push(&mut needles, encoded, m);
+            }
+            push(&mut needles, slash_lower, m);
+        }
+    }
+    if needles.is_empty() {
+        return text.to_owned();
+    }
+    needles.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some((needle, masked)) = needles.iter().find(|(n, _)| rest.starts_with(n.as_str())) {
+            out.push_str(masked);
+            i += needle.len();
+        } else {
+            let ch = rest.chars().next().expect("non-empty slice");
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out
@@ -1811,5 +1853,31 @@ mod tests {
         // Closing the session immediately reverts watch_mask_pairs to Some(vault pairs).
         td.cx.d.sessions.close(&td.cx.s.id);
         assert!(td.cx.d.watch_mask_pairs(&td.cx.s.id).is_some());
+    }
+
+    #[test]
+    fn mask_text_with_url_masks_whatwg_lowercased_hosts_and_backslashes_without_corrupting_masks() {
+        let pairs = vec![
+            (
+                "Sk_Live_Secret_99".to_owned(),
+                "‹secret len=17 sha256:abcdef›".to_owned(),
+            ),
+            (
+                "Secret".to_owned(),
+                "‹secret len=6 sha256:123456›".to_owned(),
+            ),
+            (
+                r"Dir\Pass_42".to_owned(),
+                "‹password len=11 sha256:999999›".to_owned(),
+            ),
+        ];
+        let out = super::mask_text_with_url(
+            "http://sk_live_secret_99.invalid/Dir/Pass_42?a=Secret&b=dir/pass_42",
+            &pairs,
+        );
+        assert_eq!(
+            out,
+            "http://‹secret len=17 sha256:abcdef›.invalid/‹password len=11 sha256:999999›?a=‹secret len=6 sha256:123456›&b=‹password len=11 sha256:999999›"
+        );
     }
 }
