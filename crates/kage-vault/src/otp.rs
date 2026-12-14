@@ -8,8 +8,8 @@ use sha2::{Sha256, Sha512};
 
 /// The HMAC hash of an OTP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "store", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "store", serde(rename_all = "UPPERCASE"))]
+#[cfg_attr(feature = "otpauth", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "otpauth", serde(rename_all = "UPPERCASE"))]
 pub enum Algorithm {
     #[default]
     Sha1,

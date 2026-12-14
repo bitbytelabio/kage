@@ -7,12 +7,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use jiff::{SignedDuration, Timestamp};
 use kage_engine::{Breakpoint, BreakpointFuture, Flow, Headers, Verdict, WsFrame};
+use kage_hook::{Filter, FilterInput};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -577,6 +579,123 @@ pub struct Hold {
 /// A response is decided on its decoded body. Called off the async runtime's worker threads
 /// (it may block briefly).
 pub type HoldFilter = Arc<dyn Fn(&HoldCtx<'_>) -> Option<Hold> + Send + Sync>;
+
+/// How long a [`PhaseRules`] Rhai filter may run on one item.
+pub const HOLD_FILTER_BUDGET: Duration = Duration::from_millis(50);
+
+/// The matchers a [`HoldFilter`] holds the items of one phase by; every set matcher must
+/// match.
+#[derive(Debug, Clone, Default)]
+pub struct PhaseRules {
+    /// Hold out-of-scope URLs too. [`PhaseRules::matches`] does not check scope: the embedder
+    /// does, by this flag.
+    pub scope_all: bool,
+    /// Host names (exact or `*.suffix`, lower case); empty: any.
+    pub hosts: Vec<String>,
+    /// Host names never held (same patterns); wins over `hosts`.
+    pub skip_hosts: Vec<String>,
+    /// Upper-case methods; empty: any.
+    pub methods: Vec<String>,
+    /// Matched against the whole URL.
+    pub url_regex: Option<Regex>,
+    /// A Rhai flow filter (see [`kage_hook::Filter`]).
+    pub filter: Option<Filter>,
+    /// WebSocket messages: only those the client sent (`true`) or the server sent; `None`:
+    /// both.
+    pub ws_from_client: Option<bool>,
+}
+
+impl PhaseRules {
+    /// Whether `host` (lower case) matches [`hosts`](Self::hosts) (any when empty) and none of
+    /// [`skip_hosts`](Self::skip_hosts).
+    pub fn host_ok(&self, host: &str) -> bool {
+        (self.hosts.is_empty() || self.hosts.iter().any(|h| host_matches(h, host)))
+            && !self.skip_hosts.iter().any(|h| host_matches(h, host))
+    }
+
+    /// Whether the item `ctx`, shown at `url`, matches the host, method, URL regex, WebSocket
+    /// direction and Rhai filter (run for at most [`HOLD_FILTER_BUDGET`]; a failing script does
+    /// not match). The phase and scope are not checked.
+    pub fn matches(&self, ctx: &HoldCtx<'_>, url: &str) -> bool {
+        let req = &ctx.flow.request;
+        // A plain WebSocket inside CONNECT shows (and matches) as its GET handshake.
+        let method =
+            if ctx.phase == InterceptPhase::Ws && req.method.eq_ignore_ascii_case("CONNECT") {
+                "GET"
+            } else {
+                req.method.as_str()
+            };
+        if !self.host_ok(&kage_engine::uri_hostname(&req.url).to_ascii_lowercase())
+            || (!self.methods.is_empty()
+                && !self.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
+            || self.url_regex.as_ref().is_some_and(|re| !re.is_match(url))
+        {
+            return false;
+        }
+        if ctx.phase == InterceptPhase::Ws
+            && let (Some(want), Some(w)) = (self.ws_from_client, ctx.ws)
+            && w.from_client != want
+        {
+            return false;
+        }
+        let Some(f) = &self.filter else {
+            return true;
+        };
+        let req_headers = pairs(&req.header);
+        let (status, resp_headers, resp_body) = match (ctx.phase, ctx.flow.response.as_ref()) {
+            (InterceptPhase::Response, Some(r)) => (
+                i64::from(r.status_code),
+                pairs(&r.header),
+                r.body.as_deref().unwrap_or_default(),
+            ),
+            _ => (0, Vec::new(), &[][..]),
+        };
+        let input = FilterInput {
+            phase: match ctx.phase {
+                InterceptPhase::Request => "request",
+                InterceptPhase::Response => "response",
+                InterceptPhase::Ws => "ws",
+            },
+            tag: ctx.tag,
+            origin: "proxy",
+            method,
+            url,
+            req_headers: &req_headers,
+            req_body: &req.body,
+            status,
+            resp_headers: &resp_headers,
+            resp_body,
+            ws: ctx
+                .ws
+                .map(|w| (w.from_client, w.binary, w.content.as_slice())),
+        };
+        f.matches(&input, Some(Instant::now() + HOLD_FILTER_BUDGET))
+            .unwrap_or(false)
+    }
+}
+
+/// `host` is `pattern` or, for `*.suffix`, the suffix or one of its subdomains.
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => {
+            host == suffix
+                || host
+                    .strip_suffix(suffix)
+                    .is_some_and(|rest| rest.ends_with('.'))
+        }
+        None => host == pattern,
+    }
+}
+
+/// Header name and value pairs, one per value, as a Rhai filter sees them.
+fn pairs(h: &Headers) -> Vec<(String, String)> {
+    h.iter()
+        .flat_map(|(k, vs)| {
+            vs.iter()
+                .map(move |v| (k.to_owned(), String::from_utf8_lossy(v).into_owned()))
+        })
+        .collect()
+}
 
 /// Runs `f`, which may block, without stalling a multi-threaded runtime's worker.
 fn blocking<R>(f: impl FnOnce() -> R) -> R {
@@ -1209,7 +1328,11 @@ fn decode_for_hold(flow: &mut Flow, phase: InterceptPhase) -> Option<Encoded> {
     if !header.has("Content-Encoding") {
         return None;
     }
-    let plain = decode_body_exact(header, body, MAX_DECODED_BODY)?;
+    // All or nothing: an undecodable or oversized body is held as it is.
+    let plain = decode_body_exact(header, body, MAX_DECODED_BODY)
+        .ok()?
+        .filter(|d| !d.truncated)?
+        .body;
     Some(Encoded {
         body: std::mem::replace(body, plain),
         encoding: header.values("Content-Encoding").to_vec(),
@@ -1457,6 +1580,101 @@ mod tests {
             b"abc".to_vec(),
         ));
         flow
+    }
+
+    #[test]
+    fn host_patterns() {
+        let o = PhaseRules {
+            hosts: vec!["*.example.com".into(), "api.test".into()],
+            ..PhaseRules::default()
+        };
+        assert!(o.host_ok("a.example.com"));
+        assert!(o.host_ok("example.com"));
+        assert!(o.host_ok("api.test"));
+        assert!(!o.host_ok("badexample.com"));
+        assert!(PhaseRules::default().host_ok("anything"));
+        let skip = PhaseRules {
+            skip_hosts: vec!["*.google.com".into()],
+            ..PhaseRules::default()
+        };
+        assert!(!skip.host_ok("www.google.com"));
+        assert!(!skip.host_ok("google.com"));
+        assert!(skip.host_ok("example.org"));
+        assert!(skip.host_ok("notgoogle.com"));
+        let both = PhaseRules {
+            hosts: vec!["*.google.com".into()],
+            ..skip
+        };
+        assert!(!both.host_ok("a.google.com"), "skip_host wins over host");
+        assert!(host_matches("*.a.test", "b.c.a.test"));
+        assert!(!host_matches("a.test", "b.a.test"));
+    }
+
+    #[test]
+    fn phase_rules_match_method_regex_direction_and_filter() {
+        let flow = held_flow();
+        let ctx = |phase, ws| HoldCtx {
+            tag: "agent",
+            phase,
+            flow: &flow,
+            ws,
+        };
+        let url = "http://a.test/x";
+        let req = ctx(InterceptPhase::Request, None);
+        assert!(PhaseRules::default().matches(&req, url));
+        let methods = |m: &str| PhaseRules {
+            methods: vec![m.to_owned()],
+            ..PhaseRules::default()
+        };
+        assert!(
+            methods("post").matches(&req, url),
+            "methods match in any case"
+        );
+        assert!(!methods("GET").matches(&req, url));
+        let hosts = PhaseRules {
+            hosts: vec!["b.test".to_owned()],
+            ..PhaseRules::default()
+        };
+        assert!(!hosts.matches(&req, url));
+        let regex = |re: &str| PhaseRules {
+            url_regex: Some(Regex::new(re).expect("regex")),
+            ..PhaseRules::default()
+        };
+        assert!(regex("/x$").matches(&req, url));
+        assert!(!regex("/y$").matches(&req, url));
+
+        let s2c = PhaseRules {
+            ws_from_client: Some(false),
+            ..PhaseRules::default()
+        };
+        let frame = |from_client| WsFrame {
+            from_client,
+            binary: false,
+            content: b"x".to_vec(),
+        };
+        let (down, up) = (frame(false), frame(true));
+        assert!(s2c.matches(&ctx(InterceptPhase::Ws, Some(&down)), url));
+        assert!(!s2c.matches(&ctx(InterceptPhase::Ws, Some(&up)), url));
+        assert!(
+            s2c.matches(&req, url),
+            "the direction only narrows messages"
+        );
+
+        let filter = |src: &str| PhaseRules {
+            filter: Some(Filter::compile(src).expect("filter")),
+            ..PhaseRules::default()
+        };
+        let resp = ctx(InterceptPhase::Response, None);
+        assert!(filter(r#"f.method == "POST" && f.req_body == "abc""#).matches(&req, url));
+        assert!(filter("f.status == 200").matches(&resp, url));
+        assert!(
+            !filter("f.status == 200").matches(&req, url),
+            "no status before a response"
+        );
+        assert!(
+            !filter("nope_fn(f)").matches(&req, url),
+            "a failing script holds nothing"
+        );
     }
 
     fn body_edit(b: &str) -> Edit {

@@ -15,7 +15,7 @@ use gpui::{
     prelude::*,
     *,
 };
-use kage_query::TextOpts;
+use kage_query::{TextOpts, filter::combine};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -124,7 +124,7 @@ fn logger_query(capture: &LoggerCapture, needle: &str) -> String {
     if gate.is_empty() {
         needle.to_owned()
     } else {
-        filter::combine(&format!("({gate})"), needle)
+        combine(&format!("({gate})"), needle)
     }
 }
 
@@ -331,7 +331,7 @@ impl LoggerView {
                     r.t > cleared && TOOLS.iter().zip(tools).any(|(t, on)| on && *t == origin)
                 });
                 let server = self.all_history.then(|| ServerQuery {
-                    q: filter::combine(&origin_clause(&tools), &needle),
+                    q: combine(&origin_clause(&tools), &needle),
                     opts: TextOpts::default(),
                     scope_in: false,
                     scope_rev: 0,

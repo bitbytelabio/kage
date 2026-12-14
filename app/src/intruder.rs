@@ -21,6 +21,7 @@ use gpui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use kage_http::msg;
 use kage_query::url::contains_ci;
 
 use super::{
@@ -30,7 +31,7 @@ use super::{
     grid::{self, Grid, GridRow},
     highlight,
     history::table::sender,
-    httpx, identity,
+    identity,
     live::{self, Api, Job},
     message::{Message, MessageView, Part, raw_text},
     preferences::Tool,
@@ -1197,13 +1198,13 @@ impl IntruderView {
                     .update(cx, |e, cx| e.set_text(&text, window, cx));
             }
             Handoff::Request { text, url } => {
-                let ix = self.new_attack(httpx::origin(&url), window, cx);
+                let ix = self.new_attack(msg::origin(&url), window, cx);
                 self.attacks[ix]
                     .editor
                     .update(cx, |e, cx| e.set_text(&text, window, cx));
             }
             Handoff::Exchange { id, url } => {
-                let ix = self.new_attack(httpx::origin(&url), window, cx);
+                let ix = self.new_attack(msg::origin(&url), window, cx);
                 let editor = self.attacks[ix].editor.clone();
                 let key = self.attacks[ix].key;
                 editor.update(cx, |e, cx| e.set_status(Some("Loading…".into()), cx));
@@ -1312,7 +1313,7 @@ impl IntruderView {
             if !target.starts_with("http://") && !target.starts_with("https://") {
                 return Err("Enter the target as http(s)://host[:port].".to_owned());
             }
-            let (raw, offsets) = httpx::wire_positions(&text, update_length)?;
+            let (raw, offsets) = msg::wire_positions(&text, update_length)?;
             if offsets.is_empty() {
                 return Err(
                     "Mark the values to attack with § (select a value, then Add §, or Auto §)."
@@ -1333,7 +1334,7 @@ impl IntruderView {
             return;
         };
         let a = &self.attacks[ix];
-        let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
+        let url = msg::target_url(&target, raw.lines().next().unwrap_or_default());
         let offsets: Vec<[usize; 2]> = offsets.iter().map(|r| [r.start, r.end]).collect();
         let mut args = json!({
             "kind": "intruder",
@@ -1472,7 +1473,7 @@ impl IntruderView {
             {
                 return Err("Enter the target as ws(s)://host/path.".to_owned());
             }
-            let (message, offsets) = httpx::plain_positions(&text)?;
+            let (message, offsets) = msg::plain_positions(&text)?;
             if offsets.is_empty() {
                 return Err(
                     "Mark the values to attack with § (select a value, then Add §, or Auto §)."
@@ -1569,8 +1570,8 @@ impl IntruderView {
             cx.notify();
             return;
         }
-        let raw = httpx::to_wire_with(&text, a.editor.read(cx).update_length());
-        let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
+        let raw = msg::to_wire_with(&text, a.editor.read(cx).update_length());
+        let url = msg::target_url(&target, raw.lines().next().unwrap_or_default());
         let mut args = json!({
             "kind": "intruder",
             "raw": raw,
@@ -3243,7 +3244,7 @@ impl IntruderView {
             return;
         };
         let editor = a.editor.clone();
-        match httpx::markers_to_placeholders(&editor.read(cx).text(cx)) {
+        match msg::markers_to_placeholders(&editor.read(cx).text(cx)) {
             Ok(text) => {
                 a.error = None;
                 editor.update(cx, |e, cx| e.set_text(&text, window, cx));
@@ -3722,7 +3723,7 @@ fn auto_frame_markers(text: &str) -> String {
     if text.contains('§') || !text.trim_start().starts_with(['{', '[']) {
         return text.to_owned();
     }
-    httpx::mark_json(text)
+    msg::mark_json(text)
 }
 
 fn with_newline(text: &str) -> String {
@@ -3846,14 +3847,14 @@ impl Render for IntruderView {
                             widgets::button("marker-add", "Add §", cx)
                                 .tooltip("Mark the selection as a payload position")
                                 .on_click(cx.listener(|view, _, window, cx| {
-                                    view.edit_text(httpx::add_marker, window, cx)
+                                    view.edit_text(msg::add_marker, window, cx)
                                 })),
                         )
                         .child(
                             widgets::button("marker-clear", "Clear §", cx)
                                 .ghost()
                                 .on_click(cx.listener(|view, _, window, cx| {
-                                    view.edit_text(|t, _| httpx::clear_markers(t), window, cx)
+                                    view.edit_text(|t, _| msg::clear_markers(t), window, cx)
                                 })),
                         )
                         .child(
@@ -3864,7 +3865,7 @@ impl Render for IntruderView {
                                     if ws_mode {
                                         view.edit_text(|t, _| auto_frame_markers(t), window, cx)
                                     } else {
-                                        view.edit_text(|t, _| httpx::auto_markers(t), window, cx)
+                                        view.edit_text(|t, _| msg::auto_markers(t), window, cx)
                                     }
                                 })),
                         )
@@ -3887,7 +3888,7 @@ impl Render for IntruderView {
                             widgets::button("placeholder-insert", "Insert %s", cx)
                                 .tooltip("Replace the selection with a payload slot")
                                 .on_click(cx.listener(|view, _, window, cx| {
-                                    view.edit_text(httpx::insert_placeholder, window, cx)
+                                    view.edit_text(msg::insert_placeholder, window, cx)
                                 })),
                         )
                         .child(

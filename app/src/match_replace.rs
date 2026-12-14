@@ -17,8 +17,15 @@ use gpui::{
     prelude::*,
     *,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use kage_rewrite::{
+    RewriteRule,
+    form::{
+        DIRECTIONS, PHASES, PRESETS, RuleForm, SCOPES, action_summary, form_of, is_header,
+        is_replace, label_of, list, matcher_summary, reorder, respond_value, rule_json, types_of,
+    },
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::{
     field, fill,
@@ -64,7 +71,7 @@ fn parse_test_seq(raw: &str) -> Result<Option<i64>, String> {
 /// `(seq, message, from_server)`: a recorded message, else the typed one.
 fn test_args(
     rule: Value,
-    stored_id: Option<&Value>,
+    stored_id: Option<i64>,
     from: &str,
     ws: Option<(Option<i64>, String, bool)>,
 ) -> Result<Value, String> {
@@ -72,7 +79,7 @@ fn test_args(
         return Err("Enter the exchange to test on".into());
     }
     let mut args = if has_placeholder(&rule) {
-        let Some(id) = stored_id.filter(|id| !id.is_null()) else {
+        let Some(id) = stored_id else {
             return Err(
                 "Replace <sensitive> or <N bytes> placeholders with actual values to test an unsaved rule"
                     .into(),
@@ -116,460 +123,13 @@ struct TestReply {
     trace: Vec<TestLine>,
 }
 
-const PHASES: [(&str, &str); 3] = [
-    ("Request", "request"),
-    ("Response", "response"),
-    ("WebSocket", "ws_message"),
-];
-
-const REQUEST_TYPES: &[(&str, &str)] = &[
-    ("Replace in header", "replace_header"),
-    ("Add header", "add_header"),
-    ("Set header", "set_header"),
-    ("Remove header", "delete_header"),
-    ("Replace in body", "replace_body"),
-    ("Replace in URL", "replace_url"),
-    ("Replace in first line", "replace_first_line"),
-    ("Set body", "set_body"),
-    ("Set method", "set_method"),
-    ("Set path and query", "set_path_query"),
-    ("Respond locally (map local)", "respond"),
-    ("Send to another origin (map remote)", "set_target"),
-];
-
-const RESPONSE_TYPES: &[(&str, &str)] = &[
-    ("Replace in header", "replace_header"),
-    ("Add header", "add_header"),
-    ("Set header", "set_header"),
-    ("Remove header", "delete_header"),
-    ("Replace in body", "replace_body"),
-    ("Replace in status line", "replace_status_line"),
-    ("Set body", "set_body"),
-    ("Set status", "set_status"),
-];
-
-/// Presets: rules the JSON editor opens with (saved as new rules).
-const PRESETS: &[(&str, &str)] = &[
-    (
-        "Strip CSP",
-        r#"{"name": "Strip CSP", "enabled": true, "phase": "response", "matchers": {}, "actions": [{"type": "delete_header", "name": "Content-Security-Policy"}, {"type": "delete_header", "name": "Content-Security-Policy-Report-Only"}]}"#,
-    ),
-    (
-        "Strip HSTS",
-        r#"{"name": "Strip HSTS", "enabled": true, "phase": "response", "matchers": {}, "actions": [{"type": "delete_header", "name": "Strict-Transport-Security"}]}"#,
-    ),
-    (
-        "Set User-Agent",
-        r#"{"name": "Set User-Agent", "enabled": true, "phase": "request", "matchers": {}, "actions": [{"type": "set_header", "name": "User-Agent", "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"}]}"#,
-    ),
-    (
-        "Disable caching",
-        r#"{"name": "Disable caching", "enabled": true, "phase": "request", "matchers": {}, "actions": [{"type": "delete_header", "name": "If-None-Match"}, {"type": "delete_header", "name": "If-Modified-Since"}, {"type": "set_header", "name": "Cache-Control", "value": "no-cache"}]}"#,
-    ),
-    (
-        "Unhide hidden inputs",
-        r#"{"name": "Unhide hidden inputs", "enabled": true, "phase": "response", "matchers": {"resp_headers": [{"name": "Content-Type", "value_regex": "html"}]}, "actions": [{"type": "replace_body", "regex": "type=[\"']hidden[\"']", "value": "type=\"text\""}]}"#,
-    ),
-    (
-        "Map local (template)",
-        r#"{"name": "Map local", "enabled": false, "phase": "request", "matchers": {"host": "example.com", "url_regex": "^/path$"}, "actions": [{"type": "respond", "value": "{\"status\": 200, \"headers\": [[\"Content-Type\", \"text/plain\"]], \"body_b64\": \"aGVsbG8K\"}"}]}"#,
-    ),
-    (
-        "Map remote (template)",
-        r#"{"name": "Map remote", "enabled": false, "phase": "request", "matchers": {"host": "example.com"}, "actions": [{"type": "set_target", "value": "https://staging.example.com"}]}"#,
-    ),
-];
-
-const WS_TYPES: &[(&str, &str)] = &[("Replace in message", "replace_body")];
-
-const SCOPES: [(&str, &str); 3] = [("Any", ""), ("In scope", "in"), ("Out of scope", "out")];
-const DIRECTIONS: [(&str, &str); 3] = [("Both", ""), ("To server", "c2s"), ("To client", "s2c")];
-
-fn types_of(phase: &str) -> &'static [(&'static str, &'static str)] {
-    match phase {
-        "response" => RESPONSE_TYPES,
-        "ws_message" => WS_TYPES,
-        _ => REQUEST_TYPES,
-    }
-}
-
-fn is_header(kind: &str) -> bool {
-    matches!(
-        kind,
-        "replace_header" | "add_header" | "set_header" | "delete_header"
-    )
-}
-
-fn is_replace(kind: &str) -> bool {
-    kind.starts_with("replace_")
-}
-
-/// Header matcher lines: `Name` (present) or `Name: regex` (a value matches).
-fn header_matchers(text: &str) -> Vec<Value> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| match l.split_once(':') {
-            Some((name, re)) if !re.trim().is_empty() => {
-                json!({"name": name.trim(), "value_regex": re.trim()})
-            }
-            Some((name, _)) => json!({"name": name.trim()}),
-            None => json!({"name": l}),
-        })
-        .collect()
-}
-
-fn header_lines(matchers: &[Value]) -> String {
-    matchers
-        .iter()
-        .map(|m| {
-            let name = m["name"].as_str().unwrap_or_default();
-            match m["value_regex"].as_str().filter(|r| !r.is_empty()) {
-                Some(re) => format!("{name}: {re}"),
-                None => name.to_owned(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// A `respond` action's value: `{"status", "headers": [[name, value]], "body_b64"}`.
-fn respond_value(status: &str, headers: &str, body_b64: &str) -> String {
-    let headers: Vec<[&str; 2]> = headers
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| [k.trim(), v.trim()])
-        .collect();
-    json!({
-        "status": status.trim().parse::<u16>().unwrap_or(200),
-        "headers": headers,
-        "body_b64": body_b64,
-    })
-    .to_string()
-}
-
-/// A `rewrite.ls` rule.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+/// A `rewrite.ls` rule, with its last run-time error and load error.
+#[derive(Clone, Debug, Deserialize)]
 struct Rule {
-    id: Value,
-    name: String,
-    enabled: bool,
-    phase: String,
-    priority: i64,
-    matchers: RuleMatchers,
-    actions: Option<Vec<RuleAction>>,
-    note: String,
+    #[serde(flatten)]
+    rule: RewriteRule,
     last_error: Option<String>,
     load_error: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
-struct RuleMatchers {
-    methods: Vec<String>,
-    host: String,
-    url_regex: String,
-    status: Vec<String>,
-    scope: String,
-    direction: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    headers: Vec<Value>,
-    body_regex: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    resp_headers: Vec<Value>,
-    resp_body_regex: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
-struct RuleAction {
-    r#type: String,
-    name: String,
-    regex: String,
-    value: String,
-    literal: bool,
-    sensitive: bool,
-}
-
-/// What the form edits: one action and the simple conditions.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Form {
-    name: String,
-    phase: &'static str,
-    kind: &'static str,
-    header: String,
-    pattern: String,
-    value: String,
-    /// The pattern is a regex (else literal text).
-    regex: bool,
-    scope: &'static str,
-    host: String,
-    methods: Vec<String>,
-    status: Vec<String>,
-    url_regex: String,
-    direction: &'static str,
-    enabled: bool,
-    note: String,
-    /// The value stays out of the API and the trace.
-    sensitive: bool,
-    /// Matchers: request header lines, request body regex, response header lines, response
-    /// body regex.
-    req_headers: String,
-    body_regex: String,
-    resp_headers: String,
-    resp_body_regex: String,
-}
-
-fn label_of(table: &[(&'static str, &'static str)], value: &str) -> &'static str {
-    table
-        .iter()
-        .find(|(_, v)| *v == value)
-        .map_or("", |(l, _)| l)
-}
-
-fn static_of(table: &[(&'static str, &'static str)], value: &str) -> Option<&'static str> {
-    table.iter().find(|(_, v)| *v == value).map(|(_, v)| *v)
-}
-
-/// The rule JSON (`rewrite.add` / `rewrite.set` `rule`) of `form`.
-fn rule_json(form: &Form, priority: i64) -> Value {
-    let mut action = Map::new();
-    action.insert("type".into(), json!(form.kind));
-    if is_header(form.kind) {
-        action.insert("name".into(), json!(form.header));
-    }
-    if is_replace(form.kind) {
-        action.insert("regex".into(), json!(form.pattern));
-        if !form.regex {
-            action.insert("literal".into(), json!(true));
-        }
-    }
-    if form.kind != "delete_header" {
-        action.insert("value".into(), json!(form.value));
-    }
-    if form.sensitive {
-        action.insert("sensitive".into(), json!(true));
-    }
-    let mut matchers = Map::new();
-    let req_headers = header_matchers(&form.req_headers);
-    if form.phase != "ws_message" && !req_headers.is_empty() {
-        matchers.insert("headers".into(), json!(req_headers));
-    }
-    if form.phase != "ws_message" && !form.body_regex.is_empty() {
-        matchers.insert("body_regex".into(), json!(form.body_regex));
-    }
-    let resp_headers = header_matchers(&form.resp_headers);
-    if form.phase == "response" && !resp_headers.is_empty() {
-        matchers.insert("resp_headers".into(), json!(resp_headers));
-    }
-    if form.phase == "response" && !form.resp_body_regex.is_empty() {
-        matchers.insert("resp_body_regex".into(), json!(form.resp_body_regex));
-    }
-    if !form.scope.is_empty() {
-        matchers.insert("scope".into(), json!(form.scope));
-    }
-    if !form.host.is_empty() {
-        matchers.insert("host".into(), json!(form.host));
-    }
-    if form.phase != "response" && !form.methods.is_empty() {
-        matchers.insert("methods".into(), json!(form.methods));
-    }
-    if form.phase == "response" && !form.status.is_empty() {
-        matchers.insert("status".into(), json!(form.status));
-    }
-    if !form.url_regex.is_empty() {
-        matchers.insert("url_regex".into(), json!(form.url_regex));
-    }
-    if form.phase == "ws_message" && !form.direction.is_empty() {
-        matchers.insert("direction".into(), json!(form.direction));
-    }
-    let name = if form.name.trim().is_empty() {
-        format!(
-            "{} {}",
-            label_of(&PHASES, form.phase),
-            label_of(types_of(form.phase), form.kind).to_lowercase()
-        )
-    } else {
-        form.name.trim().to_owned()
-    };
-    json!({
-        "name": name,
-        "enabled": form.enabled,
-        "phase": form.phase,
-        "priority": priority,
-        "matchers": matchers,
-        "actions": [action],
-        "note": form.note,
-    })
-}
-
-/// The form of `rule` when the form can show all of it.
-fn form_of(rule: &Rule) -> Option<Form> {
-    let [action] = rule.actions.as_deref()? else {
-        return None;
-    };
-    let m = &rule.matchers;
-    let phase = static_of(&PHASES, &rule.phase)?;
-    let kind = static_of(types_of(phase), &action.r#type)?;
-    let representable = (phase != "ws_message"
-        || (m.headers.is_empty() && m.body_regex.is_empty()))
-        && (phase == "response" || (m.resp_headers.is_empty() && m.resp_body_regex.is_empty()))
-        && (phase != "response" || m.methods.is_empty())
-        && (phase == "response" || m.status.is_empty())
-        && (phase == "ws_message" || m.direction.is_empty())
-        // A canned response listed redacted (`<sensitive>`, `<N bytes>`) cannot be rebuilt
-        // from the form: the JSON editor keeps the placeholder.
-        && (kind != "respond" || serde_json::from_str::<Value>(&action.value).is_ok());
-    if !representable {
-        return None;
-    }
-    Some(Form {
-        name: rule.name.clone(),
-        phase,
-        kind,
-        header: if is_header(kind) {
-            action.name.clone()
-        } else {
-            String::new()
-        },
-        pattern: if is_replace(kind) {
-            action.regex.clone()
-        } else {
-            String::new()
-        },
-        value: action.value.clone(),
-        regex: is_replace(kind) && !action.literal,
-        scope: static_of(&SCOPES, &m.scope)?,
-        host: m.host.clone(),
-        methods: m.methods.clone(),
-        status: m.status.clone(),
-        url_regex: m.url_regex.clone(),
-        direction: static_of(&DIRECTIONS, &m.direction)?,
-        enabled: rule.enabled,
-        note: rule.note.clone(),
-        sensitive: action.sensitive,
-        req_headers: header_lines(&m.headers),
-        body_regex: m.body_regex.clone(),
-        resp_headers: header_lines(&m.resp_headers),
-        resp_body_regex: m.resp_body_regex.clone(),
-    })
-}
-
-/// The pattern as shown: `"text"` when literal, `/regex/` otherwise.
-fn shown_pattern(a: &RuleAction) -> String {
-    if a.literal {
-        format!("\"{}\"", a.regex)
-    } else {
-        format!("/{}/", a.regex)
-    }
-}
-
-fn shown_value(a: &RuleAction) -> String {
-    if a.literal {
-        format!("\"{}\"", a.value)
-    } else {
-        a.value.clone()
-    }
-}
-
-/// One action on one line, e.g. `Header User-Agent: /bot/ → x`.
-fn action_summary(a: &RuleAction) -> String {
-    let value = if a.sensitive {
-        "<sensitive>".to_owned()
-    } else {
-        shown_value(a)
-    };
-    match a.r#type.as_str() {
-        "replace_header" => format!("Header {}: {} → {value}", a.name, shown_pattern(a)),
-        "add_header" => format!("Add header {}: {value}", a.name),
-        "set_header" => format!("Set header {}: {value}", a.name),
-        "delete_header" => format!("Remove header {}", a.name),
-        "replace_body" => format!("Body {} → {value}", shown_pattern(a)),
-        "replace_url" => format!("URL {} → {value}", shown_pattern(a)),
-        "replace_first_line" => format!("First line {} → {value}", shown_pattern(a)),
-        "replace_status_line" => format!("Status line {} → {value}", shown_pattern(a)),
-        "set_body" => "Set body".to_owned(),
-        "set_status" => format!("Set status {value}"),
-        "set_method" => format!("Set method {value}"),
-        "set_path_query" => format!("Set path {value}"),
-        "set_target" => format!("Send to {value}"),
-        "respond" => "Respond locally".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-/// The conditions on one line, e.g. `in scope · host *.a.com · POST · 5xx`; `Always` when
-/// there are none.
-fn matcher_summary(m: &RuleMatchers) -> String {
-    let mut parts = Vec::new();
-    match m.scope.as_str() {
-        "in" => parts.push("in scope".to_owned()),
-        "out" => parts.push("out of scope".to_owned()),
-        _ => (),
-    }
-    if !m.host.is_empty() {
-        parts.push(format!("host {}", m.host));
-    }
-    if !m.methods.is_empty() {
-        parts.push(m.methods.join(","));
-    }
-    if !m.status.is_empty() {
-        parts.push(m.status.join(","));
-    }
-    if !m.url_regex.is_empty() {
-        parts.push(format!("URL /{}/", m.url_regex));
-    }
-    match m.direction.as_str() {
-        "c2s" => parts.push("to server".to_owned()),
-        "s2c" => parts.push("to client".to_owned()),
-        _ => (),
-    }
-    if !m.headers.is_empty() {
-        parts.push("request headers".to_owned());
-    }
-    if !m.body_regex.is_empty() {
-        parts.push(format!("body /{}/", m.body_regex));
-    }
-    if !m.resp_headers.is_empty() {
-        parts.push("response headers".to_owned());
-    }
-    if !m.resp_body_regex.is_empty() {
-        parts.push(format!("response body /{}/", m.resp_body_regex));
-    }
-    if parts.is_empty() {
-        "Always".to_owned()
-    } else {
-        parts.join(" · ")
-    }
-}
-
-/// The new priorities after moving the rule at `from` to `to` in `order` (rule priorities in
-/// execution order): `(index in the new order, priority)` of each rule whose priority changes,
-/// numbering `10, 20, 30…`.
-fn reorder(priorities: &[i64], from: usize, to: usize) -> Vec<(usize, i64)> {
-    let mut order: Vec<usize> = (0..priorities.len()).collect();
-    if from >= order.len() || to >= order.len() {
-        return Vec::new();
-    }
-    let moved = order.remove(from);
-    order.insert(to, moved);
-    order
-        .into_iter()
-        .enumerate()
-        .filter_map(|(pos, old)| {
-            let priority = (pos as i64 + 1) * 10;
-            (priorities[old] != priority).then_some((old, priority))
-        })
-        .collect()
-}
-
-/// Comma or whitespace separated values.
-fn list(text: &str) -> Vec<String> {
-    text.split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 pub(super) struct MatchReplaceView {
@@ -601,10 +161,10 @@ pub(super) struct MatchReplaceView {
     scope: usize,
     direction: usize,
     enabled: bool,
-    /// The rule the form edits (`None`: a new rule).
-    editing: Option<Value>,
-    /// The JSON editor and the rule it edits.
-    json: Option<(Value, Entity<EditorState>)>,
+    /// The id of the rule the form edits (`None`: a new rule).
+    editing: Option<i64>,
+    /// The JSON editor and the id of the rule it edits (`None`: a new rule).
+    json: Option<(Option<i64>, Entity<EditorState>)>,
     task: Option<Task<()>>,
     queue: VecDeque<(&'static str, Value)>,
     /// The call in flight saves the form or the JSON editor.
@@ -716,15 +276,15 @@ impl MatchReplaceView {
     }
 
     /// The stored rule's id when the form or JSON editor is editing an existing rule.
-    fn test_stored_id(&self) -> Option<&Value> {
+    fn test_stored_id(&self) -> Option<i64> {
         match &self.json {
-            Some((id, _)) => (!id.is_null()).then_some(id),
-            None => self.editing.as_ref().filter(|id| !id.is_null()),
+            Some((id, _)) => *id,
+            None => self.editing,
         }
     }
 
     fn run_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let stored_id = self.test_stored_id().cloned();
+        let stored_id = self.test_stored_id();
         let args = self.test_rule(cx).and_then(|rule| {
             let ws = if rule["phase"] == "ws_message" {
                 let seq = parse_test_seq(&self.test_seq.read(cx).value())?;
@@ -733,12 +293,7 @@ impl MatchReplaceView {
             } else {
                 None
             };
-            test_args(
-                rule,
-                stored_id.as_ref(),
-                &self.test_exchange.read(cx).value(),
-                ws,
-            )
+            test_args(rule, stored_id, &self.test_exchange.read(cx).value(), ws)
         });
         let args = match args {
             Ok(a) => a,
@@ -1031,9 +586,9 @@ impl MatchReplaceView {
     }
 
     /// The form's values.
-    fn form(&self, cx: &App) -> Form {
+    fn form(&self, cx: &App) -> RuleForm {
         let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
-        Form {
+        RuleForm {
             name: text(&self.name),
             phase: self.phase_value(),
             kind: self.kind_value(),
@@ -1061,7 +616,7 @@ impl MatchReplaceView {
     }
 
     /// The form's rule; Respond locally builds its value from the status, headers and body.
-    fn form_rule(&self, cx: &App) -> Form {
+    fn form_rule(&self, cx: &App) -> RuleForm {
         let mut form = self.form(cx);
         if form.kind == "respond" {
             form.value = respond_value(
@@ -1091,7 +646,7 @@ impl MatchReplaceView {
             editor
         });
         editor.update(cx, |e, cx| e.set_value(pretty, window, cx));
-        self.json = Some((Value::Null, editor));
+        self.json = Some((None, editor));
         self.editing = None;
         cx.notify();
     }
@@ -1138,20 +693,26 @@ impl MatchReplaceView {
             cx.notify();
             return;
         }
-        let call = match &self.editing {
+        let call = match self.editing {
             Some(id) => {
                 let priority = self
                     .rules
                     .iter()
-                    .find(|r| &r.id == id)
-                    .map_or(0, |r| r.priority);
+                    .find(|r| r.rule.id == id)
+                    .map_or(0, |r| r.rule.priority);
                 (
                     "rewrite.set",
                     json!({"id": id, "rule": rule_json(&form, priority)}),
                 )
             }
             None => {
-                let priority = self.rules.iter().map(|r| r.priority).max().unwrap_or(0) + 10;
+                let priority = self
+                    .rules
+                    .iter()
+                    .map(|r| r.rule.priority)
+                    .max()
+                    .unwrap_or(0)
+                    + 10;
                 ("rewrite.add", json!({"rule": rule_json(&form, priority)}))
             }
         };
@@ -1165,7 +726,7 @@ impl MatchReplaceView {
             return;
         };
         self.error = None;
-        let Some(form) = form_of(&rule) else {
+        let Some(form) = form_of(&rule.rule) else {
             return self.edit_json(ix, window, cx);
         };
         self.json = None;
@@ -1227,12 +788,12 @@ impl MatchReplaceView {
         for (input, value) in values {
             fill(input, value, window, cx);
         }
-        self.editing = Some(rule.id);
+        self.editing = Some(rule.rule.id);
         cx.notify();
     }
 
     fn edit_json(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(rule) = self.rules.get(ix) else {
+        let Some(Rule { rule, .. }) = self.rules.get(ix) else {
             return;
         };
         let text = serde_json::to_string_pretty(&json!({
@@ -1254,7 +815,7 @@ impl MatchReplaceView {
             editor
         });
         editor.update(cx, |e, cx| e.set_value(text, window, cx));
-        self.json = Some((rule.id.clone(), editor));
+        self.json = Some((Some(rule.id), editor));
         self.editing = None;
         cx.notify();
     }
@@ -1266,14 +827,21 @@ impl MatchReplaceView {
         let text = editor.read(cx).value().to_string();
         match serde_json::from_str::<Value>(&text) {
             Ok(mut rule) if rule.is_object() => {
-                let call = if id.is_null() {
-                    if rule.get("priority").is_none() {
-                        rule["priority"] =
-                            json!(self.rules.iter().map(|r| r.priority).max().unwrap_or(0) + 10);
+                let call = match id {
+                    Some(id) => ("rewrite.set", json!({"id": id, "rule": rule})),
+                    None => {
+                        if rule.get("priority").is_none() {
+                            rule["priority"] = json!(
+                                self.rules
+                                    .iter()
+                                    .map(|r| r.rule.priority)
+                                    .max()
+                                    .unwrap_or(0)
+                                    + 10
+                            );
+                        }
+                        ("rewrite.add", json!({"rule": rule}))
                     }
-                    ("rewrite.add", json!({"rule": rule}))
-                } else {
-                    ("rewrite.set", json!({"id": id, "rule": rule}))
                 };
                 self.closes = true;
                 self.run([call], window, cx);
@@ -1292,13 +860,13 @@ impl MatchReplaceView {
         else {
             return;
         };
-        let priorities: Vec<i64> = self.rules.iter().map(|r| r.priority).collect();
+        let priorities: Vec<i64> = self.rules.iter().map(|r| r.rule.priority).collect();
         let calls: Vec<(&'static str, Value)> = reorder(&priorities, ix, to)
             .into_iter()
             .map(|(old, priority)| {
                 (
                     "rewrite.set",
-                    json!({"id": self.rules[old].id, "priority": priority}),
+                    json!({"id": self.rules[old].rule.id, "priority": priority}),
                 )
             })
             .collect();
@@ -1553,10 +1121,9 @@ impl MatchReplaceView {
                             widgets::button("mr-as-json", "Edit as JSON", cx)
                                 .ghost()
                                 .on_click(cx.listener(|view, _, window, cx| {
-                                    let ix = view
-                                        .editing
-                                        .as_ref()
-                                        .and_then(|id| view.rules.iter().position(|r| &r.id == id));
+                                    let ix = view.editing.and_then(|id| {
+                                        view.rules.iter().position(|r| r.rule.id == id)
+                                    });
                                     if let Some(ix) = ix {
                                         view.edit_json(ix, window, cx);
                                     }
@@ -1617,13 +1184,20 @@ impl Render for MatchReplaceView {
                 .child(label)
         };
         let count = self.rules.len();
-        let rows: Vec<Div> =
-            self.rules
-                .iter()
-                .enumerate()
-                .map(|(i, rule)| {
-                    let id = rule.id.clone();
-                    let rm_id = id.clone();
+        let rows: Vec<Div> = self
+            .rules
+            .iter()
+            .enumerate()
+            .map(
+                |(
+                    i,
+                    Rule {
+                        rule,
+                        last_error,
+                        load_error,
+                    },
+                )| {
+                    let id = rule.id;
                     let what = rule
                         .actions
                         .iter()
@@ -1631,10 +1205,9 @@ impl Render for MatchReplaceView {
                         .map(action_summary)
                         .collect::<Vec<_>>()
                         .join("; ");
-                    let error = rule
-                        .load_error
+                    let error = load_error
                         .clone()
-                        .or_else(|| rule.last_error.clone())
+                        .or_else(|| last_error.clone())
                         .unwrap_or_default();
                     h_flex()
                         .h(m.row)
@@ -1719,17 +1292,18 @@ impl Render for MatchReplaceView {
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     // The form and the JSON editor stop pointing at the
                                     // removed rule, else Save would set a deleted id.
-                                    if view.editing.as_ref() == Some(&rm_id) {
+                                    if view.editing == Some(id) {
                                         view.clear_form(window, cx);
                                     }
-                                    if view.json.as_ref().is_some_and(|(id, _)| *id == rm_id) {
+                                    if view.json.as_ref().is_some_and(|(j, _)| *j == Some(id)) {
                                         view.json = None;
                                     }
-                                    view.run([("rewrite.rm", json!({"id": rm_id}))], window, cx)
+                                    view.run([("rewrite.rm", json!({"id": id}))], window, cx)
                                 })),
                         )
-                })
-                .collect();
+                },
+            )
+            .collect();
         let json = self.json.as_ref().map(|(_, editor)| editor.clone());
         v_flex()
             .size_full()
@@ -1814,9 +1388,8 @@ mod tests {
             "actions": [{"type": "set_header", "name": "Authorization", "value": "<sensitive>", "sensitive": true}]
         });
         assert!(has_placeholder(&sensitive));
-        let id = json!(42);
         assert_eq!(
-            test_args(sensitive.clone(), Some(&id), "1-2", None).expect("stored sensitive"),
+            test_args(sensitive.clone(), Some(42), "1-2", None).expect("stored sensitive"),
             json!({"from": "1-2", "id": 42})
         );
         assert!(test_args(sensitive, None, "1-2", None).is_err());
@@ -1827,7 +1400,7 @@ mod tests {
         });
         assert!(has_placeholder(&big_respond));
         assert_eq!(
-            test_args(big_respond, Some(&id), "1-2", None).expect("stored respond"),
+            test_args(big_respond, Some(42), "1-2", None).expect("stored respond"),
             json!({"from": "1-2", "id": 42})
         );
 
@@ -1846,177 +1419,18 @@ mod tests {
         assert!(parse_test_seq("1.5").is_err());
     }
 
-    fn action(kind: &str, name: &str, regex: &str, value: &str, literal: bool) -> RuleAction {
-        RuleAction {
-            r#type: kind.into(),
-            name: name.into(),
-            regex: regex.into(),
-            value: value.into(),
-            literal,
-            sensitive: false,
-        }
-    }
-
     #[test]
-    fn summaries() {
-        assert_eq!(
-            action_summary(&action("replace_header", "User-Agent", "bot", "x", false)),
-            "Header User-Agent: /bot/ → x"
-        );
-        assert_eq!(
-            action_summary(&action("add_header", "X-A", "", "1", false)),
-            "Add header X-A: 1"
-        );
-        assert_eq!(
-            action_summary(&action("delete_header", "Cookie", "", "", false)),
-            "Remove header Cookie"
-        );
-        assert_eq!(
-            action_summary(&action("replace_body", "", "a", "b", true)),
-            "Body \"a\" → \"b\""
-        );
-        let m = RuleMatchers {
-            scope: "in".into(),
-            host: "*.a.com".into(),
-            methods: vec!["POST".into()],
-            status: vec!["5xx".into()],
-            ..RuleMatchers::default()
-        };
-        assert_eq!(matcher_summary(&m), "in scope · host *.a.com · POST · 5xx");
-        assert_eq!(matcher_summary(&RuleMatchers::default()), "Always");
-    }
-
-    fn rule_of(value: Value) -> Rule {
-        serde_json::from_value(value).expect("a rule")
-    }
-
-    #[test]
-    fn forms_round_trip_through_rule_json() {
-        let forms = [
-            Form {
-                name: "lit".into(),
-                phase: "response",
-                kind: "replace_body",
-                pattern: "a.b".into(),
-                value: "X".into(),
-                scope: "in",
-                status: vec!["404".into(), "5xx".into()],
-                direction: "",
-                enabled: true,
-                ..Form::default()
-            },
-            Form {
-                name: "hdr".into(),
-                phase: "request",
-                kind: "set_header",
-                header: "X-A".into(),
-                value: "1".into(),
-                scope: "",
-                methods: vec!["POST".into()],
-                host: "*.a.test".into(),
-                direction: "",
-                note: "n".into(),
-                ..Form::default()
-            },
-            Form {
-                name: "ws".into(),
-                phase: "ws_message",
-                kind: "replace_body",
-                pattern: "(\\d+)".into(),
-                value: "<$1>".into(),
-                regex: true,
-                scope: "out",
-                direction: "c2s",
-                enabled: true,
-                ..Form::default()
-            },
-        ];
-        for form in forms {
-            let mut json = rule_json(&form, 20);
-            json["id"] = json!(3);
-            let rule = rule_of(json);
-            assert_eq!(rule.priority, 20);
-            assert_eq!(form_of(&rule), Some(form));
-        }
-        let unnamed = Form {
-            phase: "request",
-            kind: "replace_first_line",
-            scope: "",
-            direction: "",
-            ..Form::default()
-        };
-        assert_eq!(
-            rule_json(&unnamed, 10)["name"],
-            "Request replace in first line"
-        );
-        assert_eq!(rule_json(&unnamed, 10)["actions"][0]["literal"], true);
-    }
-
-    #[test]
-    fn complex_rules_go_to_json() {
-        let two = rule_of(json!({"phase": "request", "actions": [
-            {"type": "set_header", "name": "A", "value": "1"},
-            {"type": "set_header", "name": "B", "value": "2"}
-        ]}));
-        assert_eq!(form_of(&two), None);
-        let body = rule_of(json!({"phase": "request", "matchers": {"body_regex": "x"},
-            "actions": [{"type": "set_header", "name": "A", "value": "1"}]}));
-        let json = serde_json::to_value(&body.matchers).expect("matchers");
-        assert!(
-            json.get("headers").is_none() && json.get("resp_headers").is_none(),
-            "empty header matchers are left out, not null: {json}"
-        );
-        let ws_body = rule_of(
-            json!({"phase": "ws_message", "matchers": {"body_regex": "x"},
-            "actions": [{"type": "replace_body", "regex": "a", "value": "b"}]}),
-        );
-        assert_eq!(form_of(&ws_body), None);
-    }
-
-    #[test]
-    fn sensitive_values_matchers_and_new_types_stay_in_the_form() {
-        let secret = rule_of(json!({"id": 1, "phase": "request",
-            "actions": [{"type": "set_header", "name": "A", "value": "<sensitive>", "sensitive": true}]}));
-        let form = form_of(&secret).expect("a sensitive rule is a form");
-        assert!(form.sensitive);
-        assert_eq!(form.value, "<sensitive>", "the placeholder is kept as is");
-        assert_eq!(rule_json(&form, 10)["actions"][0]["sensitive"], true);
-        let matched = Form {
-            name: "st".into(),
-            phase: "response",
-            kind: "set_status",
-            value: "200".into(),
-            req_headers: "Authorization\nX-Role: admin".into(),
-            resp_headers: "Content-Type: json".into(),
-            resp_body_regex: "error".into(),
-            ..Form::default()
-        };
-        let json = rule_json(&matched, 10);
-        assert_eq!(
-            json["matchers"]["headers"],
-            json!([{"name": "Authorization"}, {"name": "X-Role", "value_regex": "admin"}])
-        );
-        let mut with_id = json;
-        with_id["id"] = json!(2);
-        assert_eq!(form_of(&rule_of(with_id)), Some(matched));
-        let respond = respond_value("404", "Content-Type: text/plain", "aGk=");
-        assert_eq!(
-            serde_json::from_str::<Value>(&respond).unwrap(),
-            json!({"status": 404, "headers": [["Content-Type", "text/plain"]], "body_b64": "aGk="})
-        );
-        for (name, text) in PRESETS {
-            let rule: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(
-                rule["actions"].as_array().is_some_and(|a| !a.is_empty()),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn reorder_numbers_by_tens() {
-        assert_eq!(reorder(&[10, 20, 30], 2, 1), vec![(2, 20), (1, 30)]);
-        assert_eq!(reorder(&[0, 0, 0], 0, 1), vec![(1, 10), (0, 20), (2, 30)]);
-        assert!(reorder(&[10, 20], 0, 5).is_empty());
+    fn listed_rules_keep_their_errors() {
+        let rule: Rule = serde_json::from_value(json!({
+            "id": 7, "name": "r", "enabled": true, "phase": "request", "priority": 10,
+            "matchers": {"host": "a.test"},
+            "actions": [{"type": "set_header", "name": "A", "value": "1"}],
+            "last_error": "boom"
+        }))
+        .expect("a listed rule");
+        assert_eq!((rule.rule.id, rule.rule.priority), (7, 10));
+        assert_eq!(rule.rule.matchers.host, "a.test");
+        assert_eq!(rule.last_error.as_deref(), Some("boom"));
+        assert_eq!(rule.load_error, None);
     }
 }

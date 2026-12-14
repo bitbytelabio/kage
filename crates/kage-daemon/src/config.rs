@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use kage_scan::policy::{PolicyConfig, STRENGTHS, THRESHOLDS};
 use kage_script::CallError;
 use serde::{Deserialize, Serialize};
 
@@ -193,42 +194,21 @@ impl Default for BackupConfig {
     }
 }
 
-/// Scan policy (`scan.*`): rules turned off, alert filters, active-scan strength and the
-/// confidence any automated finding needs to be filed.
+/// Scan settings (`scan.*`): the scan policy (rules turned off, alert filters, active-scan
+/// strength and the confidence any automated finding needs to be filed) and live passive
+/// scanning.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub(crate) struct ScanConfig {
-    /// Rule ids whose findings are never filed.
-    pub disabled: Vec<String>,
-    /// Applied in order; the first match wins.
-    pub filters: Vec<AlertFilter>,
-    /// low, medium or high (default medium).
-    pub strength: String,
-    /// tentative, firm or certain (default tentative).
-    pub threshold: String,
+    /// `disabled`, `filters`, `strength` and `threshold`, as keys of `[scan]` itself.
+    #[serde(flatten)]
+    pub policy: PolicyConfig,
     /// Live passive scanning of recorded traffic (default on); off queues new exchanges until
     /// it is turned on again.
     pub passive: Option<bool>,
     /// What live passive scanning reads: `all` (default) or `in` (in-scope traffic only).
     pub passive_scope: String,
 }
-
-/// Drops a finding or overrides its severity.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub(crate) struct AlertFilter {
-    /// Exact rule id; `*` matches any.
-    pub rule: String,
-    /// Regex over the finding's URL; empty matches any.
-    pub url: String,
-    /// drop, info, low, medium, high or critical.
-    pub action: String,
-}
-
-/// Values a `scan.strength` takes.
-pub(crate) const STRENGTHS: &[&str] = &["low", "medium", "high"];
-/// Values a `scan.threshold` takes, weakest first.
-pub(crate) const THRESHOLDS: &[&str] = &["tentative", "firm", "certain"];
 
 /// Proxy listener (`[proxy]`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -323,11 +303,11 @@ impl Config {
         if self.captcha.api.is_empty() {
             self.captcha.api = "https://api.2captcha.com".to_owned();
         }
-        if self.scan.strength.is_empty() {
-            self.scan.strength = "medium".to_owned();
+        if self.scan.policy.strength.is_empty() {
+            self.scan.policy.strength = "medium".to_owned();
         }
-        if self.scan.threshold.is_empty() {
-            self.scan.threshold = "tentative".to_owned();
+        if self.scan.policy.threshold.is_empty() {
+            self.scan.policy.threshold = "tentative".to_owned();
         }
         self.scan.passive.get_or_insert(true);
         if self.scan.passive_scope.is_empty() {
@@ -542,8 +522,8 @@ fn set_json(
         "net.intercept_only" => c.net.intercept_only = from(key, v)?,
         "net.routes" => c.net.routes = from(key, v)?,
         "net.dns_overrides" => c.net.dns_overrides = dns_overrides(v)?,
-        "scan.disabled" => c.scan.disabled = from(key, v)?,
-        "scan.filters" => c.scan.filters = from(key, v)?,
+        "scan.disabled" => c.scan.policy.disabled = from(key, v)?,
+        "scan.filters" => c.scan.policy.filters = from(key, v)?,
         "pools" => {
             let pools: PoolMap = from(key, v)?;
             crate::fns::pool::check_pools(&pools)?;
@@ -878,7 +858,7 @@ impl ConfigFile {
                         "scan.strength must be low, medium or high",
                     ));
                 }
-                c.scan.strength = value.to_owned();
+                c.scan.policy.strength = value.to_owned();
             }
             "scan.threshold" => {
                 if !THRESHOLDS.contains(&value) {
@@ -886,7 +866,7 @@ impl ConfigFile {
                         "scan.threshold must be tentative, firm or certain",
                     ));
                 }
-                c.scan.threshold = value.to_owned();
+                c.scan.policy.threshold = value.to_owned();
             }
             "scan.passive" => c.scan.passive = Some(b(value)?),
             "scan.passive_scope" => {
@@ -1032,15 +1012,15 @@ mod tests {
         let set = |v: &str| Edit::Set(v.into());
         c.commit(Layer::Global, "scan.strength", &set("high"))
             .unwrap();
-        assert_eq!(c.get().scan.strength, "high");
+        assert_eq!(c.get().scan.policy.strength, "high");
         let want: toml::Table = "[scan]\nstrength = \"high\"".parse().unwrap();
         assert_eq!(Dirs::table(d.global()), want);
         c.commit(Layer::Project, "scan.strength", &set("low"))
             .unwrap();
-        assert_eq!(c.get().scan.strength, "low");
+        assert_eq!(c.get().scan.policy.strength, "low");
         c.commit(Layer::Project, "scan.strength", &Edit::Unset)
             .unwrap();
-        assert_eq!(c.get().scan.strength, "high");
+        assert_eq!(c.get().scan.policy.strength, "high");
         assert!(
             Dirs::table(d.project()).is_empty(),
             "unset leaves no empty [scan]"
@@ -1091,7 +1071,7 @@ mod tests {
             &Edit::Json(json!("[\"x\"]")),
         )
         .unwrap();
-        assert_eq!(c.get().scan.disabled, ["x"]);
+        assert_eq!(c.get().scan.policy.disabled, ["x"]);
     }
 
     #[test]

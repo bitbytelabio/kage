@@ -5817,6 +5817,7 @@ dependencies = [
  "prost-reflect",
  "prost-types",
  "regex",
+ "rmpv",
  "serde",
  "serde_json",
  "tokio",
@@ -5851,12 +5852,14 @@ dependencies = [
  "futures-util",
  "kage-shardx",
  "rcgen",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "url",
  "x509-parser",
 ]
 
@@ -5894,8 +5897,6 @@ dependencies = [
  "md-5 0.11.0",
  "memchr",
  "nix 0.32.0",
- "p12-keystore",
- "pem 3.0.6",
  "percent-encoding",
  "rcgen",
  "regex",
@@ -5928,9 +5929,14 @@ dependencies = [
  "gpui-kit",
  "image",
  "jiff 1.1.1",
+ "kage-diff",
+ "kage-hook",
+ "kage-http",
  "kage-query",
+ "kage-rewrite",
  "kage-rpc",
  "kage-scope",
+ "kage-view",
  "lsp-types",
  "nix 0.32.0",
  "percent-encoding",
@@ -5978,6 +5984,7 @@ dependencies = [
  "kage-scope",
  "loona-hpack",
  "nix 0.32.0",
+ "p12-keystore",
  "pem 3.0.6",
  "percent-encoding",
  "quinn",
@@ -6037,6 +6044,7 @@ dependencies = [
  "rhai",
  "ripemd",
  "rsa",
+ "serde",
  "serde_json",
  "sha1",
  "sha2 0.11.3",
@@ -6051,6 +6059,8 @@ name = "kage-http"
 version = "3.3.0"
 dependencies = [
  "loona-hpack",
+ "percent-encoding",
+ "serde_json",
 ]
 
 [[package]]
@@ -6062,6 +6072,7 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "getrandom 0.4.3",
+ "hex",
  "http",
  "http-body-util",
  "hyper",
@@ -6071,9 +6082,12 @@ dependencies = [
  "kage-http",
  "kage-proxy",
  "kage-quic",
+ "kage-scan",
  "kage-scope",
+ "kage-view",
  "kage-wire",
  "loona-hpack",
+ "md-5 0.11.0",
  "percent-encoding",
  "rcgen",
  "regex",
@@ -6082,6 +6096,8 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -6144,6 +6160,7 @@ dependencies = [
  "kage-scope",
  "kage-session",
  "kage-sys",
+ "kage-view",
  "kage-wire",
  "netstack-smoltcp",
  "nix 0.32.0",
@@ -6180,6 +6197,8 @@ dependencies = [
  "pest",
  "pest_derive",
  "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6251,6 +6270,7 @@ dependencies = [
  "rhai",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -6288,6 +6308,7 @@ name = "kage-session"
 version = "3.3.0"
 dependencies = [
  "cookie",
+ "kage-query",
  "regex",
  "serde",
  "serde_json",
@@ -6355,6 +6376,8 @@ name = "kage-view"
 version = "3.3.0"
 dependencies = [
  "hex",
+ "kage-http",
+ "percent-encoding",
  "regex",
  "serde",
  "serde_json",

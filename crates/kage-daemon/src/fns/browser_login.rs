@@ -9,7 +9,8 @@ use std::time::Duration;
 use kage_browser::Running;
 use kage_proxy::MacroBrowser;
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
-use kage_session::{BrowserHarvest, BrowserLogin, BrowserStep, SessionCookie};
+use kage_session::recorder::{self, MAX_RECORDED_STEPS, RECORDER_JS, RECORDER_WORLD, RecordValues};
+use kage_session::{BrowserHarvest, BrowserLogin, BrowserStep, harvest_cookies};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -317,46 +318,6 @@ async fn step(cx: &Cx, run: &Running, ctx: &BrowserCtx, s: &BrowserStep) -> Resu
     }
 }
 
-/// Whether cookie domain `cookie` belongs to `host`: the host itself or a parent of it.
-fn domain_covers(cookie: &str, host: &str) -> bool {
-    host == cookie || host.ends_with(&format!(".{cookie}"))
-}
-
-/// The browser's cookies kept for the persona: those of `domains` (and their subdomains), else
-/// those the `goto` hosts receive.
-fn harvest_cookies(raw: &Value, domains: &[String], hosts: &[String]) -> Vec<SessionCookie> {
-    let domains: Vec<String> = domains
-        .iter()
-        .map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase())
-        .collect();
-    raw.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| {
-            let raw_domain = c["domain"].as_str()?;
-            let domain = raw_domain.trim_start_matches('.').to_ascii_lowercase();
-            let keep = if domains.is_empty() {
-                hosts.iter().any(|h| domain_covers(&domain, h))
-            } else {
-                domains.iter().any(|d| domain_covers(d, &domain))
-            };
-            if !keep {
-                return None;
-            }
-            let expires = c["expires"].as_f64().filter(|e| *e > 0.0);
-            Some(SessionCookie {
-                name: c["name"].as_str()?.to_owned(),
-                value: c["value"].as_str().unwrap_or_default().to_owned(),
-                host_only: !raw_domain.starts_with('.'),
-                domain,
-                path: c["path"].as_str().unwrap_or("/").to_owned(),
-                secure: c["secure"].as_bool().unwrap_or(false),
-                expires: expires.map(|e| e as i64),
-            })
-        })
-        .collect()
-}
-
 /// Runs `login` in a fresh context of its profile and returns what the persona keeps.
 pub(crate) async fn run_login(
     cx: &Cx,
@@ -553,27 +514,13 @@ async fn drive(
             let raw = v.as_str().ok_or_else(|| {
                 CallError::runtime(format!("browser login: {area} has no {:?}", s.key))
             })?;
-            let value = if s.pointer.is_empty() {
-                raw.to_owned()
-            } else {
-                let doc: Value = serde_json::from_str(raw).map_err(|e| {
-                    CallError::runtime(format!(
-                        "browser login: {area} {:?} is not JSON: {e}",
-                        s.key
-                    ))
-                })?;
-                match doc.pointer(&s.pointer) {
-                    Some(Value::String(t)) => t.clone(),
-                    Some(other) => other.to_string(),
-                    None => {
-                        return Err(CallError::runtime(format!(
-                            "browser login: {} not in {area} {:?}",
-                            s.pointer, s.key
-                        )));
-                    }
-                }
-            };
-            headers.push((s.header.clone(), s.template.replace("{}", &value)));
+            let header = s.header(raw).ok_or_else(|| {
+                CallError::runtime(match serde_json::from_str::<Value>(raw) {
+                    Err(e) => format!("browser login: {area} {:?} is not JSON: {e}", s.key),
+                    Ok(_) => format!("browser login: {} not in {area} {:?}", s.pointer, s.key),
+                })
+            })?;
+            headers.push(header);
         }
     }
     Ok(BrowserHarvest { cookies, headers })
@@ -611,86 +558,6 @@ pub(crate) fn macro_browser_with_err(
 
 // ---- recording ----
 
-/// Captures clicks, form changes and Enter presses with stable selectors and reports them
-/// through the `__kageRec` binding. Runs in the isolated world [`RECORDER_WORLD`]: page scripts
-/// share the DOM but can neither see the binding nor forge steps.
-/// The isolated world the recorder and its binding live in.
-const RECORDER_WORLD: &str = "kage-recorder";
-
-const RECORDER_JS: &str = r#"(() => {
-  if (window.__kageRecOn) return; window.__kageRecOn = true;
-  const send = (o) => { try { window.__kageRec(JSON.stringify(o)); } catch (e) {} };
-  const unique = (s) => { try { return document.querySelectorAll(s).length === 1; } catch (e) { return false; } };
-  const q = (v) => '"' + String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
-  const volatile = /\d{3,}|[0-9a-f]{8,}/i;
-  const path = (el) => {
-    const parts = [];
-    let cur = el;
-    while (cur && cur.nodeType === 1 && parts.length < 6) {
-      if (cur !== el && cur.id && !volatile.test(cur.id) && unique('#' + CSS.escape(cur.id))) {
-        parts.unshift('#' + CSS.escape(cur.id));
-        break;
-      }
-      if (cur === document.body) { parts.unshift('body'); break; }
-      const tag = cur.tagName.toLowerCase();
-      let n = 1, sib = cur;
-      while ((sib = sib.previousElementSibling)) if (sib.tagName === cur.tagName) n++;
-      parts.unshift(tag + ':nth-of-type(' + n + ')');
-      cur = cur.parentElement;
-    }
-    return parts.join(' > ');
-  };
-  const sel = (el) => {
-    const tag = el.tagName.toLowerCase();
-    if (el.id && !volatile.test(el.id) && unique('#' + CSS.escape(el.id))) return '#' + CSS.escape(el.id);
-    const name = el.getAttribute('name');
-    if (name && unique(tag + '[name=' + q(name) + ']')) return tag + '[name=' + q(name) + ']';
-    for (const a of ['data-testid', 'data-test', 'data-qa', 'aria-label']) {
-      const v = el.getAttribute(a);
-      if (v && unique('[' + a + '=' + q(v) + ']')) return '[' + a + '=' + q(v) + ']';
-    }
-    const type = el.getAttribute('type'), ph = el.getAttribute('placeholder');
-    if (tag === 'input' && type && ph) {
-      const s = 'input[type=' + q(type) + '][placeholder=' + q(ph) + ']';
-      if (unique(s)) return s;
-    }
-    return path(el);
-  };
-  const field = (el) => el && (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA');
-  const fill = (el) => {
-    const type = (el.getAttribute('type') || '').toLowerCase();
-    if (type === 'checkbox' || type === 'radio') {
-      send({action: 'check', selector: sel(el), checked: el.checked});
-      return;
-    }
-    if (el.__kageLast === el.value) return;
-    el.__kageLast = el.value;
-    const auto = (el.getAttribute('autocomplete') || '').toLowerCase();
-    const secret = el.__kagePw || type === 'password' || ['current-password', 'new-password', 'one-time-code'].includes(auto);
-    send({action: el.tagName === 'SELECT' ? 'select' : 'fill', selector: sel(el), value: el.value, input_type: secret ? 'password' : type});
-  };
-  // Only the operator's own input is recorded: the page's synthetic events (isTrusted false)
-  // could plant steps.
-  document.addEventListener('click', (e) => {
-    if (!e.isTrusted) return;
-    const t = e.target && e.target.closest && e.target.closest('button,a,[role=button],input[type=submit],input[type=button],[onclick],label,summary');
-    if (!t) return;
-    if (t.tagName === 'LABEL' && t.control && ['checkbox', 'radio'].includes((t.control.type || '').toLowerCase())) return;
-    send({action: 'click', selector: sel(t)});
-  }, true);
-  // A field that ever was a password stays secret ("show password" toggles its type).
-  document.addEventListener('focusin', (e) => { if (e.isTrusted && field(e.target) && (e.target.getAttribute('type') || '').toLowerCase() === 'password') e.target.__kagePw = true; }, true);
-  document.addEventListener('change', (e) => { if (e.isTrusted && field(e.target)) fill(e.target); }, true);
-  document.addEventListener('keydown', (e) => {
-    if (!e.isTrusted || e.key !== 'Enter') return;
-    if (field(e.target) && e.target.tagName !== 'SELECT') fill(e.target);
-    send({action: 'press', key: 'Enter'});
-  }, true);
-})()"#;
-
-/// Matches `BrowserLogin::validate`'s maximum recorded step count.
-const MAX_RECORDED_STEPS: usize = 200;
-
 /// A recording in progress.
 pub(crate) struct Recording {
     ctx: BrowserCtx,
@@ -707,59 +574,9 @@ pub(crate) fn recording_session(d: &Daemon, profile: &str) -> Option<String> {
     lock(&d.recordings).get(profile).map(|r| r.ctx.sid.clone())
 }
 
-/// A recorded fill value as a placeholder: the account's password, username, email or current
-/// TOTP; another password field's value goes into the vault.
-fn recorded_value(
-    cx: &Cx,
-    profile: &str,
-    account: &str,
-    n_secret: &mut u32,
-    value: &str,
-    input_type: &str,
-) -> Result<String, CallError> {
-    if !account.is_empty() {
-        let resolve = |field: &str| {
-            cx.d.vault
-                .resolve("acct", &format!("{account}.{field}"))
-                .and_then(Result::ok)
-                .map(|r| r.value)
-        };
-        for field in ["password", "username", "email"] {
-            if resolve(field).is_some_and(|v| !v.is_empty() && v == value) {
-                return Ok(format!("{{{{acct:{account}.{field}}}}}"));
-            }
-        }
-        if (6..=8).contains(&value.len())
-            && value.bytes().all(|b| b.is_ascii_digit())
-            && resolve("totp").is_some_and(|v| v == value)
-        {
-            return Ok(format!("{{{{acct:{account}.totp}}}}"));
-        }
-    }
-    // A value with placeholder syntax may be the page's (it can set a field's value): kept in
-    // the vault, so replay types it as written instead of filling its placeholders in.
-    if input_type != "password" && !value.contains("{{") {
-        return Ok(value.to_owned());
-    }
-    *n_secret += 1;
-    let label = format!("rec-{profile}-{n_secret}");
-    cx.d.vault
-        .secret_set(
-            (!account.is_empty()).then_some(account),
-            "password",
-            &label,
-            value.as_bytes(),
-            &json!({"source": "browser.record"}),
-        )
-        .map_err(super::vault::vault_err)?;
-    Ok(if account.is_empty() {
-        format!("{{{{secret:{label}}}}}")
-    } else {
-        format!("{{{{secret:{account}/{label}}}}}")
-    })
-}
-
-/// Turns a `__kageRec` payload into a step (fill values as placeholders).
+/// Turns a `__kageRec` payload into a step (see [`recorder::recorded_step`]): fill values are
+/// matched against `account`'s current values, and a secret one goes into the vault as
+/// `rec-PROFILE-N` (`n_secret` counts those stored).
 fn recorded_step(
     cx: &Cx,
     profile: &str,
@@ -767,33 +584,40 @@ fn recorded_step(
     n_secret: &mut u32,
     p: &Value,
 ) -> Result<Option<BrowserStep>, CallError> {
-    let s = |k: &str| p[k].as_str().unwrap_or_default().to_owned();
-    Ok(match p["action"].as_str() {
-        Some("click") => Some(BrowserStep::Click {
-            selector: s("selector"),
-        }),
-        Some("fill") => Some(BrowserStep::Fill {
-            selector: s("selector"),
-            value: recorded_value(
-                cx,
-                profile,
-                account,
-                n_secret,
-                &s("value"),
-                &s("input_type"),
-            )?,
-        }),
-        Some("select") => Some(BrowserStep::Select {
-            selector: s("selector"),
-            value: recorded_value(cx, profile, account, n_secret, &s("value"), "select")?,
-        }),
-        Some("check") => Some(BrowserStep::Check {
-            selector: s("selector"),
-            checked: p["checked"].as_bool().unwrap_or(true),
-        }),
-        Some("press") => Some(BrowserStep::Press { key: s("key") }),
-        _ => None,
-    })
+    let mut vals = RecordValues {
+        account: account.to_owned(),
+        secret_label: format!("rec-{profile}-{}", *n_secret + 1),
+        ..RecordValues::default()
+    };
+    // Only a step with a value is matched, so only then are the account's values read.
+    if !account.is_empty() && p["value"].is_string() {
+        let resolve = |field: &str| {
+            cx.d.vault
+                .resolve("acct", &format!("{account}.{field}"))
+                .and_then(Result::ok)
+                .map(|r| r.value)
+        };
+        vals.password = resolve("password").unwrap_or_default();
+        vals.username = resolve("username").unwrap_or_default();
+        vals.email = resolve("email").unwrap_or_default();
+        vals.totp = resolve("totp").into_iter().collect();
+    }
+    let Some((step, secret)) = recorder::recorded_step(p, &vals) else {
+        return Ok(None);
+    };
+    if let Some(secret) = secret {
+        cx.d.vault
+            .secret_set(
+                (!account.is_empty()).then_some(account),
+                "password",
+                &vals.secret_label,
+                secret.as_bytes(),
+                &json!({"source": "browser.record"}),
+            )
+            .map_err(super::vault::vault_err)?;
+        *n_secret += 1;
+    }
+    Ok(Some(step))
 }
 
 /// Follows the recording's page: actions from the binding, and a `wait_url` for each

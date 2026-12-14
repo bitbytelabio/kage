@@ -8,11 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
+use kage_intruder::classic::{self, Attack, COMBO_SEP};
 use kage_intruder::{RunConfig, TableRow, TableSink};
 use kage_proxy::{NewIssue, ReplayMode, WsReplayMessage, WsReplayRequest};
 use kage_scan::Confidence;
 use kage_script::engine::{ExecOptions, MAX_OPS_CEILING};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
+use kage_session::authz::{self, LIVE_METHODS, LiveExchange, LiveFilter, Probe, Verdict};
 use kage_view::{Handle, Kind};
 use serde_json::{Value, json};
 
@@ -21,8 +23,6 @@ use super::redirects::{raw_request, redirects_of};
 use crate::daemon::{Cx, Daemon};
 use crate::jobs::{self, ANOMALY_AT, Live, Resume, Row};
 
-/// FUJIN's authz verdict threshold: a response this similar to the owner's is the same data.
-pub(crate) const BYPASS_FROM: f64 = 0.85;
 /// Default request cap of an Intruder job.
 const DEFAULT_MAX_REQUESTS: i64 = 10_000;
 /// Engine and script output lines an intruder job keeps (`result.log`); more are counted in
@@ -30,9 +30,6 @@ const DEFAULT_MAX_REQUESTS: i64 = 10_000;
 const MAX_JOB_LOG: usize = 2000;
 /// Longest an intruder run may take (and its default): `job.start intruder --timeout`.
 const MAX_INTRUDER_SECS: u64 = 86_400;
-/// Most Intruder positions one `offsets` list may name (templating and payload rows grow with
-/// the count).
-const MAX_OFFSETS: usize = 1024;
 
 pub(super) fn job_id(raw: &str) -> Result<i64, CallError> {
     let h = Handle::id_of(raw, Kind::Job).map_err(|e| CallError::usage(e.to_string()))?;
@@ -64,75 +61,6 @@ pub(super) fn rps(cx: &Cx, a: &Args<'_>) -> Result<f64, CallError> {
     } else {
         job
     })
-}
-
-/// Separates the payloads of one request in the `combos` wordlist.
-const COMBO_SEP: char = '\x1f';
-
-fn marker_script(concurrency: i64, retries: i64) -> String {
-    format!(
-        r#"fn queue_requests(target, wordlists) {{
-    let engine = request_engine(#{{endpoint: target.endpoint, concurrent_connections: {concurrency}, max_retries_per_request: {retries}, engine: "threaded"}});
-    for w in wordlists.combos {{
-        let p = w.split("\x1f");
-        let i = p.shift();
-        engine.queue(target.req, p, #{{label: i}});
-    }}
-}}
-fn handle_response(req, interesting) {{
-    table.add(req);
-}}
-"#
-    )
-}
-
-/// Intruder rows hold the response as Latin-1 text: back to bytes, then read as UTF-8 so
-/// patterns with non-ASCII characters match.
-fn latin1_to_utf8(s: &str) -> String {
-    let bytes: Vec<u8> = s
-        .chars()
-        .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// The `extra` of an intruder row: which `grep` patterns match the response, what each
-/// `extract` pattern captures (group 1, else the whole match) and how many `redirects` were
-/// followed; empty when none of them applies.
-fn grep_extract(
-    response: &str,
-    grep: &[regex::Regex],
-    extract: &[regex::Regex],
-    redirects: usize,
-) -> String {
-    if grep.is_empty() && extract.is_empty() && redirects == 0 {
-        return String::new();
-    }
-    let mut v = json!({});
-    if redirects > 0 {
-        v["redirects"] = json!(redirects);
-    }
-    if !grep.is_empty() {
-        let hits: Vec<&str> = grep
-            .iter()
-            .filter(|r| r.is_match(response))
-            .map(regex::Regex::as_str)
-            .collect();
-        v["grep"] = json!(hits);
-    }
-    if !extract.is_empty() {
-        let got: Vec<String> = extract
-            .iter()
-            .map(|r| {
-                r.captures(response)
-                    .and_then(|c| c.get(1).or_else(|| c.get(0)))
-                    .map(|m| m.as_str().chars().take(200).collect())
-                    .unwrap_or_default()
-            })
-            .collect();
-        v["extract"] = json!(got);
-    }
-    v.to_string()
 }
 
 /// Records an Intruder row as an exchange of the session with `origin`.
@@ -225,7 +153,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                 }
                 combos.push(t.join(&COMBO_SEP.to_string()));
             }
-            marker_script(
+            classic::marker_script(
                 a.i64_or("concurrency", 5)?
                     .clamp(1, 64)
                     .min(i64::try_from(pool.max_concurrent()).unwrap_or(64)),
@@ -336,8 +264,8 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                 if first.is_empty() { &parent } else { &first },
                 row,
             );
-            let extra = grep_extract(
-                &latin1_to_utf8(row.response.as_deref().unwrap_or_default()),
+            let extra = classic::grep_extract(
+                &classic::latin1_to_utf8(row.response.as_deref().unwrap_or_default()),
                 &grep,
                 &extract,
                 row.hops.len(),
@@ -679,10 +607,11 @@ fn combo_tuples(
 ) -> Result<(String, Vec<Vec<String>>), CallError> {
     let mut sets: Vec<Vec<String>> = match a.get("sets") {
         Some(Value::Array(s)) => {
-            let read = super::payloads::file_reader(&cx.d);
+            let (read, failed) = super::payloads::file_reader(&cx.d);
             s.iter()
-                .map(|spec| super::payloads::set_of(spec, &read))
-                .collect::<Result<_, _>>()?
+                .map(|spec| kage_intruder::payloads::set_of(spec, &read))
+                .collect::<Result<_, _>>()
+                .map_err(|e| failed.take().unwrap_or_else(|| CallError::usage(e)))?
         }
         Some(_) => return Err(CallError::usage("sets is an array of payload sets")),
         None if payloads.is_empty() => {
@@ -692,9 +621,9 @@ fn combo_tuples(
         }
         None => vec![payloads.to_vec()],
     };
-    let rules = super::payloads::rules(&a.strings("process"))?;
+    let rules = kage_intruder::payloads::rules(&a.strings("process")).map_err(CallError::usage)?;
     for set in &mut sets {
-        super::payloads::process_set(set, &rules)?;
+        kage_intruder::payloads::process_set(set, &rules).map_err(CallError::usage)?;
     }
     // Per-set rules, in `sets` order, after the global ones.
     match a.get("set_process") {
@@ -718,7 +647,9 @@ fn combo_tuples(
                     .map(|r| r.as_str().map(str::to_owned))
                     .collect::<Option<_>>()
                     .ok_or_else(|| CallError::usage("set_process rules are strings"))?;
-                super::payloads::process_set(set, &super::payloads::rules(&specs)?)?;
+                kage_intruder::payloads::rules(&specs)
+                    .and_then(|rules| kage_intruder::payloads::process_set(set, &rules))
+                    .map_err(CallError::usage)?;
             }
         }
         Some(_) => {
@@ -728,13 +659,8 @@ fn combo_tuples(
         }
     }
     let attack = a.str_or("attack", "sniper").to_ascii_lowercase();
-    if matches!(attack.as_str(), "sniper" | "battering_ram" | "ram") && sets.len() != 1 {
-        return Err(CallError::usage(format!(
-            "{attack} takes 1 payload set, got {}",
-            sets.len()
-        )));
-    }
-    // Sets follow the positions as given (`positions` checked their count).
+    // Sets follow the positions as given (`positions` checked their count; sniper and
+    // battering ram take exactly one set, which `classic::combos` checks).
     if matches!(attack.as_str(), "pitchfork" | "cluster_bomb" | "cluster")
         && sets.len() > 1
         && sets.len() == at.given.len()
@@ -746,38 +672,24 @@ fn combo_tuples(
             .map(|&i| std::mem::take(&mut by_position[i]))
             .collect();
     }
-    let mut tuples = super::payloads::combos(
-        &attack,
-        originals,
-        &sets,
-        usize::try_from(max)
-            .unwrap_or(usize::MAX)
-            .min(super::payloads::MAX_COMBOS),
-    )?;
+    let mut tuples = Attack::parse(&attack)
+        .and_then(|kind| {
+            classic::combos(
+                kind,
+                originals,
+                &sets,
+                usize::try_from(max)
+                    .unwrap_or(usize::MAX)
+                    .min(kage_intruder::payloads::MAX_COMBOS),
+            )
+        })
+        .map_err(CallError::usage)?;
     for t in &mut tuples {
         for &i in fixed {
             t.insert(i, "%s".to_owned());
         }
     }
     Ok((attack, tuples))
-}
-
-/// `template` with each `%s` replaced by the next of `words`, in order.
-fn fill(template: &str, words: &[String]) -> String {
-    let mut out =
-        String::with_capacity(template.len() + words.iter().map(String::len).sum::<usize>());
-    let mut words = words.iter();
-    let mut rest = template;
-    while let Some(at) = rest.find("%s") {
-        out.push_str(&rest[..at]);
-        match words.next() {
-            Some(w) => out.push_str(w),
-            None => out.push_str("%s"),
-        }
-        rest = &rest[at + 2..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// A WebSocket Intruder job: for each payload combination, a fresh connection (the handshake
@@ -962,7 +874,7 @@ impl WsAttack {
             ctl.cancel.cancel();
             return;
         }
-        let frame = fill(&self.template, &words);
+        let frame = classic::fill(&self.template, &words);
         let messages: Vec<WsReplayMessage> = self
             .prelude
             .iter()
@@ -1009,9 +921,8 @@ impl WsAttack {
                     .map(|m| m.payload.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                let mut extra: Value =
-                    serde_json::from_str(&grep_extract(&text, &self.grep, &self.extract, 0))
-                        .unwrap_or_else(|_| json!({}));
+                let found = classic::grep_extract(&text, &self.grep, &self.extract, 0);
+                let mut extra: Value = serde_json::from_str(&found).unwrap_or_else(|_| json!({}));
                 extra["received"] = json!(r.received);
                 extra["closed"] = json!(r.closed);
                 extra["close_code"] = json!(r.close_code);
@@ -1079,12 +990,12 @@ pub(super) fn targets(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
 /// The scan strength and confidence threshold of a scan job: its options, else the session's
 /// `scan.strength`, else `kage.toml [scan]`.
 fn scan_policy_of(cx: &Cx, a: &Args<'_>) -> Result<(String, Confidence), CallError> {
-    let cfg = cx.d.config.get().scan;
+    let cfg = cx.d.config.get().scan.policy;
     let strength = a
         .str("strength")
         .or_else(|| cx.s.setting("scan.strength"))
         .unwrap_or(cfg.strength);
-    if !crate::config::STRENGTHS.contains(&strength.as_str()) {
+    if !kage_scan::policy::STRENGTHS.contains(&strength.as_str()) {
         return Err(CallError::usage(format!(
             "strength must be low, medium or high, got {strength:?}"
         )));
@@ -1119,7 +1030,7 @@ impl ScanCheck {
 /// Check scripts with `fn kg_strength()` prepended.
 fn check_scripts(cx: &Cx, a: &Args<'_>, strength: &str) -> Result<Vec<ScanCheck>, CallError> {
     let head = format!("fn kg_strength() {{ {strength:?} }}\n");
-    let disabled = cx.d.config.get().scan.disabled;
+    let disabled = cx.d.config.get().scan.policy.disabled;
     let checks: Vec<ScanCheck> = check_sources(cx, a)?
         .into_iter()
         .filter(|c| !disabled.contains(&c.name))
@@ -1733,15 +1644,6 @@ fn identities(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
     normalize_identities(raw, a.bool("no_unauth")?)
 }
 
-const CRED_HEADERS: &[&str] = &[
-    "cookie",
-    "authorization",
-    "x-api-key",
-    "x-auth-token",
-    "x-csrf-token",
-    "x-xsrf-token",
-];
-
 /// What probing one owner exchange as every identity gave.
 #[derive(Default)]
 struct AuthzOutcome {
@@ -1777,10 +1679,7 @@ async fn probe_owner(
         tokio::task::spawn_blocking(move || build_draft(&cx3, &Args::new("authz", &v))).await
     };
     let Ok(Ok(base)) = draft else { return out };
-    let had_creds = base
-        .headers
-        .iter()
-        .any(|(k, _)| CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
+    let had_creds = authz::had_creds(&base.headers);
     let mut none_same = false;
     for ident in who {
         if live.cancel.is_cancelled() {
@@ -1797,14 +1696,15 @@ async fn probe_owner(
                         .await
                         .ok()
                         .flatten();
-                none_same = matches!(label.as_deref(), Some("public" | "unauth-same"));
+                none_same = label.is_some_and(|l| {
+                    l == Verdict::Public.label() || l == Verdict::UnauthSame.label()
+                });
             }
             continue;
         }
         let mut dr = base.clone();
         // Credentials of the recorded identity never leak into another identity's probe.
-        dr.headers
-            .retain(|(k, _)| !CRED_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
+        authz::strip_creds(&mut dr.headers);
         let persona = (ident != "none").then(|| ident.clone());
         let res = send_draft(
             cx,
@@ -1824,7 +1724,7 @@ async fn probe_owner(
             },
         )
         .await;
-        let (status, x, sim, err) = match res {
+        let (status, x, sim, err, location) = match res {
             Ok((r, _, _)) => {
                 let cx3 = cx.clone();
                 let (a2, b2) = (ex_id.to_owned(), r.exchange_id.clone());
@@ -1834,14 +1734,20 @@ async fn probe_owner(
                     .and_then(Result::ok)
                     .and_then(|v| v.get("similarity").and_then(Value::as_f64))
                     .unwrap_or(0.0);
-                (i64::from(r.status), r.exchange_id, sim, String::new())
+                let location = r
+                    .headers
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case("location"))
+                    .map(|h| h.value.clone());
+                let status = i64::from(r.status);
+                (status, r.exchange_id, sim, String::new(), location)
             }
             Err(e) if e.code == "budget" => {
                 out.error = Some(e);
                 out.stop = true;
                 return out;
             }
-            Err(e) => (0, String::new(), 0.0, e.message),
+            Err(e) => (0, String::new(), 0.0, e.message, None),
         };
         if !err.is_empty() && live.cancel.is_cancelled() {
             // Cut short by a cancel or shutdown: probed again on resume.
@@ -1849,20 +1755,14 @@ async fn probe_owner(
             return out;
         }
         out.sends += 1;
-        let same = (200..300).contains(&status) && sim >= BYPASS_FROM;
-        let verdict = match status {
-            401 | 403 => "denied",
-            0 => "error",
-            _ if same && ident == "none" => {
-                none_same = true;
-                if had_creds { "unauth-same" } else { "public" }
-            }
-            _ if same && none_same => "public",
-            _ if same => "same",
-            _ => "differs",
+        let probe = Probe {
+            status: u16::try_from(status).unwrap_or_default(),
+            location: location.as_deref(),
+            similarity: sim,
+            unauthenticated: ident == "none",
         };
-        let finding = matches!(verdict, "same" | "unauth-same") && had_creds;
-        if finding {
+        let verdict = authz::verdict(&probe, had_creds, &mut none_same);
+        if verdict.is_finding(had_creds) {
             let title = if ident == "none" {
                 format!(
                     "Unauthenticated access: {} {}",
@@ -1903,11 +1803,11 @@ async fn probe_owner(
         let d2 = Arc::clone(&d);
         let row = Row {
                 words: format!("{ex_id} as {ident}"),
-                label: verdict.to_owned(),
+                label: verdict.label().to_owned(),
                 status,
                 error: err,
                 exchange: x,
-                extra: json!({"identity": ident, "owner": ex_id, "similarity": (sim * 1000.0).round() / 1000.0, "verdict": verdict}).to_string(),
+                extra: json!({"identity": ident, "owner": ex_id, "similarity": (sim * 1000.0).round() / 1000.0, "verdict": verdict.label()}).to_string(),
                 ..Row::default()
             };
         let _ = tokio::task::spawn_blocking(move || jobs::add_row(&d2.state, id, &row)).await;
@@ -1978,56 +1878,9 @@ fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, C
     Ok(json!({"job": format!("kage://job/{id}"), "state": "running", "planned": planned}))
 }
 
-/// Methods `authz_live` replays by default.
-const LIVE_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE"];
 /// Endpoint keys an `authz_live` job remembers (and saves) to replay each once; past this it
 /// stops deduplicating.
 const LIVE_SEEN: usize = 10_000;
-
-/// Which new exchanges `authz_live` replays.
-#[derive(Debug, Default)]
-struct LiveFilter {
-    /// Exact hosts, lowercase; empty: any.
-    hosts: Vec<String>,
-    /// Uppercase methods.
-    methods: Vec<String>,
-    include_static: bool,
-}
-
-/// The dedupe key (`METHOD host url_template`) of an exchange `authz_live` replays: a proxied 2xx
-/// answer, in scope, of a wanted host and method, not static (unless asked), not seen yet.
-fn live_wanted(
-    ev: &kage_proxy::ExchangeEvent,
-    f: &LiveFilter,
-    in_scope: bool,
-    seen: &HashSet<String>,
-) -> Option<String> {
-    use kage_query::mime::Mime;
-    if ev.origin != kage_proxy::origin::PROXY || !(200..300).contains(&ev.status) || !in_scope {
-        return None;
-    }
-    if !f.hosts.is_empty() && !f.hosts.iter().any(|h| h.eq_ignore_ascii_case(&ev.host)) {
-        return None;
-    }
-    if !f.methods.iter().any(|m| m.eq_ignore_ascii_case(&ev.method)) {
-        return None;
-    }
-    if !f.include_static
-        && matches!(
-            kage_query::mime::mime_class(&ev.content_type, &ev.url),
-            Mime::Css | Mime::Images | Mime::Fonts | Mime::Script
-        )
-    {
-        return None;
-    }
-    let key = format!(
-        "{} {} {}",
-        ev.method.to_ascii_uppercase(),
-        ev.host.to_ascii_lowercase(),
-        ev.url_template
-    );
-    (!seen.contains(&key)).then_some(key)
-}
 
 /// `job.start kind=authz_live`: replays each new proxied endpoint as every identity while
 /// the job runs.
@@ -2131,7 +1984,16 @@ fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Val
             }
             let rules = d.scope.rules();
             let in_scope = !rules.has_includes() || rules.url_in(&ev.url);
-            let Some(key) = live_wanted(&ev, &filter, in_scope, &seen) else {
+            let exchange = LiveExchange {
+                origin: &ev.origin,
+                status: ev.status,
+                host: &ev.host,
+                method: &ev.method,
+                url: &ev.url,
+                url_template: &ev.url_template,
+                content_type: &ev.content_type,
+            };
+            let Some(key) = authz::live_wanted(&exchange, &filter, in_scope, &seen) else {
                 continue;
             };
             if let Some(q) = &query {
@@ -2139,7 +2001,7 @@ fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Val
                 let hit = tokio::task::spawn_blocking(move || {
                     d2.traffic
                         .meta(&ex)
-                        .is_ok_and(|m| super::history::query_matches(&d2.traffic, &q2, &m))
+                        .is_ok_and(|m| d2.traffic.query_matches(&q2, &m))
                 })
                 .await
                 .unwrap_or(false);
@@ -2201,7 +2063,7 @@ fn redact_job(out: &mut Value, raw: bool) {
         && !raw
         && let Some(r) = out.pointer_mut("/result/report")
     {
-        super::seq::redact_report(r);
+        kage_diff::token::redact_report(r);
     }
 }
 
@@ -2768,7 +2630,7 @@ fn register_more(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("authz.matrix", Effect::Sends)
-            .doc("The authorization matrix: replays each exchange as every identity (personas, accounts' personas, and `none` = credentials stripped) and compares each response with the recorded owner's. Verdicts: denied (401/403), same (2xx and similarity ≥ 0.85: a likely bypass, filed as an issue), unauth-same, public (anonymous gets it too), differs, error. Runs as a job; waits up to `wait` seconds for it.")
+            .doc("The authorization matrix: replays each exchange as every identity (personas, accounts' personas, and `none` = credentials stripped) and compares each response with the recorded owner's. Verdicts: denied (401/403), login-redirect (3xx to a login page), same (2xx and similarity ≥ 0.85: a likely bypass, filed as an issue), unauth-same, public (anonymous gets it too), differs (similarity < 0.5), inconclusive, error. Runs as a job; waits up to `wait` seconds for it.")
             .returns("map")
             .opts(&[
                 ("from", "string", "owner exchange id(s), comma-separated"),
@@ -2899,7 +2761,7 @@ fn positions(request: &str, a: &Args<'_>, key: &str) -> Result<Positions, CallEr
             ));
         }
         None => {
-            let at = marker_positions(request, &markers)?;
+            let at = classic::marker_positions(request, &markers).map_err(CallError::usage)?;
             let p = Positions {
                 spans: at
                     .iter()
@@ -2931,9 +2793,7 @@ fn positions(request: &str, a: &Args<'_>, key: &str) -> Result<Positions, CallEr
 }
 
 /// The `offsets` value (`[[start, end], …]`, or that JSON as text) as byte ranges of
-/// `request`: sorted, not overlapping, in bounds and on character boundaries. An empty
-/// range is an insertion point; a range may start where the one before it ends, so insertion
-/// points may share an offset.
+/// `request`, checked by [`classic::offsets`].
 fn offsets(request: &str, v: &Value) -> Result<Vec<Range<usize>>, CallError> {
     let parsed: Value;
     let v = match v {
@@ -2944,78 +2804,28 @@ fn offsets(request: &str, v: &Value) -> Result<Vec<Range<usize>>, CallError> {
         }
         v => v,
     };
-    let Some(pairs) = v.as_array().filter(|p| !p.is_empty()) else {
-        return Err(CallError::usage(
-            "offsets is a non-empty array of [start, end] byte ranges",
-        ));
-    };
-    if pairs.len() > MAX_OFFSETS {
-        return Err(CallError::usage(format!(
-            "offsets: at most {MAX_OFFSETS} positions"
-        )));
-    }
-    let mut out: Vec<Range<usize>> = Vec::with_capacity(pairs.len());
-    for pair in pairs {
-        let bad = |why: &str| CallError::usage(format!("offsets: {pair} {why}"));
-        let (start, end) = match pair.as_array().map(Vec::as_slice) {
-            Some([s, e]) => match (s.as_u64(), e.as_u64()) {
-                (Some(s), Some(e)) => (
-                    usize::try_from(s).unwrap_or(usize::MAX),
-                    usize::try_from(e).unwrap_or(usize::MAX),
-                ),
-                _ => return Err(bad("is not two non-negative integers")),
-            },
-            _ => return Err(bad("is not a [start, end] pair")),
-        };
-        if start > end {
-            return Err(bad("ends before it starts"));
-        }
-        if end > request.len() {
-            return Err(bad(&format!(
-                "is past the end of raw ({} bytes)",
-                request.len()
-            )));
-        }
-        if !request.is_char_boundary(start) || !request.is_char_boundary(end) {
-            return Err(bad("splits a UTF-8 character"));
-        }
-        if out.last().is_some_and(|p| start < p.end) {
-            return Err(bad("overlaps or precedes the range before it"));
-        }
-        out.push(start..end);
-    }
-    Ok(out)
-}
-
-/// Each marker's offset in request order, as `(offset, marker index)`; a repeated marker
-/// text takes its next occurrence.
-fn marker_positions(request: &str, markers: &[String]) -> Result<Vec<(usize, usize)>, CallError> {
-    let mut next: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut at = Vec::with_capacity(markers.len());
-    for (i, m) in markers.iter().enumerate() {
-        let from = next.get(m.as_str()).copied().unwrap_or(0);
-        let off = request
-            .get(from..)
-            .and_then(|r| r.find(m.as_str()))
-            .map(|o| o + from)
-            .filter(|_| !m.is_empty())
-            .ok_or_else(|| {
-                let nth = markers[..=i].iter().filter(|x| *x == m).count();
-                CallError::usage(format!(
-                    "marker {m:?} is not in the request (occurrence {nth})"
-                ))
-            })?;
-        next.insert(m.as_str(), off + m.len());
-        at.push((off, i));
-    }
-    at.sort_unstable();
-    if at
-        .windows(2)
-        .any(|w| w[0].0 + markers[w[0].1].len() > w[1].0)
-    {
-        return Err(CallError::usage("markers overlap in the request"));
-    }
-    Ok(at)
+    // Not an array reads as no pairs, which `classic::offsets` refuses; one pair past its
+    // limit is enough for it to refuse the count.
+    let pairs = v
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .take(classic::MAX_OFFSETS + 1)
+        .map(|pair| {
+            let bad = |why: &str| CallError::usage(format!("offsets: {pair} {why}"));
+            match pair.as_array().map(Vec::as_slice) {
+                Some([s, e]) => match (s.as_u64(), e.as_u64()) {
+                    (Some(s), Some(e)) => Ok((
+                        usize::try_from(s).unwrap_or(usize::MAX),
+                        usize::try_from(e).unwrap_or(usize::MAX),
+                    )),
+                    _ => Err(bad("is not two non-negative integers")),
+                },
+                _ => Err(bad("is not a [start, end] pair")),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    classic::offsets(request, &pairs).map_err(CallError::usage)
 }
 
 #[cfg(test)]
@@ -3181,129 +2991,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn live_authz_replays_new_proxied_endpoints_once() {
-        let ev = |origin: &str, method: &str, status: i32, ct: &str, url: &str| {
-            kage_proxy::ExchangeEvent {
-                origin: origin.into(),
-                method: method.into(),
-                status,
-                content_type: ct.into(),
-                url: url.into(),
-                url_template: "/api/items/{id}".into(),
-                host: "a.test".into(),
-                ..kage_proxy::ExchangeEvent::default()
-            }
-        };
-        let f = LiveFilter {
-            methods: LIVE_METHODS.iter().map(|m| (*m).to_owned()).collect(),
-            ..LiveFilter::default()
-        };
-        let none = HashSet::new();
-        let api = ev(
-            "proxy",
-            "get",
-            200,
-            "application/json",
-            "https://a.test/api/items/1",
-        );
-        assert_eq!(
-            live_wanted(&api, &f, true, &none).as_deref(),
-            Some("GET a.test /api/items/{id}")
-        );
-        assert_eq!(live_wanted(&api, &f, false, &none), None, "out of scope");
-        assert_eq!(
-            live_wanted(
-                &ev("authz", "GET", 200, "", "https://a.test/x"),
-                &f,
-                true,
-                &none
-            ),
-            None,
-            "own probes"
-        );
-        assert_eq!(
-            live_wanted(
-                &ev("proxy", "GET", 302, "", "https://a.test/x"),
-                &f,
-                true,
-                &none
-            ),
-            None,
-            "non-2xx"
-        );
-        assert_eq!(
-            live_wanted(
-                &ev("proxy", "GET", 200, "text/css", "https://a.test/s.css"),
-                &f,
-                true,
-                &none
-            ),
-            None,
-            "static"
-        );
-        let with_static = LiveFilter {
-            include_static: true,
-            ..LiveFilter {
-                methods: f.methods.clone(),
-                ..LiveFilter::default()
-            }
-        };
-        assert!(
-            live_wanted(
-                &ev("proxy", "GET", 200, "image/png", "https://a.test/i.png"),
-                &with_static,
-                true,
-                &none
-            )
-            .is_some()
-        );
-        assert_eq!(
-            live_wanted(
-                &ev("proxy", "OPTIONS", 200, "", "https://a.test/x"),
-                &f,
-                true,
-                &none
-            ),
-            None,
-            "method filter"
-        );
-        let seen: HashSet<String> = ["GET a.test /api/items/{id}".to_owned()].into();
-        let other_id = ev(
-            "proxy",
-            "GET",
-            200,
-            "application/json",
-            "https://a.test/api/items/2",
-        );
-        assert_eq!(
-            live_wanted(&other_id, &f, true, &seen),
-            None,
-            "same host, method and template"
-        );
-        let mut other_host = other_id.clone();
-        other_host.host = "b.test".into();
-        other_host.url = "https://b.test/api/items/2".into();
-        assert_eq!(
-            live_wanted(&other_host, &f, true, &seen).as_deref(),
-            Some("GET b.test /api/items/{id}"),
-            "distinct host with same method and template is not suppressed"
-        );
-        let mut upper_host = other_id;
-        upper_host.host = "A.TEST".into();
-        assert_eq!(
-            live_wanted(&upper_host, &f, true, &seen),
-            None,
-            "host matching is case-insensitive"
-        );
-        let hosts = LiveFilter {
-            hosts: vec!["b.test".into()],
-            methods: f.methods.clone(),
-            ..LiveFilter::default()
-        };
-        assert_eq!(live_wanted(&api, &hosts, true, &none), None, "other host");
-    }
-
-    #[test]
     fn sequencer_words_are_redacted_unless_raw() {
         let tok = "abcdefghijkl";
         let shown = shown_words("sequencer", tok, false);
@@ -3311,16 +2998,6 @@ pub(super) mod tests {
         assert_ne!(shown, tok);
         assert_eq!(shown_words("sequencer", tok, true), tok);
         assert_eq!(shown_words("intruder", tok, false), tok);
-    }
-
-    #[test]
-    fn repeated_markers_take_successive_occurrences() {
-        let ones = |n: usize| vec!["1".to_owned(); n];
-        assert_eq!(
-            marker_positions("GET /?a=1&b=1", &ones(2)).unwrap(),
-            [(8, 0), (12, 1)]
-        );
-        assert!(marker_positions("GET /?a=1&b=1", &ones(3)).is_err());
     }
 
     fn pos(request: &str, v: Value) -> Result<Positions, CallError> {
@@ -3348,19 +3025,6 @@ pub(super) mod tests {
             (template.as_str(), originals, fixed),
             (r#"{"op":"get","id":%s}"#, vec!["1".to_owned()], vec![])
         );
-    }
-
-    #[test]
-    fn fill_replaces_slots_in_order() {
-        let words = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(fill("a=%s&b=%s", &words(&["1", "2"])), "a=1&b=2");
-        assert_eq!(
-            fill("%s%s", &words(&["x", "%s"])),
-            "x%s",
-            "a literal %s goes back"
-        );
-        assert_eq!(fill("no slots", &words(&["1"])), "no slots");
-        assert_eq!(fill("%s and %s", &words(&["only"])), "only and %s");
     }
 
     fn usage(r: Result<Positions, CallError>) -> String {
@@ -3443,7 +3107,7 @@ pub(super) mod tests {
         // The bad pair is named.
         let msg = usage(pos(RAW, json!({"raw": RAW, "offsets": [[1, 2], [8, 99]]})));
         assert!(msg.contains("[8,99]"), "{msg}");
-        let many = vec![json!([8, 8]); MAX_OFFSETS + 1];
+        let many = vec![json!([8, 8]); classic::MAX_OFFSETS + 1];
         let msg = usage(pos(RAW, json!({"raw": RAW, "offsets": many})));
         assert!(msg.contains("at most"), "{msg}");
     }

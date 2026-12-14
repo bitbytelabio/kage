@@ -9,11 +9,14 @@
 //! canonicalized by [`kage_http::canonical_key`], the request URL is the `http::Uri` the
 //! proxy received (path and query rewritten byte for byte) and the rule snapshot is JSON.
 //! Header values and bodies are bytes. A request without a URL has the default target `/`.
+//!
+//! [`form`] maps rules of the common shape to and from an editable form.
 
 #![forbid(unsafe_code)]
 
 mod engine;
 mod error;
+pub mod form;
 mod matcher;
 mod rule;
 mod set;

@@ -18,6 +18,7 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_diff::text::{diff_summary, preview};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -35,19 +36,6 @@ struct Item {
     label: String,
 }
 
-/// The first 120 characters, line breaks shown as `⏎`.
-fn preview(data: &[u8]) -> String {
-    String::from_utf8_lossy(data)
-        .chars()
-        .take(120)
-        .map(|c| match c {
-            '\n' => '⏎',
-            '\r' => ' ',
-            c => c,
-        })
-        .collect()
-}
-
 /// `compare.text`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -60,21 +48,16 @@ struct Diff {
     b_len: u64,
 }
 
-fn summary(diff: &Diff) -> String {
-    if diff.equal {
-        return format!("Identical · {} bytes", diff.a_len);
+impl Diff {
+    fn summary(&self) -> String {
+        diff_summary(
+            self.equal,
+            self.ratio,
+            self.a_len,
+            self.b_len,
+            self.truncated,
+        )
     }
-    format!(
-        "{:.0}% similar · {} vs {} bytes{}",
-        diff.ratio * 100.,
-        diff.a_len,
-        diff.b_len,
-        if diff.truncated {
-            " · first 200 hunks"
-        } else {
-            ""
-        }
-    )
 }
 
 /// How two items are compared.
@@ -322,7 +305,7 @@ impl ComparerView {
                             d.set_files(files, cx);
                         });
                         view.result = Some(Comparison {
-                            header: format!("{header_names} · {}", summary(&diff)),
+                            header: format!("{header_names} · {}", diff.summary()),
                             unit,
                             equal: diff.equal,
                         });
@@ -597,27 +580,6 @@ mod tests {
     use super::*;
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
-
-    #[test]
-    fn previews_and_summaries() {
-        assert_eq!(preview(b"a\r\nb"), "a ⏎b");
-        assert_eq!(preview(&[b'x'; 200]).chars().count(), 120);
-        let diff = Diff {
-            ratio: 0.666,
-            a_len: 5,
-            b_len: 5,
-            ..Diff::default()
-        };
-        assert_eq!(summary(&diff), "67% similar · 5 vs 5 bytes");
-        assert_eq!(
-            summary(&Diff {
-                equal: true,
-                a_len: 3,
-                ..Diff::default()
-            }),
-            "Identical · 3 bytes"
-        );
-    }
 
     #[test]
     fn hunks_parse_as_one_file() {

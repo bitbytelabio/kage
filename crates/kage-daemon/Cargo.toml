@@ -15,15 +15,13 @@ path = "src/main.rs"
 browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fingerprint", "kage-intruder/browser-fingerprint"]
 
 [dependencies]
-pem = { workspace = true }
 rustls = { workspace = true }
-p12-keystore = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 getrandom = { workspace = true }
 jiff = { workspace = true }
 hex = { workspace = true }
 kage-oast = { workspace = true }
-kage-intruder = { workspace = true, features = ["proxy"] }
+kage-intruder = { workspace = true, features = ["proxy", "cheatsheets"] }
 kage-scan = { workspace = true }
 kage-assist = { workspace = true }
 kage-browser = { workspace = true }
@@ -34,7 +32,7 @@ http = { workspace = true }
 percent-encoding = { workspace = true }
 kage-session = { workspace = true }
 url = { workspace = true }
-kage-vault = { workspace = true, features = ["store"] }
+kage-vault = { workspace = true, features = ["store", "bundle"] }
 kage-diff = { workspace = true }
 kage-query = { workspace = true }
 rusqlite = { workspace = true, features = ["bundled"] }
@@ -55,7 +53,6 @@ memchr = { workspace = true }
 futures-util = { workspace = true }
 nix = { workspace = true, features = ["signal", "process", "user"] }
 regex = { workspace = true }
-rmpv = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
@@ -69,6 +66,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+rmpv = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 kage-rpc = { workspace = true }
 kage-oast = { workspace = true, features = ["mock"] }

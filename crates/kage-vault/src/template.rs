@@ -3,11 +3,18 @@
 //! resolver knows (`{{oast}}`, `{{mail:BOX}}`). Unknown kinds are left untouched.
 
 use std::sync::LazyLock;
+#[cfg(feature = "store")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 
-use crate::store::{Vault, VaultError, mask};
+#[cfg(feature = "store")]
+use crate::{Vault, VaultError};
+
+/// The masked display form of a secret.
+pub fn mask(kind: &str, value: &[u8]) -> String {
+    kage_view::mask_secret(kind, value)
+}
 
 static PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{([a-z]+)(?::([^{}\s]+))?\}\}").expect("valid literal regex"));
@@ -102,12 +109,14 @@ pub fn expand(
     Ok(out)
 }
 
+#[cfg(feature = "store")]
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+#[cfg(feature = "store")]
 impl Vault {
     /// Resolves `acct:NAME.FIELD` and `secret:[ACCOUNT/]LABEL`; `None` for other kinds.
     ///
@@ -172,7 +181,7 @@ impl Vault {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "store"))]
 mod tests {
     use super::*;
     use crate::otpauth::OtpSpec;

@@ -3,6 +3,7 @@
 pub mod frame;
 pub mod reflection;
 pub mod schema;
+pub mod view;
 
 use std::str::FromStr;
 use std::time::Duration;

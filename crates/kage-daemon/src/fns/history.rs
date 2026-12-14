@@ -4,9 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use kage_api::grpc::schema::DescriptorPool;
+use kage_api::grpc::view::{has_structured_view, message_encoding, schema_type, structured_view};
 use kage_hook::{Filter, FilterInput};
-use kage_proxy::{BodySide, ExchangeMeta, PageQuery, ScopeFilter, SiteMapQuery, Traffic};
+use kage_proxy::{
+    ANNOTATED_IDS, Annotations, BodySide, ExchangeMeta, PageQuery, QueryError, QueryRow, RowFilter,
+    ScopeFilter, SiteMapQuery, Traffic, mask_text,
+};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{
     ExchangeView, Handle, HeadersMode, Kind, PartView, ViewOptions, parse_range, render_exchange,
@@ -372,7 +375,7 @@ impl<'a> RhaiState<'a> {
             } else {
                 h.to_owned()
             };
-            super::tap::pairs(&mask_cow(&h, self.pairs))
+            super::tap::pairs(&mask_text(&h, self.pairs))
         };
         let (req_headers, resp_headers) = (head(&parts.req_head), head(&parts.resp_head));
         let m = &parts.meta;
@@ -390,7 +393,7 @@ impl<'a> RhaiState<'a> {
             }
         };
         let (req_body, resp_body) = (body(BodySide::Req), body(BodySide::Resp));
-        let url = mask_cow(&m.url, self.pairs);
+        let url = mask_text(&m.url, self.pairs);
         let input = FilterInput {
             phase: "response",
             tag: &m.tag,
@@ -427,11 +430,12 @@ impl<'a> RhaiState<'a> {
 }
 
 /// Ids carrying highlight `hl` (a colour, or `any`) and, with `note_any`, a note; at most
-/// [`ANNOTATED_IDS`] + 1, so a caller can tell when there are too many to list.
+/// `cap` + 1, so a caller can tell when there are too many to list.
 fn annotated_ids(
     c: &Connection,
     hl: Option<&str>,
     note_any: bool,
+    cap: usize,
 ) -> Result<Vec<String>, CallError> {
     let mut stmt = c
         .prepare(
@@ -439,24 +443,57 @@ fn annotated_ids(
              AND (?2=0 OR note<>'') LIMIT ?3",
         )
         .map_err(db_err)?;
-    stmt.query_map(params![hl, note_any, ANNOTATED_IDS as i64 + 1], |r| {
-        r.get(0)
-    })
-    .map_err(db_err)?
-    .collect::<Result<_, _>>()
-    .map_err(db_err)
+    stmt.query_map(params![hl, note_any, cap as i64 + 1], |r| r.get(0))
+        .map_err(db_err)?
+        .collect::<Result<_, _>>()
+        .map_err(db_err)
+}
+
+/// The annotations table, as the history query executor reads `hl:` and `note:` terms.
+struct StateAnnotations<'a> {
+    db: &'a StateDb,
+    /// Note filters the ids `marked` lists must also satisfy (see [`matching_annotated_ids`]).
+    notes: Option<&'a NoteFilters>,
+}
+
+impl Annotations for StateAnnotations<'_> {
+    type Error = CallError;
+
+    fn of(&self, ids: &[&str]) -> Result<HashMap<String, (String, String)>, CallError> {
+        annotations_of(&self.db.conn(), ids)
+    }
+
+    fn marked(
+        &self,
+        hl: Option<&str>,
+        note_any: bool,
+        cap: usize,
+    ) -> Result<Vec<String>, CallError> {
+        match self.notes {
+            Some(notes) => matching_annotated_ids(&self.db.conn(), hl, note_any, notes, cap),
+            None => annotated_ids(&self.db.conn(), hl, note_any, cap),
+        }
+    }
+}
+
+fn query_err(e: QueryError<CallError>) -> CallError {
+    match e {
+        QueryError::Store(e) => proxy_err(e),
+        QueryError::Annotations(e) => e,
+    }
 }
 
 /// Ids whose annotations satisfy `hl`, `note_any`, and `notes` (when `notes.requires_note()`),
-/// capped at [`ANNOTATED_IDS`] + 1.
+/// at most `cap` + 1.
 fn matching_annotated_ids(
     c: &Connection,
     hl: Option<&str>,
     note_any: bool,
     notes: &NoteFilters,
+    cap: usize,
 ) -> Result<Vec<String>, CallError> {
     if !notes.requires_note() {
-        return annotated_ids(c, hl, note_any);
+        return annotated_ids(c, hl, note_any, cap);
     }
     let mut stmt = c
         .prepare(
@@ -471,7 +508,7 @@ fn matching_annotated_ids(
         let note: String = r.get(1).map_err(db_err)?;
         if notes.matches(&note) {
             ids.push(id);
-            if ids.len() > ANNOTATED_IDS {
+            if ids.len() > cap {
                 break;
             }
         }
@@ -695,170 +732,6 @@ fn snippet(text: &str, needle: &str) -> Option<String> {
     Some(text[start..end].replace(['\n', '\r'], " "))
 }
 
-/// A decoded rendering of a gRPC, protobuf or msgpack body: `(view name, text)`. `None` when
-/// the content type has no view or the body does not decode. `complete` says the body window
-/// is the whole body; only gRPC frames decode from a truncated window. `schema` is the pool and
-/// message type for a typed protobuf decode.
-pub(crate) fn structured_view(
-    ct: &str,
-    data: &[u8],
-    complete: bool,
-    schema: Option<(&DescriptorPool, &str)>,
-    encoding: Option<&str>,
-) -> Option<(&'static str, String)> {
-    let mime = ct
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if mime.starts_with("application/grpc") {
-        let framed = if mime == "application/grpc-web-text" {
-            kage_api::grpc::frame::text_decode(data).ok()?
-        } else {
-            data.to_vec()
-        };
-        let (msgs, trailers) =
-            kage_api::grpc::frame::decode_frames_partial(&framed, encoding).ok()?;
-        if msgs.is_empty() && trailers.is_empty() {
-            return None;
-        }
-        let mut out = String::new();
-        for (i, m) in msgs.iter().enumerate() {
-            let v = proto_json(schema, m)?;
-            out.push_str(&format!("// message {i}\n{}\n", pretty(&v)));
-        }
-        if !trailers.is_empty() {
-            out.push_str("// trailers\n");
-            for (k, v) in &trailers {
-                out.push_str(&format!("{k}: {v}\n"));
-            }
-        }
-        return Some(("grpc", out));
-    }
-    if !complete || data.is_empty() {
-        return None;
-    }
-    match mime.as_str() {
-        "application/x-protobuf" | "application/protobuf" | "application/vnd.google.protobuf" => {
-            Some(("protobuf", pretty(&proto_json(schema, data)?)))
-        }
-        "application/msgpack" | "application/x-msgpack" | "application/vnd.msgpack" => {
-            let mut rd = data;
-            let v = rmpv::decode::read_value(&mut rd).ok()?;
-            rd.is_empty().then(|| ("msgpack", pretty(&msgpack_json(v))))
-        }
-        _ => None,
-    }
-}
-
-/// The first `name` header value of a raw header block (its start line skipped).
-fn head_header(head: &str, name: &str) -> Option<String> {
-    head.lines().skip(1).find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        k.trim()
-            .eq_ignore_ascii_case(name)
-            .then(|| v.trim().to_owned())
-    })
-}
-
-/// The message coding header of a gRPC (`grpc-encoding`) or Connect
-/// (`connect-content-encoding`) body, from its side's raw header block.
-fn message_encoding(head: &str, ct: &str) -> Option<String> {
-    let mime = ct.trim_start().to_ascii_lowercase();
-    if mime.starts_with("application/grpc") {
-        head_header(head, "grpc-encoding")
-    } else if mime.starts_with("application/connect") {
-        head_header(head, "connect-content-encoding")
-    } else {
-        None
-    }
-}
-
-/// Whether `ct` is a type [`structured_view`] renders.
-fn has_view(ct: &str) -> bool {
-    let mime = ct
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    mime.starts_with("application/grpc") || mime.ends_with("protobuf") || mime.ends_with("msgpack")
-}
-
-/// The message type of one side: gRPC → the method's input (req) or output (resp) type from
-/// the URL path; protobuf → `message`.
-fn schema_type(
-    pool: &DescriptorPool,
-    url: &str,
-    ct: &str,
-    side: BodySide,
-    message: Option<&str>,
-) -> Option<String> {
-    if ct
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("application/grpc")
-    {
-        let path = url::Url::parse(url).ok()?.path().to_owned();
-        let m = kage_api::grpc::schema::method(pool, &path).ok()?;
-        let t = match side {
-            BodySide::Req => m.input(),
-            BodySide::Resp => m.output(),
-        };
-        return Some(t.full_name().to_owned());
-    }
-    message.map(str::to_owned)
-}
-
-/// One protobuf message as JSON; `None` when it does not decode.
-fn proto_json(schema: Option<(&DescriptorPool, &str)>, bytes: &[u8]) -> Option<Value> {
-    let v = kage_api::grpc::schema::message_json(schema, bytes);
-    v.get("$error").is_none().then_some(v)
-}
-
-fn pretty(v: &Value) -> String {
-    serde_json::to_string_pretty(v).unwrap_or_default()
-}
-
-/// A msgpack value as JSON: non-string map keys become their JSON text, binary `{"$b64"}`.
-fn msgpack_json(v: rmpv::Value) -> Value {
-    use base64::Engine as _;
-    match v {
-        rmpv::Value::Nil => Value::Null,
-        rmpv::Value::Boolean(b) => json!(b),
-        rmpv::Value::Integer(i) => i
-            .as_i64()
-            .map(Value::from)
-            .or_else(|| i.as_u64().map(Value::from))
-            .unwrap_or(Value::Null),
-        rmpv::Value::F32(f) => json!(f),
-        rmpv::Value::F64(f) => json!(f),
-        rmpv::Value::String(s) => match s.into_str() {
-            Some(s) => json!(s),
-            None => Value::Null,
-        },
-        rmpv::Value::Binary(b) => {
-            json!({"$b64": base64::engine::general_purpose::STANDARD.encode(b)})
-        }
-        rmpv::Value::Array(a) => Value::Array(a.into_iter().map(msgpack_json).collect()),
-        rmpv::Value::Map(m) => Value::Object(
-            m.into_iter()
-                .map(|(k, v)| {
-                    let key = match msgpack_json(k) {
-                        Value::String(s) => s,
-                        other => other.to_string(),
-                    };
-                    (key, msgpack_json(v))
-                })
-                .collect(),
-        ),
-        rmpv::Value::Ext(t, b) => {
-            json!({"$ext": t, "$b64": base64::engine::general_purpose::STANDARD.encode(b)})
-        }
-    }
-}
-
 /// Rows a regex search examines per call before it hands back a cursor.
 const MAX_REGEX_SCAN: usize = 5000;
 
@@ -924,13 +797,6 @@ fn regex_snippet(text: &str, re: &regex::Regex) -> Option<String> {
 
 /// The first match of `re` in one exchange: URL, then heads, then decoded text bodies.
 /// Redacts credential headers and masks vault values before matching unless `reveal` (or a normal
-fn mask_cow<'a>(s: &'a str, pairs: Option<&[(String, String)]>) -> std::borrow::Cow<'a, str> {
-    match pairs {
-        Some(p) if !p.is_empty() => std::borrow::Cow::Owned(crate::daemon::mask_text(s, p)),
-        _ => std::borrow::Cow::Borrowed(s),
-    }
-}
-
 /// `exec` script without `vault.reveal=never`). When `body_only` is true, URL and header
 /// blocks are skipped so `history.ls --body` never matches URLs or headers.
 fn regex_match(
@@ -945,7 +811,7 @@ fn regex_match(
     if !body_only {
         let redact = !reveal && (!cx.exec || cx.s.reveal_never());
         if side.req()
-            && let Some(s) = regex_snippet(&mask_cow(&m.url, pairs), re)
+            && let Some(s) = regex_snippet(&mask_text(&m.url, pairs), re)
         {
             return Some(s);
         }
@@ -956,7 +822,7 @@ fn regex_match(
             } else {
                 parts.req_head
             };
-            if let Some(s) = regex_snippet(&mask_cow(&head, pairs), re) {
+            if let Some(s) = regex_snippet(&mask_text(&head, pairs), re) {
                 return Some(s);
             }
         }
@@ -966,7 +832,7 @@ fn regex_match(
             } else {
                 parts.resp_head
             };
-            if let Some(s) = regex_snippet(&mask_cow(&head, pairs), re) {
+            if let Some(s) = regex_snippet(&mask_text(&head, pairs), re) {
                 return Some(s);
             }
         }
@@ -983,7 +849,7 @@ fn regex_match(
             continue;
         }
         let text = String::from_utf8_lossy(&body.data);
-        if let Some(s) = regex_snippet(&mask_cow(&text, pairs), re) {
+        if let Some(s) = regex_snippet(&mask_text(&text, pairs), re) {
             return Some(s);
         }
     }
@@ -1012,7 +878,8 @@ fn regex_scan(
     let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
     let mut base = q.clone();
     if note_filters.requires_note() {
-        let marked = matching_annotated_ids(&cx.d.state.conn(), None, false, note_filters)?;
+        let marked =
+            matching_annotated_ids(&cx.d.state.conn(), None, false, note_filters, ANNOTATED_IDS)?;
         if marked.is_empty() {
             return Ok((Vec::new(), None, 0));
         }
@@ -1168,122 +1035,6 @@ fn regex_page(
     Ok(json!({"items": items, "meta": meta}))
 }
 
-/// Rows one `history.ls --q` page examines at most when the query reads only metadata.
-const MAX_QUERY_SCAN: usize = 50_000;
-/// Rows one page examines at most when the query reads heads or bodies.
-const MAX_DEEP_SCAN: usize = 5_000;
-/// Annotated ids an `hl:`/`note:` query narrows its scan to; past this it scans every row.
-const ANNOTATED_IDS: usize = 10_000;
-
-/// An exchange row as the query language reads it.
-struct QRow<'a> {
-    m: &'a ExchangeMeta,
-    hl: &'a str,
-    note: &'a str,
-}
-
-impl kage_query::Exchange for QRow<'_> {
-    fn id(&self) -> &str {
-        &self.m.id
-    }
-    fn url(&self) -> &str {
-        &self.m.url
-    }
-    fn method(&self) -> &str {
-        &self.m.method
-    }
-    fn status(&self) -> i32 {
-        self.m.status
-    }
-    fn content_type(&self) -> &str {
-        &self.m.content_type
-    }
-    fn resp_len(&self) -> i64 {
-        i64::from(self.m.resp_len)
-    }
-    fn origin(&self) -> &str {
-        &self.m.origin
-    }
-    fn tag(&self) -> &str {
-        &self.m.tag
-    }
-    fn parent(&self) -> &str {
-        &self.m.parent_id
-    }
-    fn hl(&self) -> &str {
-        self.hl
-    }
-    fn note(&self) -> &str {
-        self.note
-    }
-    fn edited(&self) -> bool {
-        self.m.rewritten
-    }
-    fn proto(&self) -> &str {
-        &self.m.proto
-    }
-    fn ip(&self) -> &str {
-        &self.m.ip
-    }
-}
-
-/// Whether a header/body leaf matches exchange `m`: the URL, heads (credential headers
-/// redacted when `redact`) and decoded text bodies it names, vault values masked by `pairs`.
-/// Only the parts the leaf names are read.
-fn deep_hit(
-    traffic: &Traffic,
-    m: &ExchangeMeta,
-    d: &kage_query::Deep,
-    redact: bool,
-    pairs: Option<&[(String, String)]>,
-) -> bool {
-    use kage_query::Fields;
-    let f = d.fields;
-    if f.has(Fields::URL) && d.regex.is_match(&mask_cow(&m.url, pairs)) {
-        return true;
-    }
-    if (f.has(Fields::REQ_HEAD) || f.has(Fields::RESP_HEAD))
-        && let Ok(parts) = traffic.exchange_parts(&m.id)
-    {
-        for (field, head) in [
-            (Fields::REQ_HEAD, parts.req_head),
-            (Fields::RESP_HEAD, parts.resp_head),
-        ] {
-            if !f.has(field) {
-                continue;
-            }
-            let head = if redact {
-                kage_view::redact_head(&head)
-            } else {
-                head
-            };
-            if d.regex.is_match(&mask_cow(&head, pairs)) {
-                return true;
-            }
-        }
-    }
-    for (field, side) in [
-        (Fields::REQ_BODY, BodySide::Req),
-        (Fields::RESP_BODY, BodySide::Resp),
-    ] {
-        if !f.has(field) {
-            continue;
-        }
-        let Ok(body) = traffic.read_body(&m.id, side, true, 0, GREP_BODY) else {
-            continue;
-        };
-        if body.binary {
-            continue;
-        }
-        if d.regex
-            .is_match(&mask_cow(&String::from_utf8_lossy(&body.data), pairs))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// The query of a `history.ls` call: `q` plus the `hl` shortcut, `None` without either.
 /// `q` replaces the text, body and regex filters. (`note`, `note_contains`, `note_regex` are
 /// evaluated directly via [`NoteFilters`] without string-splicing into `q`.)
@@ -1330,150 +1081,8 @@ fn text_opts(a: &Args<'_>) -> Result<kage_query::TextOpts, CallError> {
     }
 }
 
-/// Whether `query` matches exchange `m` (no annotations; credential headers redacted).
-pub(super) fn query_matches(
-    traffic: &Traffic,
-    query: &kage_query::Query,
-    m: &ExchangeMeta,
-) -> bool {
-    let x = QRow {
-        m,
-        hl: "",
-        note: "",
-    };
-    query.eval(&x, &mut |d| {
-        Some(deep_hit(traffic, m, &query.deep()[d], true, None))
-    }) == kage_query::Tri::Yes
-}
-
 fn parse_query(a: &Args<'_>, text: &str) -> Result<kage_query::Query, CallError> {
     kage_query::Query::parse(text, text_opts(a)?).map_err(CallError::usage)
-}
-
-/// One page of a query scan: matching agent rows (annotated), the cursor after the last row
-/// examined (`None` at the end of history) and the rows examined.
-struct QueryScan {
-    items: Vec<Value>,
-    next: Option<String>,
-    scanned: usize,
-}
-
-/// Rows of `base` that `query` (plus optional `note_filters` and Rhai `rhai` filter) match,
-/// newest first, from `cursor`: stops after `limit` matches or [`MAX_QUERY_SCAN`]
-/// ([`MAX_DEEP_SCAN`] when reading bodies or running Rhai) rows. `deep` answers header and
-/// body leaves.
-#[allow(clippy::too_many_arguments)]
-fn query_scan(
-    traffic: &Traffic,
-    state: &StateDb,
-    base: &PageQuery,
-    query: &kage_query::Query,
-    note_filters: &NoteFilters,
-    mut rhai: Option<&mut RhaiState<'_>>,
-    mut cursor: Option<String>,
-    limit: usize,
-    deep: &mut dyn FnMut(&ExchangeMeta, &kage_query::Deep) -> bool,
-) -> Result<QueryScan, CallError> {
-    let cap = if query.deep().is_empty() && rhai.is_none() {
-        MAX_QUERY_SCAN
-    } else {
-        MAX_DEEP_SCAN
-    };
-    let empty = QueryScan {
-        items: Vec::new(),
-        next: None,
-        scanned: 0,
-    };
-    let hints = query.hints();
-    let mut base = base.clone();
-    if base.method.is_empty()
-        && let Some(m) = hints.method
-    {
-        base.method = m;
-    }
-    if base.status.is_empty()
-        && let Some(s) = hints.status
-    {
-        base.status = s;
-    }
-    if base.origin.is_empty()
-        && let Some(o) = hints.origin
-    {
-        base.origin = o;
-    }
-    base.ids = hints.ids;
-    if hints.hl.is_some() || hints.note_any || note_filters.requires_note() {
-        let marked = matching_annotated_ids(
-            &state.conn(),
-            hints.hl.as_deref(),
-            hints.note_any,
-            note_filters,
-        )?;
-        if marked.is_empty() {
-            return Ok(empty);
-        }
-        if marked.len() <= ANNOTATED_IDS {
-            base.ids = if base.ids.is_empty() {
-                marked
-            } else {
-                let marked: HashSet<String> = marked.into_iter().collect();
-                base.ids
-                    .into_iter()
-                    .filter(|i| marked.contains(i))
-                    .collect()
-            };
-            if base.ids.is_empty() {
-                return Ok(empty);
-            }
-        }
-    }
-    let mut items = Vec::new();
-    let mut scanned = 0usize;
-    loop {
-        let (rows, next) = traffic
-            .list_rows(&base, cursor.as_deref(), 200)
-            .map_err(proxy_err)?;
-        let notes = {
-            let ids: Vec<&str> = rows.iter().map(|m| m.id.as_str()).collect();
-            annotations_of(&state.conn(), &ids)?
-        };
-        let n = rows.len();
-        for (i, m) in rows.iter().enumerate() {
-            scanned += 1;
-            let (hl, note) = notes
-                .get(&m.id)
-                .map_or(("", ""), |(h, n)| (h.as_str(), n.as_str()));
-            let x = QRow { m, hl, note };
-            if note_filters.matches(note)
-                && query.eval(&x, &mut |d| Some(deep(m, &query.deep()[d]))) == kage_query::Tri::Yes
-                && rhai
-                    .as_deref_mut()
-                    .is_none_or(|r| r.matches(traffic, &m.id))
-            {
-                let mut r = row(m);
-                annotate_row(&mut r, hl, note);
-                items.push(r);
-            }
-            if items.len() >= limit || scanned >= cap {
-                let last = i + 1 == n && next.is_none();
-                return Ok(QueryScan {
-                    items,
-                    next: (!last).then(|| format!("{}:{}", m.ts, m.id)),
-                    scanned,
-                });
-            }
-        }
-        match next {
-            Some(n) => cursor = Some(n),
-            None => {
-                return Ok(QueryScan {
-                    items,
-                    next: None,
-                    scanned,
-                });
-            }
-        }
-    }
 }
 
 /// A `history.ls` filtered scan page as `{items, meta: {scanned, matched, next, ...}}`.
@@ -1500,53 +1109,48 @@ fn query_page(
     let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
     let mut rhai = rhai_filter.map(|f| RhaiState::new(f, redact, pairs.as_deref()));
     let traffic = &cx.d.traffic;
-    let scan = query_scan(
-        traffic,
-        &cx.d.state,
-        base,
-        query,
-        note_filters,
-        rhai.as_mut(),
-        a.str("cursor"),
-        limit,
-        &mut |m, d| deep_hit(traffic, m, d, redact, pairs.as_deref()),
-    )?;
-    let matched = scan.items.len();
+    let mut keep = |r: &QueryRow<'_>| {
+        note_filters.matches(r.note) && rhai.as_mut().is_none_or(|x| x.matches(traffic, &r.meta.id))
+    };
+    let filter = if note_filters.is_empty() && rhai_filter.is_none() {
+        None
+    } else {
+        Some(RowFilter {
+            needs_note: note_filters.requires_note(),
+            deep: rhai_filter.is_some(),
+            keep: &mut keep,
+        })
+    };
+    let scan = traffic
+        .query_scan(
+            &StateAnnotations {
+                db: &cx.d.state,
+                notes: Some(note_filters),
+            },
+            base,
+            query,
+            filter,
+            a.str("cursor"),
+            limit,
+            &mut |m, d| traffic.deep_hit(m, d, redact, pairs.as_deref()),
+        )
+        .map_err(query_err)?;
+    let items: Vec<Value> = scan
+        .rows
+        .iter()
+        .map(|(m, hl, note)| {
+            let mut r = row(m);
+            annotate_row(&mut r, hl, note);
+            r
+        })
+        .collect();
+    let matched = items.len();
     let mut meta = json!({"scanned": scan.scanned, "matched": matched, "next": scan.next});
     if let Some(r) = rhai {
         meta["rhai_errors"] = json!(r.errors);
         meta["rhai_error"] = json!(r.error);
     }
-    Ok(json!({"items": scan.items, "meta": meta}))
-}
-
-/// Which of `ids` `query` matches (`Yes`), and how many were not found.
-fn query_ids(
-    traffic: &Traffic,
-    state: &StateDb,
-    ids: &[String],
-    query: &kage_query::Query,
-    deep: &mut dyn FnMut(&ExchangeMeta, &kage_query::Deep) -> bool,
-) -> Result<(Vec<String>, usize), CallError> {
-    let notes = {
-        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        annotations_of(&state.conn(), &refs)?
-    };
-    let (mut items, mut missing) = (Vec::new(), 0usize);
-    for id in ids {
-        let Ok(m) = traffic.meta(id) else {
-            missing += 1;
-            continue;
-        };
-        let (hl, note) = notes
-            .get(id)
-            .map_or(("", ""), |(h, n)| (h.as_str(), n.as_str()));
-        let x = QRow { m: &m, hl, note };
-        if query.eval(&x, &mut |d| Some(deep(&m, &query.deep()[d]))) == kage_query::Tri::Yes {
-            items.push(id.clone());
-        }
-    }
-    Ok((items, missing))
+    Ok(json!({"items": items, "meta": meta}))
 }
 
 pub(super) fn register(r: &mut Registry<Cx>) {
@@ -1792,7 +1396,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         BodySide::Req => parts.req_head.clone(),
                         BodySide::Resp => parts.resp_head.clone(),
                     };
-                    if views && has_view(&body.content_type) {
+                    if views && has_structured_view(&body.content_type) {
                         // Always read the raw unmasked body from offset 0 (up to `MESSAGE_BODY`
                         // bytes): byte-wise masking on binary gRPC/protobuf/msgpack corrupts
                         // wire framing and length checks. The decoded text is masked whole below
@@ -1803,7 +1407,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                             .read_body(&h.id, side, decode, 0, MESSAGE_BODY)
                             .map_err(proxy_err)?;
                         let complete = full.offset == 0 && full.data.len() as u64 == full.total;
-                        let type_name = pool.as_ref().and_then(|p| schema_type(p, &parts.meta.url, &full.content_type, side, message.as_deref()));
+                        let type_name = pool.as_ref().and_then(|p| schema_type(p, &parts.meta.url, &full.content_type, side == BodySide::Req, message.as_deref()));
                         let schema = pool.as_ref().zip(type_name.as_deref());
                         let encoding = message_encoding(&head, &full.content_type);
                         if let Some((name, text)) = structured_view(&full.content_type, &full.data, complete, schema, encoding.as_deref()) {
@@ -2124,9 +1728,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let redact = !reveal && (!cx.exec || cx.s.reveal_never());
                 let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
                 let traffic = &cx.d.traffic;
-                let (items, missing) = query_ids(traffic, &cx.d.state, &ids, &query, &mut |m, d| {
-                    deep_hit(traffic, m, d, redact, pairs.as_deref())
-                })?;
+                let (items, missing) = traffic
+                    .query_ids(&StateAnnotations { db: &cx.d.state, notes: None }, &ids, &query, &mut |m, d| {
+                        traffic.deep_hit(m, d, redact, pairs.as_deref())
+                    })
+                    .map_err(query_err)?;
                 Ok(json!({"items": items, "meta": {"checked": ids.len() - missing, "missing": missing}}))
             })
         },
@@ -2688,24 +2294,19 @@ mod tests {
 
     fn scan_ids(tr: &Traffic, s: &StateDb, q: &str) -> Vec<String> {
         let query = kage_query::Query::parse(q, kage_query::TextOpts::default()).expect("query");
-        let scan = query_scan(
-            tr,
-            s,
-            &PageQuery::default(),
-            &query,
-            &NoteFilters::default(),
-            None,
-            None,
-            50,
-            &mut |m, d| deep_hit(tr, m, d, true, None),
-        )
-        .expect("scan");
+        let scan = tr
+            .query_scan(
+                &StateAnnotations { db: s, notes: None },
+                &PageQuery::default(),
+                &query,
+                None,
+                None,
+                50,
+                &mut |m, d| tr.deep_hit(m, d, true, None),
+            )
+            .expect("scan");
         assert!(scan.next.is_none(), "the scan reaches the end");
-        let mut ids: Vec<String> = scan
-            .items
-            .iter()
-            .map(|r| r["id"].as_str().expect("id").to_owned())
-            .collect();
+        let mut ids: Vec<String> = scan.rows.into_iter().map(|(m, _, _)| m.id).collect();
         ids.sort();
         ids
     }
@@ -2738,24 +2339,22 @@ mod tests {
         );
         assert_eq!(scan_ids(&tr, &s, ""), sorted(vec![a.clone(), b, c]));
         let query = kage_query::Query::parse("", kage_query::TextOpts::default()).expect("query");
-        let page = query_scan(
-            &tr,
-            &s,
-            &PageQuery::default(),
-            &query,
-            &NoteFilters::default(),
-            None,
-            None,
-            1,
-            &mut |_, _| false,
-        )
-        .expect("scan");
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(
-            page.items[0]["hl"],
-            Value::Null,
-            "the newest row is not annotated"
-        );
+        let page = tr
+            .query_scan(
+                &StateAnnotations {
+                    db: &s,
+                    notes: None,
+                },
+                &PageQuery::default(),
+                &query,
+                None,
+                None,
+                1,
+                &mut |_, _| false,
+            )
+            .expect("scan");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].1, "", "the newest row is not annotated");
         assert!(page.next.is_some(), "a full page leaves a cursor");
         assert_eq!(scan_ids(&tr, &s, &format!("id:{a}")), [a]);
         tr.close().expect("close");
@@ -2768,10 +2367,17 @@ mod tests {
             kage_query::Query::parse("resp:needle OR status:404", kage_query::TextOpts::default())
                 .expect("query");
         let ids = [a.clone(), b, c.clone(), "1-404".to_owned()];
-        let (items, missing) = query_ids(&tr, &s, &ids, &query, &mut |m, d| {
-            deep_hit(&tr, m, d, true, None)
-        })
-        .expect("query");
+        let (items, missing) = tr
+            .query_ids(
+                &StateAnnotations {
+                    db: &s,
+                    notes: None,
+                },
+                &ids,
+                &query,
+                &mut |m, d| tr.deep_hit(m, d, true, None),
+            )
+            .expect("query");
         assert_eq!(items, [a, c]);
         assert_eq!(missing, 1);
         tr.close().expect("close");
@@ -2849,51 +2455,6 @@ mod tests {
         assert_eq!(find_ci("abc", ""), Some((0, 0)));
         assert_eq!(find_ci("xİy", "i̇"), Some((1, 3)));
         assert!(snippet("abc", "zz").is_none());
-    }
-
-    #[test]
-    fn grpc_frames_render_their_messages() {
-        // Field 1, length-delimited "hi".
-        let msg = [0x0a, 0x02, b'h', b'i'];
-        let body = kage_api::grpc::frame::encode_frames(&[msg.to_vec()]);
-        let (name, text) =
-            structured_view("application/grpc", &body, true, None, None).expect("a gRPC view");
-        assert_eq!(name, "grpc");
-        assert!(text.contains("// message 0"), "{text}");
-        assert!(text.contains("\"hi\""), "{text}");
-    }
-
-    #[test]
-    fn grpc_gzip_frames_render_their_messages() {
-        use kage_api::grpc::frame::{Compression, encode_frames_with};
-        let msg = [0x0a, 0x02, b'h', b'i'];
-        let body = encode_frames_with(&[msg.to_vec()], Compression::Gzip).expect("gzip frame");
-        let head = "HTTP/2 200\r\ncontent-type: application/grpc\r\nGRPC-Encoding: gzip\r\n";
-        let encoding = message_encoding(head, "application/grpc");
-        assert_eq!(encoding.as_deref(), Some("gzip"));
-        let (name, text) =
-            structured_view("application/grpc", &body, true, None, encoding.as_deref())
-                .expect("a gRPC view");
-        assert_eq!(name, "grpc");
-        assert!(text.contains("\"hi\""), "{text}");
-        assert!(structured_view("application/grpc", &body, true, None, None).is_none());
-    }
-
-    #[test]
-    fn msgpack_map_renders_as_json() {
-        let body = [0x81, 0xa1, b'a', 0x01];
-        let (name, text) = structured_view("application/msgpack", &body, true, None, None)
-            .expect("a msgpack view");
-        assert_eq!(name, "msgpack");
-        assert!(text.contains("\"a\": 1"), "{text}");
-    }
-
-    #[test]
-    fn undecodable_or_partial_bodies_have_no_view() {
-        // An array of two holding one element.
-        assert!(structured_view("application/msgpack", &[0x92, 0x01], true, None, None).is_none());
-        assert!(structured_view("application/msgpack", &[0x81, 0xa1], false, None, None).is_none());
-        assert!(structured_view("text/html", b"<p>", true, None, None).is_none());
     }
 
     #[tokio::test]

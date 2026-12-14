@@ -434,7 +434,7 @@ fn fresh(items: Vec<Row>, known: &mut Known) -> (Vec<Row>, bool) {
     let mut overlap = false;
     let mut new = Vec::with_capacity(items.len());
     for row in items {
-        let host = super::traffic::hostname(&row.url);
+        let host = kage_query::url::hostname(&row.url);
         if known.insert_host(&row.id, &host) {
             new.push(row);
         } else {

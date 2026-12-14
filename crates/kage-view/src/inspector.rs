@@ -1,10 +1,11 @@
 //! What the Inspector rail lists for an HTTP message: start-line attributes, query, body
 //! and cookie parameters, headers.
 
+use kage_http::msg;
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
-use super::{httpx, pretty::content_type_of};
+use crate::pretty::content_type_of;
 
 /// Body bytes parsed for parameters.
 const BODY_MAX: usize = 1024 * 1024;
@@ -16,16 +17,23 @@ const PART_PREVIEW: usize = 200;
 
 /// The parts of one message the Inspector lists.
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct Facts {
+pub struct Facts {
+    /// A request (its start line does not begin with `HTTP/`).
     pub request: bool,
     /// A WebSocket frame: attributes and body only.
     pub frame: bool,
+    /// Start-line attributes (method, path and protocol; or protocol, status and reason), or a
+    /// frame's type, size and JSON validity.
     pub attrs: Vec<(&'static str, String)>,
+    /// Decoded query parameters.
     pub query: Vec<(String, String)>,
     /// `Form`, `JSON` or `Multipart`; `""` without body parameters.
     pub body_kind: &'static str,
+    /// Body parameters; JSON leaves under their flattened path.
     pub body: Vec<(String, String)>,
+    /// Request cookies, or the name and value of each response `Set-Cookie`.
     pub cookies: Vec<(String, String)>,
+    /// The header lines, in order.
     pub headers: Vec<(String, String)>,
 }
 
@@ -92,7 +100,7 @@ fn multipart(content_type: &str, body: &str) -> Vec<(String, String)> {
         .filter(|part| !part.starts_with("--"))
         .filter_map(|part| {
             let part = part.strip_prefix("\r\n").or(part.strip_prefix('\n'))?;
-            let parsed = httpx::parse(part);
+            let parsed = msg::parse(part);
             // `parse` takes the first line as a start line; a part has headers only.
             let first = parsed
                 .start
@@ -119,8 +127,8 @@ fn multipart(content_type: &str, body: &str) -> Vec<(String, String)> {
 }
 
 /// The facts of an HTTP message `text` (request or response).
-pub(super) fn facts(text: &str) -> Facts {
-    let parsed = httpx::parse(text);
+pub fn facts(text: &str) -> Facts {
+    let parsed = msg::parse(text);
     let request = !parsed.start.starts_with("HTTP/");
     let mut parts = parsed.start.splitn(3, ' ');
     let (first, second, third) = (
@@ -180,7 +188,7 @@ pub(super) fn facts(text: &str) -> Facts {
 
 /// The facts of a WebSocket frame: its type, size and JSON validity, and a JSON body's
 /// fields. `bytes` are a binary frame's bytes (`text` is then their base64 or text form).
-pub(super) fn frame_facts(text: &str, bytes: Option<&[u8]>) -> Facts {
+pub fn frame_facts(text: &str, bytes: Option<&[u8]>) -> Facts {
     let size = bytes.map_or(text.len(), <[u8]>::len);
     let json = serde_json::from_str::<Value>(text.trim()).ok();
     let mut facts = Facts {

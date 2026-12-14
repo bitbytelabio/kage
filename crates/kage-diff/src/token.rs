@@ -13,10 +13,15 @@
 //!
 //! The estimate is only as good as the sample: fewer than 100 tokens is indicative, and the
 //! FIPS tests need at least 20 000 bits.
+//!
+//! [`Extract`] reads a token out of a response; [`report_value`] is a report as JSON, and
+//! [`redact_report`] removes from it what spells out the tokens.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use regex::Regex;
 use serde::Serialize;
+use serde_json::{Value, json};
 
 /// Significance level of the per-position tests.
 pub const SIGNIFICANCE: f64 = 0.01;
@@ -891,6 +896,178 @@ fn ln_gamma(x: f64) -> f64 {
     0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
 }
 
+/// Longest token an [`Extract`] returns, in chars.
+pub const MAX_TOKEN: usize = 1024;
+/// Character positions and failing bits a [`report_value`] lists without `full`.
+const SHOWN_DETAIL: usize = 16;
+
+/// Where a token sits in a response: a cookie, a header or the body, optionally narrowed by a
+/// JSON pointer and a regex (group 1, else the whole match).
+#[derive(Clone, Debug, Default)]
+pub struct Extract {
+    /// The value of the `Set-Cookie` cookie of that name.
+    pub cookie: Option<String>,
+    /// The first header of that name (any case).
+    pub header: Option<String>,
+    /// A JSON pointer (`/a/b`) into the cookie, header or body text.
+    pub json: Option<String>,
+    pub regex: Option<Regex>,
+}
+
+impl Extract {
+    /// An extractor of the `cookie` or the `header` (at most one; else the body), narrowed by
+    /// `pointer` (`/a/b`, or dotted `a.b`) and `regex`. Refused when the regex does not
+    /// compile or nothing says where the token is.
+    pub fn new(
+        cookie: Option<String>,
+        header: Option<String>,
+        pointer: Option<String>,
+        regex: Option<&str>,
+    ) -> Result<Self, String> {
+        let regex = regex
+            .map(|r| Regex::new(r).map_err(|e| format!("regex: {e}")))
+            .transpose()?;
+        let json = pointer.map(|p| {
+            if p.starts_with('/') {
+                p
+            } else {
+                format!("/{}", p.replace('.', "/"))
+            }
+        });
+        if cookie.is_some() && header.is_some() {
+            return Err("pass only one of cookie or header".to_owned());
+        }
+        if cookie.is_none() && header.is_none() && json.is_none() && regex.is_none() {
+            return Err("say where the token is: cookie, header, pointer or regex".to_owned());
+        }
+        Ok(Self {
+            cookie,
+            header,
+            json,
+            regex,
+        })
+    }
+
+    /// Whether the token is in the body (else the response headers are enough).
+    #[must_use]
+    pub fn reads_body(&self) -> bool {
+        self.cookie.is_none() && self.header.is_none()
+    }
+
+    /// The token in a response, if present: trimmed, at most [`MAX_TOKEN`] chars.
+    #[must_use]
+    pub fn apply(&self, headers: &[(String, String)], body: &[u8]) -> Option<String> {
+        let mut text = if let Some(c) = &self.cookie {
+            headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                .find_map(|(_, v)| {
+                    let pair = v.split(';').next()?;
+                    let (k, val) = pair.split_once('=')?;
+                    (k.trim() == c).then(|| val.trim().trim_matches('"').to_owned())
+                })?
+        } else if let Some(h) = &self.header {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(h))
+                .map(|(_, v)| v.clone())?
+        } else {
+            String::from_utf8_lossy(body).into_owned()
+        };
+        if let Some(p) = &self.json {
+            let v: Value = serde_json::from_str(&text).ok()?;
+            text = match v.pointer(p)? {
+                Value::String(s) => s.clone(),
+                Value::Null => return None,
+                other => other.to_string(),
+            };
+        }
+        if let Some(re) = &self.regex {
+            let caps = re.captures(&text)?;
+            text = caps.get(1).or_else(|| caps.get(0))?.as_str().to_owned();
+        }
+        let t = text.trim();
+        (!t.is_empty()).then(|| t.chars().take(MAX_TOKEN).collect())
+    }
+}
+
+/// The headers of a response head (`HTTP/1.1 200 OK\nName: value…`), names and values
+/// trimmed.
+#[must_use]
+pub fn head_pairs(head: &str) -> Vec<(String, String)> {
+    head.lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect()
+}
+
+/// The names of the cookies a response's `headers` set, in order (a repeat right after
+/// itself listed once).
+#[must_use]
+pub fn set_cookie_names(headers: &[(String, String)]) -> Vec<String> {
+    let mut names: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, v)| v.split_once('=').map(|(n, _)| n.trim().to_owned()))
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.dedup();
+    names
+}
+
+/// The regex (for [`Extract`]) that reads the value of the HTML form field `name`, as in a
+/// hidden CSRF token.
+#[must_use]
+pub fn form_regex(name: &str) -> String {
+    format!(r#"name="{}"[^>]*value="([^"]*)""#, regex::escape(name))
+}
+
+/// The report of `tokens` as JSON, every bit position listed when `full`; without `full`
+/// only the failing character positions and at most 16 of them, and of the failing bits.
+#[must_use]
+pub fn report_value<S: AsRef<str>>(tokens: &[S], full: bool) -> Value {
+    let r = analyze_tokens_with(tokens, full);
+    let mut v = serde_json::to_value(&r).unwrap_or_default();
+    if !full {
+        if let Some(d) = v
+            .pointer_mut("/char_level/detail")
+            .and_then(Value::as_array_mut)
+        {
+            d.retain(|p| p["pass"] == json!(false));
+            d.truncate(SHOWN_DETAIL);
+        }
+        if let Some(d) = v
+            .pointer_mut("/bit_level/failing")
+            .and_then(Value::as_array_mut)
+        {
+            d.truncate(SHOWN_DETAIL);
+        }
+    }
+    v
+}
+
+/// Removes from a [`report_value`] what spells out the analysed tokens: the alphabet, and
+/// which value a biased bit leans to (a bit every token shares is that bit of every token).
+/// The bias stays, as `bias` = |2·ones − 1|.
+pub fn redact_report(v: &mut Value) {
+    if let Some(o) = v.as_object_mut() {
+        o.remove("alphabet");
+    }
+    for list in ["/bit_level/failing", "/bit_level/all"] {
+        let Some(d) = v.pointer_mut(list).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for p in d {
+            if let Some(o) = p.as_object_mut()
+                && let Some(ones) = o.remove("ones").and_then(|x| x.as_f64())
+            {
+                o.insert("bias".to_owned(), json!((2.0 * ones - 1.0).abs()));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,5 +1397,149 @@ mod tests {
         let r = analyze_tokens(&weak);
         assert!(r.entropy_bits < 16.0, "{}", r.entropy_bits);
         assert_eq!(r.rating, "extremely poor");
+    }
+
+    fn extract(
+        cookie: Option<&str>,
+        header: Option<&str>,
+        pointer: Option<&str>,
+        regex: Option<&str>,
+    ) -> Result<Extract, String> {
+        Extract::new(
+            cookie.map(str::to_owned),
+            header.map(str::to_owned),
+            pointer.map(str::to_owned),
+            regex,
+        )
+    }
+
+    #[test]
+    fn extracts_cookie_header_json_and_regex() {
+        let headers = vec![
+            ("Set-Cookie".to_owned(), "other=1; Path=/".to_owned()),
+            (
+                "set-cookie".to_owned(),
+                "SID=\"abc123\"; HttpOnly".to_owned(),
+            ),
+            ("X-Token".to_owned(), "tok-77".to_owned()),
+        ];
+        let body = br#"{"data":{"token":"zz9"},"n":5}"#;
+        let got = |e: Result<Extract, String>| e.expect("extractor").apply(&headers, body);
+        assert_eq!(
+            got(extract(Some("SID"), None, None, None)).as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            got(extract(None, Some("x-token"), None, Some("tok-(\\d+)"))).as_deref(),
+            Some("77")
+        );
+        assert_eq!(
+            got(extract(None, None, Some("data.token"), None)).as_deref(),
+            Some("zz9")
+        );
+        assert_eq!(
+            got(extract(None, None, Some("/n"), None)).as_deref(),
+            Some("5")
+        );
+        assert_eq!(got(extract(Some("missing"), None, None, None)), None);
+        assert!(!extract(Some("SID"), None, None, None).unwrap().reads_body());
+        assert!(extract(None, None, Some("/n"), None).unwrap().reads_body());
+        assert_eq!(
+            extract(None, None, None, None).unwrap_err(),
+            "say where the token is: cookie, header, pointer or regex"
+        );
+        assert_eq!(
+            extract(Some("a"), Some("b"), None, None).unwrap_err(),
+            "pass only one of cookie or header"
+        );
+        assert!(
+            extract(None, None, None, Some("("))
+                .unwrap_err()
+                .starts_with("regex: ")
+        );
+    }
+
+    #[test]
+    fn extracted_tokens_are_capped() {
+        let long = "a".repeat(MAX_TOKEN + 10);
+        let e = extract(None, None, None, Some(".+")).unwrap();
+        assert_eq!(
+            e.apply(&[], long.as_bytes()).map(|t| t.chars().count()),
+            Some(MAX_TOKEN)
+        );
+    }
+
+    #[test]
+    fn token_locations() {
+        let headers = head_pairs(
+            "HTTP/1.1 200 OK\nSet-Cookie: sid=abc; Path=/\r\nset-cookie: csrf=1\nX-A: b=c",
+        );
+        assert_eq!(headers[2], ("X-A".to_owned(), "b=c".to_owned()));
+        assert_eq!(set_cookie_names(&headers), ["sid", "csrf"]);
+        assert_eq!(
+            form_regex("csrf.token"),
+            r#"name="csrf\.token"[^>]*value="([^"]*)""#
+        );
+        let html = r#"<input type="hidden" name="csrf.token" value="t0k">"#;
+        let re = form_regex("csrf.token");
+        let e = extract(None, None, None, Some(re.as_str())).unwrap();
+        assert_eq!(e.apply(&[], html.as_bytes()).as_deref(), Some("t0k"));
+    }
+
+    #[test]
+    fn reports_hex_and_numeric_tokens() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let tokens: Vec<String> = (0..200)
+            .map(|_| {
+                (0..2)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        format!("{state:016x}")
+                    })
+                    .collect()
+            })
+            .collect();
+        let r = report_value(&tokens, false);
+        assert_eq!(r["encoding"], "hex", "{r}");
+        assert!(
+            r["char_level"]["detail"]
+                .as_array()
+                .is_none_or(|d| d.len() <= SHOWN_DETAIL)
+        );
+        let numeric: Vec<String> = (1..=50).map(|i| i.to_string()).collect();
+        let r = report_value(&numeric, false);
+        assert_eq!(r["numeric"]["increasing"], true, "{r}");
+    }
+
+    #[test]
+    fn a_redacted_report_does_not_spell_out_the_tokens() {
+        // A constant prefix makes constant bits: each one spells out that bit of every token.
+        let toks: Vec<String> = (0..300u32)
+            .map(|i| format!("abc0{:08x}", i.wrapping_mul(2_654_435_761)))
+            .collect();
+        let mut v = report_value(&toks, true);
+        redact_report(&mut v);
+        assert!(v.get("alphabet").is_none(), "{v}");
+        let all = v["bit_level"]["all"]
+            .as_array()
+            .expect("every bit with full");
+        assert_eq!(all.len() as u64, v["bit_level"]["bits"].as_u64().unwrap());
+        assert!(
+            all.iter()
+                .all(|p| p.get("ones").is_none() && p.get("bias").is_some()),
+            "{v}"
+        );
+        assert!(report_value(&toks, false)["bit_level"].get("all").is_none());
+        let failing = v["bit_level"]["failing"].as_array().expect("failing bits");
+        assert!(!failing.is_empty(), "{v}");
+        for p in failing {
+            assert!(p.get("ones").is_none(), "{p}");
+            let bias = p["bias"].as_f64().expect("bias");
+            assert!((0.0..=1.0).contains(&bias), "{p}");
+        }
+        assert_eq!(failing[0]["pos"], json!(0));
+        assert_eq!(failing[0]["bias"], json!(1.0));
     }
 }

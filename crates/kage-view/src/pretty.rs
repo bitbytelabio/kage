@@ -1,15 +1,15 @@
 //! Pretty-printing of message bodies by content type: JSON (with GraphQL requests), GraphQL,
-//! XML and HTML, JavaScript and CSS.
+//! XML and HTML, JavaScript and CSS; the readable text of an HTML page; and what a
+//! `Content-Type` says about saving or decoding a body.
 
+use kage_http::msg;
 use serde_json::Value;
 
-use super::httpx;
-
 /// Bodies longer than this show raw.
-const PRETTY_MAX: usize = 2 * 1024 * 1024;
+pub const PRETTY_MAX: usize = 2 * 1024 * 1024;
 
 /// The `Content-Type` value of `headers`, `""` without one.
-pub(super) fn content_type_of(headers: &[(String, String)]) -> &str {
+pub fn content_type_of(headers: &[(String, String)]) -> &str {
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
@@ -17,7 +17,7 @@ pub(super) fn content_type_of(headers: &[(String, String)]) -> &str {
 }
 
 /// `body` pretty-printed for `content_type` (or what it looks like), `None` to show it raw.
-pub(super) fn pretty_body(content_type: &str, body: &str) -> Option<String> {
+pub fn pretty_body(content_type: &str, body: &str) -> Option<String> {
     if body.len() > PRETTY_MAX {
         return None;
     }
@@ -47,12 +47,43 @@ pub(super) fn pretty_body(content_type: &str, body: &str) -> Option<String> {
 }
 
 /// The head of `text` (an editable message) and its body pretty-printed.
-pub(super) fn pretty_message(text: &str) -> String {
-    let parsed = httpx::parse(text);
+pub fn pretty_message(text: &str) -> String {
+    let parsed = msg::parse(text);
     let head = &text[..text.len() - parsed.body.len()];
     match pretty_body(content_type_of(&parsed.headers), &parsed.body) {
         Some(body) => format!("{head}{body}"),
         None => text.to_owned(),
+    }
+}
+
+/// Whether a body of `content_type` is protobuf (gRPC or bare).
+pub fn is_protobuf(content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    let ct = ct.split(';').next().unwrap_or_default().trim();
+    ct.starts_with("application/grpc")
+        || matches!(
+            ct,
+            "application/x-protobuf" | "application/protobuf" | "application/vnd.google.protobuf"
+        )
+}
+
+/// The file extension "Save body…" suggests for `content_type`.
+pub fn body_extension(content_type: &str) -> &'static str {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("json") {
+        "json"
+    } else if ct.contains("html") {
+        "html"
+    } else if ct.contains("xml") || ct.contains("svg") {
+        "xml"
+    } else if ct.contains("javascript") || ct.contains("ecmascript") {
+        "js"
+    } else if ct.contains("css") {
+        "css"
+    } else if ct.starts_with("text/") {
+        "txt"
+    } else {
+        "bin"
     }
 }
 
@@ -196,7 +227,7 @@ fn graphql_space(prev: Tok<'_>, tok: Tok<'_>, in_args: bool) -> bool {
 
 /// A GraphQL document with one field per line, nested selections indented and arguments
 /// kept on their field's line.
-pub(super) fn format_graphql(src: &str) -> String {
+pub fn format_graphql(src: &str) -> String {
     let mut out = String::with_capacity(src.len() * 2);
     let mut indent = 0usize;
     let mut parens = 0usize;
@@ -307,7 +338,7 @@ fn skip_past(s: &str, i: usize, end: &str) -> usize {
 }
 
 /// XML or HTML with one tag or text node per line, indented by element depth.
-pub(super) fn format_markup(src: &str) -> String {
+pub fn format_markup(src: &str) -> String {
     let mut out = String::with_capacity(src.len() * 2);
     let mut depth = 0usize;
     let line = |out: &mut String, depth: usize, s: &str| {
@@ -423,7 +454,7 @@ fn regex_end(chars: &[char], start: usize) -> usize {
 
 /// JavaScript (`js`) or CSS with a line per statement or declaration and blocks indented;
 /// `None` when it already has a line break every 200 bytes on average.
-pub(super) fn format_braces(src: &str, js: bool) -> Option<String> {
+pub fn format_braces(src: &str, js: bool) -> Option<String> {
     let lines = src.matches('\n').count();
     if lines > 0 && src.len() / lines <= 200 {
         return None;
@@ -538,7 +569,7 @@ pub(super) fn format_braces(src: &str, js: bool) -> Option<String> {
 /// The readable text of an HTML page: no `<script>`, `<style>` or `<noscript>` content,
 /// block elements on their own lines, entities decoded, blank runs collapsed, then each
 /// link's `href` under `Links:`.
-pub(super) fn html_text(html: &str) -> String {
+pub fn html_text(html: &str) -> String {
     const BLOCKS: &[&str] = &[
         "p",
         "div",
@@ -838,12 +869,21 @@ mod tests {
         );
         assert_eq!(pretty_message("GET / HTTP/1.1\n\nx"), "GET / HTTP/1.1\n\nx");
     }
+
+    #[test]
+    fn body_kinds() {
+        assert!(is_protobuf("application/grpc+proto"));
+        assert!(is_protobuf("application/x-protobuf; charset=x"));
+        assert!(!is_protobuf("application/json"));
+        assert_eq!(body_extension("application/json; charset=utf-8"), "json");
+        assert_eq!(body_extension("image/png"), "bin");
+        assert_eq!(body_extension("text/plain"), "txt");
+    }
 }
 
 #[cfg(test)]
 mod html_text_tests {
     use super::*;
-    use std::prelude::v1::test;
 
     #[test]
     fn page_text_drops_scripts_and_lists_links() {

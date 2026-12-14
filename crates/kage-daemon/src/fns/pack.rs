@@ -905,10 +905,10 @@ mod tests {
         // Importing into a target with `sqli` disabled still restores the finding, its dedup key,
         // triage state/note, and announces an `issue` event.
         let dst = super::super::jobs::tests::TestDaemon::new("pack-dst");
-        let mut cfg = dst.d.config.get().scan;
+        let mut cfg = dst.d.config.get().scan.policy;
         cfg.disabled.push("sqli".to_owned());
         *dst.d.passive.policy.write().unwrap() =
-            std::sync::Arc::new(super::super::issues::ScanPolicy::build(&cfg).unwrap());
+            std::sync::Arc::new(kage_scan::policy::ScanPolicy::build(&cfg).unwrap());
         let mut rx = dst.d.events.subscribe();
 
         let rep = import(&dst.cx, &Args::new("pack.import", &json!({"data": &data})))

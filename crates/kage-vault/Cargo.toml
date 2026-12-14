@@ -8,10 +8,20 @@ repository.workspace = true
 description = "kage's account vault for security testing: identities, secrets, HOTP/TOTP, a bendable software passkey authenticator, masking, audit and placeholders"
 
 [features]
-default = ["store"]
-# The SQLite vault, QR enrolment and the passkey authenticator. Without it only the OTP
-# algorithms are built (kage-hook's `totp` uses them).
-store = ["dep:regex", "dep:rusqlite", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:getrandom", "dep:kage-view", "dep:rqrr", "dep:image", "dep:percent-encoding", "dep:aws-lc-rs", "dep:ciborium", "dep:coset", "dep:base64", "dep:hex", "dep:age"]
+# Without any feature only the OTP algorithms are built (kage-hook's `totp` uses them).
+default = ["store", "bundle"]
+# `otpauth://` URIs.
+otpauth = ["dep:percent-encoding", "dep:serde", "dep:hex", "dep:thiserror"]
+# QR enrolment: `otpauth::qr_decode` (PNG and JPEG).
+qr = ["otpauth", "dep:rqrr", "dep:image"]
+# `{{kind:arg}}` placeholders and the masked display form of secrets.
+template = ["dep:regex", "dep:kage-view"]
+# The software passkey authenticator as pure functions over a `PasskeyRecord`.
+passkey = ["dep:aws-lc-rs", "dep:ciborium", "dep:coset", "dep:base64", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:getrandom"]
+# `.kpack` account bundles.
+bundle = ["store", "dep:age"]
+# The SQLite vault with sealing and the FUJIN import.
+store = ["otpauth", "qr", "template", "passkey", "dep:rusqlite", "dep:hex"]
 
 [dependencies]
 age = { workspace = true, optional = true }

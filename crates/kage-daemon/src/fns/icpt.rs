@@ -5,48 +5,18 @@
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use kage_engine::Headers;
-use kage_hook::{Filter, FilterInput};
-use kage_proxy::{Hold, HoldCtx, InterceptConfig, InterceptEdit, InterceptItem, InterceptPhase};
+use kage_hook::Filter;
+use kage_proxy::{
+    Hold, HoldCtx, InterceptConfig, InterceptEdit, InterceptItem, InterceptPhase, PhaseRules,
+};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{Handle, Kind, fence, redact_head, wrap};
 use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::daemon::{Cx, Daemon};
-
-/// How long one owner's Rhai filter may run on one item.
-const FILTER_BUDGET: Duration = Duration::from_millis(50);
-
-/// The matchers one phase of an owner holds by.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PhaseRules {
-    /// Hold out-of-scope URLs too.
-    pub scope_all: bool,
-    /// Host names (exact or `*.suffix`, lower case); empty: any.
-    pub hosts: Vec<String>,
-    /// Host names never held (same patterns); wins over `hosts`.
-    pub skip_hosts: Vec<String>,
-    /// Upper-case methods; empty: any.
-    pub methods: Vec<String>,
-    /// Matched against the whole URL.
-    pub url_regex: Option<Regex>,
-    /// A Rhai flow filter (see `kage_hook::Filter`).
-    pub filter: Option<Filter>,
-    /// WebSocket messages: only those the client sent (`true`) or the server sent; `None`:
-    /// both.
-    pub ws_from_client: Option<bool>,
-}
-
-impl PhaseRules {
-    fn host_ok(&self, host: &str) -> bool {
-        (self.hosts.is_empty() || self.hosts.iter().any(|h| host_matches(h, host)))
-            && !self.skip_hosts.iter().any(|h| host_matches(h, host))
-    }
-}
 
 /// One session's intercept settings.
 #[derive(Debug, Clone, Default)]
@@ -85,84 +55,8 @@ impl Owner {
 
     /// Whether this owner holds the item (its source and scope already checked).
     fn matches(&self, ctx: &HoldCtx<'_>, url: &str) -> bool {
-        let r = self.rules_for(ctx.phase);
-        let req = &ctx.flow.request;
-        // A plain WebSocket inside CONNECT shows (and matches) as its GET handshake.
-        let method =
-            if ctx.phase == InterceptPhase::Ws && req.method.eq_ignore_ascii_case("CONNECT") {
-                "GET"
-            } else {
-                req.method.as_str()
-            };
-        if !self.wants_phase(ctx.phase)
-            || !r.host_ok(&kage_engine::uri_hostname(&req.url).to_ascii_lowercase())
-            || (!r.methods.is_empty() && !r.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
-            || r.url_regex.as_ref().is_some_and(|re| !re.is_match(url))
-        {
-            return false;
-        }
-        if ctx.phase == InterceptPhase::Ws
-            && let (Some(want), Some(w)) = (r.ws_from_client, ctx.ws)
-            && w.from_client != want
-        {
-            return false;
-        }
-        let Some(f) = &r.filter else {
-            return true;
-        };
-        let req_headers = pairs(&req.header);
-        let (status, resp_headers, resp_body) = match (ctx.phase, ctx.flow.response.as_ref()) {
-            (InterceptPhase::Response, Some(r)) => (
-                i64::from(r.status_code),
-                pairs(&r.header),
-                r.body.as_deref().unwrap_or_default(),
-            ),
-            _ => (0, Vec::new(), &[][..]),
-        };
-        let input = FilterInput {
-            phase: match ctx.phase {
-                InterceptPhase::Request => "request",
-                InterceptPhase::Response => "response",
-                InterceptPhase::Ws => "ws",
-            },
-            tag: ctx.tag,
-            origin: "proxy",
-            method,
-            url,
-            req_headers: &req_headers,
-            req_body: &req.body,
-            status,
-            resp_headers: &resp_headers,
-            resp_body,
-            ws: ctx
-                .ws
-                .map(|w| (w.from_client, w.binary, w.content.as_slice())),
-        };
-        f.matches(&input, Some(Instant::now() + FILTER_BUDGET))
-            .unwrap_or(false)
+        self.wants_phase(ctx.phase) && self.rules_for(ctx.phase).matches(ctx, url)
     }
-}
-
-/// `host` is `pattern` or, for `*.suffix`, the suffix or one of its subdomains.
-fn host_matches(pattern: &str, host: &str) -> bool {
-    match pattern.strip_prefix("*.") {
-        Some(suffix) => {
-            host == suffix
-                || host
-                    .strip_suffix(suffix)
-                    .is_some_and(|rest| rest.ends_with('.'))
-        }
-        None => host == pattern,
-    }
-}
-
-fn pairs(h: &Headers) -> Vec<(String, String)> {
-    h.iter()
-        .flat_map(|(k, vs)| {
-            vs.iter()
-                .map(move |v| (k.to_owned(), String::from_utf8_lossy(v).into_owned()))
-        })
-        .collect()
 }
 
 fn apply(d: &Daemon) {
@@ -975,6 +869,8 @@ pub(crate) fn forget(d: &Daemon, session: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -1008,32 +904,6 @@ mod tests {
             Some(120)
         );
         assert_eq!(std::iter::empty::<u64>().fold(None, merge_timeout), None);
-    }
-
-    #[test]
-    fn host_patterns() {
-        let o = PhaseRules {
-            hosts: vec!["*.example.com".into(), "api.test".into()],
-            ..PhaseRules::default()
-        };
-        assert!(o.host_ok("a.example.com"));
-        assert!(o.host_ok("example.com"));
-        assert!(o.host_ok("api.test"));
-        assert!(!o.host_ok("badexample.com"));
-        assert!(PhaseRules::default().host_ok("anything"));
-        let skip = PhaseRules {
-            skip_hosts: vec!["*.google.com".into()],
-            ..PhaseRules::default()
-        };
-        assert!(!skip.host_ok("www.google.com"));
-        assert!(!skip.host_ok("google.com"));
-        assert!(skip.host_ok("example.org"));
-        assert!(skip.host_ok("notgoogle.com"));
-        let both = PhaseRules {
-            hosts: vec!["*.google.com".into()],
-            ..skip
-        };
-        assert!(!both.host_ok("a.google.com"), "skip_host wins over host");
     }
 
     fn owner(v: &Value) -> Result<Owner, CallError> {

@@ -1123,7 +1123,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             blocking(cx, move |cx| {
                 let a = Args::new("passkey.register", &v);
                 let p = find_passkey(&cx.d.vault, &a, "passkey")?;
-                cx.d.vault.passkey_register(&p, &ceremony(&a)?).map_err(vault_err)
+                passkey::register(&p, &ceremony(&a)?).map_err(vault_err)
             })
         },
     );

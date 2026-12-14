@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 
 use crate::otp::{self, Algorithm};
 use crate::otpauth::{OtpKind, OtpSpec};
+use crate::record::PasskeyRecord;
 use crate::seal::{SealError, SealKey};
+use crate::template::mask;
+use crate::util::{Result, VaultError};
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS accounts (
@@ -111,29 +114,6 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Vault failures.
-#[derive(Debug, thiserror::Error)]
-pub enum VaultError {
-    #[error("{0} not found")]
-    NotFound(String),
-    #[error("{0} already exists")]
-    Exists(String),
-    #[error("{0}")]
-    Invalid(String),
-    #[error(
-        "the vault is sealed and its key is unavailable (set KAGE_VAULT_KEY or restore _vault/vault.key)"
-    )]
-    Sealed,
-    #[error(transparent)]
-    Db(#[from] rusqlite::Error),
-    #[error(transparent)]
-    Seal(#[from] SealError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
-
-pub type Result<T, E = VaultError> = std::result::Result<T, E>;
-
 /// A test identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -211,80 +191,6 @@ pub const SECRET_KINDS: &[&str] = &[
     "other",
 ];
 
-/// A stored passkey: every field the authenticator keeps, all writable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PasskeyRecord {
-    pub id: i64,
-    pub account: String,
-    pub rp_id: String,
-    #[serde(with = "b64u")]
-    pub credential_id: Vec<u8>,
-    #[serde(with = "b64u")]
-    pub user_handle: Vec<u8>,
-    pub user_name: String,
-    /// COSE algorithm: -7 ES256, -8 EdDSA, -257 RS256.
-    pub alg: i64,
-    #[serde(skip_serializing, default)]
-    pub private_key_pkcs8: Vec<u8>,
-    #[serde(with = "b64u")]
-    pub public_key_cose: Vec<u8>,
-    /// `None`: the authenticator keeps no counter (always 0).
-    pub sign_count: Option<u32>,
-    #[serde(with = "b64u")]
-    pub aaguid: Vec<u8>,
-    pub be: bool,
-    pub bs: bool,
-    pub discoverable: bool,
-    #[serde(with = "b64u_opt")]
-    pub large_blob: Option<Vec<u8>>,
-    /// `vault`, `browser` or `import`.
-    pub origin: String,
-    pub created: i64,
-    pub last_used: Option<i64>,
-}
-
-mod b64u {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(crate) fn serialize<S: Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&URL_SAFE_NO_PAD.encode(b))
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        let s = String::deserialize(d)?;
-        URL_SAFE_NO_PAD
-            .decode(s.trim_end_matches('='))
-            .map_err(serde::de::Error::custom)
-    }
-}
-
-mod b64u_opt {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(crate) fn serialize<S: Serializer>(b: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
-        match b {
-            Some(b) => s.serialize_some(&URL_SAFE_NO_PAD.encode(b)),
-            None => s.serialize_none(),
-        }
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<Option<Vec<u8>>, D::Error> {
-        Option::<String>::deserialize(d)?
-            .map(|s| {
-                URL_SAFE_NO_PAD
-                    .decode(s.trim_end_matches('='))
-                    .map_err(serde::de::Error::custom)
-            })
-            .transpose()
-    }
-}
-
 /// One audit row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuditRow {
@@ -306,54 +212,6 @@ pub struct VaultStatus {
     pub otp: i64,
     pub passkeys: i64,
     pub schema: String,
-}
-
-/// The masked display form of a secret.
-pub fn mask(kind: &str, value: &[u8]) -> String {
-    kage_view::mask_secret(kind, value)
-}
-
-/// A random password of `len` characters (letters, digits, symbols; at least one of each
-/// class when `len >= 4`).
-pub fn gen_password(len: usize) -> Result<String> {
-    const LOWER: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
-    const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
-    const DIGIT: &[u8] = b"23456789";
-    const SYM: &[u8] = b"!#%+-=?@_";
-    let len = len.clamp(4, 256);
-    let all: Vec<u8> = [LOWER, UPPER, DIGIT, SYM].concat();
-    let mut out = Vec::with_capacity(len);
-    for class in [LOWER, UPPER, DIGIT, SYM] {
-        out.push(class[rand_below(class.len())?]);
-    }
-    while out.len() < len {
-        out.push(all[rand_below(all.len())?]);
-    }
-    // Fisher–Yates: the four class characters end up anywhere.
-    for i in (1..len).rev() {
-        out.swap(i, rand_below(i + 1)?);
-    }
-    Ok(String::from_utf8(out).expect("ASCII alphabet"))
-}
-
-/// A uniform index in `0..n` (`1 <= n <= 2^32`): rejection sampling, so no index is favoured.
-fn rand_below(n: usize) -> Result<usize> {
-    let n = u64::try_from(n).expect("usize fits u64");
-    let zone = (1u64 << 32) / n * n;
-    loop {
-        let r =
-            u64::from(getrandom::u32().map_err(|e| VaultError::Invalid(format!("random: {e}")))?);
-        if r < zone {
-            return Ok(usize::try_from(r % n).expect("below n"));
-        }
-    }
-}
-
-/// Random bytes.
-pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
-    let mut b = vec![0u8; n];
-    getrandom::fill(&mut b).map_err(|e| VaultError::Invalid(format!("random: {e}")))?;
-    Ok(b)
 }
 
 /// Writes `vault.key` (0600) durably and without clobbering one: the key goes to a fresh
@@ -1713,6 +1571,7 @@ impl Vault {
 mod tests {
     use super::*;
     use crate::seal::is_sealed;
+    use crate::util::gen_password;
 
     #[test]
     fn mask_generation_bumps_on_secret_writes() {
@@ -1725,25 +1584,6 @@ mod tests {
         v.secret_rm(None, "t1").unwrap();
         assert!(v.mask_generation() > g1);
         let _ = fs::remove_dir_all(d);
-    }
-
-    #[test]
-    fn gen_password_holds_every_class_at_every_length() {
-        let classes: [&[u8]; 4] = [
-            b"abcdefghijkmnopqrstuvwxyz",
-            b"ABCDEFGHJKLMNPQRSTUVWXYZ",
-            b"23456789",
-            b"!#%+-=?@_",
-        ];
-        for len in [0, 1, 4, 5, 6, 7, 8, 9, 16, 24, 256, 300] {
-            for _ in 0..200 {
-                let pw = gen_password(len).expect("random");
-                assert_eq!(pw.len(), len.clamp(4, 256), "{pw}");
-                for class in classes {
-                    assert!(pw.bytes().any(|b| class.contains(&b)), "{pw} lacks a class");
-                }
-            }
-        }
     }
 
     #[test]

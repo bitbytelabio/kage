@@ -24,13 +24,13 @@ use gpui::{
     *,
 };
 
-use kage_query::{TextOpts, Tri};
+use kage_http::msg::Snippet;
+use kage_query::{TextOpts, Tri, url::hostname};
 
 use super::super::{
     actions::{DeleteRows, SelectAllRows, SendToIntruder, SendToRepeater},
     events, field, fill,
     grid::{self, Grid, GridRow},
-    httpx::Snippet,
     live::{self, Page, Row},
     message::{MessageView, Part},
     preferences::{Tool, ViewPrefs},
@@ -626,7 +626,7 @@ impl HistoryTable {
                 url: t.url.clone(),
             })
             .collect();
-        let mut hosts: Vec<String> = targets.iter().map(|t| traffic::hostname(&t.url)).collect();
+        let mut hosts: Vec<String> = targets.iter().map(|t| hostname(&t.url)).collect();
         hosts.sort_unstable();
         hosts.dedup();
         let hosts: Rc<[String]> = hosts.into();
@@ -958,7 +958,7 @@ impl TableDelegate for HistoryTable {
             .rows
             .get(row_ix)
             .and_then(|&n| self.src(cx).get(n))
-            .map(|r| traffic::hostname(&r.url))
+            .map(|r| hostname(&r.url))
         else {
             return menu;
         };
@@ -3231,7 +3231,7 @@ mod tests {
             &Removal::Hosts(vec!["h1.test".to_owned(), "h3.test".to_owned()]),
         );
         assert!(rs.iter().all(|r| {
-            let h = traffic::hostname(&r.url);
+            let h = hostname(&r.url);
             h != "h1.test" && h != "h3.test"
         }));
         assert_eq!(rs.len(), 4);

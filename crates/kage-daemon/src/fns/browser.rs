@@ -402,7 +402,7 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
                 "Target.targetDestroyed" => Some(BridgeWork::Destroyed(
                     e.params["targetId"].as_str().unwrap_or_default().to_owned(),
                 )),
-                _ => webauthn::sync_of(&e).map(BridgeWork::Sync),
+                _ => webauthn::sync_of(&e.method, &e.params).map(BridgeWork::Sync),
             };
             if let Some(w) = work {
                 let _ = tx.send(w);
@@ -1118,12 +1118,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }
             let auth = auth.ok_or_else(|| CallError::runtime("the page has no virtual authenticator yet").with_hint("retry in a second"))?;
             let reset = a.bool("reset")?;
-            let bits = json!({
-                "authenticatorId": auth,
-                "isBadUP": !reset && a.bool("bad_up")?,
-                "isBadUV": !reset && a.bool("bad_uv")?,
-                "isBogusSignature": !reset && a.bool("bogus_signature")?,
-            });
+            let bits = webauthn::response_override_bits(
+                &auth,
+                !reset && a.bool("bad_up")?,
+                !reset && a.bool("bad_uv")?,
+                !reset && a.bool("bogus_signature")?,
+            );
             r.call(Some(&sid), "WebAuthn.setResponseOverrideBits", bits.clone()).await.map_err(browser_err)?;
             Ok(bits)
         },

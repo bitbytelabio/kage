@@ -22,7 +22,10 @@ use coset::{CborSerializable, CoseKey, CoseKeyBuilder, iana};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::store::{PasskeyRecord, Result, Vault, VaultError, random_bytes};
+#[cfg(feature = "store")]
+use crate::Vault;
+use crate::record::PasskeyRecord;
+use crate::util::{Result, VaultError, random_bytes};
 
 pub const FLAG_UP: u8 = 0x01;
 pub const FLAG_UV: u8 = 0x04;
@@ -365,150 +368,198 @@ fn default_flags(p: &PasskeyRecord) -> u8 {
     f
 }
 
+fn alg_of(p: &PasskeyRecord) -> Result<Alg> {
+    Alg::from_cose(p.alg).ok_or_else(|| invalid(format!("unsupported alg {}", p.alg)))
+}
+
+/// A new passkey record, not stored: `id` and `created` are 0 (the store assigns them). The
+/// key is generated unless `n` gives one; an empty credential id or user handle is random.
+pub fn build(n: &NewPasskey) -> Result<PasskeyRecord> {
+    if n.rp_id.trim().is_empty() {
+        return Err(invalid("rp id is empty"));
+    }
+    let pkcs8 = match &n.private_key_pkcs8 {
+        Some(k) => k.clone(),
+        None => generate_pkcs8(n.alg)?,
+    };
+    let cose = cose_public_key(n.alg, &pkcs8)?;
+    let aaguid = if n.aaguid.is_empty() {
+        vec![0u8; 16]
+    } else {
+        n.aaguid.clone()
+    };
+    if aaguid.len() != 16 {
+        return Err(invalid("aaguid must be 16 bytes"));
+    }
+    let credential_id = if n.credential_id.is_empty() {
+        random_bytes(16)?
+    } else {
+        n.credential_id.clone()
+    };
+    let user_handle = if n.user_handle.is_empty() {
+        random_bytes(16)?
+    } else {
+        n.user_handle.clone()
+    };
+    Ok(PasskeyRecord {
+        id: 0,
+        account: n.account.clone(),
+        rp_id: n.rp_id.trim().to_owned(),
+        credential_id,
+        user_handle,
+        user_name: n.user_name.clone(),
+        alg: n.alg.cose(),
+        private_key_pkcs8: pkcs8,
+        public_key_cose: cose,
+        sign_count: n.sign_count,
+        aaguid,
+        be: n.be,
+        bs: n.bs,
+        discoverable: n.discoverable,
+        large_blob: None,
+        origin: n.origin.clone(),
+        created: 0,
+        last_used: None,
+    })
+}
+
+/// A registration response (`navigator.credentials.create` result JSON) for `p`.
+pub fn register(p: &PasskeyRecord, c: &Ceremony) -> Result<Value> {
+    let alg = alg_of(p)?;
+    let cd = match &c.client_data {
+        Some(raw) => raw.clone(),
+        None => client_data(
+            c.typ.as_deref().unwrap_or("webauthn.create"),
+            &c.challenge,
+            &c.origin,
+            c.cross_origin,
+            c.top_origin.as_deref(),
+        ),
+    };
+    let rp_hash = c
+        .rp_id_hash
+        .clone()
+        .unwrap_or_else(|| Sha256::digest(p.rp_id.as_bytes()).to_vec());
+    let flags = c.flags.unwrap_or_else(|| default_flags(p) | FLAG_AT);
+    let count = p.sign_count.unwrap_or(0);
+    let ad = auth_data(
+        &rp_hash,
+        flags,
+        count,
+        Some((&p.aaguid, &p.credential_id, &p.public_key_cose)),
+        None,
+    );
+    let fmt = c.attestation.as_deref().unwrap_or("none");
+    let att_stmt = match fmt {
+        "none" => Cbor::Map(Vec::new()),
+        "packed" | "packed-self" => {
+            let mut msg = ad.clone();
+            msg.extend_from_slice(&Sha256::digest(cd.as_bytes()));
+            Cbor::Map(vec![
+                (Cbor::Text("alg".into()), Cbor::from(p.alg)),
+                (
+                    Cbor::Text("sig".into()),
+                    Cbor::Bytes(sign_raw(alg, &p.private_key_pkcs8, &msg)?),
+                ),
+            ])
+        }
+        other => {
+            return Err(invalid(format!(
+                "attestation must be none or packed, got {other}"
+            )));
+        }
+    };
+    let att = Cbor::Map(vec![
+        (
+            Cbor::Text("fmt".into()),
+            Cbor::Text(if fmt == "none" { "none" } else { "packed" }.into()),
+        ),
+        (Cbor::Text("attStmt".into()), att_stmt),
+        (Cbor::Text("authData".into()), Cbor::Bytes(ad.clone())),
+    ]);
+    let mut att_bytes = Vec::new();
+    ciborium::into_writer(&att, &mut att_bytes).map_err(|e| invalid(format!("CBOR: {e}")))?;
+    Ok(json!({
+        "id": b64u(&p.credential_id),
+        "rawId": b64u(&p.credential_id),
+        "type": "public-key",
+        "authenticatorAttachment": "platform",
+        "response": {
+            "clientDataJSON": b64u(cd.as_bytes()),
+            "attestationObject": b64u(&att_bytes),
+            "authenticatorData": b64u(&ad),
+            "transports": ["internal"],
+            "publicKeyAlgorithm": p.alg,
+        },
+        "clientExtensionResults": {},
+    }))
+}
+
+/// The counter after an assertion that moves `stored` as `c` says (`None`: counterless,
+/// which `Add` and `Keep` leave so and `Set` gives a counter). `Add` saturates at `u32::MAX`.
+#[must_use]
+pub fn next_count(stored: Option<u32>, c: Counter) -> Option<u32> {
+    match c {
+        Counter::Add(k) => stored.map(|n| n.saturating_add(k)),
+        Counter::Keep => stored,
+        Counter::Set(n) => Some(n),
+    }
+}
+
+/// An assertion (`navigator.credentials.get` result JSON) for `p`, signed with `count`
+/// (the counter after this assertion; see [`next_count`]).
+pub fn assert(p: &PasskeyRecord, c: &Ceremony, count: u32) -> Result<Value> {
+    let alg = alg_of(p)?;
+    let cd = match &c.client_data {
+        Some(raw) => raw.clone(),
+        None => client_data(
+            c.typ.as_deref().unwrap_or("webauthn.get"),
+            &c.challenge,
+            &c.origin,
+            c.cross_origin,
+            c.top_origin.as_deref(),
+        ),
+    };
+    let rp_hash = c
+        .rp_id_hash
+        .clone()
+        .unwrap_or_else(|| Sha256::digest(p.rp_id.as_bytes()).to_vec());
+    let flags = c.flags.unwrap_or_else(|| default_flags(p));
+    let ad = auth_data(&rp_hash, flags, count, None, None);
+    let mut msg = ad.clone();
+    msg.extend_from_slice(&Sha256::digest(cd.as_bytes()));
+    let sig = sign_raw(alg, &p.private_key_pkcs8, &msg)?;
+    let uh = c
+        .user_handle
+        .clone()
+        .unwrap_or_else(|| p.user_handle.clone());
+    Ok(json!({
+        "id": b64u(&p.credential_id),
+        "rawId": b64u(&p.credential_id),
+        "type": "public-key",
+        "authenticatorAttachment": "platform",
+        "response": {
+            "clientDataJSON": b64u(cd.as_bytes()),
+            "authenticatorData": b64u(&ad),
+            "signature": b64u(&sig),
+            "userHandle": if uh.is_empty() { Value::Null } else { Value::String(b64u(&uh)) },
+        },
+        "clientExtensionResults": {},
+        "signCount": count,
+    }))
+}
+
+#[cfg(feature = "store")]
 impl Vault {
     /// Creates and stores a passkey (key generated unless given).
     pub fn passkey_new(&self, n: &NewPasskey) -> Result<PasskeyRecord> {
-        if n.rp_id.trim().is_empty() {
-            return Err(invalid("rp id is empty"));
-        }
-        let pkcs8 = match &n.private_key_pkcs8 {
-            Some(k) => k.clone(),
-            None => generate_pkcs8(n.alg)?,
-        };
-        let cose = cose_public_key(n.alg, &pkcs8)?;
-        let aaguid = if n.aaguid.is_empty() {
-            vec![0u8; 16]
-        } else {
-            n.aaguid.clone()
-        };
-        if aaguid.len() != 16 {
-            return Err(invalid("aaguid must be 16 bytes"));
-        }
-        let credential_id = if n.credential_id.is_empty() {
-            random_bytes(16)?
-        } else {
-            n.credential_id.clone()
-        };
-        let user_handle = if n.user_handle.is_empty() {
-            random_bytes(16)?
-        } else {
-            n.user_handle.clone()
-        };
-        self.passkey_insert(&PasskeyRecord {
-            id: 0,
-            account: n.account.clone(),
-            rp_id: n.rp_id.trim().to_owned(),
-            credential_id,
-            user_handle,
-            user_name: n.user_name.clone(),
-            alg: n.alg.cose(),
-            private_key_pkcs8: pkcs8,
-            public_key_cose: cose,
-            sign_count: n.sign_count,
-            aaguid,
-            be: n.be,
-            bs: n.bs,
-            discoverable: n.discoverable,
-            large_blob: None,
-            origin: n.origin.clone(),
-            created: 0,
-            last_used: None,
-        })
-    }
-
-    /// A registration response (`navigator.credentials.create` result JSON) for `p`.
-    pub fn passkey_register(&self, p: &PasskeyRecord, c: &Ceremony) -> Result<Value> {
-        let alg =
-            Alg::from_cose(p.alg).ok_or_else(|| invalid(format!("unsupported alg {}", p.alg)))?;
-        let cd = match &c.client_data {
-            Some(raw) => raw.clone(),
-            None => client_data(
-                c.typ.as_deref().unwrap_or("webauthn.create"),
-                &c.challenge,
-                &c.origin,
-                c.cross_origin,
-                c.top_origin.as_deref(),
-            ),
-        };
-        let rp_hash = c
-            .rp_id_hash
-            .clone()
-            .unwrap_or_else(|| Sha256::digest(p.rp_id.as_bytes()).to_vec());
-        let flags = c.flags.unwrap_or_else(|| default_flags(p) | FLAG_AT);
-        let count = p.sign_count.unwrap_or(0);
-        let ad = auth_data(
-            &rp_hash,
-            flags,
-            count,
-            Some((&p.aaguid, &p.credential_id, &p.public_key_cose)),
-            None,
-        );
-        let fmt = c.attestation.as_deref().unwrap_or("none");
-        let att_stmt = match fmt {
-            "none" => Cbor::Map(Vec::new()),
-            "packed" | "packed-self" => {
-                let mut msg = ad.clone();
-                msg.extend_from_slice(&Sha256::digest(cd.as_bytes()));
-                Cbor::Map(vec![
-                    (Cbor::Text("alg".into()), Cbor::from(p.alg)),
-                    (
-                        Cbor::Text("sig".into()),
-                        Cbor::Bytes(sign_raw(alg, &p.private_key_pkcs8, &msg)?),
-                    ),
-                ])
-            }
-            other => {
-                return Err(invalid(format!(
-                    "attestation must be none or packed, got {other}"
-                )));
-            }
-        };
-        let att = Cbor::Map(vec![
-            (
-                Cbor::Text("fmt".into()),
-                Cbor::Text(if fmt == "none" { "none" } else { "packed" }.into()),
-            ),
-            (Cbor::Text("attStmt".into()), att_stmt),
-            (Cbor::Text("authData".into()), Cbor::Bytes(ad.clone())),
-        ]);
-        let mut att_bytes = Vec::new();
-        ciborium::into_writer(&att, &mut att_bytes).map_err(|e| invalid(format!("CBOR: {e}")))?;
-        Ok(json!({
-            "id": b64u(&p.credential_id),
-            "rawId": b64u(&p.credential_id),
-            "type": "public-key",
-            "authenticatorAttachment": "platform",
-            "response": {
-                "clientDataJSON": b64u(cd.as_bytes()),
-                "attestationObject": b64u(&att_bytes),
-                "authenticatorData": b64u(&ad),
-                "transports": ["internal"],
-                "publicKeyAlgorithm": p.alg,
-            },
-            "clientExtensionResults": {},
-        }))
+        self.passkey_insert(&build(n)?)
     }
 
     /// An assertion (`navigator.credentials.get` result JSON) for `p`; the counter moves as
     /// `c.counter` says (default `+1`, or stays 0 for a counterless credential).
     pub fn passkey_sign(&self, p: &PasskeyRecord, c: &Ceremony) -> Result<(Value, PasskeyRecord)> {
-        let alg =
-            Alg::from_cose(p.alg).ok_or_else(|| invalid(format!("unsupported alg {}", p.alg)))?;
-        let cd = match &c.client_data {
-            Some(raw) => raw.clone(),
-            None => client_data(
-                c.typ.as_deref().unwrap_or("webauthn.get"),
-                &c.challenge,
-                &c.origin,
-                c.cross_origin,
-                c.top_origin.as_deref(),
-            ),
-        };
-        let rp_hash = c
-            .rp_id_hash
-            .clone()
-            .unwrap_or_else(|| Sha256::digest(p.rp_id.as_bytes()).to_vec());
-        let flags = c.flags.unwrap_or_else(|| default_flags(p));
+        alg_of(p)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -517,38 +568,14 @@ impl Vault {
         let count = self
             .passkey_count(p.id, c.counter.unwrap_or(Counter::Add(1)), now)?
             .unwrap_or(0);
-        let ad = auth_data(&rp_hash, flags, count, None, None);
-        let mut msg = ad.clone();
-        msg.extend_from_slice(&Sha256::digest(cd.as_bytes()));
-        let sig = sign_raw(alg, &p.private_key_pkcs8, &msg)?;
-        let updated = self.passkey_get(p.id)?;
-        let uh = c
-            .user_handle
-            .clone()
-            .unwrap_or_else(|| p.user_handle.clone());
-        Ok((
-            json!({
-                "id": b64u(&p.credential_id),
-                "rawId": b64u(&p.credential_id),
-                "type": "public-key",
-                "authenticatorAttachment": "platform",
-                "response": {
-                    "clientDataJSON": b64u(cd.as_bytes()),
-                    "authenticatorData": b64u(&ad),
-                    "signature": b64u(&sig),
-                    "userHandle": if uh.is_empty() { Value::Null } else { Value::String(b64u(&uh)) },
-                },
-                "clientExtensionResults": {},
-                "signCount": count,
-            }),
-            updated,
-        ))
+        let resp = assert(p, c, count)?;
+        Ok((resp, self.passkey_get(p.id)?))
     }
 }
 
 /// Signs arbitrary `auth_data ‖ client_data_hash` with a passkey's key.
 pub fn forge(p: &PasskeyRecord, auth_data: &[u8], client_data_hash: &[u8]) -> Result<Vec<u8>> {
-    let alg = Alg::from_cose(p.alg).ok_or_else(|| invalid(format!("unsupported alg {}", p.alg)))?;
+    let alg = alg_of(p)?;
     let mut msg = auth_data.to_vec();
     msg.extend_from_slice(client_data_hash);
     sign_raw(alg, &p.private_key_pkcs8, &msg)
@@ -597,5 +624,5 @@ pub fn export(p: &PasskeyRecord, format: &str) -> Result<Value> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "store"))]
 mod tests;

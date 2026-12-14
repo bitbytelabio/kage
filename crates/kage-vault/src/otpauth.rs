@@ -176,12 +176,46 @@ pub fn format(spec: &OtpSpec) -> String {
     s
 }
 
+/// Largest image [`qr_decode`] decodes, in pixels: a full-page HiDPI screenshot fits, a
+/// decompression bomb does not.
+#[cfg(feature = "qr")]
+pub const MAX_PIXELS: u64 = 8_000_000;
+
 /// Every QR code payload in an image (PNG or JPEG bytes).
+///
+/// The dimensions are read first: an image over [`MAX_PIXELS`] is refused before any pixel
+/// is decoded. Transparent pixels count as white, the page behind a QR code on screen.
+#[cfg(feature = "qr")]
 pub fn qr_decode(image_bytes: &[u8]) -> Result<Vec<String>, OtpAuthError> {
-    let img = image::load_from_memory(image_bytes)
-        .map_err(|e| OtpAuthError(format!("decode image: {e}")))?
-        .to_luma8();
-    let mut prepared = rqrr::PreparedImage::prepare(img);
+    let decode_err = |e: image::ImageError| OtpAuthError(format!("decode image: {e}"));
+    let reader = || {
+        image::ImageReader::new(std::io::Cursor::new(image_bytes))
+            .with_guessed_format()
+            .map_err(|e| OtpAuthError(format!("decode image: {e}")))
+    };
+    let (w, h) = reader()?.into_dimensions().map_err(decode_err)?;
+    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err(OtpAuthError(format!(
+            "image too large ({w}x{h}); crop it to the QR code"
+        )));
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(w);
+    limits.max_image_height = Some(h);
+    // 16-bit RGBA, the widest pixel a PNG decodes to.
+    limits.max_alloc = Some(MAX_PIXELS * 8);
+    let mut decoder = reader()?;
+    decoder.limits(limits);
+    let img = decoder.decode().map_err(decode_err)?.into_rgba8();
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(
+        img.width() as usize,
+        img.height() as usize,
+        |x, y| {
+            let [r, g, b, a] = img.get_pixel(x as u32, y as u32).0.map(u32::from);
+            let l = (r * 299 + g * 587 + b * 114) / 1000;
+            ((l * a + 255 * (255 - a)) / 255) as u8
+        },
+    );
     let mut out = Vec::new();
     for grid in prepared.detect_grids() {
         if let Ok((_, content)) = grid.decode() {
@@ -192,6 +226,16 @@ pub fn qr_decode(image_bytes: &[u8]) -> Result<Vec<String>, OtpAuthError> {
         return Err(OtpAuthError("no QR code found".to_owned()));
     }
     Ok(out)
+}
+
+/// The text of the first QR code in an image (PNG or JPEG bytes); see [`qr_decode`].
+#[cfg(feature = "qr")]
+pub fn qr_decode_first(bytes: &[u8]) -> Result<String, String> {
+    qr_decode(bytes)
+        .map_err(|e| e.0)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no QR code found".to_owned())
 }
 
 #[cfg(test)]
@@ -215,19 +259,99 @@ mod tests {
         assert!(parse("otpauth://totp/x?issuer=a").is_err());
     }
 
-    #[test]
-    fn decodes_qr_images() {
-        let uri = "otpauth://totp/Kage:alice?secret=JBSWY3DPEHPK3PXP&issuer=Kage";
-        let code = qrcode::QrCode::new(uri.as_bytes()).unwrap();
-        let img = code
+    #[cfg(feature = "qr")]
+    const QR_URI: &str = "otpauth://totp/Kage:alice?secret=JBSWY3DPEHPK3PXP&issuer=Kage";
+
+    #[cfg(feature = "qr")]
+    fn qr_luma() -> image::GrayImage {
+        qrcode::QrCode::new(QR_URI.as_bytes())
+            .unwrap()
             .render::<image::Luma<u8>>()
             .quiet_zone(true)
             .min_dimensions(200, 200)
-            .build();
-        let mut png = Vec::new();
-        image::DynamicImage::ImageLuma8(img)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .build()
+    }
+
+    #[cfg(feature = "qr")]
+    fn encode(img: image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), format)
             .unwrap();
-        assert_eq!(qr_decode(&png).unwrap(), [uri]);
+        out
+    }
+
+    #[cfg(feature = "qr")]
+    #[test]
+    fn decodes_qr_images() {
+        let png = encode(
+            image::DynamicImage::ImageLuma8(qr_luma()),
+            image::ImageFormat::Png,
+        );
+        assert_eq!(qr_decode(&png).unwrap(), [QR_URI]);
+        assert_eq!(qr_decode_first(&png).as_deref(), Ok(QR_URI));
+        let jpeg = encode(
+            image::DynamicImage::ImageLuma8(qr_luma()),
+            image::ImageFormat::Jpeg,
+        );
+        assert_eq!(qr_decode_first(&jpeg).as_deref(), Ok(QR_URI));
+        assert!(qr_decode_first(b"not an image").is_err());
+    }
+
+    #[cfg(feature = "qr")]
+    #[test]
+    fn a_transparent_background_reads_as_white() {
+        // Dark modules opaque black, light modules transparent black: read as luma alone,
+        // the whole image would be black.
+        let luma = qr_luma();
+        let rgba = image::RgbaImage::from_fn(luma.width(), luma.height(), |x, y| {
+            let dark = luma.get_pixel(x, y).0[0] < 128;
+            image::Rgba([0, 0, 0, if dark { 255 } else { 0 }])
+        });
+        let png = encode(
+            image::DynamicImage::ImageRgba8(rgba),
+            image::ImageFormat::Png,
+        );
+        assert_eq!(qr_decode_first(&png).as_deref(), Ok(QR_URI));
+    }
+
+    #[cfg(feature = "qr")]
+    #[test]
+    fn an_oversized_header_is_refused_before_decoding() {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for &b in bytes {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        0xedb8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+        // A 4000x2001 8-bit greyscale header (just over MAX_PIXELS) and no real pixel data.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&4000u32.to_be_bytes());
+        ihdr.extend_from_slice(&2001u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &[0x78, 0x9c]);
+        chunk(&mut png, b"IEND", &[]);
+        let err = qr_decode(&png).unwrap_err();
+        assert_eq!(
+            err.0, "image too large (4000x2001); crop it to the QR code",
+            "{err}"
+        );
     }
 }

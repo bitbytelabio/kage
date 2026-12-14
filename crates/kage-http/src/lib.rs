@@ -1,5 +1,6 @@
-//! HTTP header helpers shared by kage crates: HTTP/1 header-name canonicalization and a
-//! stateless HPACK encoder ([`hpack`]).
+//! HTTP helpers shared by kage crates: HTTP/1 header-name canonicalization, a stateless HPACK
+//! encoder ([`hpack`]) and editable HTTP/1 message text ([`msg`]: parsing, wire form, "Copy
+//! as" snippets, Intruder `§` markers and parameter, header and cookie edits).
 //!
 //! Persisted and wire header maps key their entries by the Title-Case form of the header
 //! name (`content-type` becomes `Content-Type`), so lookups and stored data agree on one
@@ -8,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod hpack;
+pub mod msg;
 
 /// Returns the Title-Case form of the header name `name`: the first letter and every letter
 /// after a `-` are upper-cased, all other letters lower-cased.

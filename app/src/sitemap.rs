@@ -20,6 +20,7 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_query::sitemap::{self, MapNode};
 use kage_scope::{HostVerdict, ScopeFile, ScopeRules};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,120 +53,14 @@ const COLS: &[Col] = &[
     Col::Time,
 ];
 
-/// A `history.map` node.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub(super) struct MapNode {
-    pub k: String,
-    pub key: String,
-    pub n: i64,
-    pub m: Vec<String>,
-}
-
+/// The `history.map` reply.
 #[derive(Deserialize)]
 struct Map {
     nodes: Vec<MapNode>,
 }
 
-/// The last path segment: `dir/` for a directory, `/` for a directory's index endpoint.
-fn label(node: &MapNode) -> String {
-    let key = node.key.trim_end_matches('#');
-    match node.k.as_str() {
-        "host" => node.key.clone(),
-        "dir" => format!(
-            "{}/",
-            key.trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-        ),
-        _ if key.ends_with('/') => "/".into(),
-        _ => key.rsplit('/').next().unwrap_or(key).to_owned(),
-    }
-}
-
-/// Whether `url` lies under the site map node `kind`/`key` (`host[:port][/templated path][#]`):
-/// a host matches by name (with or without its port), a directory by templated-path prefix,
-/// an endpoint exactly (its path templated as the index templates it).
-fn under_node(kind: &str, key: &str, url: &str) -> bool {
-    let key = key.strip_suffix('#').unwrap_or(key);
-    let (key_host, key_path) = key.find('/').map_or((key, ""), |i| key.split_at(i));
-    let authority = kage_query::url::host_of(url);
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    if !authority.eq_ignore_ascii_case(key_host)
-        && !super::traffic::hostname(url).eq_ignore_ascii_case(key_host)
-    {
-        return false;
-    }
-    let path = kage_query::url::template_path(kage_query::url::path_query(url).0);
-    match kind {
-        "host" => true,
-        "dir" => path.starts_with(key_path),
-        _ => path == key_path,
-    }
-}
-
 /// What a site map menu item does to the view.
 type NodeAction = Box<dyn Fn(&mut SiteMapView, &mut Window, &mut Context<SiteMapView>)>;
-
-/// Splits an authority (`host`, `host:port`, `[::1]`, `[::1]:8080`, or bare IPv6 `::1`) into
-/// `(unbracketed_host, optional_port)`.
-fn split_host_port(authority: &str) -> (&str, Option<&str>) {
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    if let Some(rest) = authority.strip_prefix('[') {
-        if let Some((host, tail)) = rest.split_once(']') {
-            let port = tail
-                .strip_prefix(':')
-                .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-            return (host, port);
-        }
-        return (rest, None);
-    }
-    if let Some((host, port)) = authority.split_once(':') {
-        // More than one colon means a bare IPv6 literal without a port.
-        if !port.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-            return (host, Some(port));
-        }
-    }
-    (authority, None)
-}
-
-/// The bare hostname (without port or IPv6 brackets) of a site map node key.
-fn key_host(key: &str) -> &str {
-    let key = key.trim_end_matches('#');
-    let authority = key.split('/').next().unwrap_or(key);
-    split_host_port(authority).0
-}
-
-/// Formats an authority for a URL, wrapping IPv6 literals in `[...]`.
-fn format_authority(authority: &str) -> String {
-    let (host, port) = split_host_port(authority);
-    let bracketed = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
-    match port {
-        Some(p) => format!("{bracketed}:{p}"),
-        None => bracketed,
-    }
-}
-
-/// A node's URL (`scheme://authority/path`, `#` dropped) given the scheme its traffic uses.
-fn node_url(scheme: &str, key: &str) -> String {
-    let key = key.trim_end_matches('#');
-    let (authority, path) = key.find('/').map_or((key, ""), |i| key.split_at(i));
-    format!("{scheme}://{}{path}", format_authority(authority))
-}
-
-/// The scope rule a node adds: its host for a host node, else its URL prefix.
-fn scope_rule(kind: &str, scheme: &str, key: &str) -> String {
-    if kind == "host" {
-        key_host(key).to_owned()
-    } else {
-        node_url(scheme, key)
-    }
-}
 
 /// Issues under `selected` `(kind, key)` (or all issues when `None`), optionally filtered by
 /// `scope` when it has include rules.
@@ -190,13 +85,13 @@ fn filter_node_issues<'a>(
             let matches_node = match selected {
                 None => true,
                 Some(("host", k)) => {
-                    let host = key_host(k);
-                    let issue_host = split_host_port(&i.host).0;
+                    let host = sitemap::key_host(k);
+                    let issue_host = sitemap::split_host_port(&i.host).0;
                     issue_host.eq_ignore_ascii_case(host) || i.host.eq_ignore_ascii_case(k)
                 }
                 Some((kind, k)) => urls
                     .get(i.x.as_str())
-                    .is_some_and(|url| under_node(kind, k, url)),
+                    .is_some_and(|url| sitemap::under_node(kind, k, url)),
             };
             if !matches_node {
                 return false;
@@ -204,7 +99,7 @@ fn filter_node_issues<'a>(
             scope.is_none_or(|rules| match urls.get(i.x.as_str()) {
                 Some(url) => rules.url_in(url),
                 None => {
-                    let host = split_host_port(&i.host).0;
+                    let host = sitemap::split_host_port(&i.host).0;
                     !host.is_empty() && rules.host_verdict(host) != HostVerdict::Out
                 }
             })
@@ -236,7 +131,7 @@ pub(super) fn build_tree(
         let ix = slots.len();
         slots.push(Slot {
             key: node.key.clone(),
-            label: label(node),
+            label: sitemap::label(node),
             expanded: open.contains(&node.key) || (node.k == "host" && !known.contains(&node.key)),
             children: Vec::new(),
         });
@@ -348,7 +243,8 @@ impl SiteMapView {
         self.pane.update(cx, |p, cx| {
             p.set_filter(
                 Filter::gate(move |r| {
-                    key.as_deref().is_none_or(|k| under_node(&kind, k, &r.url))
+                    key.as_deref()
+                        .is_none_or(|k| sitemap::under_node(&kind, k, &r.url))
                         && scope.as_ref().is_none_or(|s| s.url_in(&r.url))
                 }),
                 cx,
@@ -391,7 +287,7 @@ impl SiteMapView {
             .rows
             .iter()
             .rev()
-            .find(|r| under_node(kind, key, &r.url))
+            .find(|r| sitemap::under_node(kind, key, &r.url))
             .is_some_and(|r| r.url.starts_with("http://"));
         if http { "http" } else { "https" }
     }
@@ -436,7 +332,9 @@ impl SiteMapView {
             .rows
             .iter()
             .rev()
-            .filter(|r| under_node(kind, key, &r.url) && scope.is_none_or(|s| s.url_in(&r.url)))
+            .filter(|r| {
+                sitemap::under_node(kind, key, &r.url) && scope.is_none_or(|s| s.url_in(&r.url))
+            })
             .take(BRANCH_SCAN_MAX)
             .map(|r| r.id.clone())
             .collect()
@@ -455,9 +353,9 @@ impl SiteMapView {
         };
         let v = this.read(cx);
         let scheme = v.scheme(&kind, &key, cx);
-        let url = node_url(scheme, &key);
-        let rule = scope_rule(&kind, scheme, &key);
-        let host = key_host(&key).to_owned();
+        let url = sitemap::node_url(scheme, &key);
+        let rule = sitemap::scope_rule(&kind, scheme, &key);
+        let host = sitemap::key_host(&key).to_owned();
         let item = |label: &'static str, f: NodeAction| {
             let view = view.clone();
             PopupMenuItem::new(label).on_click(move |_, window, cx| {
@@ -813,43 +711,9 @@ mod tests {
     }
 
     #[test]
-    fn node_urls_and_scope_rules() {
-        assert_eq!(
-            node_url("https", "a.test/api/v2/#"),
-            "https://a.test/api/v2/"
-        );
-        assert_eq!(scope_rule("host", "https", "a.test:8443"), "a.test");
-        assert_eq!(
-            scope_rule("dir", "http", "a.test/api/"),
-            "http://a.test/api/"
-        );
-        // IPv6 authorities are preserved in host rules and bracketed in URLs.
-        assert_eq!(split_host_port("::1"), ("::1", None));
-        assert_eq!(split_host_port("[::1]:8080"), ("::1", Some("8080")));
-        assert_eq!(split_host_port("2001:db8::1"), ("2001:db8::1", None));
-        assert_eq!(split_host_port("a.test:8443"), ("a.test", Some("8443")));
-        assert_eq!(key_host("::1/api/"), "::1");
-        assert_eq!(key_host("[::1]:8080/api/"), "::1");
-        assert_eq!(key_host("2001:db8::1/v1"), "2001:db8::1");
-        assert_eq!(format_authority("::1"), "[::1]");
-        assert_eq!(format_authority("[::1]:8080"), "[::1]:8080");
-        assert_eq!(format_authority("a.test:8443"), "a.test:8443");
-        assert_eq!(node_url("http", "::1"), "http://[::1]");
-        assert_eq!(node_url("http", "::1/api/"), "http://[::1]/api/");
-        assert_eq!(
-            node_url("https", "[::1]:8080/api/#"),
-            "https://[::1]:8080/api/"
-        );
-        assert_eq!(
-            node_url("https", "2001:db8::1/v1/users"),
-            "https://[2001:db8::1]/v1/users"
-        );
-        assert_eq!(scope_rule("host", "http", "::1"), "::1");
-        assert_eq!(scope_rule("host", "http", "[::1]:8080"), "::1");
-        assert_eq!(scope_rule("host", "https", "2001:db8::1"), "2001:db8::1");
-        assert_eq!(scope_rule("dir", "http", "::1/api/"), "http://[::1]/api/");
-        assert!(ScopeRules::validate(&scope_rule("host", "http", "::1")).is_ok());
-        assert!(ScopeRules::validate(&scope_rule("dir", "http", "::1/api/")).is_ok());
+    fn node_scope_rules_validate() {
+        assert!(ScopeRules::validate(&sitemap::scope_rule("host", "http", "::1")).is_ok());
+        assert!(ScopeRules::validate(&sitemap::scope_rule("dir", "http", "::1/api/")).is_ok());
     }
 
     #[test]
@@ -957,63 +821,5 @@ mod tests {
         assert_eq!(api.children[1].children[0].label.as_ref(), "/");
         assert_eq!(api.children[1].children[0].id.as_ref(), "a.test/api/v2/#");
         assert_eq!(tree[1].children[0].label.as_ref(), "login");
-        assert!(under_node(
-            "host",
-            "127.0.0.1",
-            "http://127.0.0.1:8765/?a=1"
-        ));
-        assert!(under_node(
-            "endpoint",
-            "127.0.0.1/index.html",
-            "http://127.0.0.1:8765/index.html"
-        ));
-        assert!(!under_node(
-            "endpoint",
-            "127.0.0.1/index.html",
-            "http://127.0.0.1:8765/?a=1"
-        ));
-        assert!(under_node(
-            "dir",
-            "a.test:8080/api/",
-            "http://a.test:8080/api/users"
-        ));
-        assert!(!under_node("host", "a.test", "http://b.test/"));
-        assert!(under_node(
-            "endpoint",
-            "127.0.0.1/#",
-            "http://127.0.0.1:8765/?a=1"
-        ));
-        assert!(!under_node(
-            "endpoint",
-            "127.0.0.1/#",
-            "http://127.0.0.1:8765/index.html"
-        ));
-    }
-
-    #[test]
-    fn site_map_selection_matches_templated_paths() {
-        let ep = |key: &str, url: &str| under_node("endpoint", key, url);
-        assert!(ep(
-            "api.test/users/{id}/orders",
-            "https://api.test/users/123/orders?x=1"
-        ));
-        assert!(!ep(
-            "api.test/users/{id}/orders",
-            "https://api.test/users/123/orders/9"
-        ));
-        assert!(under_node(
-            "dir",
-            "api.test/users/{id}/",
-            "https://api.test/users/42/orders"
-        ));
-        assert!(under_node("host", "::1", "http://[::1]:8080/api"));
-        assert!(ep("::1/api", "http://[::1]:8080/api"));
-        assert!(ep("a.test/#", "http://a.test"));
-        assert!(!ep("a.test/#", "http://a.test/users"));
-        assert!(!ep("a.test/user", "http://a.test/users"));
-        assert!(!ep("a.test/user", "http://a.test/user-profile"));
-        assert!(ep("a.test/api/v2/#", "http://a.test/api/v2/"));
-        assert!(!ep("a.test/api/v2/#", "http://a.test/api/v2/x"));
-        assert!(under_node("host", "A.Test", "http://a.test/x"));
     }
 }

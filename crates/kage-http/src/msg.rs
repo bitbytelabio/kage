@@ -1,20 +1,26 @@
-//! Editable HTTP message text: parsing, wire form, and Intruder `§` markers.
+//! Editable HTTP/1 message text as an operator types it: parsing, the wire form, "Copy as"
+//! snippets, Intruder `§` markers, and edits of one query or form parameter, header or cookie
+//! that keep every other byte and the CRLF/LF style.
 
 use std::ops::Range;
 
-const MARK: char = '§';
+/// The Intruder marker: `§value§` marks a payload position, `§§` an insertion point.
+pub const MARK: char = '§';
 
 /// An edited message split into its parts.
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct Parsed {
+pub struct Parsed {
+    /// The start line (request or status line).
     pub start: String,
+    /// The header lines as trimmed `(name, value)` pairs, in order; blank lines are dropped.
     pub headers: Vec<(String, String)>,
+    /// Everything after the blank line ending the head.
     pub body: String,
 }
 
 /// The head and the body of `text`, split at the first blank line after the start line,
 /// whatever its line ends (`\n\n`, `\r\n\r\n`, `\n\r\n`, `\r\n\n`).
-pub(super) fn split(text: &str) -> (&str, &str) {
+pub fn split(text: &str) -> (&str, &str) {
     let mut at = 0;
     for (i, line) in text.split_inclusive('\n').enumerate() {
         if i > 0 && line.trim_end_matches(['\r', '\n']).is_empty() {
@@ -31,7 +37,8 @@ fn head_lines(head: &str) -> impl Iterator<Item = &str> {
     head.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l))
 }
 
-pub(super) fn parse(text: &str) -> Parsed {
+/// `text` split into its start line, headers and body.
+pub fn parse(text: &str) -> Parsed {
     let (head, body) = split(text);
     let mut lines = head_lines(head);
     let start = lines.next().unwrap_or_default().to_owned();
@@ -160,7 +167,7 @@ fn wire_offset(spans: &[Span], p: usize, up: bool) -> Option<usize> {
 /// Where each line of `text` ends and how it goes on the wire: `␍␊` for the head and the
 /// blank line after it (sent as CRLF), the body's own `␊` or `␍␊`. Offsets are of the line
 /// end (its `\r` when CRLF).
-pub(super) fn line_ends(text: &str) -> Vec<(usize, &'static str)> {
+pub fn line_ends(text: &str) -> Vec<(usize, &'static str)> {
     let body_start = text.len() - split(text).1.len();
     text.match_indices('\n')
         .map(|(i, _)| {
@@ -180,20 +187,24 @@ pub(super) fn line_ends(text: &str) -> Vec<(usize, &'static str)> {
 
 /// `text` as an HTTP/1 message with CRLF line ends; `Content-Length` matches the body when
 /// `update_length`, else stays as typed.
-pub(super) fn to_wire_with(text: &str, update_length: bool) -> String {
+pub fn to_wire_with(text: &str, update_length: bool) -> String {
     wire(text, update_length).0
 }
 
 /// What "Copy as" writes.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Snippet {
+pub enum Snippet {
+    /// A `curl` command.
     Curl,
+    /// A Python `requests` script.
     Python,
+    /// The raw HTTP/1 wire form.
     Raw,
 }
 
 impl Snippet {
-    pub(super) fn label(self) -> &'static str {
+    /// The menu label.
+    pub fn label(self) -> &'static str {
         match self {
             Snippet::Curl => "cURL",
             Snippet::Python => "Python requests",
@@ -202,7 +213,7 @@ impl Snippet {
     }
 
     /// The `export.snippet` format.
-    pub(super) fn format(self) -> &'static str {
+    pub fn format(self) -> &'static str {
         match self {
             Snippet::Curl => "curl",
             Snippet::Python => "python",
@@ -239,7 +250,7 @@ fn shell_quote(s: &str) -> String {
 /// The editable request `text`, sent to `url`, as a cURL command, a Python script or the
 /// raw wire form.
 /// Raw keeps the typed `Content-Length` unless `update_length`.
-pub(super) fn snippet(text: &str, url: &str, kind: Snippet, update_length: bool) -> String {
+pub fn snippet(text: &str, url: &str, kind: Snippet, update_length: bool) -> String {
     if kind == Snippet::Raw {
         return to_wire_with(text, update_length);
     }
@@ -323,7 +334,7 @@ pub(super) fn snippet(text: &str, url: &str, kind: Snippet, update_length: bool)
 }
 
 /// `scheme://host[:port]` of an absolute URL.
-pub(super) fn origin(url: &str) -> &str {
+pub fn origin(url: &str) -> &str {
     let Some(scheme) = url.find("://") else {
         return url;
     };
@@ -335,7 +346,7 @@ pub(super) fn origin(url: &str) -> &str {
 /// The URL a request line targets: an absolute target as is, else `origin` + the path; any
 /// other target (`*`, `?q`, a relative or malformed token) goes after a `/`, so it can never
 /// change the origin's host, port or user info.
-pub(super) fn target_url(origin: &str, start_line: &str) -> String {
+pub fn target_url(origin: &str, start_line: &str) -> String {
     let target = start_line.split_whitespace().nth(1).unwrap_or("/");
     if target.starts_with("http://") || target.starts_with("https://") {
         return target.to_owned();
@@ -355,7 +366,7 @@ pub(super) fn target_url(origin: &str, start_line: &str) -> String {
 ///
 /// Fails on an odd number of `§`, and on a marker edge inside `Content-Length` when
 /// `update_length` rewrites that header.
-pub(super) fn wire_positions(
+pub fn wire_positions(
     text: &str,
     update_length: bool,
 ) -> Result<(String, Vec<Range<usize>>), String> {
@@ -402,7 +413,7 @@ pub(super) fn wire_positions(
 /// WebSocket frame has no wire form). `§§` is an empty range, an insertion point.
 ///
 /// Fails on an odd number of `§`.
-pub(super) fn plain_positions(text: &str) -> Result<(String, Vec<Range<usize>>), String> {
+pub fn plain_positions(text: &str) -> Result<(String, Vec<Range<usize>>), String> {
     let mut clean = String::with_capacity(text.len());
     let mut marked: Vec<Range<usize>> = Vec::new();
     let mut parts = text.split(MARK);
@@ -433,7 +444,7 @@ fn mark_pairs(pairs: &str, sep: char) -> String {
 
 /// Marks the string (inside the quotes) and number values of a JSON text, not its keys; the
 /// text is scanned as written, so malformed JSON is marked as far as it goes.
-pub(super) fn mark_json(body: &str) -> String {
+pub fn mark_json(body: &str) -> String {
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len() + 16);
     let mut copied = 0;
@@ -480,7 +491,7 @@ pub(super) fn mark_json(body: &str) -> String {
 /// Marks the values of query parameters, url-encoded form fields, JSON bodies (a JSON
 /// `Content-Type`, or none and a body starting with `{` or `[`) and cookies; text that already
 /// holds markers is returned as is.
-pub(super) fn auto_markers(text: &str) -> String {
+pub fn auto_markers(text: &str) -> String {
     if text.contains(MARK) {
         return text.to_owned();
     }
@@ -534,7 +545,7 @@ fn clamp(text: &str, range: Range<usize>) -> (usize, usize) {
 }
 
 /// Wraps `range` (byte offsets) in `§`; an empty range inserts one pair at the cursor.
-pub(super) fn add_marker(text: &str, range: Range<usize>) -> String {
+pub fn add_marker(text: &str, range: Range<usize>) -> String {
     let (start, end) = clamp(text, range);
     format!(
         "{}{MARK}{}{MARK}{}",
@@ -544,19 +555,20 @@ pub(super) fn add_marker(text: &str, range: Range<usize>) -> String {
     )
 }
 
-pub(super) fn clear_markers(text: &str) -> String {
+/// `text` without its `§` markers.
+pub fn clear_markers(text: &str) -> String {
     text.replace(MARK, "")
 }
 
 /// Replaces `range` (byte offsets) with `%s`, the Turbo Intruder payload slot; an empty range
 /// inserts one at the cursor.
-pub(super) fn insert_placeholder(text: &str, range: Range<usize>) -> String {
+pub fn insert_placeholder(text: &str, range: Range<usize>) -> String {
     let (start, end) = clamp(text, range);
     format!("{}%s{}", &text[..start], &text[end..])
 }
 
 /// Each `§…§` pair becomes `%s`.
-pub(super) fn markers_to_placeholders(text: &str) -> Result<String, String> {
+pub fn markers_to_placeholders(text: &str) -> Result<String, String> {
     if text.matches(MARK).count() % 2 == 1 {
         return Err("Unbalanced § markers".into());
     }
@@ -693,7 +705,7 @@ fn edit_query(text: &str, edit: impl FnOnce(&mut Vec<String>)) -> String {
 }
 
 /// Query parameter `index` set to `name=value`.
-pub(super) fn set_query_param(text: &str, index: usize, name: &str, value: &str) -> String {
+pub fn set_query_param(text: &str, index: usize, name: &str, value: &str) -> String {
     edit_query(text, |p| {
         if let Some(x) = p.get_mut(index) {
             *x = form_pair(name, value);
@@ -701,11 +713,13 @@ pub(super) fn set_query_param(text: &str, index: usize, name: &str, value: &str)
     })
 }
 
-pub(super) fn add_query_param(text: &str, name: &str, value: &str) -> String {
+/// `name=value` appended to the query.
+pub fn add_query_param(text: &str, name: &str, value: &str) -> String {
     edit_query(text, |p| p.push(form_pair(name, value)))
 }
 
-pub(super) fn remove_query_param(text: &str, index: usize) -> String {
+/// Query parameter `index` dropped (the `?` too when none is left).
+pub fn remove_query_param(text: &str, index: usize) -> String {
     edit_query(text, |p| {
         if index < p.len() {
             p.remove(index);
@@ -723,7 +737,8 @@ fn edit_form(text: &str, edit: impl FnOnce(&mut Vec<String>)) -> String {
     l.join(&l.owned(), &body)
 }
 
-pub(super) fn set_form_param(text: &str, index: usize, name: &str, value: &str) -> String {
+/// Form body parameter `index` set to `name=value`.
+pub fn set_form_param(text: &str, index: usize, name: &str, value: &str) -> String {
     edit_form(text, |p| {
         if let Some(x) = p.get_mut(index) {
             *x = form_pair(name, value);
@@ -731,11 +746,13 @@ pub(super) fn set_form_param(text: &str, index: usize, name: &str, value: &str) 
     })
 }
 
-pub(super) fn add_form_param(text: &str, name: &str, value: &str) -> String {
+/// `name=value` appended to the form body.
+pub fn add_form_param(text: &str, name: &str, value: &str) -> String {
     edit_form(text, |p| p.push(form_pair(name, value)))
 }
 
-pub(super) fn remove_form_param(text: &str, index: usize) -> String {
+/// Form body parameter `index` dropped.
+pub fn remove_form_param(text: &str, index: usize) -> String {
     edit_form(text, |p| {
         if index < p.len() {
             p.remove(index);
@@ -744,7 +761,7 @@ pub(super) fn remove_form_param(text: &str, index: usize) -> String {
 }
 
 /// Header line `index` (0: the first after the start line) set to `name: value`.
-pub(super) fn set_header(text: &str, index: usize, name: &str, value: &str) -> String {
+pub fn set_header(text: &str, index: usize, name: &str, value: &str) -> String {
     let l = lines_of(text);
     let mut lines = l.owned();
     if let Some((line, _)) = lines.get_mut(index + 1) {
@@ -753,7 +770,8 @@ pub(super) fn set_header(text: &str, index: usize, name: &str, value: &str) -> S
     l.join(&lines, l.body)
 }
 
-pub(super) fn add_header(text: &str, name: &str, value: &str) -> String {
+/// A `name: value` header line appended to the head.
+pub fn add_header(text: &str, name: &str, value: &str) -> String {
     let l = lines_of(text);
     let mut lines = l.owned();
     let eol = l.eol().to_owned();
@@ -766,7 +784,8 @@ pub(super) fn add_header(text: &str, name: &str, value: &str) -> String {
     l.join(&lines, l.body)
 }
 
-pub(super) fn remove_header(text: &str, index: usize) -> String {
+/// Header line `index` (0: the first after the start line) dropped.
+pub fn remove_header(text: &str, index: usize) -> String {
     let l = lines_of(text);
     let mut lines = l.owned();
     if index + 1 < lines.len() {
@@ -823,7 +842,7 @@ fn edit_cookies(text: &str, edit: impl FnOnce(&mut Vec<(String, String)>)) -> St
 }
 
 /// Cookie `name` set to `value` (added when missing).
-pub(super) fn set_cookie(text: &str, name: &str, value: &str) -> String {
+pub fn set_cookie(text: &str, name: &str, value: &str) -> String {
     edit_cookies(text, |c| match c.iter_mut().find(|(k, _)| k == name) {
         Some(x) => x.1 = value.to_owned(),
         None => c.push((name.to_owned(), value.to_owned())),
@@ -831,14 +850,15 @@ pub(super) fn set_cookie(text: &str, name: &str, value: &str) -> String {
 }
 
 /// Cookie `name` renamed to `new` with `value`.
-pub(super) fn rename_cookie(text: &str, name: &str, new: &str, value: &str) -> String {
+pub fn rename_cookie(text: &str, name: &str, new: &str, value: &str) -> String {
     edit_cookies(text, |c| match c.iter_mut().find(|(k, _)| k == name) {
         Some(x) => *x = (new.to_owned(), value.to_owned()),
         None => c.push((new.to_owned(), value.to_owned())),
     })
 }
 
-pub(super) fn remove_cookie(text: &str, name: &str) -> String {
+/// Cookie `name` dropped; the `Cookie` header goes when it empties.
+pub fn remove_cookie(text: &str, name: &str) -> String {
     edit_cookies(text, |c| c.retain(|(k, _)| k != name))
 }
 
@@ -1183,7 +1203,6 @@ mod tests {
 #[cfg(test)]
 mod edit_tests {
     use super::*;
-    use std::prelude::v1::test;
 
     const CRLF: &str = "POST /a?x=1&y=2 HTTP/1.1\r\nHost: h\r\nCookie: a=1; b=2\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\np=1&q=2";
     const LF: &str = "GET /p HTTP/1.1\nHost: h\nX-A: 1\nX-A: 2\n\n";

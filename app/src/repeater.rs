@@ -25,6 +25,8 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_http::msg;
+use kage_query::url::hostname;
 use kage_rpc::paths::{create_dir_0700, write_atomic_0600};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
@@ -36,11 +38,10 @@ use super::{
     comparer::{DiffView, diff_lines, diff_view},
     events, field, fill,
     history::table::sender,
-    httpx, identity, live,
+    identity, live,
     message::{Message, MessageView, Part, raw_text},
     preferences::Tool,
     shared::{self, Debounce, Handoff, RepeaterTab, SendOptions, SentSummary, Shared, ToolEvent},
-    traffic,
     websocket::WsHandoff,
     widgets::{self, HIGHLIGHTS},
     ws_repeater::{WsForm, WsRepeater},
@@ -194,7 +195,7 @@ fn send_args(
     let mut args = if opts.hooks {
         // Hooks run in proxy mode, which re-frames the request: kaged takes its parts, not
         // verbatim bytes.
-        let parsed = httpx::parse(&raw);
+        let parsed = msg::parse(&raw);
         let method = parsed.start.split_whitespace().next().unwrap_or("GET");
         json!({
             "method": method,
@@ -271,13 +272,13 @@ fn hook_headers(headers: &[(String, String)]) -> Vec<String> {
 /// Why a hooked send of `raw` to `url` cannot go: the proxy sets `Host` from the target and
 /// refuses another one.
 fn hooks_host_conflict(raw: &str, url: &str) -> Option<String> {
-    let parsed = httpx::parse(raw);
+    let parsed = msg::parse(raw);
     let (_, host) = parsed
         .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))?;
     let host = host.trim();
-    (!host.is_empty() && traffic::hostname(&format!("http://{host}/")) != traffic::hostname(url))
+    (!host.is_empty() && hostname(&format!("http://{host}/")) != hostname(url))
         .then(|| {
         format!(
             "Hooks send through the proxy, which sets Host from the target: set the target to {host} or turn Hooks off."
@@ -326,7 +327,7 @@ fn decoded(s: &str) -> String {
 /// segments. Each value once (its first source), decoded, at least [`REFLECT_MIN`]
 /// characters.
 fn reflection_values(request: &str) -> Vec<(String, &'static str)> {
-    let parsed = httpx::parse(request);
+    let parsed = msg::parse(request);
     let mut values: Vec<(String, &'static str)> = Vec::new();
     let mut tagged = |found: Vec<String>, source: &'static str| {
         values.extend(found.into_iter().map(|v| (v, source)));
@@ -1236,13 +1237,13 @@ impl RepeaterView {
                 }
             }
             Handoff::Request { text, url } => {
-                let ix = self.new_tab(httpx::origin(&url), window, cx);
+                let ix = self.new_tab(msg::origin(&url), window, cx);
                 if let Some(request) = self.request_of(ix) {
                     request.update(cx, |r, cx| r.set_text(&text, window, cx));
                 }
             }
             Handoff::Exchange { id, url } => {
-                let ix = self.new_tab(httpx::origin(&url), window, cx);
+                let ix = self.new_tab(msg::origin(&url), window, cx);
                 if let Some(key) = self.tabs.get(ix).map(|t| t.key) {
                     self.load_request(key, id, window, cx);
                 }
@@ -1578,8 +1579,8 @@ impl RepeaterView {
                 return;
             }
             let request = http.request.read(cx);
-            let raw = httpx::to_wire_with(&request.text(cx), request.update_length());
-            let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
+            let raw = msg::to_wire_with(&request.text(cx), request.update_length());
+            let url = msg::target_url(&target, raw.lines().next().unwrap_or_default());
             requests.push(json!({"raw": raw, "url": url}));
             keys.push(tab.key);
             if self.tabs.get(self.active).is_some_and(|a| a.key == tab.key) || opts.is_none() {
@@ -1814,8 +1815,8 @@ impl RepeaterView {
         let origin = target.clone();
         tab.request.update(cx, |r, _| r.set_origin(Some(origin)));
         let text = tab.request.read(cx).text(cx);
-        let raw = httpx::to_wire_with(&text, tab.request.read(cx).update_length());
-        let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
+        let raw = msg::to_wire_with(&text, tab.request.read(cx).update_length());
+        let url = msg::target_url(&target, raw.lines().next().unwrap_or_default());
         if tab.opts.hooks
             && let Some(e) = hooks_host_conflict(&raw, &url)
         {

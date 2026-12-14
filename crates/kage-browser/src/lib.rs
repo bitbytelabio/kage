@@ -1,28 +1,45 @@
-//! Browser profiles for Kage on [`kage_shardx`]: launch a saved ShardX profile through Kage's
-//! capture proxy (its own source tag, Kage CA trusted through the OS store, or by SPKI, QUIC off,
-//! WebRTC blocked), then drive it over CDP: pages, JS, screenshots, cookies, DOM storage, raw
-//! CDP, and a WebAuthn virtual authenticator whose credentials sync with the vault (see
-//! [`webauthn`]).
+//! Browser profiles for Kage on `kage_shardx` (`engine` feature, on by default): launch a saved
+//! ShardX profile through Kage's capture proxy (its own source tag, Kage CA trusted through the
+//! OS store, or by SPKI, QUIC off, WebRTC blocked), then drive it over CDP: pages, JS,
+//! screenshots, cookies, DOM storage, raw CDP, and a WebAuthn virtual authenticator whose
+//! credentials sync with the vault (see [`webauthn`]).
+//!
+//! Without `engine`, only the pure parts build, for any CDP driver: the WebAuthn parameters
+//! ([`webauthn`]), the SPA crawl state model ([`spa`]) and DOM sink tracing ([`dom_trace`]).
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "engine")]
 pub mod cdp;
+pub mod dom_trace;
+#[cfg(feature = "engine")]
 pub mod forward;
+pub mod spa;
+#[cfg(feature = "engine")]
 pub mod trust;
 pub mod webauthn;
 
+#[cfg(feature = "engine")]
 use std::collections::HashMap;
+#[cfg(feature = "engine")]
 use std::path::PathBuf;
+#[cfg(feature = "engine")]
 use std::sync::Arc;
+#[cfg(feature = "engine")]
 use std::time::Duration;
 
+#[cfg(feature = "engine")]
 use kage_shardx::{BrowserSession, EngineInfo, LaunchOptions, ShardX, ShardXOptions, WebRtcMode};
+#[cfg(feature = "engine")]
 use serde_json::{Value, json};
+#[cfg(feature = "engine")]
 use tokio::sync::Mutex;
 
+#[cfg(feature = "engine")]
 pub use cdp::{CdpClient, CdpEvent};
 
 /// Browser errors.
+#[cfg(feature = "engine")]
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]
@@ -37,16 +54,20 @@ pub enum Error {
     Page(String),
 }
 
+#[cfg(feature = "engine")]
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+#[cfg(feature = "engine")]
 fn engine_err(e: anyhow::Error) -> Error {
     Error::Engine(format!("{e:#}"))
 }
 
 /// Default CDP call timeout.
+#[cfg(feature = "engine")]
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a fingerprint claims, for listings.
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Fingerprint {
     /// `navigator.platform`: macOS, Windows, Linux, Android…
@@ -59,6 +80,7 @@ pub struct Fingerprint {
     pub screen: String,
 }
 
+#[cfg(feature = "engine")]
 impl Fingerprint {
     /// Reads the claims from a template or saved profile config.
     pub fn of(p: &kage_shardx::Profile) -> Self {
@@ -81,6 +103,7 @@ impl Fingerprint {
 }
 
 /// A profile [`Engine::create`] saved.
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone)]
 pub struct Created {
     /// Its ShardX id.
@@ -90,12 +113,14 @@ pub struct Created {
 }
 
 /// The engine and the profiles of one project.
+#[cfg(feature = "engine")]
 pub struct Engine {
     sdk: ShardX,
     provider: String,
 }
 
 /// How a profile starts.
+#[cfg(feature = "engine")]
 #[derive(Debug, Clone, Default)]
 pub struct StartOptions {
     /// `http://k:profile-<name>@127.0.0.1:<port>`: credentials go up front through a
@@ -117,6 +142,7 @@ pub struct StartOptions {
 /// Makes the profile take its language and time zone from the egress IP (or the host when no
 /// lookup runs) instead of the values its fingerprint template hard-codes. Only the launched
 /// copy changes; the saved profile keeps its own.
+#[cfg(feature = "engine")]
 fn follow_ip_region(config: &mut Value) {
     config["timezone"] = json!("auto");
     if !config.get("navigator").is_some_and(Value::is_object) {
@@ -125,6 +151,7 @@ fn follow_ip_region(config: &mut Value) {
     config["navigator"]["language"] = json!("auto");
 }
 
+#[cfg(feature = "engine")]
 impl Engine {
     /// Uses the installed engine as is: no download or update check from now on (until an
     /// explicit [`Self::install`]). Fails when no engine is installed.
@@ -294,6 +321,7 @@ impl Engine {
 }
 
 /// A started profile.
+#[cfg(feature = "engine")]
 pub struct Running {
     /// Lives as long as the browser.
     _forwarder: Option<forward::TagForwarder>,
@@ -312,6 +340,7 @@ pub struct Running {
     authenticators: Mutex<HashMap<String, String>>,
 }
 
+#[cfg(feature = "engine")]
 impl Running {
     /// A raw CDP call (browser-level when `session` is None).
     pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
@@ -614,7 +643,7 @@ impl Running {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "engine"))]
 mod tests {
     use futures_util::{SinkExt as _, StreamExt as _};
     use tokio_tungstenite::tungstenite::Message;

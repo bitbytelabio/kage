@@ -10,6 +10,10 @@ const METADATA_ADDRS: &[IpAddr] = &[
     IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)),
     // Alibaba Cloud metadata: 100.100.100.200
     IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+    // Azure WireServer: 168.63.129.16
+    IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
+    // AWS / GCP / Azure / OpenStack IMDS: 169.254.169.254
+    IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
 ];
 
 /// An address that can never be exempt from target approval.
@@ -65,26 +69,25 @@ fn is_v6_discard(v6: Ipv6Addr) -> bool {
     s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0
 }
 
-/// Extracts an embedded IPv4 address from transition/translation IPv6 ranges:
+/// Extracts the IPv4 address a 1:1 translation prefix embeds in its low 32 bits:
 /// - `::ffff:0:0/96` (IPv4-mapped)
 /// - `::ffff:0:0:0/96` (IPv4-translated, RFC 2765)
 /// - `64:ff9b::/96` (NAT64 well-known, RFC 6052)
 /// - `::/96` (IPv4-compatible, RFC 4291, excluding `::` and `::1`)
-/// - `2002::/16` (6to4, RFC 3056 — bits 16..48)
-/// - `2001::/32` (Teredo, RFC 4380 — inverted client IPv4 in bits 96..128)
-fn embedded_ipv4s(v6: Ipv6Addr) -> [Option<Ipv4Addr>; 2] {
+fn translated_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     let s = v6.segments();
     let o = v6.octets();
     if let Some(v4) = v6.to_ipv4_mapped() {
-        return [Some(v4), None];
+        return Some(v4);
     }
+    let low = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
     // IPv4-translated: ::ffff:0:a.b.c.d
     if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 {
-        return [Some(Ipv4Addr::new(o[12], o[13], o[14], o[15])), None];
+        return Some(low);
     }
     // NAT64 well-known: 64:ff9b::a.b.c.d
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
-        return [Some(Ipv4Addr::new(o[12], o[13], o[14], o[15])), None];
+        return Some(low);
     }
     // Deprecated IPv4-compatible: ::a.b.c.d (excluding :: and ::1, handled natively)
     if s[0] == 0
@@ -96,8 +99,21 @@ fn embedded_ipv4s(v6: Ipv6Addr) -> [Option<Ipv4Addr>; 2] {
         && !v6.is_unspecified()
         && !v6.is_loopback()
     {
-        return [Some(Ipv4Addr::new(o[12], o[13], o[14], o[15])), None];
+        return Some(low);
     }
+    None
+}
+
+/// Extracts an embedded IPv4 address from transition/translation IPv6 ranges: the 1:1
+/// translation prefixes of [`translated_ipv4`], plus
+/// - `2002::/16` (6to4, RFC 3056 — bits 16..48)
+/// - `2001::/32` (Teredo, RFC 4380 — inverted client IPv4 in bits 96..128)
+fn embedded_ipv4s(v6: Ipv6Addr) -> [Option<Ipv4Addr>; 2] {
+    if let Some(v4) = translated_ipv4(v6) {
+        return [Some(v4), None];
+    }
+    let s = v6.segments();
+    let o = v6.octets();
     // 6to4: 2002:aabb:ccdd::
     if s[0] == 0x2002 {
         return [Some(Ipv4Addr::new(o[2], o[3], o[4], o[5])), None];
@@ -224,6 +240,12 @@ const FORBIDDEN_V4_RANGES: &[(Ipv4Addr, u32, &str)] = &[
         "an instance-metadata",
     ),
     (Ipv4Addr::new(127, 0, 0, 0), 8, "a loopback"),
+    (Ipv4Addr::new(168, 63, 129, 16), 32, "an instance-metadata"),
+    (
+        Ipv4Addr::new(169, 254, 169, 254),
+        32,
+        "an instance-metadata",
+    ),
     (
         Ipv4Addr::new(169, 254, 0, 0),
         16,
@@ -380,4 +402,77 @@ pub fn is_non_public_addr(addr: Option<IpAddr>) -> bool {
 /// exemption on a domain name (invalid IP fails closed).
 pub fn voids_exemption(ip: &str) -> bool {
     is_non_public_addr(parse_netip_addr(ip))
+}
+
+/// The IPv4 address embedded by a 1:1 translation prefix (IPv4-mapped, SIIT
+/// `::ffff:0:0:0/96`, NAT64 `64:ff9b::/96`, IPv4-compatible `::/96` minus `::` and `::1`);
+/// otherwise `ip` unchanged. 6to4 and Teredo are tunnels, not translations, and stay IPv6.
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => translated_ipv4(v6).map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+/// Reports whether `ip` is a cloud instance-metadata address, after unwrapping every IPv4
+/// embedding (IPv4-mapped, SIIT, NAT64, IPv4-compatible, 6to4, Teredo client and server).
+pub fn is_metadata_addr(ip: IpAddr) -> bool {
+    if METADATA_ADDRS.contains(&ip) {
+        return true;
+    }
+    let IpAddr::V6(v6) = ip else {
+        return false;
+    };
+    embedded_ipv4s(v6)
+        .into_iter()
+        .flatten()
+        .any(|v4| METADATA_ADDRS.contains(&IpAddr::V4(v4)))
+}
+
+/// Reports whether no operator exemption may ever cover `ip`: loopback, unspecified,
+/// link-local, metadata, multicast, reserved, site-local, or one embedding such an address.
+pub fn is_forbidden_exemption_addr(ip: IpAddr) -> bool {
+    forbidden_ip_kind(ip).is_some()
+}
+
+/// Which non-public destinations an outbound dial may reach (see [`is_dial_blocked`]).
+/// The default refuses every non-public address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DialPolicy {
+    /// Allow private networks: RFC 1918, CGNAT `100.64.0.0/10`, benchmarking `198.18.0.0/15`,
+    /// and IPv6 unique-local `fc00::/7`.
+    pub allow_private: bool,
+    /// Allow loopback (`127.0.0.0/8`, `::1`, and their 1:1 translations).
+    pub allow_loopback: bool,
+}
+
+/// Reports whether an outbound dial to `ip` is refused under `policy`.
+///
+/// Metadata addresses (in any embedding) and addresses no exemption may cover are always
+/// refused. Public addresses behind a translation prefix are judged by their IPv4 address, so
+/// public NAT64 (`64:ff9b::/96`, DNS64 networks) is allowed; tunnels (6to4, Teredo), local
+/// NAT64, IETF protocol assignments and discard-only addresses are always refused.
+pub fn is_dial_blocked(ip: IpAddr, policy: DialPolicy) -> bool {
+    let addr = canonical_ip(ip);
+    if is_metadata_addr(addr) {
+        return true;
+    }
+    if addr.is_loopback() {
+        return !policy.allow_loopback;
+    }
+    if forbidden_ip_kind(addr).is_some() {
+        return true;
+    }
+    if is_non_public_addr(Some(addr)) {
+        return !(policy.allow_private && is_private_class(addr));
+    }
+    false
+}
+
+/// The private networks [`DialPolicy::allow_private`] admits.
+fn is_private_class(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || is_v4_cgnat(v4) || is_v4_benchmarking(v4),
+        IpAddr::V6(v6) => v6.is_unique_local(),
+    }
 }

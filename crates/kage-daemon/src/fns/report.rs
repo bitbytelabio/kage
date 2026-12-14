@@ -4,7 +4,9 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use kage_proxy::{IssueQuery, IssueRow, severity_rank};
+use kage_scan::report::{SarifFinding, sarif};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
+use kage_view::md_fence;
 use serde_json::{Value, json};
 
 use super::blocking;
@@ -30,86 +32,34 @@ fn cwe_url(c: &str) -> String {
     format!("https://cwe.mitre.org/data/definitions/{c}.html")
 }
 
-/// SARIF level and GitHub's `security-severity` of a kage severity.
-fn sarif_level(sev: &str) -> (&'static str, &'static str) {
-    match sev {
-        "critical" => ("error", "9.5"),
-        "high" => ("error", "8.0"),
-        "medium" => ("warning", "5.5"),
-        "low" => ("note", "3.0"),
-        _ => ("note", "0.0"),
-    }
-}
-
-/// The SARIF rule of a finding: hand-filed ones (rule `agent`) each get their own.
-fn rule_id(i: &IssueRow) -> String {
-    if i.rule == "agent" || i.rule.is_empty() {
-        format!("agent/{}", i.id)
-    } else {
-        i.rule.clone()
-    }
-}
-
-fn sarif(rows: &[IssueRow]) -> Value {
-    let mut rules: Vec<Value> = Vec::new();
-    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut results = Vec::with_capacity(rows.len());
-    for i in rows {
-        let id = rule_id(i);
-        let at = *index.entry(id.clone()).or_insert_with(|| {
-            let tags: Vec<String> = std::iter::once("security".to_owned())
-                .chain(cwes(i).iter().map(|c| format!("external/cwe/cwe-{c}")))
-                .collect();
-            let mut rule = json!({
-                "id": id,
-                "name": id,
-                "shortDescription": {"text": i.title},
-                "fullDescription": {"text": if i.detail.is_empty() { &i.title } else { &i.detail }},
-                "properties": {"tags": tags, "security-severity": sarif_level(&i.severity).1},
-            });
-            if !i.remediation.is_empty() {
-                rule["help"] = json!({"text": i.remediation});
-            }
-            if let Some(c) = cwes(i).first() {
-                rule["helpUri"] = json!(cwe_url(c));
-            }
-            rules.push(rule);
-            rules.len() - 1
-        });
-        let (level, score) = sarif_level(&i.severity);
-        let mut r = json!({
-            "ruleId": id,
-            "ruleIndex": at,
-            "level": level,
-            "message": {"text": format!("{}\n{}", i.title, i.evidence).trim()},
-            "partialFingerprints": {"kageIssue": i.id.to_string()},
-            "properties": {
-                "severity": i.severity,
-                "confidence": i.confidence,
-                "security-severity": score,
-                "state": i.state,
-                "exchange": i.exchange,
-                "host": i.host,
-            },
-        });
-        if !i.url.is_empty() {
-            r["locations"] = json!([{"physicalLocation": {"artifactLocation": {"uri": i.url}}}]);
-        }
-        results.push(r);
-    }
-    json!({
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [{
-            "tool": {"driver": {
-                "name": "kage",
-                "version": env!("CARGO_PKG_VERSION"),
-                "informationUri": "https://github.com/bitbytelabio/kage",
-                "rules": rules,
-            }},
-            "results": results,
-        }],
-    })
+/// `rows` as a SARIF 2.1.0 log by kage.
+fn sarif_log(rows: &[IssueRow]) -> Value {
+    let cwe_ids: Vec<Vec<&str>> = rows.iter().map(cwes).collect();
+    let findings: Vec<SarifFinding<'_>> = rows
+        .iter()
+        .zip(&cwe_ids)
+        .map(|(i, cwe)| SarifFinding {
+            id: i.id,
+            rule: &i.rule,
+            title: &i.title,
+            detail: &i.detail,
+            evidence: &i.evidence,
+            remediation: &i.remediation,
+            severity: &i.severity,
+            confidence: &i.confidence,
+            state: &i.state,
+            url: &i.url,
+            host: &i.host,
+            exchange: &i.exchange,
+            cwe,
+        })
+        .collect();
+    sarif(
+        &findings,
+        "kage",
+        env!("CARGO_PKG_VERSION"),
+        "https://github.com/bitbytelabio/kage",
+    )
 }
 
 fn plain(rows: &[IssueRow]) -> Value {
@@ -207,21 +157,12 @@ fn markdown(rows: &[IssueRow]) -> String {
             ("Note", &i.note),
         ] {
             if !text.is_empty() {
-                let fence = "`".repeat(longest_run(text, b'`').max(2) + 1);
+                let fence = md_fence(text);
                 out.push_str(&format!("\n**{label}**\n\n{fence}\n{text}\n{fence}\n"));
             }
         }
     }
     out
-}
-
-/// The longest run of `b` in `s` (a Markdown fence must be longer than any in its text).
-fn longest_run(s: &str, b: u8) -> usize {
-    s.as_bytes()
-        .split(|c| *c != b)
-        .map(<[u8]>::len)
-        .max()
-        .unwrap_or(0)
 }
 
 fn esc(s: &str) -> String {
@@ -342,7 +283,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("issue.report", &v);
                 let rows = report_rows(&cx, &a)?;
                 let text = match format.as_str() {
-                    "sarif" => serde_json::to_string_pretty(&sarif(&rows)).unwrap_or_default(),
+                    "sarif" => serde_json::to_string_pretty(&sarif_log(&rows)).unwrap_or_default(),
                     "json" => serde_json::to_string_pretty(&plain(&rows)).unwrap_or_default(),
                     "md" | "markdown" => markdown(&rows),
                     "html" => html(&rows),
@@ -478,46 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn sarif_has_rules_cwe_tags_and_levels() {
-        let v = sarif(&[
-            issue(1, "high", "79"),
-            issue(2, "low", ""),
-            issue(3, "high", "79"),
-        ]);
-        let run = &v["runs"][0];
-        let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 3);
-        assert_eq!(
-            rules[0]["properties"]["tags"],
-            json!(["security", "external/cwe/cwe-79"])
-        );
-        assert_eq!(
-            rules[0]["helpUri"],
-            "https://cwe.mitre.org/data/definitions/79.html"
-        );
-        assert_eq!(run["results"][0]["level"], "error");
-        assert_eq!(run["results"][1]["level"], "note");
-        assert_eq!(run["results"][2]["ruleIndex"], 2);
-    }
-
-    #[test]
-    fn sarif_agent_findings_keep_their_own_rule_and_md_url_stays_inline() {
-        let mut a = issue(1, "high", "79");
-        a.rule = "agent".into();
-        a.source = "agent".into();
-        let mut b = issue(2, "low", "");
-        b.rule = "agent".into();
-        b.url = String::new();
-        b.remediation = String::new();
-        let v = sarif(&[a, b]);
-        let run = &v["runs"][0];
-        let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 2);
-        assert_eq!(rules[0]["id"], "agent/1");
-        assert_eq!(rules[1]["id"], "agent/2");
-        assert!(rules[1].get("help").is_none());
-        assert!(run["results"][1].get("locations").is_none());
-        assert_eq!(run["results"][1]["ruleIndex"], 1);
+    fn md_url_stays_inline() {
         let mut e = issue(3, "low", "");
         e.url = "https://h/\n# injected".into();
         let m = markdown(&[e]);
@@ -537,11 +439,6 @@ mod tests {
         let m = markdown(&[evil]);
         assert!(m.contains("``````\na\n`````\n# injected\n``````"), "{m}");
         assert!(!m.contains("javascript"), "{m}");
-        assert!(
-            sarif(&[issue(3, "low", "")])["runs"][0]["tool"]["driver"]["rules"][0]
-                .get("helpUri")
-                .is_none()
-        );
         let m = markdown(&[issue(1, "high", "79,20")]);
         assert!(
             m.contains("<t1>\\|x")
@@ -555,7 +452,7 @@ mod tests {
         let prefixed = issue(1, "high", "CWE-79, cwe-89, Cwe-20, 352");
         assert_eq!(cwes(&prefixed), ["79", "89", "20", "352"]);
 
-        let s = sarif(std::slice::from_ref(&prefixed));
+        let s = sarif_log(std::slice::from_ref(&prefixed));
         let rule = &s["runs"][0]["tool"]["driver"]["rules"][0];
         assert_eq!(
             rule["properties"]["tags"],

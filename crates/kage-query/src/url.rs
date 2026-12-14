@@ -8,6 +8,20 @@ pub fn host_of(url: &str) -> &str {
     &rest[..end]
 }
 
+/// The lower-case host name of `url`, without userinfo, port or IPv6 brackets.
+pub fn hostname(url: &str) -> String {
+    let host = host_of(url);
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or(rest, |(h, _)| h),
+        None => match host.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => host,
+        },
+    };
+    host.to_ascii_lowercase()
+}
+
 /// The path (`/` when empty) and the query (without `?`) of an absolute URL.
 pub fn path_query(url: &str) -> (&str, &str) {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
@@ -104,6 +118,13 @@ mod tests {
         assert!(contains_ci("http://A.test/Login", "a.TEST/log"));
         assert!(contains_ci("x", ""));
         assert!(!contains_ci("ab", "abc"));
+    }
+
+    #[test]
+    fn host_names() {
+        assert_eq!(hostname("http://[::1]:8080/x"), "::1");
+        assert_eq!(hostname("http://u@Ex.COM:80/"), "ex.com");
+        assert_eq!(hostname("https://u:p@Example.org/x?y"), "example.org");
     }
 
     #[test]

@@ -34,7 +34,7 @@ fn vault(name: &str) -> (std::path::PathBuf, Vault) {
     (d, v)
 }
 
-fn register(rp: &WebauthnCore, v: &Vault, p: &PasskeyRecord, attestation: &str) -> Credential {
+fn rp_register(rp: &WebauthnCore, p: &PasskeyRecord, attestation: &str) -> Credential {
     let b = rp
         .new_challenge_register_builder(&p.user_handle, "alice", "Alice")
         .expect("builder")
@@ -52,17 +52,16 @@ fn register(rp: &WebauthnCore, v: &Vault, p: &PasskeyRecord, attestation: &str) 
     let (ccr, state) = rp
         .generate_challenge_register(b)
         .expect("register challenge");
-    let resp = v
-        .passkey_register(
-            p,
-            &Ceremony {
-                origin: "https://t.com".into(),
-                challenge: ccr.public_key.challenge.to_vec(),
-                attestation: Some(attestation.into()),
-                ..Ceremony::default()
-            },
-        )
-        .expect("registration response");
+    let resp = register(
+        p,
+        &Ceremony {
+            origin: "https://t.com".into(),
+            challenge: ccr.public_key.challenge.to_vec(),
+            attestation: Some(attestation.into()),
+            ..Ceremony::default()
+        },
+    )
+    .expect("registration response");
     let reg: RegisterPublicKeyCredential =
         serde_json::from_value(resp).expect("RP parses registration JSON");
     rp.register_credential(&reg, &state, None)
@@ -99,6 +98,66 @@ fn assert_with(
 }
 
 #[test]
+fn next_count_moves_like_the_store() {
+    assert_eq!(next_count(Some(4), Counter::Add(1)), Some(5));
+    assert_eq!(
+        next_count(Some(u32::MAX - 1), Counter::Add(5)),
+        Some(u32::MAX)
+    );
+    assert_eq!(next_count(None, Counter::Add(1)), None);
+    assert_eq!(next_count(Some(4), Counter::Keep), Some(4));
+    assert_eq!(next_count(None, Counter::Keep), None);
+    assert_eq!(next_count(Some(9), Counter::Set(2)), Some(2));
+    assert_eq!(next_count(None, Counter::Set(3)), Some(3));
+}
+
+#[test]
+fn pure_build_register_and_assert_satisfy_a_relying_party() {
+    let rp = rp();
+    assert!(
+        build(&NewPasskey::default()).is_err(),
+        "an rp id is required"
+    );
+    let p = build(&NewPasskey {
+        account: "alice".into(),
+        rp_id: " t.com ".into(),
+        ..NewPasskey::default()
+    })
+    .expect("build");
+    assert_eq!(
+        (p.id, p.created, p.rp_id.as_str(), p.sign_count),
+        (0, 0, "t.com", Some(0))
+    );
+    assert_eq!((p.credential_id.len(), p.user_handle.len()), (16, 16));
+    let cred = rp_register(&rp, &p, "packed");
+    let count = next_count(p.sign_count, Counter::Add(1)).unwrap_or(0);
+    let b = rp
+        .new_challenge_authenticate_builder(vec![cred], None)
+        .expect("auth builder");
+    let (rcr, state) = rp
+        .generate_challenge_authenticate(b)
+        .expect("auth challenge");
+    let resp = assert(
+        &p,
+        &Ceremony {
+            origin: "https://t.com".into(),
+            challenge: rcr.public_key.challenge.to_vec(),
+            ..Ceremony::default()
+        },
+        count,
+    )
+    .expect("assertion");
+    assert_eq!(resp["signCount"], 1);
+    let pkc: PublicKeyCredential = serde_json::from_value(resp).expect("RP parses assertion JSON");
+    assert_eq!(
+        rp.authenticate_credential(&pkc, &state)
+            .map(|r| r.counter())
+            .map_err(|e| e.to_string()),
+        Ok(1)
+    );
+}
+
+#[test]
 fn every_algorithm_registers_and_asserts() {
     let rp = rp();
     let (d, v) = vault("algs");
@@ -116,7 +175,7 @@ fn every_algorithm_registers_and_asserts() {
                 ..NewPasskey::default()
             })
             .expect("new passkey");
-        let cred = register(&rp, &v, &p, att);
+        let cred = rp_register(&rp, &p, att);
         let p = v.passkey_get(p.id).expect("reload");
         assert_eq!(
             assert_with(&rp, &v, &p, &cred, Ceremony::default()),
@@ -143,7 +202,7 @@ fn counter_rollback_and_be_flip_are_produced_on_demand() {
             ..NewPasskey::default()
         })
         .expect("new passkey");
-    let mut cred = register(&rp, &v, &p, "none");
+    let mut cred = rp_register(&rp, &p, "none");
     let p = v.passkey_get(p.id).expect("reload");
     assert_eq!(
         assert_with(

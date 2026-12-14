@@ -403,6 +403,28 @@ pub fn load_client_cert(
     Ok(Arc::new(ck))
 }
 
+/// The PEM chain (leaf first) and PKCS#8 `PRIVATE KEY` of a PKCS#12 file, ready for
+/// [`load_client_cert`]. Imports under the strict policy, so legacy RC2-40 files fail like a
+/// wrong password.
+pub fn p12_to_pem(bytes: &[u8], password: &str) -> Result<Vec<u8>, ProxyError> {
+    use p12_keystore::{KeyStore, Pkcs12ImportPolicy};
+    let ks = KeyStore::from_pkcs12(bytes, password, Pkcs12ImportPolicy::Strict)
+        .map_err(|e| ProxyError::Tls(format!("PKCS#12 file: {e}")))?;
+    let (_, chain) = ks
+        .private_key_chain()
+        .filter(|(_, chain)| !chain.certs().is_empty())
+        .ok_or_else(|| {
+            ProxyError::Tls("no private key with its certificate in the PKCS#12 file".to_owned())
+        })?;
+    let mut blocks: Vec<pem::Pem> = chain
+        .certs()
+        .iter()
+        .map(|c| pem::Pem::new("CERTIFICATE", c.as_der().to_vec()))
+        .collect();
+    blocks.push(pem::Pem::new("PRIVATE KEY", chain.key().as_der().to_vec()));
+    Ok(pem::encode_many(&blocks).into_bytes())
+}
+
 /// QUIC client crypto (TLS 1.3, ALPN `h3`) for `target` (`host:port`) under `policy`:
 /// verification, extra CAs and the client certificate the policy holds for `target`.
 pub fn quic_crypto(
@@ -1295,6 +1317,39 @@ mod https_proxy_tests {
             .await
             .is_err(),
             "the system roots alone reject the proxy"
+        );
+    }
+}
+
+#[cfg(test)]
+mod p12_tests {
+    use super::*;
+    use std::assert_matches;
+
+    #[test]
+    fn p12_imports_to_pem_and_matches() {
+        use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
+        let ck = rcgen::generate_simple_self_signed(vec!["mtls.test".to_owned()]).expect("cert");
+        let chain = PrivateKeyChain::new(
+            "k1",
+            PrivateKey::from_der(&ck.signing_key.serialize_der()).expect("PKCS#8"),
+            [Certificate::from_der(ck.cert.der()).expect("DER")],
+        );
+        let mut ks = KeyStore::new();
+        ks.add_entry("client", KeyStoreEntry::PrivateKeyChain(chain));
+        let p12 = ks.writer("pw").write().expect("PKCS#12");
+        let pem = p12_to_pem(&p12, "pw").expect("import");
+        let text = String::from_utf8_lossy(&pem);
+        assert!(
+            text.starts_with("-----BEGIN CERTIFICATE-----"),
+            "leaf first: {text}"
+        );
+        assert!(text.contains("-----BEGIN PRIVATE KEY-----"));
+        load_client_cert(&pem, None).expect("the PEM loads and its key matches");
+        assert_matches!(
+            p12_to_pem(&p12, "nope"),
+            Err(ProxyError::Tls(ref m)) if m.starts_with("PKCS#12 file: "),
+            "a wrong password"
         );
     }
 }

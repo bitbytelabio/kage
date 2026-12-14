@@ -5,8 +5,13 @@
 //! `NOT` (or a leading `-`) and parentheses; the grammar lives in `query.pest`. Metadata terms
 //! are evaluated against an [`Exchange`]; header and body terms ([`Deep`] leaves) are answered
 //! by the caller, so the desktop can leave them [`Tri::Unknown`] and ask kaged.
+//!
+//! [`filter`] turns the history filter settings into query terms; [`sitemap`] reads the site
+//! map nodes kaged sends and tells which URLs a node selects.
 
+pub mod filter;
 pub mod mime;
+pub mod sitemap;
 pub mod url;
 
 use pest::Parser as _;

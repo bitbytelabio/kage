@@ -3,13 +3,13 @@
 use std::{cell::Cell, future::Future, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui::{Context, Global, PathPromptOptions, Task, Window};
+use kage_query::filter::FilterSettings;
 use kage_rpc::v1::{BlobReq, ExecReq, RefReq, exec_event};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::runtime::Handle;
 
 use super::{
-    history::filter::FilterSettings,
     live::{self, Api},
     preferences::{InterceptPrefs, Tool},
     repeater::SavedTab,

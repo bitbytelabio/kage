@@ -13,6 +13,11 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_hook::codec_api::{
+    RECIPE_GROUPS, Recipe, RecipeStep, form_args, recipe_group, recipe_label, result_bytes,
+    step_args,
+};
+use kage_view::bytes::{hexdump, parse_hexdump};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -39,172 +44,7 @@ static DECODER_SCRIPT_HELP: Help = Help {
     example: Some("input.to_upper()"),
 };
 
-/// Friendly names of common recipe helpers; other helpers show their own name.
-const LABELS: &[(&str, &str)] = &[
-    ("base64_decode", "Base64 decode"),
-    ("base64url_decode", "Base64URL decode"),
-    ("url_decode", "URL decode"),
-    ("html_decode", "HTML decode"),
-    ("hex_decode", "Hex decode"),
-    ("base32_decode", "Base32 decode"),
-    ("unicode_unescape", "Unicode unescape"),
-    ("gzip_decompress", "Gzip decompress"),
-    ("zlib_decompress", "Zlib decompress"),
-    ("brotli_decompress", "Brotli decompress"),
-    ("jwt_decode", "JWT decode"),
-    ("rot13", "ROT13"),
-    ("base64_encode", "Base64 encode"),
-    ("base64url_encode", "Base64URL encode"),
-    ("url_encode", "URL encode"),
-    ("url_encode_all", "URL encode (all characters)"),
-    ("html_encode", "HTML encode"),
-    ("hex_encode", "Hex encode"),
-    ("base32_encode", "Base32 encode"),
-    ("unicode_escape", "Unicode escape"),
-    ("gzip_compress", "Gzip compress"),
-    ("md5_hex", "MD5"),
-    ("sha1_hex", "SHA-1"),
-    ("sha256_hex", "SHA-256"),
-    ("sha512_hex", "SHA-512"),
-];
-
-/// Operation menu groups, checked in order: a helper goes to the first that claims it.
-const GROUPS: [&str; 7] = [
-    "Decode", "Encode", "Hash", "Crypto", "Compress", "Regex", "Other",
-];
-
-fn label(name: &str) -> String {
-    LABELS
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map_or_else(|| name.to_owned(), |(_, l)| (*l).to_owned())
-}
-
-/// The menu group of recipe helper `name` (an index into [`GROUPS`]).
-fn group(name: &str) -> usize {
-    let any = |words: &[&str]| words.iter().any(|w| name.contains(w));
-    if any(&["md5", "sha", "hash", "hmac", "hkdf"]) {
-        2
-    } else if any(&[
-        "encrypt", "decrypt", "sign", "verify", "aes", "des", "rc4", "xor", "chacha", "rsa",
-        "ecdsa", "ed25519", "jwt",
-    ]) {
-        3
-    } else if any(&["compress"]) {
-        4
-    } else if name.ends_with("_decode")
-        || name.ends_with("_unescape")
-        || name.ends_with("_parse")
-        || name == "as_string"
-    {
-        0
-    } else if name.ends_with("_encode") || name.ends_with("_escape") || name == "to_blob" {
-        1
-    } else if name.starts_with("regex_") {
-        5
-    } else {
-        6
-    }
-}
-
-/// A step's arguments as typed: a JSON array, else comma-separated strings.
-fn step_args(text: &str) -> Result<Vec<Value>, String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    if text.starts_with('[') {
-        return match serde_json::from_str::<Value>(text) {
-            Ok(Value::Array(a)) => Ok(a),
-            _ => Err("Args: a JSON array, or comma-separated values".into()),
-        };
-    }
-    Ok(text
-        .split(',')
-        .map(|s| Value::String(s.trim().to_owned()))
-        .collect())
-}
-
-/// A step parameter's value from its field: text for bytes and strings, a number, a switch,
-/// or JSON for a map. `None`: an optional field left empty (or a blank `int`/`map`).
-fn param_value(kind: &str, text: &str, on: bool, required: bool) -> Result<Option<Value>, String> {
-    match kind {
-        "bool" => Ok(Some(json!(on))),
-        "int" if text.trim().is_empty() => Ok(None),
-        "int" => text
-            .trim()
-            .parse::<i64>()
-            .map(|n| Some(json!(n)))
-            .map_err(|_| format!("{text:?} is not a whole number")),
-        "map" if text.trim().is_empty() => Ok(None),
-        "map" => serde_json::from_str::<Value>(text)
-            .ok()
-            .filter(Value::is_object)
-            .map(Some)
-            .ok_or_else(|| "a map is a JSON object: {\"k\": \"v\"}".to_owned()),
-        _ if !required && text.is_empty() => Ok(None),
-        _ => Ok(Some(json!(text))),
-    }
-}
-
-/// A step's arguments from its fields in parameter order, stopping at the first optional
-/// field left empty; the first `required` must be filled.
-fn form_args(
-    fields: &[(String, String, String, bool)],
-    required: usize,
-) -> Result<Vec<Value>, String> {
-    let mut out = Vec::new();
-    for (i, (name, kind, text, on)) in fields.iter().enumerate() {
-        match param_value(kind, text, *on, i < required).map_err(|e| format!("{name}: {e}"))? {
-            Some(v) => out.push(v),
-            None if i < required => return Err(format!("Fill {name}.")),
-            None => break,
-        }
-    }
-    Ok(out)
-}
-
-/// A saved recipe (`<data>/_desktop/recipes.json`).
-#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
-struct Recipe {
-    name: String,
-    steps: Vec<RecipeStep>,
-}
-
-#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq)]
-struct RecipeStep {
-    op: String,
-    #[serde(default)]
-    args: Vec<Value>,
-}
-
-impl RecipeStep {
-    /// The step as `codec.bake` takes it: a name, or `[name, args…]`.
-    fn bake(&self) -> Value {
-        if self.args.is_empty() {
-            json!(self.op)
-        } else {
-            let mut s = vec![json!(self.op)];
-            s.extend(self.args.iter().cloned());
-            Value::Array(s)
-        }
-    }
-
-    fn of(step: &Value) -> Option<Self> {
-        match step {
-            Value::String(op) => Some(Self {
-                op: op.clone(),
-                args: Vec::new(),
-            }),
-            Value::Array(items) => Some(Self {
-                op: items.first()?.as_str()?.to_owned(),
-                args: items[1..].to_vec(),
-            }),
-            _ => None,
-        }
-    }
-}
-
+/// Where saved recipes live: `<data>/_desktop/recipes.json`.
 fn recipes_path(data: &std::path::Path) -> std::path::PathBuf {
     data.join("_desktop").join("recipes.json")
 }
@@ -223,20 +63,6 @@ fn write_recipes(data: &std::path::Path, recipes: &[Recipe]) -> Result<(), Strin
     }
     let text = serde_json::to_vec_pretty(recipes).map_err(|e| e.to_string())?;
     kage_rpc::paths::write_atomic_0600(&path, &text).map_err(|e| e.to_string())
-}
-
-/// The bytes of a codec result: text, or `{"$b64": …}` for binary output.
-pub(super) fn result_bytes(data: &Value) -> Result<Vec<u8>, String> {
-    match data {
-        Value::String(s) => Ok(s.clone().into_bytes()),
-        Value::Object(o) => {
-            let b64 = o.get("$b64").and_then(Value::as_str).unwrap_or_default();
-            base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .map_err(|e| e.to_string())
-        }
-        other => Ok(other.to_string().into_bytes()),
-    }
 }
 
 struct Panel {
@@ -429,7 +255,7 @@ impl DecoderView {
             let text = editor.read(cx).value();
             if panel.hex {
                 // An edited hex dump: the bytes it spells, or where it stops parsing.
-                match widgets::parse_hexdump(&text) {
+                match parse_hexdump(&text) {
                     Ok(bytes) if bytes == panel.data => {
                         if panel.status.take().is_some() {
                             cx.notify();
@@ -524,7 +350,7 @@ impl DecoderView {
         panel.hex = hex;
         panel.status = None;
         let text = if hex {
-            widgets::hexdump(&panel.data)
+            hexdump(&panel.data)
         } else {
             String::from_utf8_lossy(&panel.data).into_owned()
         };
@@ -560,7 +386,7 @@ impl DecoderView {
                     panel.args_open = true;
                     self.error = Some(format!(
                         "{} takes {needs} argument(s) before the data (a key, pattern or IV): fill Args, then pick it again.",
-                        label(&name)
+                        recipe_label(&name)
                     ));
                     cx.notify();
                     return;
@@ -577,7 +403,7 @@ impl DecoderView {
                 (
                     "codec.bake",
                     json!({"data": data, "b64": true, "recipe": [step]}),
-                    Some(label(&name)),
+                    Some(recipe_label(&name)),
                     Some(chain),
                 )
             }
@@ -611,7 +437,7 @@ impl DecoderView {
                 (
                     "codec.bake",
                     json!({"data": data, "b64": true, "recipe": [step]}),
-                    Some(label(&name)),
+                    Some(recipe_label(&name)),
                     Some(chain),
                 )
             }
@@ -1043,7 +869,7 @@ impl DecoderView {
     fn op_form_view(&self, ix: usize, form: &OpForm, cx: &Context<Self>) -> Div {
         v_flex()
             .gap_1()
-            .child(widgets::label(format!("{}:", label(&form.op)), cx))
+            .child(widgets::label(format!("{}:", recipe_label(&form.op)), cx))
             .children(
                 form.fields
                     .iter()
@@ -1219,9 +1045,9 @@ impl DecoderView {
     fn ops_menu(&self, ix: usize, cx: &Context<Self>) -> impl IntoElement {
         use gpui::component::menu::{DropdownMenu, PopupMenuItem};
         let view = cx.weak_entity();
-        let mut groups: Vec<Vec<String>> = vec![Vec::new(); GROUPS.len()];
+        let mut groups: Vec<Vec<String>> = vec![Vec::new(); RECIPE_GROUPS.len()];
         for (name, _) in &self.ops {
-            groups[group(name)].push(name.clone());
+            groups[recipe_group(name)].push(name.clone());
         }
         let groups = std::rc::Rc::new(groups);
         widgets::button(("decoder-ops", ix), "Operation …", cx)
@@ -1233,10 +1059,10 @@ impl DecoderView {
                         continue;
                     }
                     let (view, names) = (view.clone(), names.clone());
-                    menu = menu.submenu(GROUPS[g], window, cx, move |mut sub, _, _| {
+                    menu = menu.submenu(RECIPE_GROUPS[g], window, cx, move |mut sub, _, _| {
                         for name in &names {
                             let (view, name) = (view.clone(), name.clone());
-                            sub = sub.item(PopupMenuItem::new(label(&name)).on_click(
+                            sub = sub.item(PopupMenuItem::new(recipe_label(&name)).on_click(
                                 move |_, window, cx| {
                                     let name = name.clone();
                                     let _ =
@@ -1283,136 +1109,17 @@ mod tests {
     use std::prelude::v1::test;
 
     #[test]
-    fn op_fields_and_recipes() {
-        let f =
-            |n: &str, k: &str, t: &str, on: bool| (n.to_owned(), k.to_owned(), t.to_owned(), on);
-        assert_eq!(
-            form_args(
-                &[
-                    f("key", "bytes", "k", false),
-                    f("n", "int", "16", false),
-                    f("raw", "bool", "", true)
-                ],
-                1
-            )
-            .unwrap(),
-            [json!("k"), json!(16), json!(true)]
-        );
-        // Empty required int and map fail with "Fill <name>.".
-        assert_eq!(
-            form_args(&[f("len", "int", "", false)], 1).unwrap_err(),
-            "Fill len."
-        );
-        assert_eq!(
-            form_args(&[f("payload", "map", "   ", false)], 1).unwrap_err(),
-            "Fill payload."
-        );
-        // Required bytes/string fields allow empty and whitespace-only values (AEAD AAD, HKDF
-        // salt/info, regex_replace_all replacement).
-        assert_eq!(
-            form_args(
-                &[
-                    f("key", "bytes", "0123456789abcdef", false),
-                    f("nonce", "bytes", "0123456789ab", false),
-                    f("aad", "bytes", "", false),
-                ],
-                3
-            )
-            .unwrap(),
-            [json!("0123456789abcdef"), json!("0123456789ab"), json!("")]
-        );
-        assert_eq!(
-            form_args(
-                &[
-                    f("salt", "bytes", "", false),
-                    f("info", "bytes", "", false),
-                    f("len", "int", "16", false),
-                    f("alg", "string", "", false),
-                ],
-                3
-            )
-            .unwrap(),
-            [json!(""), json!(""), json!(16)]
-        );
-        assert_eq!(
-            form_args(
-                &[
-                    f("pattern", "string", "\\d+", false),
-                    f("replacement", "string", "", false),
-                ],
-                2
-            )
-            .unwrap(),
-            [json!("\\d+"), json!("")]
-        );
-        assert_eq!(
-            form_args(
-                &[
-                    f("pattern", "string", "\\d+", false),
-                    f("replacement", "string", " ", false),
-                ],
-                2
-            )
-            .unwrap(),
-            [json!("\\d+"), json!(" ")]
-        );
-        assert_eq!(
-            form_args(&[f("sep", "string", " ", false)], 0).unwrap(),
-            [json!(" ")],
-            "an optional whitespace separator stays preserved"
-        );
-        assert_eq!(
-            form_args(
-                &[
-                    f("key", "bytes", "k", false),
-                    f("iv", "bytes", "", false),
-                    f("n", "int", "3", false)
-                ],
-                1
-            )
-            .unwrap(),
-            [json!("k")],
-            "an empty optional field ends the arguments"
-        );
-        assert!(form_args(&[f("n", "int", "x", false)], 1).is_err());
-        assert!(form_args(&[f("o", "map", "[1]", false)], 1).is_err());
-        let step = RecipeStep::of(&json!(["aes_cbc_decrypt", "k", "iv"])).unwrap();
-        assert_eq!(step.op, "aes_cbc_decrypt");
-        assert_eq!(step.bake(), json!(["aes_cbc_decrypt", "k", "iv"]));
-        assert_eq!(
-            RecipeStep::of(&json!("base64_decode")).unwrap().bake(),
-            json!("base64_decode")
-        );
+    fn recipes_round_trip_on_disk() {
         let dir = std::env::temp_dir().join(format!("kage-recipes-{}", std::process::id()));
         let recipes = vec![Recipe {
             name: "jwt".into(),
-            steps: vec![step],
+            steps: vec![RecipeStep {
+                op: "aes_cbc_decrypt".into(),
+                args: vec![json!("k"), json!("iv")],
+            }],
         }];
         write_recipes(&dir, &recipes).unwrap();
         assert_eq!(read_recipes(&dir), recipes);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn groups_and_args() {
-        assert_eq!(GROUPS[group("sha256_hex")], "Hash");
-        assert_eq!(GROUPS[group("aes_cbc_encrypt")], "Crypto");
-        assert_eq!(GROUPS[group("gzip_compress")], "Compress");
-        assert_eq!(GROUPS[group("base58_decode")], "Decode");
-        assert_eq!(GROUPS[group("url_encode")], "Encode");
-        assert_eq!(GROUPS[group("regex_find")], "Regex");
-        assert_eq!(label("base64_decode"), "Base64 decode");
-        assert_eq!(label("base58_encode"), "base58_encode");
-        assert_eq!(step_args(" k , iv").unwrap(), [json!("k"), json!("iv")]);
-        assert_eq!(step_args(r#"["k", 16]"#).unwrap(), [json!("k"), json!(16)]);
-        assert!(step_args("[1").is_err());
-        assert!(step_args("").unwrap().is_empty());
-    }
-
-    #[test]
-    fn codec_results() {
-        assert_eq!(result_bytes(&json!("hello")).unwrap(), b"hello");
-        assert_eq!(result_bytes(&json!({"$b64": "AAE="})).unwrap(), [0, 1]);
-        assert!(result_bytes(&json!({"$b64": "!"})).is_err());
     }
 }

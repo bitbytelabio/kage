@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::Context;
-use kage_query::url::{host_of, path_query};
+use kage_query::url::{host_of, hostname, path_query};
 
 use super::live::Row;
 
@@ -322,20 +322,6 @@ impl Traffic {
     }
 }
 
-/// The lower-case host name of `url`, without userinfo, port or IPv6 brackets.
-pub(super) fn hostname(url: &str) -> String {
-    let host = host_of(url);
-    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-    let host = match host.strip_prefix('[') {
-        Some(rest) => rest.split_once(']').map_or(rest, |(h, _)| h),
-        None => match host.rsplit_once(':') {
-            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
-            _ => host,
-        },
-    };
-    host.to_ascii_lowercase()
-}
-
 /// Whether the request has parameters: a query, or a `POST`/`PUT`/`PATCH` body.
 pub(super) fn has_params(row: &Row) -> bool {
     !path_query(&row.url).1.is_empty()
@@ -537,11 +523,8 @@ mod tests {
     }
 
     #[test]
-    fn host_names_and_params() {
+    fn tool_names_and_params() {
         assert_eq!(tool_name("repeater"), "Repeater");
-        assert_eq!(hostname("http://[::1]:8080/x"), "::1");
-        assert_eq!(hostname("http://u@Ex.COM:80/"), "ex.com");
-        assert_eq!(hostname("https://u:p@Example.org/x?y"), "example.org");
         let post = Row {
             m: "post".into(),
             url: "http://a.test/".into(),

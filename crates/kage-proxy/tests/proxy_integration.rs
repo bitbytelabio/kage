@@ -5883,3 +5883,58 @@ async fn internal_page_is_served_locally_and_not_recorded() {
     let (rows, total) = tr.page(&PageQuery::default(), 0, 10).expect("page");
     assert_eq!(total, 0, "the internal page must not be recorded: {rows:?}");
 }
+
+/// Refuses every dial and records each `addr` it was asked about.
+#[derive(Default)]
+struct RefuseGate {
+    seen: std::sync::Mutex<Vec<String>>,
+}
+
+impl kage_scope::ScopeGate for RefuseGate {
+    fn route(
+        &self,
+        _network: String,
+        addr: String,
+    ) -> BoxFuture<'static, Result<kage_scope::Route, kage_scope::GateError>> {
+        self.seen.lock().expect("gate lock").push(addr);
+        Box::pin(async {
+            Err(kage_scope::GateError::Blocked {
+                code: "TEST_BLOCKED".to_owned(),
+                message: "refused by the test gate".to_owned(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn internal_page_off_sends_kage_upstream() {
+    let tmp = TempDir::new("internal-page-off");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let gate = Arc::new(RefuseGate::default());
+    let mut opts = TrafficOptions::new(listener.local_addr().expect("addr").to_string());
+    opts.internal_page = false;
+    opts.scope_gate = Some(Arc::clone(&gate) as Arc<dyn kage_scope::ScopeGate>);
+    let tr = Traffic::open(tmp.path(), opts).expect("open traffic");
+    let tr_bg = Arc::clone(&tr);
+    let task = tokio::spawn(async move {
+        let _ = tr_bg.serve_listener(listener).await;
+    });
+    let client = proxy_client(&tr);
+
+    let resp = client.get("http://kage/").send().await.expect("response");
+    let status = resp.status();
+    let body = resp.text().await.expect("body");
+    assert_ne!(status, 200, "the page must not answer: {body}");
+    assert!(
+        !body.contains("Kage — proxy status"),
+        "the page must not answer: {body}"
+    );
+    let seen = gate.seen.lock().expect("gate lock").clone();
+    assert!(
+        seen.iter().any(|a| a == "kage:80"),
+        "the request goes upstream through the gate: {seen:?}"
+    );
+
+    tr.close().expect("close");
+    task.abort();
+}

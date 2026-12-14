@@ -62,7 +62,7 @@ fn change(d: &Daemon, layer: Layer, key: &str, edit: Edit) -> Result<(), CallErr
         None
     };
     if key.starts_with("scan.") {
-        super::issues::ScanPolicy::build(&next.scan)?;
+        kage_scan::policy::ScanPolicy::build(&next.scan.policy).map_err(CallError::usage)?;
     }
     let saved = d.config.commit(layer, key, &edit)?;
     if let Some(prepared) = prepared_net {

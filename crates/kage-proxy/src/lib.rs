@@ -15,6 +15,7 @@ mod listener;
 mod net;
 mod net_rules;
 mod pace;
+mod query;
 mod repeater;
 mod rewrite;
 mod store;
@@ -24,7 +25,10 @@ mod ws_replay;
 
 pub use capture::external::{ExternalExchange, RawExchange};
 pub use capture::stream::{StreamMessage, StreamMessagePage, stream_tool_preview};
-pub use encoding::{decode_body, decoding_reader, index_body};
+pub use encoding::{
+    DecodeError, Decoded, content_coding, decode_body, decode_body_exact, decode_coding,
+    decoding_reader, index_body,
+};
 pub use error::{
     BoxError, CleanupError, Error, HarError, HookError, InvalidReplay, ProxyUrlError,
     RawCaptureError, RecordError, RecordStep, ReplayError, ReplayFailure, Result, SnippetError,
@@ -45,14 +49,14 @@ pub use export::spec::{
     SpecImportResult, spec_targets,
 };
 pub use intercept::{
-    AnnotateError, Annotation, Hold, HoldCtx, HoldFilter, HoldHook, Intercept, InterceptConfig,
-    InterceptEdit, InterceptError, InterceptItem, InterceptPhase, InterceptSource, item_url,
-    source_selected,
+    AnnotateError, Annotation, HOLD_FILTER_BUDGET, Hold, HoldCtx, HoldFilter, HoldHook, Intercept,
+    InterceptConfig, InterceptEdit, InterceptError, InterceptItem, InterceptPhase, InterceptSource,
+    PhaseRules, host_matches, item_url, source_selected,
 };
 pub use internal_page::INTERNAL_PAGE_URL;
 pub use kage_engine::{
     ClientCertRule, Pkcs11Spec, UpstreamH3, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
-    load_pkcs11_key,
+    load_pkcs11_key, p12_to_pem,
 };
 pub use kage_wire::Resolve;
 pub use listener::dns::DnsConfig;
@@ -87,6 +91,10 @@ pub use net::{
 };
 pub use net_rules::{CompiledNet, UpstreamRoute};
 pub use pace::{NoopPacer, PACE_WAIT_MAX, PaceGuard, Pacer};
+pub use query::{
+    ANNOTATED_IDS, Annotations, MAX_DEEP_SCAN, MAX_QUERY_SCAN, NoAnnotations, QueryError, QueryRow,
+    RowFilter, ScanPage, mask_text,
+};
 pub use repeater::{
     FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroAdmit,
     MacroBrowser, MacroExpand, MacroGate, REPLAY_NONCE_HEADER, RawEdit, ReplayHeader, ReplayHttp,
