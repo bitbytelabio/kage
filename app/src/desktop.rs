@@ -281,8 +281,11 @@ struct Desktop {
     audit_checks: Entity<TableState<grid::Grid>>,
     audit_selected: Option<String>,
     /// The picked check (its row's index in `audit_rows`), the requests it sent
-    /// (`extra.sent`), and the picked request's Request / Response.
+    /// (`job.sent`, read when picked) and their table, and the picked request's
+    /// Request / Response.
     audit_check: Option<usize>,
+    audit_sent_list: Vec<Value>,
+    audit_sent_task: Option<Task<()>>,
     audit_sent: Entity<TableState<grid::Grid>>,
     audit_messages: (Entity<MessageView>, Entity<MessageView>),
     audit_task: Option<Task<()>>,
@@ -724,8 +727,7 @@ impl Desktop {
                 if let TableEvent::SelectRow(row) = e {
                     let check = table.read(cx).delegate().key(*row);
                     if check != app.audit_check {
-                        app.audit_check = check;
-                        app.refill_audit_sent(cx);
+                        app.pick_audit_check(check, cx);
                         app.load_audit_exchange(None, window, cx);
                         cx.notify();
                     }
@@ -738,13 +740,14 @@ impl Desktop {
             |app: &mut Self, table, e: &TableEvent, window, cx| {
                 if let TableEvent::SelectRow(row) = e
                     && let Some(i) = table.read(cx).delegate().key(*row)
-                    && let Some(x) = app
-                        .audit_check
-                        .and_then(|c| app.audit_rows.get(c))
-                        .and_then(|r| r.extra["sent"][i]["x"].as_str())
+                    && let Some(sent) = app.audit_sent_list.get(i)
                 {
-                    let x = x.to_owned();
-                    app.load_audit_exchange(Some(x), window, cx);
+                    // An unrecorded request has no exchange to show.
+                    let x = sent["x"]
+                        .as_str()
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_owned);
+                    app.load_audit_exchange(x, window, cx);
                 }
             },
         ));
@@ -790,6 +793,8 @@ impl Desktop {
             audit_checks,
             audit_selected: None,
             audit_check: None,
+            audit_sent_list: Vec::new(),
+            audit_sent_task: None,
             audit_sent,
             audit_messages: Self::message_pair(window, cx),
             audit_task: None,

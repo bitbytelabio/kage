@@ -1395,26 +1395,22 @@ impl Desktop {
         // The workspace: the window less the task column (280 px by default).
         let (h, w) = (size.height, size.width - px(280.));
         let check = self.audit_check.and_then(|c| self.audit_rows.get(c));
-        let shown = check
-            .and_then(|r| r.extra["sent"].as_array())
-            .map_or(0, Vec::len);
-        let sent = if shown == 0 {
-            widgets::empty(
-                "No requests",
-                "Pick a check to see the requests it sent.",
-                cx,
-            )
-            .into_any_element()
+        let total = check.map_or(0, |r| r.extra["sent_total"].as_u64().unwrap_or(0));
+        let shown = self.audit_sent_list.len();
+        let sent = if check.is_none() || total == 0 {
+            let detail = if check.is_none() {
+                "Pick a check to see the requests it sent."
+            } else {
+                "This check sent no HTTP requests."
+            };
+            widgets::empty("No requests", detail, cx).into_any_element()
         } else {
-            let total = check
-                .and_then(|r| r.extra["sent_total"].as_u64())
-                .unwrap_or(0);
             v_resizable("audit-sent-split")
                 .child(
                     resizable_panel().size(h * 0.2).child(
                         v_flex()
                             .size_full()
-                            .when(total > shown as u64, |el| {
+                            .when(shown > 0 && total > shown as u64, |el| {
                                 el.child(
                                     div()
                                         .flex_none()
@@ -1547,8 +1543,52 @@ impl Desktop {
             t.delegate_mut().set_rows(Vec::new());
             cx.notify();
         });
-        self.audit_check = None;
+        self.pick_audit_check(None, cx);
+    }
+
+    /// Picks check row `check` (an index into `audit_rows`) and reads the requests it sent.
+    pub(super) fn pick_audit_check(&mut self, check: Option<usize>, cx: &mut Context<Self>) {
+        self.audit_check = check;
+        self.audit_sent_list.clear();
+        self.audit_sent_task = None;
         self.refill_audit_sent(cx);
+        let Some(row) = check.and_then(|c| self.audit_rows.get(c)) else {
+            return;
+        };
+        if row.extra["sent_total"].as_u64().unwrap_or(0) == 0 {
+            return;
+        }
+        let (Some(id), Some(mut api)) = (self.task.job(), self.api.clone()) else {
+            return;
+        };
+        let n = row.n;
+        let job = self.runtime.spawn(async move {
+            let args = json!({"job": id.to_string(), "n": n});
+            live::call::<Value>(&mut api, true, "job.sent", args).await
+        });
+        self.audit_sent_task = Some(cx.spawn(async move |this, cx| {
+            let Ok(result) = job.await else { return };
+            let _ = this.update(cx, |app, cx| {
+                app.audit_sent_task = None;
+                if app.task != TaskRef::Job(id) || app.audit_check != check {
+                    return;
+                }
+                match result {
+                    Ok(mut v) => {
+                        if let Value::Array(items) = v["items"].take() {
+                            app.audit_sent_list = items;
+                        }
+                        app.refill_audit_sent(cx);
+                    }
+                    Err(e) => app.connection.events.push(
+                        Level::Error,
+                        "connection",
+                        format!("Cannot load the requests of task #{id} row {n}: {e}"),
+                    ),
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Rebuilds the audit items table from the rows read.
@@ -1649,13 +1689,13 @@ impl Desktop {
             None => Vec::new(),
         };
         // The picked check stays picked across reloads, until another item is picked.
-        if self
-            .audit_check
-            .and_then(|c| self.audit_rows.get(c))
-            .is_none_or(|r| self.audit_selected.as_ref() != Some(&r.x))
-            && self.audit_check.take().is_some()
+        if self.audit_check.is_some()
+            && self
+                .audit_check
+                .and_then(|c| self.audit_rows.get(c))
+                .is_none_or(|r| self.audit_selected.as_ref() != Some(&r.x))
         {
-            self.refill_audit_sent(cx);
+            self.pick_audit_check(None, cx);
         }
         let check = self.audit_check;
         self.audit_checks.update(cx, |table, cx| {
@@ -1667,40 +1707,35 @@ impl Desktop {
         });
     }
 
-    /// Fills the requests table with the picked check's `extra.sent`.
+    /// Fills the requests table with the picked check's requests.
     pub(super) fn refill_audit_sent(&mut self, cx: &mut Context<Self>) {
         let danger = cx.theme().danger;
         let rows: Vec<GridRow> = self
-            .audit_check
-            .and_then(|c| self.audit_rows.get(c))
-            .and_then(|r| r.extra["sent"].as_array())
-            .map(|sent| {
-                sent.iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        let status = s["s"].as_i64().unwrap_or(0);
-                        let len = s["len"].as_i64().unwrap_or(0);
-                        let ms = s["ms"].as_i64().unwrap_or(0);
-                        GridRow::new(
-                            i,
-                            [
-                                (i + 1).to_string(),
-                                s["m"].as_str().unwrap_or_default().to_owned(),
-                                s["url"].as_str().unwrap_or_default().to_owned(),
-                                status.to_string(),
-                                len.to_string(),
-                                ms.to_string(),
-                            ],
-                        )
-                        .sort_key(0, i as i64)
-                        .sort_key(3, status)
-                        .sort_key(4, len)
-                        .sort_key(5, ms)
-                        .tone((status >= 500).then_some(danger))
-                    })
-                    .collect()
+            .audit_sent_list
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let status = s["s"].as_i64().unwrap_or(0);
+                let len = s["len"].as_i64().unwrap_or(0);
+                let ms = s["ms"].as_i64().unwrap_or(0);
+                GridRow::new(
+                    i,
+                    [
+                        (i + 1).to_string(),
+                        s["m"].as_str().unwrap_or_default().to_owned(),
+                        s["url"].as_str().unwrap_or_default().to_owned(),
+                        status.to_string(),
+                        len.to_string(),
+                        ms.to_string(),
+                    ],
+                )
+                .sort_key(0, i as i64)
+                .sort_key(3, status)
+                .sort_key(4, len)
+                .sort_key(5, ms)
+                .tone((status >= 500).then_some(danger))
             })
-            .unwrap_or_default();
+            .collect();
         self.audit_sent.update(cx, |table, cx| {
             table.delegate_mut().set_rows(rows);
             table.clear_selection(cx);

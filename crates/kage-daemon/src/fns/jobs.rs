@@ -1491,7 +1491,7 @@ fn start_scan(
                     errors += 1;
                     last_err.clone_from(&err);
                 }
-                jobs::add_row(
+                let n = jobs::add_row(
                     &d.state,
                     id,
                     &Row {
@@ -1500,10 +1500,15 @@ fn start_scan(
                         exchange: ex_id.clone(),
                         error: err,
                         ttfb_us: i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX),
-                        extra: json!({"issues": n_issues, "ids": filed_ids, "sent": sent.items, "sent_total": sent.total}).to_string(),
+                        extra:
+                            json!({"issues": n_issues, "ids": filed_ids, "sent_total": sent.total})
+                                .to_string(),
                         ..Row::default()
                     },
                 );
+                if !sent.items.is_empty() {
+                    jobs::add_sent(&d.state, id, n, &sent.items);
+                }
             }
         }
         // A check that errored did not scan: the job says so instead of claiming `done`.
@@ -2527,6 +2532,20 @@ fn register_more(r: &mut Registry<Cx>) {
                 meta["next"] = json!(last.n);
             }
             Ok(json!({"items": items, "meta": meta}))
+        },
+    );
+    r.register(
+        FnDesc::new("job.sent", Effect::Reads)
+            .doc("The requests a scan job row's check run sent: method `m`, `url`, status `s`, body `len`, `ms` and the recorded exchange `x` (empty when not recorded). The first 100 are kept; the row's `extra.sent_total` counts all.")
+            .arg("job", "string", "job id or handle")
+            .arg("n", "int", "row number (`n` of job.rows)")
+            .returns("map"),
+        |cx: Cx, v| async move {
+            let a = Args::new("job.sent", &v);
+            let id = job_id(&a.req_str("job")?)?;
+            let n = a.i64("n")?.ok_or_else(|| CallError::usage("n is required"))?;
+            let items = super::blocking(cx, move |cx| jobs::sent(&cx.d.state, id, n)).await?;
+            Ok(json!({"items": items}))
         },
     );
     r.register(

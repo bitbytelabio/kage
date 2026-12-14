@@ -577,7 +577,15 @@ fn builtin_active_checks_find_injections_with_cwe() {
         .iter()
         .find(|r| r["words"].as_str().is_some_and(|w| w.starts_with("sqli ")))
         .unwrap_or_else(|| panic!("no sqli row: {all}"));
-    let sent = sqli["extra"]["sent"].as_array().expect("extra.sent");
+    let listed = p.json(
+        "t",
+        &[
+            "call",
+            "job.sent",
+            &json!({"job": jid, "n": sqli["n"]}).to_string(),
+        ],
+    );
+    let sent = listed["items"].as_array().expect("job.sent items");
     assert!(!sent.is_empty(), "{sqli}");
     // Raw probes show the URL of their request line, payload included.
     let base = app.url("/search?q=shoes");

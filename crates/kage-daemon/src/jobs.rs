@@ -405,7 +405,8 @@ impl Drop for FinishNotify {
     }
 }
 
-pub(crate) fn add_row(db: &StateDb, job: i64, r: &Row) {
+/// Appends a row to a job; returns its `n`.
+pub(crate) fn add_row(db: &StateDb, job: i64, r: &Row) -> i64 {
     let c = db.conn();
     let n: i64 = c
         .query_row("SELECT done FROM jobs WHERE id=?", params![job], |x| {
@@ -418,6 +419,31 @@ pub(crate) fn add_row(db: &StateDb, job: i64, r: &Row) {
         params![job, n, r.words, r.label, r.status, r.length, r.wc, r.lc, r.ttfb_us, r.error, r.exchange, r.extra],
     );
     let _ = c.execute("UPDATE jobs SET done=?2 WHERE id=?1", params![job, n]);
+    n
+}
+
+/// Records the requests row `n` of a scan job sent.
+pub(crate) fn add_sent(db: &StateDb, job: i64, n: i64, items: &[Value]) {
+    let _ = db.conn().execute(
+        "INSERT OR REPLACE INTO job_sent(job,n,items) VALUES(?,?,?)",
+        params![job, n, Value::from(items).to_string()],
+    );
+}
+
+/// The requests row `n` of a scan job sent (empty when none were recorded).
+pub(crate) fn sent(db: &StateDb, job: i64, n: i64) -> Result<Value, CallError> {
+    let items: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT items FROM job_sent WHERE job=? AND n=?",
+            params![job, n],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    Ok(items
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!([])))
 }
 
 /// The `words` or `label` values of a job's rows: the work a resumed job skips.

@@ -96,6 +96,14 @@ CREATE TABLE IF NOT EXISTS job_rows (
   extra    TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (job, n)
 );
+-- The requests a scan job row's check run sent (job.sent), apart from job_rows: every
+-- job.show / job.rows reads all of a job's rows.
+CREATE TABLE IF NOT EXISTS job_sent (
+  job      INTEGER NOT NULL,
+  n        INTEGER NOT NULL,
+  items    TEXT NOT NULL DEFAULT '[]',
+  PRIMARY KEY (job, n)
+);
 CREATE TABLE IF NOT EXISTS rewrite_rules (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,
   rule    TEXT NOT NULL,                 -- kage_rewrite::RewriteRule JSON

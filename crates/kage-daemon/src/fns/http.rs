@@ -909,7 +909,7 @@ async fn send_prepared(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         log.total += 1;
-        if log.items.len() < crate::daemon::SENT_CAP && !res.exchange_id.is_empty() {
+        if log.items.len() < crate::daemon::SENT_CAP {
             log.items.push(json!({"x": res.exchange_id, "m": method, "url": shown_url, "s": res.status, "len": res.body.len(), "ms": res.duration_ms}));
         }
     }
