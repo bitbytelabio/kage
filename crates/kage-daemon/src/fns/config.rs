@@ -4,17 +4,33 @@
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use serde_json::{Value, json};
 
-use crate::config::{ConfigFile, Edit, KEYS, LIST_KEYS, Layer, RESTART_KEYS};
+use crate::config::{
+    ConfigFile, Edit, KEYS, LIST_KEYS, Layer, REDACTED, RESTART_KEYS, SECRET_KEYS,
+};
 use crate::daemon::{Cx, Daemon};
+
+/// Replaces each set [`SECRET_KEYS`] value in `v` with [`REDACTED`].
+fn redact(mut v: Value) -> Value {
+    for key in SECRET_KEYS {
+        let ptr = format!("/{}", key.replace('.', "/"));
+        if let Some(x) = v.pointer_mut(&ptr)
+            && x.as_str().is_some_and(|s| !s.is_empty())
+        {
+            *x = json!(REDACTED);
+        }
+    }
+    v
+}
 
 fn show(d: &Daemon) -> Value {
     let (global, project) = d.config.tables();
     let (global_path, project_path) = d.config.paths();
+    let shown = |v: Result<Value, serde_json::Error>| redact(v.unwrap_or_default());
     json!({
-        "effective": d.config.get(),
-        "inherited": d.config.inherited(),
-        "global": global,
-        "project": project,
+        "effective": shown(serde_json::to_value(d.config.get())),
+        "inherited": shown(serde_json::to_value(d.config.inherited())),
+        "global": shown(serde_json::to_value(global)),
+        "project": shown(serde_json::to_value(project)),
         "env": ConfigFile::env_keys(),
         "paths": {"global": global_path, "project": project_path},
         "keys": KEYS,
@@ -89,14 +105,14 @@ const LAYER_OPT: (&str, &str, &str) = ("layer", "string", "project (default) or 
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("config.show", Effect::Reads)
-            .doc("Kage settings: the global layer (~/.kage/config.toml, shared by every project's daemon) and this project's overrides (<data>/kage.toml), merged per key (a project value replaces the global one; [pools] merge by name), plus environment overrides. Returns {effective, inherited, global, project, env, paths, keys, lists, restart}.")
+            .doc("Kage settings: the global layer (~/.kage/config.toml, shared by every project's daemon) and this project's overrides (<data>/kage.toml), merged per key (a project value replaces the global one; [pools] merge by name), plus environment overrides. Returns {effective, inherited, global, project, env, paths, keys, lists, restart}. Secret keys (oast.token) read as \"********\" when set.")
             .returns("map"),
         |cx: Cx, _v| async move { Ok(show(&cx.d)) },
     );
     r.register(
         FnDesc::new("config.set", Effect::Mutates)
             .idempotent()
-            .doc("Sets one setting in the project layer (default) or the global layer (layer=global, every project). Scalar keys take a string; list keys (net.routes, net.passthrough, net.intercept_only, net.ca_certs, net.client_certs, net.dns_overrides, scan.disabled, scan.filters, pools) take JSON (an array, or for pools an object of name → settings; net.dns_overrides entries may be \"NAME => IP\" text). proxy.listen applies when kaged restarts; listeners are edited with listen.add/listen.rm. net.dns_strip_ech rebuilds HTTPS/SVCB answers without their ech key and drops the authority section. Tokens and API keys go in the vault (secret.set).")
+            .doc("Sets one setting in the project layer (default) or the global layer (layer=global, every project). Scalar keys take a string; list keys (net.routes, net.passthrough, net.intercept_only, net.ca_certs, net.client_certs, net.dns_overrides, scan.disabled, scan.filters, pools) take JSON (an array, or for pools an object of name → settings; net.dns_overrides entries may be \"NAME => IP\" text). proxy.listen applies when kaged restarts; listeners are edited with listen.add/listen.rm. net.dns_strip_ech rebuilds HTTPS/SVCB answers without their ech key and drops the authority section. oast.token (the Interactsh API key) is global only (layer=global). Other tokens and API keys go in the vault (secret.set).")
             .arg("key", "string", "section.key")
             .arg("value", "any", "string, or JSON for list keys")
             .opts(&[LAYER_OPT])
@@ -145,6 +161,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_hides_set_secrets() {
+        assert_eq!(
+            redact(json!({"oast": {"token": "t", "server": "s"}})),
+            json!({"oast": {"token": "********", "server": "s"}})
+        );
+        assert_eq!(
+            redact(json!({"oast": {"token": ""}})),
+            json!({"oast": {"token": ""}})
+        );
+        assert_eq!(redact(json!({})), json!({}));
+    }
 
     #[tokio::test]
     async fn config_set_net_does_not_mutate_live_proxy_when_validation_or_commit_fails() {

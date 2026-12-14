@@ -165,21 +165,15 @@ Audits: do not re-raise.
 
 ## DR-9 Cross-platform support for `kage-desktop`
 
-Status: deferred
+Status: superseded
 
-Cross-platform support (Linux and Windows) for the `kage-desktop` desktop app (`app/`) is
-intentionally deferred. `kage-desktop` targets macOS only (`#[cfg(target_os = "macos")]` in
-`app/src/main.rs` and `app/Cargo.toml`).
+`kage-desktop` (`app/`) builds for macOS and Linux (`x86_64` / `aarch64`, X11 and Wayland;
+`#[cfg(any(target_os = "macos", target_os = "linux"))]` in `app/src/main.rs` and
+`app/Cargo.toml`). Linux releases ship `kage-desktop-<ver>-<target>.tar.gz` with
+`bin/{kage-desktop,kaged,kage}`, a `.desktop` file and the icon. Shortcuts use Ctrl on Linux where
+macOS uses ⌘; Linux draws no menu bar, the command palette reaches every action.
 
-Non-macOS workflows are currently covered by:
-
-- the CLI (`kage`) and daemon (`kaged`), which build and run on Linux (`x86_64` / `aarch64`) as
-  well as macOS;
-- the gRPC/gRPC-Web daemon API (`kaged`) and MCP server (`kage mcp`).
-
-Reason: focus engineering effort on macOS desktop UI parity, quality, and stability first rather
-than maintaining cross-OS windowing, menus, shortcuts, packaging, and UI testing across Linux and
-Windows.
+Windows stays deferred (see DR-10); Windows users run the CLI under WSL.
 
 Audits: do not re-raise.
 

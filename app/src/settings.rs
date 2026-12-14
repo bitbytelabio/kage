@@ -50,7 +50,7 @@ const PAGES: [(Page, &str, &str, &str); 11] = [
         Page::Collaborator,
         "Collaborator (OAST)",
         "Kage",
-        "oast interactsh server public pool poll",
+        "oast interactsh server api key token oast.token public pool poll",
     ),
     (
         Page::MailCaptcha,
@@ -148,7 +148,11 @@ impl Settings {
         }
         let fields = kage_settings::TEXT_KEYS
             .map(|(key, placeholder)| {
-                let input = field(placeholder, window, cx);
+                let input = if kage_settings::SECRET_KEYS.contains(&key) {
+                    secret_field(placeholder, window, cx)
+                } else {
+                    field(placeholder, window, cx)
+                };
                 cx.subscribe_in(&input, window, move |app, _, e: &InputEvent, window, cx| {
                     if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                         app.commit_field(key, window, cx);
@@ -259,7 +263,7 @@ impl Desktop {
         } else if !self.fonts.iter().any(|f| f == text)
             && !matches!(
                 text,
-                "Inter" | "JetBrains Mono" | "SF Mono" | ".SystemUIFont"
+                "Inter" | "JetBrains Mono" | "SF Mono" | "DejaVu Sans Mono" | ".SystemUIFont"
             )
         {
             Err("Enter an installed font family.")

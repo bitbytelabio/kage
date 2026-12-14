@@ -340,6 +340,70 @@ jobs:
         if: always()
         run: if [ -n "${SIGN_KEYCHAIN:-}" ]; then security delete-keychain "$SIGN_KEYCHAIN"; fi
 
+  # Packs kage-desktop-<version>-<target>.tar.gz: bin/{kage-desktop,kaged,kage}, a .desktop file and the
+  # icon (.github/scripts/package-linux-desktop.sh). X11 and Wayland.
+  desktop-linux:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
+          submodules: true
+
+      - name: Install build deps
+        run: |
+          # A broken third-party source on the runner image (packages.microsoft.com 403) must not fail the job.
+          sudo apt-get update || echo "::warning::apt-get update reported errors; installing from the lists it fetched"
+          sudo apt-get install -y cmake clang libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: desktop-${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked -p kage -p kage-daemon -p kage-desktop --features kage/browser-fingerprint,kage-daemon/browser-fingerprint --target "$TARGET"
+
+      # clap answers --version before gpui starts, so no display is needed.
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          "target/$TARGET/release/kage-desktop" --version | grep -Fx "Kage Proxy $VERSION"
+          test -x "target/$TARGET/release/kaged"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="kage-desktop-$VERSION-$TARGET.tar.gz"
+          .github/scripts/package-linux-desktop.sh "$VERSION" "$TARGET" "target/$TARGET/release" "$name"
+          shasum -a 256 "$name" > "$name.sha256"
+          echo "ASSET=$name" >> "$GITHUB_ENV"
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
+
   # Regenerates Formula/kage.rb in bitbytelabio/homebrew-tap. HOMEBREW_TAP_DEPLOY_KEY is the private
   # half of a write deploy key on that repo; without it the job warns and skips. Prereleases never move
   # the stable formula.

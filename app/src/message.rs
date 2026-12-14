@@ -2193,7 +2193,7 @@ impl MessageView {
             .child(
                 widgets::toggle("find", self.find.is_some(), cx)
                     .icon(IconName::Search)
-                    .tooltip("Find (⌘F)")
+                    .tooltip(by_os!("Find (⌘F)", "Find (Ctrl+F)"))
                     .on_click(cx.listener(|view, on: &bool, window, cx| {
                         if *on {
                             view.open_find(window, cx)

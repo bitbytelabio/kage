@@ -186,7 +186,7 @@ fn probes_by_purpose(
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("oast.new", Effect::Mutates)
-            .doc("A new out-of-band probe domain on the project's Interactsh session (server: config oast.server; token: secret oast.token). Hits arrive as `oast` events, correlated to the exchange that carried the nonce. `{{oast}}` in any sent request does this automatically.")
+            .doc("A new out-of-band probe domain on the project's Interactsh session (server: config oast.server; token: config oast.token). Hits arrive as `oast` events, correlated to the exchange that carried the nonce. `{{oast}}` in any sent request does this automatically.")
             .returns("map")
             .opts(&[("label", "string", "a label shown with hits")]),
         |cx: Cx, v| async move {

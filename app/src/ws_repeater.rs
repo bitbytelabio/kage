@@ -1013,7 +1013,7 @@ impl Render for WsRepeater {
             .child(
                 widgets::button("wsr-send", "Send", cx)
                     .primary()
-                    .tooltip("Send  ⌘↩")
+                    .tooltip(by_os!("Send  ⌘↩", "Send  Ctrl+Enter"))
                     .disabled(sending || !self.live)
                     .on_click(cx.listener(|view, _, window, cx| view.send(window, cx))),
             )

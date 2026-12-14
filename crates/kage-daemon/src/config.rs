@@ -19,6 +19,9 @@ pub(crate) struct OastConfig {
     pub allow_public: bool,
     /// Seconds between polls while probes are live (default 5).
     pub poll_secs: u64,
+    /// Interactsh auth token for the self-hosted `oast.server`; global layer only
+    /// (`~/.kage/config.toml`), never returned by `config.show`.
+    pub token: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -369,6 +372,7 @@ pub(crate) const KEYS: &[&str] = &[
     "oast.server",
     "oast.allow_public",
     "oast.poll_secs",
+    "oast.token",
     "fumi.url",
     "fumi.domain",
     "browser.engine",
@@ -404,6 +408,11 @@ pub(crate) const LIST_KEYS: &[&str] = &[
 
 /// Keys that apply when kaged restarts.
 pub(crate) const RESTART_KEYS: &[&str] = &["proxy.listen"];
+
+/// Keys kept only in the global file and hidden from `config.show` (shown as [`REDACTED`]).
+pub(crate) const SECRET_KEYS: &[&str] = &["oast.token"];
+/// What `config.show` returns for a set secret key.
+pub(crate) const REDACTED: &str = "********";
 
 /// The file's table (empty when there is no file); `None`, with a warning, when it cannot be
 /// read or parsed.
@@ -441,7 +450,12 @@ fn to_config(t: &toml::Table) -> Result<Config, String> {
 
 fn merged(global: &toml::Table, project: &toml::Table) -> Result<Config, String> {
     let mut t = global.clone();
-    overlay(&mut t, project);
+    // A hand-edited project file never supplies a global-only key.
+    let mut p = project.clone();
+    for k in SECRET_KEYS {
+        remove_path(&mut p, k);
+    }
+    overlay(&mut t, &p);
     to_config(&t)
 }
 
@@ -693,6 +707,11 @@ impl ConfigFile {
         if !known {
             return Err(unknown_key(key));
         }
+        if layer == Layer::Project && SECRET_KEYS.contains(&key) {
+            return Err(CallError::usage(format!(
+                "{key} is global only: set it with layer=global (~/.kage/config.toml)"
+            )));
+        }
         let usage = |e: String| CallError::usage(e);
         let global = to_config(&l.global).map_err(usage)?;
         let (base, own) = match layer {
@@ -817,6 +836,15 @@ impl ConfigFile {
                     )));
                 }
                 c.oast.poll_secs = v;
+            }
+            "oast.token" => {
+                let v = value.trim();
+                if v == REDACTED {
+                    return Err(CallError::usage(
+                        "oast.token: send the token itself, not the redacted placeholder",
+                    ));
+                }
+                c.oast.token = v.to_owned();
             }
             "fumi.url" => c.fumi.url = value.to_owned(),
             "fumi.domain" => c.fumi.domain = value.to_owned(),
@@ -994,6 +1022,26 @@ mod tests {
         assert_eq!(g.oast.server, "p.example");
         assert_eq!(g.net.passthrough, ["a.com"]);
         assert_eq!(c.inherited().oast.server, "g.example");
+    }
+
+    #[test]
+    fn oast_token_global_only() {
+        let d = Dirs::new("oast-token");
+        let c = d.load("", "[oast]\ntoken = \"proj\"\n");
+        assert_eq!(c.get().oast.token, "", "a project file never supplies the token");
+        c.commit(Layer::Global, "oast.token", &Edit::Set(" t1 ".into()))
+            .unwrap();
+        assert_eq!(Dirs::table(d.global())["oast"]["token"].as_str(), Some("t1"));
+        assert_eq!(c.get().oast.token, "t1");
+        for edit in [Edit::Set("x".into()), Edit::Unset] {
+            let err = c.commit(Layer::Project, "oast.token", &edit).unwrap_err();
+            assert_eq!(err.code, "usage", "{err}");
+        }
+        let err = c
+            .commit(Layer::Global, "oast.token", &Edit::Set(REDACTED.into()))
+            .unwrap_err();
+        assert_eq!(err.code, "usage", "{err}");
+        assert_eq!(c.get().oast.token, "t1");
     }
 
     #[test]

@@ -242,7 +242,7 @@ pub(super) fn apply(
         t.mono_font_family = if fonts.contains(&p.mono_font) {
             p.mono_font.clone().into()
         } else {
-            "SF Mono".into()
+            by_os!("SF Mono", "DejaVu Sans Mono").into()
         };
         t.font_size = px(p.ui_size);
         t.mono_font_size = px(p.mono_size);

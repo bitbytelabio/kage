@@ -2422,7 +2422,10 @@ impl Render for RepeaterView {
             None => {
                 return widgets::island(cx).child(header).child(widgets::empty(
                     "No Repeater tabs",
+                    by_os!(
                     "Send a request here from Proxy, Logger or Target (⌘R), or open a new tab with +.",
+                    "Send a request here from Proxy, Logger or Target (Ctrl+R), or open a new tab with +."
+                ),
                     cx,
                 ));
             }
@@ -2518,7 +2521,7 @@ impl Render for RepeaterView {
                     .child(
                         widgets::button("repeater-send", "Send", cx)
                             .primary()
-                            .tooltip("Send  ⌘↩")
+                            .tooltip(by_os!("Send  ⌘↩", "Send  Ctrl+Enter"))
                             .disabled(sending)
                             .on_click(cx.listener(|view, _, window, cx| view.send(window, cx))),
                     )

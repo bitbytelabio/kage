@@ -3814,7 +3814,10 @@ impl Render for IntruderView {
         let Some(a) = self.attacks.get(self.active) else {
             return widgets::island(cx).child(strip).child(widgets::empty(
                 "No attacks",
-                "Send a request here from Proxy, Logger or Target (⌘I), then mark the payload positions with §.",
+                by_os!(
+                    "Send a request here from Proxy, Logger or Target (⌘I), then mark the payload positions with §.",
+                    "Send a request here from Proxy, Logger or Target (Ctrl+I), then mark the payload positions with §."
+                ),
                 cx,
             ));
         };

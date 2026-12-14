@@ -1,4 +1,5 @@
 #[path = "actions.rs"]
+#[macro_use]
 mod actions;
 #[path = "api_client.rs"]
 mod api_client;
@@ -198,6 +199,8 @@ pub(super) fn run() -> anyhow::Result<()> {
             };
             let open = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Kage");
+                // Linux WM_CLASS / Wayland app_id: matches StartupWMClass in kage.desktop.
+                window.set_app_id("kage-desktop");
                 cx.new(|cx| Desktop::new(handle, startup, window, cx))
             });
             cx.spawn(async move |cx| {

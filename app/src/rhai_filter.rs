@@ -318,7 +318,10 @@ impl Render for RhaiFilterEditor {
                         div()
                             .typeset(CAPTION)
                             .text_color(t.muted_foreground)
-                            .child("⌘↩ apply · Esc cancel"),
+                            .child(by_os!(
+                                "⌘↩ apply · Esc cancel",
+                                "Ctrl+Enter apply · Esc cancel"
+                            )),
                     )
                     .child(
                         widgets::button("rhai-cancel", "Cancel", cx)
@@ -348,7 +351,7 @@ impl Render for RhaiFilterEditor {
                         cx.stop_propagation();
                         view.close(window, cx);
                     }
-                    "enter" if e.keystroke.modifiers.platform => {
+                    "enter" if e.keystroke.modifiers.secondary(cx) => {
                         cx.stop_propagation();
                         view.apply(window, cx);
                     }

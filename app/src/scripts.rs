@@ -240,7 +240,10 @@ impl ScriptsView {
         let exec_source = code_editor("rhai", window, cx);
         exec_source.update(cx, |e, cx| {
             e.set_value(
-                "// ⌘↵ runs; variables and fns persist in this session.\nlet rows = history.ls(#{limit: 5});\nrows\n",
+                by_os!(
+                    "// ⌘↵ runs; variables and fns persist in this session.\nlet rows = history.ls(#{limit: 5});\nrows\n",
+                    "// Ctrl+Enter runs; variables and fns persist in this session.\nlet rows = history.ls(#{limit: 5});\nrows\n"
+                ),
                 window,
                 cx,
             )
@@ -1351,7 +1354,7 @@ impl ScriptsView {
                             .primary()
                             .loading(running)
                             .disabled(running)
-                            .tooltip("Run (⌘↵)")
+                            .tooltip(by_os!("Run (⌘↵)", "Run (Ctrl+Enter)"))
                             .on_click(cx.listener(|view, _, window, cx| view.run(window, cx))),
                     )
                     .child(

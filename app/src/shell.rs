@@ -248,7 +248,7 @@ impl Desktop {
             return title.child(
                 div()
                     .flex_1()
-                    .mr(px(72.))
+                    .mr(px(by_os!(72., 0.)))
                     .text_center()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!(
@@ -294,14 +294,14 @@ impl Desktop {
                             self.button("commands", "Command Palette")
                                 .icon(IconName::SquareTerminal)
                                 .ghost()
-                                .child(meta(cx).child("⌘K"))
+                                .child(meta(cx).child(by_os!("⌘K", "Ctrl+K")))
                                 .on_click(dispatch(Palette)),
                         )
                         .child(
                             self.button("settings", "Settings")
                                 .ghost()
                                 .icon(IconName::Settings)
-                                .tooltip("Settings  ⌘,")
+                                .tooltip(by_os!("Settings  ⌘,", "Settings  Ctrl+,"))
                                 .on_click(dispatch(OpenSettings)),
                         ),
                 );
@@ -1438,7 +1438,10 @@ impl Desktop {
                         format!("Event log, {rows} events")
                     })
                     .child(count_badge(rows, fg, bg))
-                    .tooltip("Toggle Event log  ⌘⇧E")
+                    .tooltip(by_os!(
+                        "Toggle Event log  ⌘⇧E",
+                        "Toggle Event log  Ctrl+Shift+E"
+                    ))
                     .on_click(dispatch(ToggleLog))
             })
             .child({
@@ -1462,7 +1465,10 @@ impl Desktop {
                     )
                     .child("Issues")
                     .child(count_badge(issues, color, color.alpha(0.15)))
-                    .tooltip("Toggle All issues  ⌘⇧I")
+                    .tooltip(by_os!(
+                        "Toggle All issues  ⌘⇧I",
+                        "Toggle All issues  Ctrl+Shift+I"
+                    ))
                     .on_click(dispatch(ToggleIssues))
             })
             .child(

@@ -52,13 +52,19 @@ pub(crate) async fn oast_probes(cx: &Cx, texts: &[&str]) -> Result<Probes, CallE
     Ok(p)
 }
 
-/// The Interactsh token: vault secret `oast.token`, else `INTERACTSH_TOKEN`.
+/// The Interactsh token: oast.token in ~/.kage/config.toml, else vault secret oast.token, else
+/// INTERACTSH_TOKEN.
 pub(crate) async fn token(cx: &Cx) -> Option<String> {
     token_of(&cx.d).await
 }
 
-/// [`token`] without a session (the background poll loop).
+/// [`token`] without a session (the background poll loop). The Interactsh token: oast.token in
+/// ~/.kage/config.toml, else vault secret oast.token, else INTERACTSH_TOKEN.
 pub(crate) async fn token_of(d: &crate::daemon::Daemon) -> Option<String> {
+    let configured = d.config.get().oast.token;
+    if !configured.trim().is_empty() {
+        return Some(configured.trim().to_owned());
+    }
     let v = std::sync::Arc::clone(&d.vault);
     let from_vault =
         tokio::task::spawn_blocking(move || v.secret_get(None, None, "oast.token").ok())

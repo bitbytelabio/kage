@@ -2,6 +2,30 @@ use super::*;
 use gpui::component::input;
 use preferences::Preferences;
 
+/// The primary shortcut modifier: ⌘ on macOS, Ctrl on Linux.
+pub(super) const PRIMARY: &str = if cfg!(target_os = "macos") {
+    "cmd"
+} else {
+    "ctrl"
+};
+/// The OS keystrokes are parsed and recorded for.
+pub(super) const HOST_OS: OperatingSystem = if cfg!(target_os = "macos") {
+    OperatingSystem::Mac
+} else {
+    OperatingSystem::Linux
+};
+/// A literal per OS: the macOS text, else the Linux one (for `&'static str` UI text). In scope
+/// for every module declared after `actions` (`#[macro_use]`).
+macro_rules! by_os {
+    ($mac:expr, $other:expr) => {
+        if cfg!(target_os = "macos") {
+            $mac
+        } else {
+            $other
+        }
+    };
+}
+
 gpui::actions!(
     kage,
     [
@@ -86,11 +110,12 @@ fn go_action(tool: Tool) -> Box<dyn Action> {
     }
 }
 
-/// The default Go keystroke of the tab at `pos` (visible order): ⌘1…⌘9, then ⌘⌥1…⌘⌥6.
+/// The default Go keystroke of the tab at `pos` (visible order): ⌘1…⌘9, then ⌘⌥1…⌘⌥6 (Ctrl on
+/// Linux).
 fn go_default(pos: usize) -> Option<String> {
     match pos {
-        0..9 => Some(format!("cmd-{}", pos + 1)),
-        9..15 => Some(format!("cmd-alt-{}", pos - 8)),
+        0..9 => Some(format!("{PRIMARY}-{}", pos + 1)),
+        9..15 => Some(format!("{PRIMARY}-alt-{}", pos - 8)),
         _ => None,
     }
 }
@@ -132,31 +157,56 @@ pub(super) fn shortcuts(prefs: &Preferences) -> Vec<Shortcut> {
             default: visible.iter().position(|&t| t == tool).and_then(go_default),
         })
         .collect();
-    let fixed: [(Box<dyn Action>, &str, &str); 9] = [
-        (Box::new(Palette), "Command palette", "cmd-k"),
-        (Box::new(GlobalSearch), "Search everything", "cmd-shift-f"),
-        (Box::new(ToggleIntercept), "Toggle intercept", "cmd-alt-i"),
-        (Box::new(ToggleLog), "Toggle Event log", "cmd-shift-e"),
-        (Box::new(ToggleIssues), "Toggle All issues", "cmd-shift-i"),
-        (Box::new(OpenSettings), "Settings", "cmd-,"),
-        (Box::new(SwitchProject), "Switch project", "cmd-o"),
-        (Box::new(OpenBrowser), "Open browser", "cmd-shift-b"),
+    let fixed: [(Box<dyn Action>, &str, String); 9] = [
+        (Box::new(Palette), "Command palette", format!("{PRIMARY}-k")),
+        (
+            Box::new(GlobalSearch),
+            "Search everything",
+            format!("{PRIMARY}-shift-f"),
+        ),
+        (
+            Box::new(ToggleIntercept),
+            "Toggle intercept",
+            format!("{PRIMARY}-alt-i"),
+        ),
+        (
+            Box::new(ToggleLog),
+            "Toggle Event log",
+            format!("{PRIMARY}-shift-e"),
+        ),
+        (
+            Box::new(ToggleIssues),
+            "Toggle All issues",
+            format!("{PRIMARY}-shift-i"),
+        ),
+        (Box::new(OpenSettings), "Settings", format!("{PRIMARY}-,")),
+        (
+            Box::new(SwitchProject),
+            "Switch project",
+            format!("{PRIMARY}-o"),
+        ),
+        (
+            Box::new(OpenBrowser),
+            "Open browser",
+            format!("{PRIMARY}-shift-b"),
+        ),
         (
             Box::new(DetachTool),
             "Open current tool in new window",
-            "cmd-shift-n",
+            format!("{PRIMARY}-shift-n"),
         ),
     ];
     out.extend(fixed.into_iter().map(|(action, label, keys)| Shortcut {
         action,
         label: label.to_owned(),
-        default: Some(keys.to_owned()),
+        default: Some(keys),
     }));
     out
 }
 
-/// A keystroke chord as macOS menus show it, modifiers in ⌃⌥⇧⌘ order:
-/// `cmd-alt-1` → `⌥⌘1`, `cmd-k cmd-s` → `⌘K ⌘S`.
+/// A keystroke chord as the OS shows it. macOS: menu glyphs in ⌃⌥⇧⌘ order (`cmd-alt-1` →
+/// `⌥⌘1`, `cmd-k cmd-s` → `⌘K ⌘S`). Linux: `Ctrl+Alt+Shift+Super+Fn+Key` (`ctrl-shift-f` →
+/// `Ctrl+Shift+F`).
 pub(super) fn hint(keys: &str) -> String {
     keys.split_whitespace()
         .map(hint_stroke)
@@ -173,20 +223,49 @@ fn hint_stroke(stroke: &str) -> String {
         Some((k, rest)) => (*k, rest),
         None => return String::new(),
     };
-    let mut out = String::new();
-    for (name, sign) in [
-        ("fn", "fn "),
-        ("ctrl", "⌃"),
-        ("alt", "⌥"),
-        ("shift", "⇧"),
-        ("cmd", "⌘"),
-    ] {
-        if mods.iter().any(|m| m.eq_ignore_ascii_case(name)) {
-            out.push_str(sign);
+    let has = |names: &[&str]| {
+        mods.iter()
+            .any(|m| names.iter().any(|n| m.eq_ignore_ascii_case(n)))
+    };
+    let enter = key.eq_ignore_ascii_case("enter");
+    if cfg!(target_os = "macos") {
+        let mut out = String::new();
+        for (name, sign) in [
+            ("fn", "fn "),
+            ("ctrl", "⌃"),
+            ("alt", "⌥"),
+            ("shift", "⇧"),
+            ("cmd", "⌘"),
+        ] {
+            if has(&[name]) {
+                out.push_str(sign);
+            }
         }
+        out.push_str(&if enter {
+            "↩".to_owned()
+        } else {
+            key.to_uppercase()
+        });
+        out
+    } else {
+        let mut out: Vec<String> = [
+            (&["ctrl"][..], "Ctrl"),
+            (&["alt"], "Alt"),
+            (&["shift"], "Shift"),
+            (&["cmd", "super"], "Super"),
+            (&["fn"], "Fn"),
+        ]
+        .into_iter()
+        .filter(|(names, _)| has(names))
+        .map(|(_, label)| label.to_owned())
+        .collect();
+        out.push(if enter {
+            "Enter".to_owned()
+        } else {
+            key.to_uppercase()
+        });
+        out.join("+")
     }
-    out.push_str(&key.to_uppercase());
-    out
 }
 
 /// Whether the fallback `cmd-shift-d` → Dashboard binding should be registered: skipped when
@@ -196,7 +275,7 @@ fn bind_dashboard_fallback(prefs: &Preferences) -> bool {
     if prefs.keymap.contains_key(GoDashboard.name()) {
         return false;
     }
-    let fallback = hint("cmd-shift-d");
+    let fallback = hint(&format!("{PRIMARY}-shift-d"));
     !shortcuts(prefs)
         .iter()
         .filter_map(|s| s.keys(&prefs.keymap))
@@ -228,25 +307,64 @@ pub(super) fn bind_keys(cx: &mut App, prefs: &Preferences) {
         .collect();
     cx.bind_keys(custom);
     if bind_dashboard_fallback(prefs) {
-        cx.bind_keys([KeyBinding::new("cmd-shift-d", GoDashboard, shell)]);
+        cx.bind_keys([KeyBinding::new(
+            by_os!("cmd-shift-d", "ctrl-shift-d"),
+            GoDashboard,
+            shell,
+        )]);
     }
     cx.bind_keys([
-        KeyBinding::new("cmd-r", SendToRepeater, Some("KageHistory")),
-        KeyBinding::new("cmd-i", SendToIntruder, Some("KageHistory")),
-        KeyBinding::new("cmd-a", SelectAllRows, Some("KageHistoryTable")),
+        KeyBinding::new(
+            by_os!("cmd-r", "ctrl-r"),
+            SendToRepeater,
+            Some("KageHistory"),
+        ),
+        KeyBinding::new(
+            by_os!("cmd-i", "ctrl-i"),
+            SendToIntruder,
+            Some("KageHistory"),
+        ),
+        KeyBinding::new(
+            by_os!("cmd-a", "ctrl-a"),
+            SelectAllRows,
+            Some("KageHistoryTable"),
+        ),
         KeyBinding::new("delete", DeleteRows, Some("KageHistoryTable")),
         KeyBinding::new("backspace", DeleteRows, Some("KageHistoryTable")),
-        KeyBinding::new("cmd-r", SendToRepeater, Some("KageIntercept")),
-        KeyBinding::new("cmd-i", SendToIntruder, Some("KageIntercept")),
-        KeyBinding::new("cmd-enter", SendRequest, Some("KageRepeater")),
-        KeyBinding::new("cmd-enter", RunScript, Some("KageScripts")),
-        KeyBinding::new("cmd-f", message::FindInEditor, Some("KageMessage")),
+        KeyBinding::new(
+            by_os!("cmd-r", "ctrl-r"),
+            SendToRepeater,
+            Some("KageIntercept"),
+        ),
+        KeyBinding::new(
+            by_os!("cmd-i", "ctrl-i"),
+            SendToIntruder,
+            Some("KageIntercept"),
+        ),
+        KeyBinding::new(
+            by_os!("cmd-enter", "ctrl-enter"),
+            SendRequest,
+            Some("KageRepeater"),
+        ),
+        KeyBinding::new(
+            by_os!("cmd-enter", "ctrl-enter"),
+            RunScript,
+            Some("KageScripts"),
+        ),
+        KeyBinding::new(
+            by_os!("cmd-f", "ctrl-f"),
+            message::FindInEditor,
+            Some("KageMessage"),
+        ),
         KeyBinding::new("escape", message::CloseFind, Some("KageFind")),
         KeyBinding::new("escape", Dismiss, Some("KageDialog")),
+        KeyBinding::new(by_os!("cmd-m", "ctrl-m"), Minimize, None),
+        KeyBinding::new(by_os!("cmd-q", "ctrl-q"), Quit, None),
+    ]);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("alt-cmd-h", HideOthers, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-        KeyBinding::new("cmd-q", Quit, None),
     ]);
 }
 
@@ -270,7 +388,7 @@ pub(super) fn valid_keys(keys: &str) -> bool {
     !keys.is_empty()
         && keys
             .split(' ')
-            .all(|k| Keystroke::parse_with_os(k, OperatingSystem::Mac).is_ok())
+            .all(|k| Keystroke::parse_with_os(k, HOST_OS).is_ok())
 }
 
 /// The actions [`Desktop::shell_actions`] handles, except Open Current Tool in New Window: a
@@ -349,25 +467,36 @@ fn on_window(cx: &mut App, f: fn(&Window)) {
     });
 }
 
+/// The app menu: About, Settings, then (macOS) Services and Hide/Show, then Quit.
+fn app_menu() -> Vec<MenuItem> {
+    let mut items = vec![
+        MenuItem::action("About Kage", About),
+        MenuItem::separator(),
+        MenuItem::action("Settings…", OpenSettings),
+        MenuItem::separator(),
+    ];
+    #[cfg(target_os = "macos")]
+    items.extend([
+        MenuItem::os_submenu("Services", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action("Hide Kage", Hide),
+        MenuItem::action("Hide Others", HideOthers),
+        MenuItem::action("Show All", ShowAll),
+        MenuItem::separator(),
+    ]);
+    items.push(MenuItem::action("Quit Kage", Quit));
+    items
+}
+
 /// The macOS menu bar, laid out like Firefox's: app, File, Edit, View, Go, Tools, Window, Help.
 /// Items whose action no focused view handles are disabled by GPUI. AppKit adds Enter Full
 /// Screen to View, Dictation and Emoji to Edit, window tiling to Window and the search field
 /// to Help. Send Request (⌘↩) stays out: GPUI turns `enter` into an "E" key equivalent.
+/// Linux keeps the menus for gpui but draws no menu bar; the command palette reaches every
+/// action.
 fn menus() -> Vec<Menu> {
     vec![
-        Menu::new("Kage").items([
-            MenuItem::action("About Kage", About),
-            MenuItem::separator(),
-            MenuItem::action("Settings…", OpenSettings),
-            MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action("Hide Kage", Hide),
-            MenuItem::action("Hide Others", HideOthers),
-            MenuItem::action("Show All", ShowAll),
-            MenuItem::separator(),
-            MenuItem::action("Quit Kage", Quit),
-        ]),
+        Menu::new("Kage").items(app_menu()),
         Menu::new("File").items([
             MenuItem::action("Switch Project…", SwitchProject),
             MenuItem::action("Reconnect", Reconnect),
@@ -445,9 +574,12 @@ pub(super) fn bind(cx: &mut App, prefs: &Preferences) {
     cx.set_global(BaseKeys(base));
     bind_keys(cx, prefs);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &Hide, cx| cx.hide());
-    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
-    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    #[cfg(target_os = "macos")]
+    {
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    }
     cx.on_action(|_: &Minimize, cx| on_window(cx, Window::minimize_window));
     cx.on_action(|_: &Zoom, cx| on_window(cx, Window::zoom_window));
     cx.on_action(|_: &OpenHelp, cx| cx.open_url(HELP));
@@ -1151,10 +1283,10 @@ mod tests {
 
     #[test]
     fn shortcuts_follow_the_tab_order_and_the_keymap() {
-        assert_eq!(go_default(0).as_deref(), Some("cmd-1"));
-        assert_eq!(go_default(8).as_deref(), Some("cmd-9"));
-        assert_eq!(go_default(9).as_deref(), Some("cmd-alt-1"));
-        assert_eq!(go_default(14).as_deref(), Some("cmd-alt-6"));
+        assert_eq!(go_default(0), Some(format!("{PRIMARY}-1")));
+        assert_eq!(go_default(8), Some(format!("{PRIMARY}-9")));
+        assert_eq!(go_default(9), Some(format!("{PRIMARY}-alt-1")));
+        assert_eq!(go_default(14), Some(format!("{PRIMARY}-alt-6")));
         assert_eq!(go_default(15), None);
         let mut prefs = Preferences::default();
         let keys = |prefs: &Preferences, name: &str| -> Option<String> {
@@ -1164,20 +1296,23 @@ mod tests {
                 .keys(&prefs.keymap)
         };
         assert_eq!(
-            keys(&prefs, "kage::GoDecoder").as_deref(),
-            Some("cmd-alt-1")
+            keys(&prefs, "kage::GoDecoder"),
+            Some(format!("{PRIMARY}-alt-1"))
         );
         assert_eq!(
-            keys(&prefs, "kage::GoScripts").as_deref(),
-            Some("cmd-alt-6")
+            keys(&prefs, "kage::GoScripts"),
+            Some(format!("{PRIMARY}-alt-6"))
         );
         prefs.move_tool(Tool::Scripts, isize::MIN);
         assert_eq!(
-            keys(&prefs, "kage::GoScripts").as_deref(),
-            Some("cmd-1"),
+            keys(&prefs, "kage::GoScripts"),
+            Some(format!("{PRIMARY}-1")),
             "Go keys follow the tabs"
         );
-        assert_eq!(keys(&prefs, "kage::GoDashboard").as_deref(), Some("cmd-2"));
+        assert_eq!(
+            keys(&prefs, "kage::GoDashboard"),
+            Some(format!("{PRIMARY}-2"))
+        );
         prefs.hidden_tools.push(Tool::Proxy);
         assert_eq!(
             keys(&prefs, "kage::GoProxy"),
@@ -1201,16 +1336,6 @@ mod tests {
                 .expect("every default tab and shell action has a key");
             assert!(valid_keys(&k), "{k}");
         }
-        assert_eq!(hint("cmd-alt-1"), "⌥⌘1");
-        assert_eq!(hint("alt-cmd-y"), "⌥⌘Y", "recorded and default order agree");
-        assert_eq!(hint("cmd-shift-f"), "⇧⌘F");
-        assert_eq!(hint("cmd-,"), "⌘,");
-        assert_eq!(hint("cmd-k cmd-s"), "⌘K ⌘S", "chords format every stroke");
-        assert_eq!(
-            hint("CMD-SHIFT-D"),
-            "⇧⌘D",
-            "modifier matching is case-insensitive"
-        );
         assert!(!valid_keys("cmd-nonsense-key-x"));
         for tool in Tool::ALL {
             assert_eq!(go_action(tool).name(), format!("kage::Go{}", tool.label()));
@@ -1225,16 +1350,55 @@ mod tests {
             "explicit unbind drops fallback"
         );
         let mut p = Preferences::default();
-        p.keymap.insert(Palette.name().into(), "CMD-SHIFT-D".into());
+        p.keymap.insert(
+            Palette.name().into(),
+            format!("{}-SHIFT-D", PRIMARY.to_uppercase()),
+        );
         assert!(
             !bind_dashboard_fallback(&p),
             "custom cmd-shift-d on another action drops fallback"
         );
         let mut p = Preferences::default();
-        p.keymap.insert(Palette.name().into(), "shift-cmd-d".into());
+        p.keymap
+            .insert(Palette.name().into(), format!("shift-{PRIMARY}-d"));
         assert!(
             !bind_dashboard_fallback(&p),
             "recorded shift-cmd-d modifier order drops fallback"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hints_use_mac_glyphs() {
+        assert_eq!(hint("cmd-alt-1"), "⌥⌘1");
+        assert_eq!(hint("alt-cmd-y"), "⌥⌘Y", "recorded and default order agree");
+        assert_eq!(hint("cmd-shift-f"), "⇧⌘F");
+        assert_eq!(hint("cmd-,"), "⌘,");
+        assert_eq!(hint("cmd-k cmd-s"), "⌘K ⌘S", "chords format every stroke");
+        assert_eq!(hint("cmd-enter"), "⌘↩");
+        assert_eq!(
+            hint("CMD-SHIFT-D"),
+            "⇧⌘D",
+            "modifier matching is case-insensitive"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn hints_spell_out_modifiers() {
+        assert_eq!(hint("ctrl-alt-1"), "Ctrl+Alt+1");
+        assert_eq!(
+            hint("alt-ctrl-y"),
+            "Ctrl+Alt+Y",
+            "recorded and default order agree"
+        );
+        assert_eq!(hint("ctrl-shift-f"), "Ctrl+Shift+F");
+        assert_eq!(
+            hint("ctrl-k ctrl-s"),
+            "Ctrl+K Ctrl+S",
+            "chords format every stroke"
+        );
+        assert_eq!(hint("ctrl-enter"), "Ctrl+Enter");
+        assert_eq!(hint("super-k"), "Super+K");
     }
 }

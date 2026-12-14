@@ -67,7 +67,7 @@ impl Render for ToolWindow {
                         TitleBar::new().h(m.title).pr_2().child(
                             div()
                                 .flex_1()
-                                .mr(px(72.))
+                                .mr(px(by_os!(72., 0.)))
                                 .text_center()
                                 .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -129,6 +129,8 @@ impl Desktop {
         };
         let open = gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title(&title);
+            // Linux WM_CLASS / Wayland app_id: matches StartupWMClass in kage.desktop.
+            window.set_app_id("kage-desktop");
             let view = ToolEntity::new(tool, &traffic, &prefs, window, cx)
                 .expect("DETACHABLE holds tools with a view");
             if connected {

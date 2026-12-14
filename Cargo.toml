@@ -40,7 +40,7 @@ kage-sys = { path = "crates/kage-sys" }
 kage-vault = { path = "crates/kage-vault", default-features = false }
 
 # third-party
-gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 aes = "0.9"
 arc-swap = "1"
 cookie = "0.18"

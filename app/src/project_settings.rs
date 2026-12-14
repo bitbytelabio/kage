@@ -588,7 +588,7 @@ impl Desktop {
         if !acceptable_shortcut(keystroke) {
             return true;
         }
-        let keys = keystroke.unparse(OperatingSystem::Mac);
+        let keys = keystroke.unparse(actions::HOST_OS);
         if !actions::valid_keys(&keys) {
             return true;
         }
@@ -670,7 +670,10 @@ impl Desktop {
                 widgets::help_text(
                     "shortcuts-help",
                     "Keyboard shortcuts",
-                    "Go to shortcuts follow the tab order: ⌘1…⌘9, then ⌥⌘1…⌥⌘6. Record sets a key; Reset returns to the default.",
+                    by_os!(
+                        "Go to shortcuts follow the tab order: ⌘1…⌘9, then ⌥⌘1…⌥⌘6. Record sets a key; Reset returns to the default.",
+                        "Go to shortcuts follow the tab order: Ctrl+1…Ctrl+9, then Ctrl+Alt+1…Ctrl+Alt+6. Record sets a key; Reset returns to the default."
+                    ),
                 ),
             ))
             .children(rows)
@@ -709,11 +712,11 @@ mod tests {
 
     #[test]
     fn shortcut_recording_rejects_bare_typing_keys() {
-        let parse = |s| Keystroke::parse_with_os(s, OperatingSystem::Mac).unwrap();
+        let parse = |s| Keystroke::parse_with_os(s, actions::HOST_OS).unwrap();
         assert!(!acceptable_shortcut(&parse("a")));
         assert!(!acceptable_shortcut(&parse("shift-a")));
         assert!(!acceptable_shortcut(&parse("space")));
-        assert!(acceptable_shortcut(&parse("cmd-k")));
+        assert!(acceptable_shortcut(&parse(by_os!("cmd-k", "ctrl-k"))));
         assert!(acceptable_shortcut(&parse("ctrl-shift-p")));
         assert!(acceptable_shortcut(&parse("alt-1")));
         assert!(acceptable_shortcut(&parse("f5")));

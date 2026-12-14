@@ -709,7 +709,7 @@ impl Render for GrpcClient {
                     .child(
                         widgets::button("grpc-send", "Send", cx)
                             .primary()
-                            .tooltip("Send  ⌘↩")
+                            .tooltip(by_os!("Send  ⌘↩", "Send  Ctrl+Enter"))
                             .disabled(busy)
                             .on_click(cx.listener(|v, _, window, cx| v.send(window, cx))),
                     )
@@ -1534,7 +1534,7 @@ impl Render for GraphqlClient {
                     .child(
                         widgets::button("gql-send", "Send", cx)
                             .primary()
-                            .tooltip("Send  ⌘↩")
+                            .tooltip(by_os!("Send  ⌘↩", "Send  Ctrl+Enter"))
                             .disabled(busy)
                             .on_click(cx.listener(|v, _, window, cx| v.send(window, cx))),
                     )

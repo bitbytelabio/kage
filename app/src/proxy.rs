@@ -2105,32 +2105,40 @@ impl ProxyView {
                 };
                 let curl_view = view.clone();
                 let url_view = view.clone();
-                menu.item(send("Send to Repeater  ⌘R", Tool::Repeater, request))
-                    .item(send("Send to Intruder  ⌘I", Tool::Intruder, request))
-                    .item(send("Send to Decoder", Tool::Decoder, true))
-                    .item(send("Send to Comparer", Tool::Comparer, true))
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Copy as cURL")
-                            .disabled(!request)
-                            .on_click(move |_, _, cx| {
-                                let Some(view) = curl_view.upgrade() else {
-                                    return;
-                                };
-                                if let Some((text, url)) = view.read(cx).loaded_request(cx) {
-                                    let curl = msg::snippet(&text, &url, msg::Snippet::Curl, true);
-                                    cx.write_to_clipboard(ClipboardItem::new_string(curl));
-                                }
-                            }),
-                    )
-                    .item(PopupMenuItem::new("Copy URL").on_click(move |_, _, cx| {
-                        let Some(view) = url_view.upgrade() else {
-                            return;
-                        };
-                        if let Some((_, url)) = view.read(cx).loaded_request(cx) {
-                            cx.write_to_clipboard(ClipboardItem::new_string(url));
-                        }
-                    }))
+                menu.item(send(
+                    by_os!("Send to Repeater  ⌘R", "Send to Repeater  Ctrl+R"),
+                    Tool::Repeater,
+                    request,
+                ))
+                .item(send(
+                    by_os!("Send to Intruder  ⌘I", "Send to Intruder  Ctrl+I"),
+                    Tool::Intruder,
+                    request,
+                ))
+                .item(send("Send to Decoder", Tool::Decoder, true))
+                .item(send("Send to Comparer", Tool::Comparer, true))
+                .separator()
+                .item(
+                    PopupMenuItem::new("Copy as cURL")
+                        .disabled(!request)
+                        .on_click(move |_, _, cx| {
+                            let Some(view) = curl_view.upgrade() else {
+                                return;
+                            };
+                            if let Some((text, url)) = view.read(cx).loaded_request(cx) {
+                                let curl = msg::snippet(&text, &url, msg::Snippet::Curl, true);
+                                cx.write_to_clipboard(ClipboardItem::new_string(curl));
+                            }
+                        }),
+                )
+                .item(PopupMenuItem::new("Copy URL").on_click(move |_, _, cx| {
+                    let Some(view) = url_view.upgrade() else {
+                        return;
+                    };
+                    if let Some((_, url)) = view.read(cx).loaded_request(cx) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url));
+                    }
+                }))
             })
     }
 
@@ -2725,7 +2733,10 @@ impl ProxyView {
                     .child(
                         widgets::button("open-browser", "Open browser", cx)
                             .icon(IconName::Globe)
-                            .tooltip("Open the default browser profile through the proxy  ⌘⇧B")
+                            .tooltip(by_os!(
+                                "Open the default browser profile through the proxy  ⌘⇧B",
+                                "Open the default browser profile through the proxy  Ctrl+Shift+B"
+                            ))
                             .on_click(dispatch(OpenBrowser)),
                     ),
             )

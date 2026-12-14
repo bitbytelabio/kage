@@ -50,7 +50,7 @@ jobs:
         run: |
           # A broken third-party source on the runner image (packages.microsoft.com 403) must not fail the job.
           sudo apt-get update || echo "::warning::apt-get update reported errors; installing from the lists it fetched"
-          sudo apt-get install -y cmake clang libclang-dev
+          sudo apt-get install -y cmake clang libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev pkg-config
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
@@ -82,7 +82,7 @@ jobs:
         run: |
           # A broken third-party source on the runner image (packages.microsoft.com 403) must not fail the job.
           sudo apt-get update || echo "::warning::apt-get update reported errors; installing from the lists it fetched"
-          sudo apt-get install -y cmake clang libclang-dev
+          sudo apt-get install -y cmake clang libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev pkg-config
       - name: Install BoringSSL build deps (macOS)
         if: runner.os == 'macOS'
         run: command -v cmake || brew install cmake
@@ -112,7 +112,7 @@ jobs:
         run: |
           # A broken third-party source on the runner image (packages.microsoft.com 403) must not fail the job.
           sudo apt-get update || echo "::warning::apt-get update reported errors; installing from the lists it fetched"
-          sudo apt-get install -y cmake clang libclang-dev
+          sudo apt-get install -y cmake clang libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev pkg-config
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100"
@@ -136,7 +136,7 @@ jobs:
         run: |
           # A broken third-party source on the runner image (packages.microsoft.com 403) must not fail the job.
           sudo apt-get update || echo "::warning::apt-get update reported errors; installing from the lists it fetched"
-          sudo apt-get install -y cmake clang libclang-dev
+          sudo apt-get install -y cmake clang libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev pkg-config
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable

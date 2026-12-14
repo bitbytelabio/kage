@@ -31,8 +31,8 @@ use super::{
 
 /// The profile "Open browser" starts unless another one is the default; created on first use.
 pub(super) const BROWSER_PROFILE: &str = "desktop";
-/// The OS a new default profile claims: the host's (the app is macOS-only).
-const DEFAULT_PLATFORM: &str = "macOS";
+/// The OS a new default profile claims: the host's.
+const DEFAULT_PLATFORM: &str = by_os!("macOS", "Linux");
 const OSES: [&str; 4] = ["macOS", "Windows", "Linux", "Android"];
 /// The detail pane's sections; all but Overview need a running profile.
 const SECTIONS: [&str; 6] = [
@@ -1293,7 +1293,10 @@ impl BrowserView {
                 widgets::button("browser-default", "Set as default", cx)
                     .icon(IconName::Star)
                     .disabled(is_default)
-                    .tooltip("Open browser (⌘⇧B) starts this profile")
+                    .tooltip(by_os!(
+                        "Open browser (⌘⇧B) starts this profile",
+                        "Open browser (Ctrl+Shift+B) starts this profile"
+                    ))
                     .on_click(
                         cx.listener(move |view, _, _, cx| view.set_default(default.clone(), cx)),
                     ),
@@ -1618,11 +1621,13 @@ impl BrowserView {
                                     }),
                             )
                             .child(
-                                widgets::button("browser-shot-reveal", "Reveal in Finder", cx)
+                                widgets::button(
+                                    "browser-shot-reveal",
+                                    by_os!("Reveal in Finder", "Show in Folder"),
+                                    cx,
+                                )
                                     .ghost()
-                                    .on_click(move |_, _, _| {
-                                        let _ = std::process::Command::new("open").arg("-R").arg(&reveal).spawn();
-                                    }),
+                                    .on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&reveal))),
                             ),
                     )
                 }),
@@ -1942,7 +1947,10 @@ impl Render for BrowserView {
                         .child(resizable_panel().child(if self.profiles.is_empty() {
                             widgets::empty(
                                 "No browser profiles",
-                                "Create one with New profile…, or press ⌘⇧B to open the default macOS profile.",
+                                by_os!(
+                                    "Create one with New profile…, or press ⌘⇧B to open the default macOS profile.",
+                                    "Create one with New profile…, or press Ctrl+Shift+B to open the default Linux profile."
+                                ),
                                 cx,
                             )
                             .into_any_element()

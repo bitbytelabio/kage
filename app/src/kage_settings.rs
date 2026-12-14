@@ -65,6 +65,9 @@ impl KageConfig {
     /// The value the layer's page shows: the effective one for the project, the inherited
     /// one for the global layer.
     pub(super) fn shown(&self, layer: Layer, key: &str) -> Option<&Value> {
+        if SECRET_KEYS.contains(&key) {
+            return None;
+        }
         at(
             match layer {
                 Layer::Global => &self.inherited,
@@ -75,6 +78,7 @@ impl KageConfig {
     }
 
     pub(super) fn source(&self, layer: Layer, key: &str) -> Source {
+        let layer = key_layer(layer, key);
         if layer == Layer::Project {
             if self.env.iter().any(|k| k == key) {
                 return Source::Env;
@@ -92,6 +96,7 @@ impl KageConfig {
 
     /// Whether the layer's file sets `key` (so it can be reset).
     pub(super) fn is_set(&self, layer: Layer, key: &str) -> bool {
+        let layer = key_layer(layer, key);
         at(
             match layer {
                 Layer::Global => &self.global,
@@ -303,7 +308,7 @@ pub(super) fn parse_list(key: &str, text: &str) -> Result<Value, String> {
 }
 
 /// Text keys of the Kage pages, with their placeholders.
-pub(super) const TEXT_KEYS: [(&str, &str); 12] = [
+pub(super) const TEXT_KEYS: [(&str, &str); 13] = [
     ("proxy.listen", "127.0.0.1:8080"),
     (
         "net.upstream",
@@ -311,6 +316,7 @@ pub(super) const TEXT_KEYS: [(&str, &str); 12] = [
     ),
     ("pacer.rps", "10"),
     ("oast.server", "self-hosted Interactsh: host or https://…"),
+    ("oast.token", "Interactsh API key (write-only)"),
     ("oast.poll_secs", "5"),
     ("fumi.url", "https://fumi.bitbytelab.dev"),
     ("fumi.domain", "bitbytelab.dev"),
@@ -323,6 +329,19 @@ pub(super) const TEXT_KEYS: [(&str, &str); 12] = [
     ),
     ("backup.keep", "10"),
 ];
+
+/// Keys the daemon keeps in the global file only and never shows (`config.show` → "********"):
+/// edited on either tab, always saved to the global layer, the field stays empty (write-only).
+pub(super) const SECRET_KEYS: [&str; 1] = ["oast.token"];
+
+/// The layer an edit of `key` goes to from the `layer` tab.
+pub(super) fn key_layer(layer: Layer, key: &str) -> Layer {
+    if SECRET_KEYS.contains(&key) {
+        Layer::Global
+    } else {
+        layer
+    }
+}
 
 /// List keys edited as text, with their placeholders.
 pub(super) const LIST_KEYS: [(&str, &str); 8] = [
@@ -360,7 +379,9 @@ mod view {
     use gpui::component::{input::Editor, switch::Switch};
 
     use super::super::*;
-    use super::{KageConfig, Layer, Source, list_text, parse_list, plan_field_save, scalar_text};
+    use super::{
+        KageConfig, Layer, Source, key_layer, list_text, parse_list, plan_field_save, scalar_text,
+    };
     use settings::{Page, heading, page_of};
 
     /// How [`Desktop::set_config`] treats the field being edited.
@@ -529,10 +550,11 @@ mod view {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
-            let layer = self.settings.layer.as_str();
+            let layer = self.settings.layer;
             let calls: Vec<(&'static str, Value)> = saves
                 .into_iter()
-                .map(|(key, value)| match value {
+                .map(|(key, value)| (key, value, key_layer(layer, key).as_str()))
+                .map(|(key, value, layer)| match value {
                     Some(value) => (
                         "config.set",
                         json!({"key": key, "value": value, "layer": layer}),
@@ -679,7 +701,7 @@ mod view {
                 .config
                 .as_ref()
                 .is_some_and(|c| c.is_set(layer, key));
-            let which = if layer == Layer::Global {
+            let which = if key_layer(layer, key) == Layer::Global {
                 "Global"
             } else {
                 "Project"
@@ -998,6 +1020,12 @@ mod view {
                     "Collaborator (OAST)",
                     vec![
                         self.text_row("oast.server", "Interactsh server", None, cx),
+                        self.text_row(
+                            "oast.token",
+                            "API key",
+                            caption("Sent only to the self-hosted Interactsh server above, never to the public pool. Saved in ~/.kage/config.toml for every project; type a new key and press Enter to replace it, Reset removes it."),
+                            cx,
+                        ),
                         self.switch_row(
                             "oast.allow_public",
                             "Allow public servers",
@@ -1007,7 +1035,7 @@ mod view {
                         self.text_row(
                             "oast.poll_secs",
                             "Poll interval (s)",
-                            caption("The token lives in the project vault: secret.set oast.token."),
+                            caption("Seconds between polls while probes are live."),
                             cx,
                         ),
                     ],
@@ -1125,6 +1153,27 @@ mod tests {
         assert_eq!(
             parse_list("net.passthrough", " a.com \nb.com").unwrap(),
             json!(["a.com", "b.com"])
+        );
+    }
+
+    #[test]
+    fn secret_key_is_global_and_write_only() {
+        let cfg = KageConfig {
+            global: json!({"oast": {"token": "********"}}),
+            inherited: json!({"oast": {"token": "********"}}),
+            effective: json!({"oast": {"token": "********"}}),
+            ..Default::default()
+        };
+        assert_eq!(cfg.shown(Layer::Project, "oast.token"), None);
+        assert_eq!(cfg.source(Layer::Project, "oast.token"), Source::Global);
+        assert!(cfg.is_set(Layer::Project, "oast.token"));
+        assert_eq!(
+            plan_field_save(&cfg, Layer::Project, "oast.token", ""),
+            None
+        );
+        assert_eq!(
+            plan_field_save(&cfg, Layer::Project, "oast.token", " k1 "),
+            Some(Some(json!("k1")))
         );
     }
 

@@ -189,7 +189,7 @@ impl Oast {
         }
         Err(CallError::new("oast_unconfigured", "no Interactsh server configured", 2)
             .with_hint(format!(
-                "set oast.server to a self-hosted Interactsh (preferred), or opt in to the public pool ({}) with oast.allow_public=true; token: kage secret set oast.token TOKEN",
+                "set oast.server to a self-hosted Interactsh (preferred), or opt in to the public pool ({}) with oast.allow_public=true; token: config.set oast.token TOKEN layer=global (Settings → Collaborator)",
                 PUBLIC_POOL.join(", ")
             )))
     }
