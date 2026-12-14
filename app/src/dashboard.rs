@@ -1381,7 +1381,7 @@ impl Desktop {
     }
 
     /// Dashboard › Audit items: the scan's exchanges above, the checks run on the picked one
-    /// below.
+    /// below, beside the requests the picked check sent and the picked request.
     fn audit_view(&self, window: &Window, cx: &Context<Self>) -> Div {
         if self.audit_list.is_empty() {
             return v_flex().size_full().child(widgets::empty(
@@ -1391,7 +1391,73 @@ impl Desktop {
             ));
         }
         let t = cx.theme();
-        let h = window.viewport_size().height;
+        let size = window.viewport_size();
+        // The workspace: the window less the task column (280 px by default).
+        let (h, w) = (size.height, size.width - px(280.));
+        let check = self.audit_check.and_then(|c| self.audit_rows.get(c));
+        let shown = check
+            .and_then(|r| r.extra["sent"].as_array())
+            .map_or(0, Vec::len);
+        let sent = if shown == 0 {
+            widgets::empty(
+                "No requests",
+                "Pick a check to see the requests it sent.",
+                cx,
+            )
+            .into_any_element()
+        } else {
+            let total = check
+                .and_then(|r| r.extra["sent_total"].as_u64())
+                .unwrap_or(0);
+            v_resizable("audit-sent-split")
+                .child(
+                    resizable_panel().size(h * 0.2).child(
+                        v_flex()
+                            .size_full()
+                            .when(total > shown as u64, |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .px_2()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(t.muted_foreground)
+                                        .child(format!(
+                                            "Showing first {shown} of {total} requests"
+                                        )),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(grid::table(&self.audit_sent, cx)),
+                            ),
+                    ),
+                )
+                .child(
+                    resizable_panel().child(
+                        div().size_full().border_t_1().border_color(t.border).child(
+                            h_resizable("audit-messages")
+                                .child(
+                                    resizable_panel()
+                                        .size(w * 0.3)
+                                        .child(self.audit_messages.0.clone()),
+                                )
+                                .child(
+                                    resizable_panel().child(
+                                        div()
+                                            .size_full()
+                                            .border_l_1()
+                                            .border_color(t.border)
+                                            .child(self.audit_messages.1.clone()),
+                                    ),
+                                ),
+                        ),
+                    ),
+                )
+                .into_any_element()
+        };
         v_flex().size_full().child(
             v_resizable("audit-split")
                 .child(
@@ -1402,11 +1468,23 @@ impl Desktop {
                 )
                 .child(
                     resizable_panel().child(
-                        div()
-                            .size_full()
-                            .border_t_1()
-                            .border_color(t.border)
-                            .child(grid::table(&self.audit_checks, cx)),
+                        div().size_full().border_t_1().border_color(t.border).child(
+                            h_resizable("audit-detail")
+                                .child(
+                                    resizable_panel()
+                                        .size(w * 0.4)
+                                        .child(grid::table(&self.audit_checks, cx)),
+                                )
+                                .child(
+                                    resizable_panel().child(
+                                        div()
+                                            .size_full()
+                                            .border_l_1()
+                                            .border_color(t.border)
+                                            .child(sent),
+                                    ),
+                                ),
+                        ),
                     ),
                 ),
         )
@@ -1469,6 +1547,8 @@ impl Desktop {
             t.delegate_mut().set_rows(Vec::new());
             cx.notify();
         });
+        self.audit_check = None;
+        self.refill_audit_sent(cx);
     }
 
     /// Rebuilds the audit items table from the rows read.
@@ -1556,21 +1636,74 @@ impl Desktop {
                         [
                             row_check(r),
                             r.extra["issues"].as_i64().unwrap_or(0).to_string(),
-                            r.error.clone(),
                             r.ms.to_string(),
                             if r.error.is_empty() { "ok" } else { "error" }.to_owned(),
+                            r.error.clone(),
                         ],
                     )
                     .sort_key(1, r.extra["issues"].as_i64().unwrap_or(0))
-                    .sort_key(3, r.ms)
+                    .sort_key(2, r.ms)
                     .tone((!r.error.is_empty()).then_some(danger))
                 })
                 .collect(),
             None => Vec::new(),
         };
+        // The picked check stays picked across reloads, until another item is picked.
+        if self
+            .audit_check
+            .and_then(|c| self.audit_rows.get(c))
+            .is_none_or(|r| self.audit_selected.as_ref() != Some(&r.x))
+            && self.audit_check.take().is_some()
+        {
+            self.refill_audit_sent(cx);
+        }
+        let check = self.audit_check;
         self.audit_checks.update(cx, |table, cx| {
             table.delegate_mut().set_rows(rows);
-            cx.notify();
+            match check.and_then(|key| table.delegate().index_of(key)) {
+                Some(row) => table.set_selected_row(row, cx),
+                None => table.clear_selection(cx),
+            }
+        });
+    }
+
+    /// Fills the requests table with the picked check's `extra.sent`.
+    pub(super) fn refill_audit_sent(&mut self, cx: &mut Context<Self>) {
+        let danger = cx.theme().danger;
+        let rows: Vec<GridRow> = self
+            .audit_check
+            .and_then(|c| self.audit_rows.get(c))
+            .and_then(|r| r.extra["sent"].as_array())
+            .map(|sent| {
+                sent.iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let status = s["s"].as_i64().unwrap_or(0);
+                        let len = s["len"].as_i64().unwrap_or(0);
+                        let ms = s["ms"].as_i64().unwrap_or(0);
+                        GridRow::new(
+                            i,
+                            [
+                                (i + 1).to_string(),
+                                s["m"].as_str().unwrap_or_default().to_owned(),
+                                s["url"].as_str().unwrap_or_default().to_owned(),
+                                status.to_string(),
+                                len.to_string(),
+                                ms.to_string(),
+                            ],
+                        )
+                        .sort_key(0, i as i64)
+                        .sort_key(3, status)
+                        .sort_key(4, len)
+                        .sort_key(5, ms)
+                        .tone((status >= 500).then_some(danger))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.audit_sent.update(cx, |table, cx| {
+            table.delegate_mut().set_rows(rows);
+            table.clear_selection(cx);
         });
     }
 

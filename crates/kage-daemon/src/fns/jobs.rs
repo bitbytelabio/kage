@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::http::{SendOpts, build_draft, diff_ids, send_draft};
 use super::redirects::{raw_request, redirects_of};
-use crate::daemon::{Cx, Daemon};
+use crate::daemon::{Cx, Daemon, SentLog};
 use crate::jobs::{self, ANOMALY_AT, Live, Resume, Row};
 
 /// Default request cap of an Intruder job.
@@ -1440,11 +1440,20 @@ fn start_scan(
                     "{src}\n;let __r = check(history.get({ex_id:?})); if type_of(__r) == \"map\" {{ [__r] }} else if type_of(__r) == \"array\" {{ __r }} else {{ [] }}"
                 );
                 let mut state = kage_script::engine::SessionState::default();
+                // The requests this run sends: the Dashboard's per-check request list.
+                let sent = Arc::new(std::sync::Mutex::new(SentLog::default()));
+                let mut run_cx = cx2.clone();
+                run_cx.sent = Some(Arc::clone(&sent));
                 let started = std::time::Instant::now();
                 let res = d
                     .engine
-                    .exec(&mut state, cx2.clone(), &driver, &opts, Arc::new(|_| {}));
+                    .exec(&mut state, run_cx, &driver, &opts, Arc::new(|_| {}));
                 let elapsed = started.elapsed();
+                let sent = std::mem::take(
+                    &mut *sent
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
                 // The issues this run filed: the Dashboard's per-job Issues list.
                 let mut filed_ids = Vec::new();
                 let (n_issues, err) = match res {
@@ -1491,7 +1500,7 @@ fn start_scan(
                         exchange: ex_id.clone(),
                         error: err,
                         ttfb_us: i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX),
-                        extra: json!({"issues": n_issues, "ids": filed_ids}).to_string(),
+                        extra: json!({"issues": n_issues, "ids": filed_ids, "sent": sent.items, "sent_total": sent.total}).to_string(),
                         ..Row::default()
                     },
                 );
@@ -2947,6 +2956,7 @@ pub(super) mod tests {
                 job: None,
                 rps: None,
                 scan_threshold: None,
+                sent: None,
                 browser: None,
             };
             Self { dir, d, cx }

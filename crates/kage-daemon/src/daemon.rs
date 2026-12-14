@@ -99,7 +99,19 @@ pub(crate) struct Cx {
     pub scan_threshold: Option<kage_scan::Confidence>,
     /// The browser profile an active scan job traces DOM checks in (`--browser`).
     pub browser: Option<Arc<str>>,
+    /// Collects the requests sent while set (one scan check run).
+    pub sent: Option<Arc<std::sync::Mutex<SentLog>>>,
 }
+
+/// Requests one active-scan check run sent (Dashboard › Audit items): the first
+/// [`SENT_CAP`] recorded ones and the count of all.
+#[derive(Default)]
+pub(crate) struct SentLog {
+    pub items: Vec<serde_json::Value>,
+    pub total: u64,
+}
+
+pub(crate) const SENT_CAP: usize = 100;
 
 /// In-flight 2Captcha solve reservations (total and per-session).
 #[allow(dead_code)] // Used by fns/captcha.rs in Stage 6.2.

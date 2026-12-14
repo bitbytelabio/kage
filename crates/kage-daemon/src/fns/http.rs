@@ -793,7 +793,9 @@ async fn send_prepared(
         ..ReplayRequest::default()
     };
     crate::egress::check(cx, &url).await?;
-    // A raw request goes where its own request line and Host say: that URL is checked too.
+    // A raw request goes where its own request line and Host say: that URL is checked too
+    // (and is the one a scan check's request list shows).
+    let mut raw_url = None;
     if let Some(raw) = &req.raw {
         let u = url::Url::parse(&url).map_err(|e| CallError::usage(format!("url: {e}")))?;
         let auth = match u.port() {
@@ -806,6 +808,7 @@ async fn send_prepared(
                 for eff in &urls {
                     crate::egress::check_url(cx, eff)?;
                 }
+                raw_url = urls.into_iter().next();
             }
             None if crate::egress::enforced(&cx.d, &cx.s) => {
                 return Err(CallError::new(
@@ -864,6 +867,17 @@ async fn send_prepared(
     let _permit = pool.acquire(&host, cx.job.as_deref()).await?;
     spend_async(cx, 1).await?;
     let deadline = tokio::time::Instant::now() + timeout;
+    let shown = cx.sent.as_ref().map(|_| match &req.raw {
+        Some(raw) => {
+            let line = raw.trim_ascii_start();
+            let end = line.iter().position(|&b| b == b' ').unwrap_or(line.len());
+            (
+                String::from_utf8_lossy(&line[..end]).into_owned(),
+                raw_url.unwrap_or_else(|| url.clone()),
+            )
+        }
+        None => (req.method.clone(), url.clone()),
+    });
     let res =
         cx.d.traffic
             .replay(req, Some(deadline))
@@ -889,6 +903,15 @@ async fn send_prepared(
             wait,
             strikes,
         );
+    }
+    if let (Some(sent), Some((method, shown_url))) = (&cx.sent, shown) {
+        let mut log = sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        log.total += 1;
+        if log.items.len() < crate::daemon::SENT_CAP && !res.exchange_id.is_empty() {
+            log.items.push(json!({"x": res.exchange_id, "m": method, "url": shown_url, "s": res.status, "len": res.body.len(), "ms": res.duration_ms}));
+        }
     }
     Ok((res, probes, url))
 }
@@ -2665,6 +2688,7 @@ pub(crate) mod test_support {
                 job: None,
                 rps: None,
                 scan_threshold: None,
+                sent: None,
                 browser: None,
             };
             Self { root, data, cx }

@@ -280,6 +280,11 @@ struct Desktop {
     audit_items: Entity<TableState<grid::Grid>>,
     audit_checks: Entity<TableState<grid::Grid>>,
     audit_selected: Option<String>,
+    /// The picked check (its row's index in `audit_rows`), the requests it sent
+    /// (`extra.sent`), and the picked request's Request / Response.
+    audit_check: Option<usize>,
+    audit_sent: Entity<TableState<grid::Grid>>,
+    audit_messages: (Entity<MessageView>, Entity<MessageView>),
     audit_task: Option<Task<()>>,
     dash_tab: DashTab,
     task_filter: Entity<InputState>,
@@ -677,11 +682,11 @@ impl Desktop {
         );
         let audit_checks = grid::state(
             grid::Grid::new(&[
-                ("Check", 220.),
-                ("Issues", 70.),
+                ("Check", 150.),
+                ("Issues", 60.),
+                ("Time (ms)", 80.),
+                ("Status", 70.),
                 ("Error", 360.),
-                ("Time (ms)", 90.),
-                ("Status", 80.),
             ]),
             window,
             cx,
@@ -696,6 +701,50 @@ impl Desktop {
                     app.audit_selected = Some(item.x.clone());
                     app.refill_audit_checks(cx);
                     cx.notify();
+                }
+            },
+        ));
+        let audit_sent = grid::state(
+            grid::Grid::new(&[
+                ("#", 40.),
+                ("Method", 70.),
+                ("URL", 340.),
+                ("Status", 60.),
+                ("Length", 70.),
+                ("Time (ms)", 80.),
+            ]),
+            window,
+            cx,
+        );
+        // A reload re-selects the same check row: only a different pick resets the requests.
+        tool_events.push(cx.subscribe_in(
+            &audit_checks,
+            window,
+            |app: &mut Self, table, e: &TableEvent, window, cx| {
+                if let TableEvent::SelectRow(row) = e {
+                    let check = table.read(cx).delegate().key(*row);
+                    if check != app.audit_check {
+                        app.audit_check = check;
+                        app.refill_audit_sent(cx);
+                        app.load_audit_exchange(None, window, cx);
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        tool_events.push(cx.subscribe_in(
+            &audit_sent,
+            window,
+            |app: &mut Self, table, e: &TableEvent, window, cx| {
+                if let TableEvent::SelectRow(row) = e
+                    && let Some(i) = table.read(cx).delegate().key(*row)
+                    && let Some(x) = app
+                        .audit_check
+                        .and_then(|c| app.audit_rows.get(c))
+                        .and_then(|r| r.extra["sent"][i]["x"].as_str())
+                {
+                    let x = x.to_owned();
+                    app.load_audit_exchange(Some(x), window, cx);
                 }
             },
         ));
@@ -740,6 +789,9 @@ impl Desktop {
             audit_items,
             audit_checks,
             audit_selected: None,
+            audit_check: None,
+            audit_sent,
+            audit_messages: Self::message_pair(window, cx),
             audit_task: None,
             dash_tab: DashTab::default(),
             task_filter,
@@ -750,27 +802,7 @@ impl Desktop {
             issue: None,
             issue_detail: None,
             issue_tab: IssueTab::Advisory,
-            issue_messages: [(); 2].map(|()| {
-                let desktop = cx.weak_entity();
-                let send: history::table::SendFn = Rc::new(move |event, window, cx| {
-                    let _ = desktop.update(cx, |app, cx| app.tool_event(None, &event, window, cx));
-                });
-                let view = |part,
-                            title,
-                            send: history::table::SendFn,
-                            window: &mut Window,
-                            cx: &mut Context<Self>| {
-                    cx.new(|cx| {
-                        let mut v = MessageView::new(title, part, false, window, cx);
-                        v.set_sender(send);
-                        v
-                    })
-                };
-                (
-                    view(Part::Req, "Request", send.clone(), window, cx),
-                    view(Part::Resp, "Response", send, window, cx),
-                )
-            }),
+            issue_messages: [(); 2].map(|()| Self::message_pair(window, cx)),
             pending: None,
             drawer: None,
             severity: None,
@@ -1464,6 +1496,44 @@ impl Desktop {
                 cx.notify();
             });
         }));
+    }
+
+    /// A read-only Request / Response pair whose Send to … menu opens the tools.
+    fn message_pair(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<MessageView>, Entity<MessageView>) {
+        let desktop = cx.weak_entity();
+        let send: history::table::SendFn = Rc::new(move |event, window, cx| {
+            let _ = desktop.update(cx, |app, cx| app.tool_event(None, &event, window, cx));
+        });
+        let view = |part,
+                    title,
+                    send: history::table::SendFn,
+                    window: &mut Window,
+                    cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut v = MessageView::new(title, part, false, window, cx);
+                v.set_sender(send);
+                v
+            })
+        };
+        (
+            view(Part::Req, "Request", send.clone(), window, cx),
+            view(Part::Resp, "Response", send, window, cx),
+        )
+    }
+
+    /// Shows exchange `x` (a request the picked check sent) in Audit items.
+    fn load_audit_exchange(
+        &mut self,
+        x: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (request, response) = &self.audit_messages;
+        request.update(cx, |v, cx| v.load(x.clone(), window, cx));
+        response.update(cx, |v, cx| v.load(x, window, cx));
     }
 
     /// Shows exchange `x` in every Request / Response pair of the issue detail.

@@ -568,8 +568,38 @@ fn builtin_active_checks_find_injections_with_cwe() {
     let probes = rows(&p.ok("t", &["ls", "--origin", "scanner", "--limit", "500"]));
     assert!(probes.len() > 5, "probes are recorded as origin scanner");
 
-    // Paging job rows by cursor visits every row once.
+    // Each check row lists the requests it sent: recorded scanner exchanges.
     let jid = job["job"].as_str().unwrap();
+    let all = p.json("t", &["call", "job.rows", &json!({"job": jid}).to_string()]);
+    let sqli = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["words"].as_str().is_some_and(|w| w.starts_with("sqli ")))
+        .unwrap_or_else(|| panic!("no sqli row: {all}"));
+    let sent = sqli["extra"]["sent"].as_array().expect("extra.sent");
+    assert!(!sent.is_empty(), "{sqli}");
+    // Raw probes show the URL of their request line, payload included.
+    let base = app.url("/search?q=shoes");
+    assert!(sent.iter().any(|s| s["url"] != base), "{sqli}");
+    assert!(
+        sqli["extra"]["sent_total"].as_u64().unwrap() >= sent.len() as u64,
+        "{sqli}"
+    );
+    for s in sent {
+        assert!(!s["m"].as_str().unwrap_or_default().is_empty(), "{s}");
+        assert!(
+            s["url"].as_str().is_some_and(|u| u.contains("/search")),
+            "{s}"
+        );
+        let x = s["x"].as_str().unwrap();
+        assert!(
+            probes.iter().any(|r| r["id"] == x),
+            "{x} is a scanner exchange"
+        );
+    }
+
+    // Paging job rows by cursor visits every row once.
     let first = p.json(
         "t",
         &[

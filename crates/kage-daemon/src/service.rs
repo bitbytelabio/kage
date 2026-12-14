@@ -350,6 +350,7 @@ impl Kage for Service {
                         job: None,
                         rps: None,
                         scan_threshold: None,
+                        sent: None,
                         browser: None,
                     },
                     &r.r#fn,
@@ -454,6 +455,7 @@ impl Kage for Service {
                 job: None,
                 rps: None,
                 scan_threshold: None,
+                sent: None,
                 browser: None,
             };
             let res = d.engine.exec(st, cx, &r.source, &opts, print);

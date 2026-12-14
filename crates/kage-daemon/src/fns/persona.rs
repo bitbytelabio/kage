@@ -1144,6 +1144,7 @@ pub(super) mod tests {
                 job: None,
                 rps: None,
                 scan_threshold: None,
+                sent: None,
                 browser: None,
             };
             Self { dir, d, cx }
