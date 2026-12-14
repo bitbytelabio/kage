@@ -33,6 +33,64 @@ const CUSTOM: [&str; 3] = ["None", "File or folder", "Inline source"];
 /// Built-in checks that trace pages in a browser.
 pub(super) const DOM_CHECKS: [&str; 3] = ["dom-xss", "dom-redirect", "postmessage"];
 
+const HELP_TARGET: widgets::Help = widgets::Help {
+    title: "What to scan",
+    text: &[
+        "A scan replays captured requests (exchanges) with attack payloads; it never crawls.",
+        "Exchanges: ids from History or Site map, e.g. 12, 40, 41. When filled, Host is ignored.",
+        "or host: scans the most recent exchanges captured for that host (e.g. api.example.com), up to Limit (1–1000).",
+    ],
+    terms: &[],
+    example: None,
+};
+const HELP_CUSTOM: widgets::Help = widgets::Help {
+    title: "Custom checks",
+    text: &["Run your own Rhai checks instead of the built-in ones."],
+    terms: &[
+        ("None", "use built-in checks"),
+        ("File or folder", "a .rhai file or a folder of them, inside the project"),
+        ("Inline source", "a check written here: fn check(ex) { … }"),
+    ],
+    example: None,
+};
+const HELP_BUILTIN: widgets::Help = widgets::Help {
+    title: "Built-in checks",
+    text: &[
+        "Active checks shipped with Kage (SQLi, XSS, SSRF, …). Untick All built-in to pick some.",
+        "DOM checks (dom-xss, dom-redirect, postmessage) load pages in a browser and need a Browser profile.",
+    ],
+    terms: &[],
+    example: None,
+};
+const HELP_STRENGTH: widgets::Help = widgets::Help {
+    title: "Strength and threshold",
+    text: &["Default uses the project's scan policy (Settings)."],
+    terms: &[
+        ("Strength", "how many payloads each check sends: low is fast and quiet, high is thorough and noisy (policy default: medium)"),
+        ("Threshold", "least confidence a finding needs to be filed: tentative files everything, certain only confirmed issues (policy default: tentative)"),
+    ],
+    example: None,
+};
+const HELP_SEND_AS: widgets::Help = widgets::Help {
+    title: "Send as",
+    text: &[],
+    terms: &[
+        ("Persona", "replays requests with that persona's session (cookies, headers) instead of the captured ones; No persona keeps them as captured"),
+        ("Browser profile", "the browser DOM checks run in; None skips DOM checks"),
+    ],
+    example: None,
+};
+const HELP_RATE: widgets::Help = widgets::Help {
+    title: "Rate and label",
+    text: &[],
+    terms: &[
+        ("RPS", "most requests per second this scan sends; blank = no extra limit"),
+        ("Pool", "resource pool sharing concurrency and throttling with other jobs; blank = default"),
+        ("Label", "a name for this scan on the Dashboard"),
+    ],
+    example: None,
+};
+
 /// A `scan.rules` item.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -127,9 +185,9 @@ impl ScanLauncher {
             persona: String::new(),
             browsers: Vec::new(),
             browser: 0,
-            rps: field("RPS", window, cx),
+            rps: field("unlimited", window, cx),
             pool: field("default", window, cx),
-            label: field("Label", window, cx),
+            label: field("Name shown on the Dashboard", window, cx),
             error: None,
             load_task: None,
             start_task: None,
@@ -350,10 +408,12 @@ impl ScanLauncher {
 impl Render for ScanLauncher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
-        let row = |label: &'static str| {
-            h_flex()
-                .gap_2()
-                .child(div().w(px(110.)).child(widgets::label(label, cx)))
+        let row = |label: &'static str, help: &'static widgets::Help| {
+            h_flex().gap_2().child(widgets::prop_label_help(
+                label,
+                widgets::help(SharedString::from(format!("scan-help-{label}")), help),
+                cx,
+            ))
         };
         let browsers: Vec<SharedString> = std::iter::once(SharedString::from("None"))
             .chain(self.browsers.iter().map(|b| b.clone().into()))
@@ -381,14 +441,14 @@ impl Render for ScanLauncher {
             .gap_2()
             .child(widgets::heading("New scan", cx))
             .child(
-                row("Exchanges").child(div().flex_1().child(widgets::input(
+                row("Exchanges", &HELP_TARGET).child(div().flex_1().child(widgets::input(
                     &self.ids,
                     "Exchange ids",
                     cx,
                 ))),
             )
             .child(
-                row("or host")
+                row("or host", &HELP_TARGET)
                     .child(div().flex_1().child(widgets::input(&self.host, "Host", cx)))
                     .child(widgets::label("Limit", cx))
                     .child(
@@ -398,7 +458,7 @@ impl Render for ScanLauncher {
                     ),
             )
             .child(
-                row("Custom checks")
+                row("Custom checks", &HELP_CUSTOM)
                     .child(widgets::choice(
                         "scan-custom",
                         &CUSTOM,
@@ -442,7 +502,7 @@ impl Render for ScanLauncher {
             })
             .when(self.custom == 0, |el| {
                 el.child(
-                    row("Built-in checks").child(
+                    row("Built-in checks", &HELP_BUILTIN).child(
                         Checkbox::new("scan-all")
                             .label("All built-in")
                             .checked(self.all_builtin)
@@ -458,12 +518,12 @@ impl Render for ScanLauncher {
                             .id("scan-rules")
                             .max_h(px(150.))
                             .overflow_y_scroll()
-                            .child(v_flex().gap_1().pl(px(118.)).children(rules)),
+                            .child(v_flex().gap_1().pl(px(120.)).children(rules)),
                     )
                 })
             })
             .child(
-                row("Strength")
+                row("Strength", &HELP_STRENGTH)
                     .child(widgets::choice(
                         "scan-strength",
                         &STRENGTHS,
@@ -487,7 +547,7 @@ impl Render for ScanLauncher {
                     )),
             )
             .child(
-                row("Send as")
+                row("Send as", &HELP_SEND_AS)
                     .child(self.personas.dropdown(
                         "scan-persona",
                         &self.persona,
@@ -517,7 +577,7 @@ impl Render for ScanLauncher {
                 ))
             })
             .child(
-                row("RPS")
+                row("RPS", &HELP_RATE)
                     .child(div().w(px(70.)).child(widgets::input(&self.rps, "RPS", cx)))
                     .child(widgets::label("Pool", cx))
                     .child(
