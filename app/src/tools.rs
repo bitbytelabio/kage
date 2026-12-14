@@ -311,7 +311,7 @@ impl ToolEntity {
         }
     }
 
-    /// Syncs open views' cached [`ViewPrefs`] (columns, Logger capture query/filter).
+    /// Syncs open views' cached [`ViewPrefs`](crate::desktop::preferences::ViewPrefs) (columns, Logger capture query/filter).
     pub(super) fn sync_view_prefs(&self, window: &mut Window, cx: &mut App) {
         match self {
             Self::Proxy(v) => v.update(cx, |v, cx| v.sync_view_prefs(cx)),
@@ -500,7 +500,7 @@ impl Views {
         ToolEntity::Proxy(self.proxy.clone()).apply_prefs(from, prefs, window, cx);
     }
 
-    /// Syncs open views' cached [`ViewPrefs`] (columns, Logger capture query/filter).
+    /// Syncs open views' cached [`ViewPrefs`](crate::desktop::preferences::ViewPrefs) (columns, Logger capture query/filter).
     pub(super) fn sync_view_prefs(&self, window: &mut Window, cx: &mut App) {
         self.proxy.update(cx, |v, cx| v.sync_view_prefs(cx));
         self.sitemap.update(cx, |v, cx| v.sync_view_prefs(cx));

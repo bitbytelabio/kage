@@ -169,7 +169,7 @@ impl Scan<'_> {
 }
 
 /// The leaves of the valid JSON document `body` in document order (at most
-/// [`JSON_ENTRIES`], flattened [`JSON_DEPTH`] deep: a deeper subtree is one leaf), and the
+/// `JSON_ENTRIES`, flattened `JSON_DEPTH` deep: a deeper subtree is one leaf), and the
 /// offset of the root object's closing `}` (where a new member goes).
 pub fn leaves(body: &str) -> (Vec<Leaf>, Option<usize>) {
     let mut scan = Scan {

@@ -62,7 +62,7 @@ fn cookie_at(value: &str, at: usize) -> &str {
 }
 
 /// The JWTs in `text` (an HTTP message when `http`, else a WebSocket frame, all body),
-/// deduplicated, at most [`MAX_TOKENS`]; tokens that do not decode are skipped.
+/// deduplicated, at most `MAX_TOKENS`; tokens that do not decode are skipped.
 pub fn find(text: &str, http: bool) -> Vec<Jwt> {
     let mut out: Vec<Jwt> = Vec::new();
     let mut in_body = !http;
