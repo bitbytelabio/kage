@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-use crate::capture::stream::StreamState;
+use crate::capture::stream::{StreamStartMeta, StreamState};
 use crate::error::{InvalidReplay, ReplayError, ReplayFailure};
 use crate::repeater::{ReplayHeader, StoredClientFp, profile_fp};
 use crate::rewrite::flow::ws_transform;
@@ -101,18 +101,15 @@ impl Traffic {
             req.origin.clone()
         };
         let store = Arc::clone(self);
-        let (tag, parent_id) = (req.tag.clone(), req.parent_id.clone());
+        let meta = StreamStartMeta {
+            tag: req.tag.clone(),
+            origin,
+            parent_id: req.parent_id.clone(),
+            ..StreamStartMeta::default()
+        };
         let id = tokio::task::spawn_blocking(move || {
             store
-                .record_stream_start(
-                    &rq,
-                    &ResponseView::default(),
-                    "websocket",
-                    &[],
-                    &tag,
-                    &origin,
-                    &parent_id,
-                )
+                .record_stream_start(&rq, &ResponseView::default(), "websocket", &[], &meta)
                 .map_err(|e| e.to_string())
         })
         .await
@@ -126,16 +123,9 @@ impl Traffic {
         let ws_url = ws_form(&req.url);
         let data = Arc::new(WebSocketData::new());
         let rx = data.attach_injector();
-        self.ws_register(
-            &id,
-            ws_url.clone(),
-            req.tag.clone(),
-            Arc::clone(&data),
-            true,
-        );
         let link = Link {
             traffic: Arc::clone(self),
-            data,
+            data: Arc::clone(&data),
             handshake: Arc::new(rewrite::Request {
                 method: "GET".to_owned(),
                 url: target,
@@ -149,7 +139,14 @@ impl Traffic {
                 ..StreamState::default()
             },
         };
-        tokio::spawn(link.run(ws, rx));
+        let handle = tokio::spawn(link.run(ws, rx));
+        self.ws_register_owned(
+            &id,
+            ws_url.clone(),
+            req.tag.clone(),
+            data,
+            handle.abort_handle(),
+        );
         Ok(WsOpened {
             status: 101,
             exchange_id: id,
@@ -216,8 +213,10 @@ impl Link {
         mut ws: WebSocketStream<BoxUpstreamIo>,
         mut rx: UnboundedReceiver<WsInject>,
     ) {
+        let stop = self.traffic.ws_stop.clone();
         loop {
             tokio::select! {
+                () = stop.cancelled() => break,
                 incoming = ws.next() => {
                     let (binary, content) = match incoming {
                         Some(Ok(Message::Text(t))) => (false, t.as_bytes().to_vec()),
@@ -294,9 +293,11 @@ impl Link {
         }
         self.data.detach_injector();
         self.traffic.ws_unregister(&self.st.id);
-        self.persist().await;
-        let (t, st) = (Arc::clone(&self.traffic), self.st);
-        let _ = tokio::task::spawn_blocking(move || t.finish_stream(&st)).await;
+        if !stop.is_cancelled() {
+            self.persist().await;
+            let (t, st) = (Arc::clone(&self.traffic), self.st);
+            let _ = tokio::task::spawn_blocking(move || t.finish_stream(&st)).await;
+        }
     }
 
     /// The frame after the `ws_message` rules and hooks (when on); `None` when a hook dropped
@@ -344,5 +345,90 @@ fn kind_of(binary: bool) -> i32 {
         crate::capture::stream::WS_BINARY
     } else {
         crate::capture::stream::WS_TEXT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TrafficOptions;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn traffic_close_stops_owned_ws_links_and_releases_arc() {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-ws-close-{}-{}",
+            std::process::id(),
+            crate::store::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+
+        let (c_io, _s_io) = tokio::io::duplex(4096);
+        let ws = WebSocketStream::from_raw_socket(
+            Box::new(crate::net::ConnIo(Box::new(c_io))) as BoxUpstreamIo,
+            Role::Client,
+            None,
+        )
+        .await;
+        let data = Arc::new(WebSocketData::new());
+        let rx = data.attach_injector();
+        let link = Link {
+            traffic: Arc::clone(&tr),
+            data: Arc::clone(&data),
+            handshake: Arc::new(rewrite::Request {
+                method: "GET".into(),
+                url: "ws://a.test/ws".parse().expect("uri"),
+                header: Default::default(),
+                body: Vec::new(),
+            }),
+            scope_url: "ws://a.test/ws".into(),
+            hooks: false,
+            st: StreamState {
+                id: "ws-1".into(),
+                ..StreamState::default()
+            },
+        };
+        let handle = tokio::spawn(link.run(ws, rx));
+        assert!(tr.ws_register_owned(
+            "ws-1",
+            "ws://a.test/ws".into(),
+            String::new(),
+            Arc::clone(&data),
+            handle.abort_handle(),
+        ));
+        assert_eq!(tr.websockets().len(), 1);
+        assert!(Arc::strong_count(&tr) >= 2);
+
+        tr.close().expect("close");
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("owned ws task must terminate on Traffic::close");
+        assert!(tr.websockets().is_empty());
+        assert!(!data.is_live());
+        assert_eq!(
+            Arc::strong_count(&tr),
+            1,
+            "Traffic::close must not leak Arc<Traffic> via ws_open tasks"
+        );
+
+        // Late registration after Traffic::close is rejected and aborts the task.
+        let late_data = Arc::new(WebSocketData::new());
+        let _late_rx = late_data.attach_injector();
+        let late_handle = tokio::spawn(std::future::pending::<()>());
+        assert!(!tr.ws_register_owned(
+            "ws-late",
+            "ws://a.test/late".into(),
+            String::new(),
+            Arc::clone(&late_data),
+            late_handle.abort_handle(),
+        ));
+        let late_res = tokio::time::timeout(Duration::from_secs(2), late_handle)
+            .await
+            .expect("late task aborted");
+        assert!(late_res.is_err());
+        assert!(tr.websockets().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

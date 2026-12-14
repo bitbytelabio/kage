@@ -406,7 +406,11 @@ pub fn to_sdl(schema: &Schema) -> String {
                     .iter()
                     .map(TypeRef::sdl)
                     .collect();
-                let _ = writeln!(out, "union {} = {}\n", t.name, members.join(" | "));
+                if members.is_empty() {
+                    let _ = writeln!(out, "union {}\n", t.name);
+                } else {
+                    let _ = writeln!(out, "union {} = {}\n", t.name, members.join(" | "));
+                }
             }
             "ENUM" => {
                 let _ = writeln!(out, "enum {} {{", t.name);
@@ -579,5 +583,48 @@ mod tests {
             "{__schema\n{queryType{name}}}"
         );
         assert!(newline_variant(FULL_QUERY).contains("__schema\n{\n    queryType"));
+    }
+
+    #[test]
+    fn empty_union_omits_equals() {
+        let schema = Schema {
+            types: vec![
+                FullType {
+                    kind: "UNION".into(),
+                    name: "EmptyUnion".into(),
+                    possible_types: None,
+                    ..FullType::default()
+                },
+                FullType {
+                    kind: "UNION".into(),
+                    name: "ZeroUnion".into(),
+                    possible_types: Some(Vec::new()),
+                    ..FullType::default()
+                },
+                FullType {
+                    kind: "UNION".into(),
+                    name: "SearchResult".into(),
+                    possible_types: Some(vec![
+                        TypeRef {
+                            kind: "OBJECT".into(),
+                            name: Some("User".into()),
+                            of_type: None,
+                        },
+                        TypeRef {
+                            kind: "OBJECT".into(),
+                            name: Some("Post".into()),
+                            of_type: None,
+                        },
+                    ]),
+                    ..FullType::default()
+                },
+            ],
+            ..Schema::default()
+        };
+        let sdl = to_sdl(&schema);
+        assert_eq!(
+            sdl,
+            "union EmptyUnion\n\nunion ZeroUnion\n\nunion SearchResult = User | Post\n"
+        );
     }
 }

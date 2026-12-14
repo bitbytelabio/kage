@@ -288,7 +288,8 @@ struct Desktop {
     pending: Option<StartupPlan>,
     drawer: Option<Drawer>,
     severity: Option<&'static str>,
-    issue_filter: Entity<InputState>,
+    /// Issue search inputs: slot 0 for the main view (Target/Dashboard), slot 1 for the drawer.
+    issue_filter: [Entity<InputState>; 2],
     health_notice: Option<String>,
     health_force: Option<HealthOp>,
     task_load: Option<Task<()>>,
@@ -326,6 +327,7 @@ struct Desktop {
     scope_rule: Entity<InputState>,
     /// Target › Scope's Test URL input, its verdict, and the recent scope edits.
     scope_test: Entity<InputState>,
+    scope_test_task: Option<Task<()>>,
     scope_verdict: Option<(bool, String)>,
     scope_audit: Vec<Value>,
     scope_audit_task: Option<Task<()>>,
@@ -345,9 +347,9 @@ struct Desktop {
     new_issue: Entity<issue_forms::NewIssueForm>,
     report: Entity<issue_forms::ReportForm>,
     pack_export: Entity<pack_export::PackExportForm>,
-    /// Issue triage (`issue.set`) in flight, and the detail's note input.
+    /// Issue triage (`issue.set`) in flight, and the detail's note inputs (slot 0 main, slot 1 drawer).
     triage_task: Option<Task<()>>,
-    triage_note: Entity<InputState>,
+    triage_note: [Entity<InputState>; 2],
     /// Issues ⌘-clicked in the list; "Set state" acts on them.
     issue_marked: std::collections::BTreeSet<i64>,
     /// The All issues state filter (`None`: any).
@@ -388,6 +390,20 @@ fn blink(cx: &mut Context<Desktop>) -> Task<()> {
 
 fn field(placeholder: &'static str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+}
+
+/// A text field whose value is shown as dots until its reveal toggle is pressed (render it with
+/// `.mask_toggle()`).
+fn secret_field(
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .masked(true)
+    })
 }
 
 fn fill(
@@ -502,8 +518,14 @@ impl Desktop {
         // A focused element that leaves the tree (a tab switch, a closed panel) leaves nothing
         // focused, and actions then dispatch from the window root, outside the KageShell key
         // context: shortcuts and `dispatch` buttons stop working. Give focus back to the shell.
-        cx.on_focus_lost(window, |app, window, cx| app.root.focus(window, cx))
-            .detach();
+        cx.on_focus_lost(window, |app, window, cx| {
+            if app.overlay.is_some() {
+                app.modal.focus(window, cx);
+            } else {
+                app.root.focus(window, cx);
+            }
+        })
+        .detach();
         cx.observe_window_bounds(window, |app, window, cx| {
             if window.scale_factor() != app.brand.scale {
                 app.load_logo(window, cx);
@@ -524,38 +546,46 @@ impl Desktop {
             }
         })
         .detach();
-        let issue_filter = field("Search issues…", window, cx);
-        cx.subscribe(&issue_filter, |_, _, e: &InputEvent, cx| {
-            if matches!(e, InputEvent::Change) {
-                cx.notify()
-            }
-        })
-        .detach();
+        let issue_filter = [(); 2].map(|()| {
+            let input = field("Search issues…", window, cx);
+            cx.subscribe(&input, |_, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    cx.notify()
+                }
+            })
+            .detach();
+            input
+        });
         let traffic = cx.new(|_| Traffic::default());
         let (views, mut tool_events) = Views::new(&traffic, &store.prefs, window, cx);
         let global_search = cx.new(|cx| global_search::GlobalSearch::new(window, cx));
         let scan_launch = cx.new(|cx| scan_launch::ScanLauncher::new(window, cx));
         let new_issue = cx.new(|cx| issue_forms::NewIssueForm::new(window, cx));
-        let triage_note = field("Note (Enter saves)", window, cx);
-        tool_events.push(cx.subscribe_in(
-            &triage_note,
-            window,
-            |app, input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. })
-                    && let Some(id) = app.issue
-                {
-                    let note = input.read(cx).value().to_string();
-                    app.triage(vec![id], json!({"note": note}), window, cx);
-                }
-            },
-        ));
+        let triage_note = [(); 2].map(|()| {
+            let input = field("Note (Enter saves)", window, cx);
+            tool_events.push(cx.subscribe_in(
+                &input,
+                window,
+                |app, input, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && let Some(id) = app.issue
+                    {
+                        let note = input.read(cx).value().to_string();
+                        app.triage(vec![id], json!({"note": note}), window, cx);
+                    }
+                },
+            ));
+            input
+        });
         let report = cx.new(|cx| issue_forms::ReportForm::new(window, cx));
         let pack_export = cx.new(|cx| pack_export::PackExportForm::new(window, cx));
         tool_events.push(cx.subscribe_in(
             &pack_export,
             window,
             |app, _, event: &ToolEvent, window, cx| {
-                app.dismiss(window, cx);
+                if app.overlay == Some(Overlay::ExportPack) {
+                    app.dismiss(window, cx);
+                }
                 app.tool_event(None, event, window, cx)
             },
         ));
@@ -563,7 +593,9 @@ impl Desktop {
             &new_issue,
             window,
             |app, _, event: &ToolEvent, window, cx| {
-                app.dismiss(window, cx);
+                if app.overlay == Some(Overlay::NewIssue) {
+                    app.dismiss(window, cx);
+                }
                 app.tool_event(None, event, window, cx)
             },
         ));
@@ -571,7 +603,9 @@ impl Desktop {
             &report,
             window,
             |app, _, event: &ToolEvent, window, cx| {
-                app.dismiss(window, cx);
+                if app.overlay == Some(Overlay::Report) {
+                    app.dismiss(window, cx);
+                }
                 app.tool_event(None, event, window, cx)
             },
         ));
@@ -579,7 +613,9 @@ impl Desktop {
             &scan_launch,
             window,
             |app, _, event: &ToolEvent, window, cx| {
-                app.dismiss(window, cx);
+                if app.overlay == Some(Overlay::ScanLaunch) {
+                    app.dismiss(window, cx);
+                }
                 app.tool_event(None, event, window, cx)
             },
         ));
@@ -587,7 +623,9 @@ impl Desktop {
             &global_search,
             window,
             |app, _, event: &ToolEvent, window, cx| {
-                app.dismiss(window, cx);
+                if app.overlay == Some(Overlay::Search) {
+                    app.dismiss(window, cx);
+                }
                 app.tool_event(None, event, window, cx)
             },
         ));
@@ -595,7 +633,9 @@ impl Desktop {
             &global_search,
             window,
             |app, _, event: &global_search::SearchEvent, window, cx| {
-                app.dismiss(window, cx);
+                if app.overlay == Some(Overlay::Search) {
+                    app.dismiss(window, cx);
+                }
                 match event {
                     global_search::SearchEvent::OpenIssue(id) => {
                         if app.drawer != Some(Drawer::Issues) {
@@ -711,6 +751,7 @@ impl Desktop {
             target_tab: TargetTab::default(),
             scope_rule,
             scope_test,
+            scope_test_task: None,
             scope_verdict: None,
             scope_audit: Vec::new(),
             scope_audit_task: None,
@@ -1034,11 +1075,24 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.connect_inner(data, temporary, true, window, cx);
+    }
+
+    pub(super) fn connect_inner(
+        &mut self,
+        data: PathBuf,
+        temporary: bool,
+        dismiss_overlay: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.connection.project.as_ref() != Some(&data) {
             self.level = None;
             self.severity = None;
             fill(&self.filter, "", window, cx);
-            fill(&self.issue_filter, "", window, cx);
+            for input in &self.issue_filter {
+                fill(input, "", window, cx);
+            }
             self.close_detached(cx);
             self.reset_live(window, cx);
             if let Some(previous) = self.temporary.take_if(|p| *p != data) {
@@ -1074,7 +1128,7 @@ impl Desktop {
         }
         window.set_window_title(&format!("{} — Kage", project::display_name(&data)));
         self.connection.select(data.clone());
-        if self.overlay.is_some() {
+        if dismiss_overlay && self.overlay.is_some() {
             self.dismiss(window, cx);
         }
         self.sync_clock(cx);
@@ -1132,14 +1186,20 @@ impl Desktop {
         self.oast_unseen = 0;
         self.live_cfg = None;
         self.cfg_task = None;
+        self.scope_test_task = None;
         self.scope_verdict = None;
         self.scope_audit.clear();
         self.scope_audit_task = None;
+        self.har_import_task = None;
+        self.har_export_task = None;
+        self.import_spec.clear(window, cx);
         self.issue_marked.clear();
         self.issue_state = None;
         self.triage_task = None;
         fill(&self.scope_test, "", window, cx);
-        fill(&self.triage_note, "", window, cx);
+        for input in &self.triage_note {
+            fill(input, "", window, cx);
+        }
         self.settings.net.clear();
         self.global_search.update(cx, |v, cx| v.clear(window, cx));
         self.scan_launch.update(cx, |v, cx| v.clear(window, cx));
@@ -1229,15 +1289,27 @@ impl Desktop {
                 t.annotate(&ids, hl.as_deref(), note.as_deref(), cx)
             }),
             LiveUpdate::Issues(issues) => {
+                let changed = self.issue.is_some_and(|id| {
+                    let old = self.issues.iter().find(|i| i.id == id);
+                    let new = issues.iter().find(|i| i.id == id);
+                    old != new
+                });
                 self.views
                     .sitemap
                     .update(cx, |v, cx| v.set_issues(&issues, cx));
                 self.issues = issues;
+                if changed && let Some(id) = self.issue {
+                    self.load_issue_detail(id, false, window, cx);
+                }
             }
             LiveUpdate::Scope(scope) => {
+                self.scope_verdict = None;
+                self.scope_test_task = None;
                 self.load_scope_audit(window, cx);
-                self.views.scope(&scope, cx);
-                self.each_detached(cx, |v, _, cx| v.scope(&scope, cx));
+                self.views.scope(&scope, window, cx);
+                self.each_detached(cx, |v, w, cx| v.scope(&scope, w, cx));
+                self.global_search
+                    .update(cx, |s, cx| s.set_scope(&scope, cx));
                 self.scope = Some(scope);
             }
             LiveUpdate::Event {
@@ -1245,23 +1317,32 @@ impl Desktop {
                 kind,
                 line,
                 ts,
+                replayed,
             } => {
-                self.views.event(&kind, window, cx);
-                self.each_detached(cx, |v, w, cx| v.event(&kind, w, cx));
-                if matches!(kind.as_str(), "listener-started" | "listener-stopped")
-                    && self.overlay == Some(Overlay::Settings)
-                {
-                    self.load_net(window, cx);
-                }
-                let collaborator_open = self
-                    .detached
-                    .iter()
-                    .any(|d| matches!(d.view, tools::ToolEntity::Collaborator(_)));
-                if kind == "oast"
-                    && self.store.prefs.tool != Tool::Collaborator
-                    && !collaborator_open
-                {
-                    self.oast_unseen += 1;
+                if !replayed {
+                    self.views.event(&kind, window, cx);
+                    self.each_detached(cx, |v, w, cx| v.event(&kind, w, cx));
+                    if matches!(kind.as_str(), "listener-started" | "listener-stopped")
+                        && self.overlay == Some(Overlay::Settings)
+                    {
+                        self.load_net(window, cx);
+                    }
+                    if kind == "issue-set"
+                        && let Some(id) = self.issue
+                        && events::issue_ref(&line) == Some(id)
+                    {
+                        self.load_issue_detail(id, false, window, cx);
+                    }
+                    let collaborator_open = self
+                        .detached
+                        .iter()
+                        .any(|d| matches!(d.view, tools::ToolEntity::Collaborator(_)));
+                    if kind == "oast"
+                        && self.store.prefs.tool != Tool::Collaborator
+                        && !collaborator_open
+                    {
+                        self.oast_unseen += 1;
+                    }
                 }
                 self.connection
                     .events
@@ -1332,10 +1413,31 @@ impl Desktop {
     }
 
     fn select_issue(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_issue_detail(id, true, window, cx);
+    }
+
+    /// Loads `issue.show` for `id`. With `clear == false`, refreshes in place without
+    /// flashing `"Loading…"` and preserves unsaved edits in `triage_note`.
+    fn load_issue_detail(
+        &mut self,
+        id: i64,
+        clear: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.issue = Some(id);
-        self.issue_detail = None;
-        let listed = self.issue_exchange();
-        self.load_issue_exchange(listed.clone(), window, cx);
+        let loaded_exchange = if clear {
+            self.issue_detail = None;
+            let listed = self.issue_exchange();
+            self.load_issue_exchange(listed.clone(), window, cx);
+            listed
+        } else {
+            self.issue_detail
+                .as_ref()
+                .filter(|d| d.issue.id == id && !d.issue.x.is_empty())
+                .map(|d| d.issue.x.clone())
+                .or_else(|| self.issue_exchange())
+        };
         let Some(mut api) = self.api.clone() else {
             cx.notify();
             return;
@@ -1356,10 +1458,25 @@ impl Desktop {
                         // An issue not in the cached list yet (a fresh one opened from the
                         // Event log) names its exchange only here.
                         let x = Some(detail.issue.x.clone()).filter(|x| !x.is_empty());
-                        if x.is_some() && x != listed {
+                        if x.is_some() && x != loaded_exchange {
                             app.load_issue_exchange(x, window, cx);
                         }
-                        fill(&app.triage_note, detail.note.clone(), window, cx);
+                        let prior_note = (!clear)
+                            .then(|| {
+                                app.issue_detail
+                                    .as_ref()
+                                    .filter(|d| d.issue.id == id)
+                                    .map(|d| d.note.clone())
+                            })
+                            .flatten();
+                        for input in &app.triage_note.clone() {
+                            let current = input.read(cx).value();
+                            let pristine = clear
+                                || prior_note.as_deref().is_none_or(|p| current.as_ref() == p);
+                            if pristine && current.as_ref() != detail.note {
+                                fill(input, detail.note.clone(), window, cx);
+                            }
+                        }
                         app.issue_detail = Some(detail);
                     }
                     Err(e) => app.connection.events.push(
@@ -1377,6 +1494,7 @@ impl Desktop {
     /// The Session Configuration chosen in the launcher: scope enforcement and a pack import.
     fn run_plan(&mut self, plan: StartupPlan, api: Api, cx: &mut Context<Self>) {
         let generation = self.connection.generation;
+        let restart = plan.import.is_some();
         let job = self.runtime.spawn(live::startup(plan, api));
         cx.spawn(async move |this, cx| {
             let Ok(lines) = job.await else { return };
@@ -1388,7 +1506,11 @@ impl Desktop {
                     app.connection.events.push(level, "startup", line);
                 }
                 // An import files issues without events: refetch every list.
-                app.restart_live(cx);
+                if restart {
+                    app.restart_live(cx);
+                } else {
+                    cx.notify();
+                }
             });
         })
         .detach();

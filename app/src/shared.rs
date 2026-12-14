@@ -37,6 +37,8 @@ pub(super) enum Handoff {
         url: String,
     },
     Text(String),
+    /// Exact bytes (binary-safe handoff for Comparer and Decoder).
+    Bytes(Vec<u8>),
     /// An unrecorded request: its editor text and absolute URL.
     Request {
         text: String,
@@ -304,14 +306,14 @@ where
 }
 
 /// Asks where to save `name` (in Downloads by default), then writes what `produce` returns
-/// there off the UI thread; `done` gets the path or why it failed. A cancelled dialog calls
-/// nothing.
+/// there off the UI thread; `done` always runs with `Ok(Some(path))` when saved, `Ok(None)`
+/// when cancelled, or `Err(e)` when the dialog or write failed.
 pub(super) fn save_as<V, F, Fut>(
     window: &Window,
     cx: &mut Context<V>,
     name: &str,
     produce: F,
-    done: impl FnOnce(&mut V, Result<PathBuf, String>, &mut Window, &mut Context<V>) + 'static,
+    done: impl FnOnce(&mut V, Result<Option<PathBuf>, String>, &mut Window, &mut Context<V>) + 'static,
 ) -> Task<()>
 where
     V: 'static,
@@ -320,8 +322,22 @@ where
 {
     let choice = cx.prompt_for_new_path(&super::message::downloads_dir(), Some(name));
     cx.spawn_in(window, async move |this, cx| {
-        let Ok(Ok(Some(path))) = choice.await else {
-            return;
+        let path = match choice.await {
+            Ok(Ok(Some(path))) => path,
+            Ok(Ok(None)) | Err(_) => {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    done(view, Ok(None), window, cx);
+                    cx.notify();
+                });
+                return;
+            }
+            Ok(Err(e)) => {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    done(view, Err(e.to_string()), window, cx);
+                    cx.notify();
+                });
+                return;
+            }
         };
         let write = this.update_in(cx, |_, window, cx| {
             spawn(
@@ -336,7 +352,7 @@ where
                             .await
                             .map_err(|e| e.to_string())?
                             .map_err(|e| e.to_string())?;
-                        Ok(path)
+                        Ok(Some(path))
                     }
                 },
                 done,
@@ -421,6 +437,40 @@ pub(super) async fn read_blob(
             break;
         }
     }
+    Ok(out)
+}
+
+/// The raw bytes of one side of an exchange: normalised header block (`\n\n`-separated)
+/// followed by the exact decoded body bytes (fetched via [`read_blob`] when binary or
+/// truncated, capped at `max`).
+pub(super) async fn read_raw_message(
+    mut api: Api,
+    id: String,
+    part: &'static str,
+    max: u64,
+) -> Result<Vec<u8>, String> {
+    let msg: super::message::Message = live::call(
+        &mut api,
+        true,
+        "history.message",
+        serde_json::json!({"id": id, "part": part}),
+    )
+    .await?;
+    let body = if msg.binary || msg.truncated {
+        read_blob(api, id, part, max).await?
+    } else {
+        let mut bytes = msg.body.into_bytes();
+        if bytes.len() as u64 > max {
+            bytes.truncate(max as usize);
+        }
+        bytes
+    };
+    let head = msg.head.replace("\r\n", "\n");
+    let head = head.trim_end_matches('\n');
+    let mut out = Vec::with_capacity(head.len() + 2 + body.len());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(b"\n\n");
+    out.extend_from_slice(&body);
     Ok(out)
 }
 
@@ -580,11 +630,11 @@ pub(super) async fn ref_text(mut api: Api, query: String, limit: u32) -> Result<
         .map_err(|s| s.message().to_owned())
 }
 
-/// Asks for a file, reads it on the runtime, then runs `done` (nothing when cancelled).
+/// Asks for a file, reads it on the runtime, then runs `done` (`Ok(None)` when cancelled).
 pub(super) fn pick_file<V: 'static>(
     window: &Window,
     cx: &mut Context<V>,
-    done: impl FnOnce(&mut V, Result<Vec<u8>, String>, &mut Window, &mut Context<V>) + 'static,
+    done: impl FnOnce(&mut V, Result<Option<Vec<u8>>, String>, &mut Window, &mut Context<V>) + 'static,
 ) -> Task<()> {
     let choice = cx.prompt_for_paths(PathPromptOptions {
         files: true,
@@ -594,17 +644,19 @@ pub(super) fn pick_file<V: 'static>(
     });
     let runtime = cx.global::<Shared>().runtime.clone();
     cx.spawn_in(window, async move |this, cx| {
-        let Ok(Ok(Some(paths))) = choice.await else {
-            return;
+        let result = match choice.await {
+            Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                Some(path) => runtime
+                    .spawn_blocking(move || std::fs::read(path))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+                    .map(Some),
+                None => Ok(None),
+            },
+            Ok(Ok(None)) | Err(_) => Ok(None),
+            Ok(Err(e)) => Err(e.to_string()),
         };
-        let Some(path) = paths.into_iter().next() else {
-            return;
-        };
-        let result = runtime
-            .spawn_blocking(move || std::fs::read(path))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()));
         let _ = this.update_in(cx, |view, window, cx| {
             done(view, result, window, cx);
             cx.notify();
@@ -612,13 +664,13 @@ pub(super) fn pick_file<V: 'static>(
     })
 }
 
-/// Asks for a file and runs `done` with its path (nothing when cancelled); `prompt` labels
-/// the dialog's button.
+/// Asks for a file and runs `done` with `Some(path)` or `None` when cancelled/failed; `prompt`
+/// labels the dialog's button.
 pub(super) fn pick_path<V: 'static>(
     window: &Window,
     cx: &mut Context<V>,
     prompt: &str,
-    done: impl FnOnce(&mut V, PathBuf, &mut Window, &mut Context<V>) + 'static,
+    done: impl FnOnce(&mut V, Option<PathBuf>, &mut Window, &mut Context<V>) + 'static,
 ) -> Task<()> {
     let choice = cx.prompt_for_paths(PathPromptOptions {
         files: true,
@@ -627,11 +679,9 @@ pub(super) fn pick_path<V: 'static>(
         prompt: Some(prompt.to_owned().into()),
     });
     cx.spawn_in(window, async move |this, cx| {
-        let Ok(Ok(Some(paths))) = choice.await else {
-            return;
-        };
-        let Some(path) = paths.into_iter().next() else {
-            return;
+        let path = match choice.await {
+            Ok(Ok(Some(paths))) => paths.into_iter().next(),
+            _ => None,
         };
         let _ = this.update_in(cx, |view, window, cx| {
             done(view, path, window, cx);

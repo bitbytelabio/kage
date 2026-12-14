@@ -46,8 +46,24 @@ const RECURSE_STATUSES: [i64; 7] = [200, 204, 301, 302, 307, 401, 403];
 /// A content row's path: its payloads joined (word then extension).
 fn content_path(r: &JobRow) -> String {
     match &r.words {
-        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
-        _ => r.words_text(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<String>()
+            .trim_start_matches('/')
+            .to_owned(),
+        Value::String(s) => {
+            let raw = match s.rsplit_once('/') {
+                Some((word, ext))
+                    if ext.is_empty() || (ext.starts_with('.') && !ext.contains('/')) =>
+                {
+                    format!("{word}{ext}")
+                }
+                _ => s.clone(),
+            };
+            raw.trim_start_matches('/').to_owned()
+        }
+        _ => r.words_text().trim_start_matches('/').to_owned(),
     }
 }
 
@@ -57,7 +73,7 @@ fn child_dirs(rows: &[JobRow]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     rows.iter()
         .filter(|r| RECURSE_STATUSES.contains(&r.status))
-        .map(content_path)
+        .map(|r| content_path(r).trim_matches('/').to_owned())
         .filter(|p| !p.is_empty() && !p.contains('.') && seen.insert(p.clone()))
         .take(MAX_CHILDREN)
         .collect()
@@ -138,6 +154,17 @@ fn with_slash(url: &str) -> String {
         url.to_owned()
     } else {
         format!("{url}/")
+    }
+}
+
+fn parse_rps(raw: &str) -> Result<Option<f64>, &'static str> {
+    let rps = raw.trim();
+    if rps.is_empty() {
+        return Ok(None);
+    }
+    match rps.parse::<f64>() {
+        Ok(n) if n.is_finite() && n > 0.0 => Ok(Some(n)),
+        _ => Err("RPS: enter a number above 0."),
     }
 }
 
@@ -363,6 +390,12 @@ impl DiscoverView {
                     Ok((bundled, hosted)) => {
                         view.wordlists = bundled;
                         view.hosted = hosted;
+                        if view.wordlist >= view.wordlists.len() {
+                            view.wordlist = 0;
+                        }
+                        if view.hosted_ix >= view.hosted.len() {
+                            view.hosted_ix = 0;
+                        }
                     }
                     Err(e) => view.error = Some(e),
                 }
@@ -425,6 +458,10 @@ impl DiscoverView {
                     }
                 };
                 for dir in child_dirs(&rows) {
+                    let dir = dir.trim_matches('/');
+                    if dir.is_empty() {
+                        continue;
+                    }
                     let child_base = format!("{base}{dir}/");
                     let args = job_args(&rec.template, &child_base);
                     let child = Recursion {
@@ -487,9 +524,15 @@ impl DiscoverView {
         self.rows_task = None;
         self.recurse_tasks.clear();
         self.child_tasks.clear();
+        self.next_child = 0;
         self.recursion.clear();
         self.bases.clear();
         self.children.clear();
+        self.hosted.clear();
+        self.hosted_ix = 0;
+        self.wordlists.clear();
+        self.wordlist = 0;
+        self.lists_task = None;
         self.control_task = None;
         self.file_task = None;
         self.job_crawl = false;
@@ -667,12 +710,8 @@ impl DiscoverView {
 
     /// `rps` and `pool` of a job, when filled.
     fn pacing(&self, args: &mut Value, cx: &App) -> Result<(), String> {
-        let rps = self.rps.read(cx).value().trim().to_owned();
-        if !rps.is_empty() {
-            match rps.parse::<f64>() {
-                Ok(n) if n > 0.0 => args["rps"] = json!(n),
-                _ => return Err("RPS: enter a number above 0.".to_owned()),
-            }
+        if let Some(n) = parse_rps(&self.rps.read(cx).value())? {
+            args["rps"] = json!(n);
         }
         let pool = self.pool.read(cx).value().trim().to_owned();
         if !pool.is_empty() {
@@ -882,6 +921,15 @@ impl DiscoverView {
                     .text_color(t.muted_foreground)
                     .child(format!("{} · {} / {}", job.state, job.done, job.planned)),
             )
+            .when(!job.error.is_empty(), |el| {
+                el.child(
+                    div()
+                        .typeset(CAPTION)
+                        .text_color(t.danger)
+                        .truncate()
+                        .child(job.error.clone()),
+                )
+            })
             .child(
                 h_flex()
                     .gap_1()
@@ -1104,15 +1152,19 @@ impl DiscoverView {
                                     view.file_task = Some(shared::pick_file(
                                         window,
                                         cx,
-                                        |view: &mut Self, result, window, cx| match result {
-                                            Ok(bytes) => {
-                                                let text =
-                                                    String::from_utf8_lossy(&bytes).into_owned();
-                                                view.words.update(cx, |w, cx| {
-                                                    w.set_value(text, window, cx)
-                                                });
+                                        |view: &mut Self, result, window, cx| {
+                                            view.file_task = None;
+                                            match result {
+                                                Ok(Some(bytes)) => {
+                                                    let text = String::from_utf8_lossy(&bytes)
+                                                        .into_owned();
+                                                    view.words.update(cx, |w, cx| {
+                                                        w.set_value(text, window, cx)
+                                                    });
+                                                }
+                                                Ok(None) => {}
+                                                Err(e) => view.error = Some(e),
                                             }
-                                            Err(e) => view.error = Some(e),
                                         },
                                     ));
                                 }),
@@ -1167,6 +1219,11 @@ impl Render for DiscoverView {
         let labels: Vec<SharedString> = TABS.map(SharedString::from).into();
         let jobs = self.job_items(cx);
         let crawl = self.is_crawl();
+        let selected_error = self
+            .job
+            .and_then(|id| self.jobs.iter().find(|j| j.id == id))
+            .map(|j| j.error.clone())
+            .filter(|e| !e.is_empty());
         let table = if self.job.is_none() {
             widgets::empty(
                 "No discovery job selected",
@@ -1269,6 +1326,9 @@ impl Render for DiscoverView {
                                                     "Double-click a row to open it in Repeater.",
                                                 )),
                                         )
+                                        .when_some(selected_error, |el, e| {
+                                            el.child(widgets::banner(e, t.danger))
+                                        })
                                         .child(div().flex_1().min_h_0().child(table)),
                                 ),
                             ),
@@ -1331,5 +1391,45 @@ mod tests {
         assert!(content_payloads(" \n", "php").is_empty());
         assert_eq!(with_slash("http://a"), "http://a/");
         assert_eq!(with_slash("http://a/"), "http://a/");
+    }
+
+    #[test]
+    fn content_path_strips_extension_slash_and_normalizes_dirs() {
+        let row = |words: Value, status| JobRow {
+            words,
+            status,
+            ..JobRow::default()
+        };
+        assert_eq!(content_path(&row(json!("admin/.php"), 200)), "admin.php");
+        assert_eq!(content_path(&row(json!("admin/"), 301)), "admin");
+        assert_eq!(content_path(&row(json!("/admin/.php"), 200)), "admin.php");
+        assert_eq!(content_path(&row(json!("/admin/"), 301)), "admin");
+        assert_eq!(
+            content_path(&row(json!("api/v1/.json"), 200)),
+            "api/v1.json"
+        );
+        assert_eq!(content_path(&row(json!("api/v1/"), 200)), "api/v1");
+        assert_eq!(content_path(&row(json!("/api/v1"), 200)), "api/v1");
+        assert_eq!(content_path(&row(json!(".git/"), 200)), ".git");
+        assert_eq!(content_path(&row(json!("/.git"), 200)), ".git");
+        assert_eq!(content_path(&row(json!(["/api", ".bak"]), 200)), "api.bak");
+
+        let rows = [
+            row(json!("admin/"), 301),
+            row(json!("/admin/"), 200),
+            row(json!("admin/.php"), 200),
+            row(json!("/api/v1/"), 403),
+            row(json!("/"), 200),
+        ];
+        assert_eq!(child_dirs(&rows), ["admin", "api/v1"]);
+    }
+
+    #[test]
+    fn parse_rps_rejects_non_finite() {
+        assert_eq!(parse_rps(""), Ok(None));
+        assert_eq!(parse_rps("2.5"), Ok(Some(2.5)));
+        for bad in ["0", "-2", "inf", "Infinity", "-Infinity", "NaN"] {
+            assert!(parse_rps(bad).is_err(), "expected error for {bad:?}");
+        }
     }
 }

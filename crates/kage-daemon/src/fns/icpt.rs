@@ -623,7 +623,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             for (k, v) in &i.headers {
                 head.push_str(&format!("{k}: {v}\n"));
             }
-            if !a.bool("reveal")? {
+            let reveal = a.bool("reveal")?;
+            if !reveal {
                 head = redact_head(&head);
             } else if !cx.exec {
                 let (cx3, obj) = (cx.clone(), Handle::new(Kind::Intercept, i.id.to_string()).to_string());
@@ -631,7 +632,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .await
                     .map_err(|e| CallError::runtime(e.to_string()))?;
             }
-            let body: String = if i.body_base64 { format!("[base64 body, {} chars]", i.body.len()) } else { i.body.chars().take(8192).collect() };
+            let pairs = (!cx.s.reveal_always())
+                .then(|| cx.d.mask_pairs(&cx.s))
+                .filter(|p| !p.is_empty());
+            if !reveal && let Some(p) = &pairs {
+                head = crate::daemon::mask_text_with_url(&head, p);
+            }
+            let body: String = if i.body_base64 {
+                format!("[base64 body, {} chars]", i.body.len())
+            } else if !reveal && let Some(p) = &pairs {
+                crate::daemon::mask_text(&i.body, p).chars().take(8192).collect()
+            } else {
+                i.body.chars().take(8192).collect()
+            };
             let kind = match i.phase {
                 InterceptPhase::Request => "request",
                 InterceptPhase::Response => "response",
@@ -657,7 +670,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             for (k, v) in &i.headers {
                 head.push_str(&format!("{k}: {v}\n"));
             }
-            if !a.bool("reveal")? {
+            let reveal = a.bool("reveal")?;
+            if !reveal {
                 head = redact_head(&head);
             } else if !cx.exec {
                 let (cx3, obj) = (cx.clone(), h.clone());
@@ -665,6 +679,25 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .await
                     .map_err(|e| CallError::runtime(e.to_string()))?;
             }
+            let pairs = (!cx.s.reveal_always())
+                .then(|| cx.d.mask_pairs(&cx.s))
+                .filter(|p| !p.is_empty());
+            let (url, body) = if !reveal && let Some(p) = &pairs {
+                head = crate::daemon::mask_text(&head, p);
+                let url = crate::daemon::mask_text_with_url(&i.url, p);
+                let body = if i.body_base64 {
+                    match base64::engine::general_purpose::STANDARD.decode(i.body.trim()) {
+                        Ok(raw) => base64::engine::general_purpose::STANDARD
+                            .encode(crate::daemon::mask_bytes(&raw, p)),
+                        Err(_) => crate::daemon::mask_text(&i.body, p),
+                    }
+                } else {
+                    crate::daemon::mask_text(&i.body, p)
+                };
+                (url, body)
+            } else {
+                (i.url.clone(), i.body.clone())
+            };
             let headers: Vec<Value> = head
                 .lines()
                 .skip(1)
@@ -677,10 +710,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 "phase": i.phase,
                 "tag": i.tag,
                 "method": i.method,
-                "url": i.url,
+                "url": url,
                 "status": i.status,
                 "headers": headers,
-                "body": i.body,
+                "body": body,
                 "body_base64": i.body_base64,
             });
             if i.phase == InterceptPhase::Ws {
@@ -1204,5 +1237,162 @@ mod tests {
         );
         let o = owner(&json!({"ws_rules": "{\"host\": [\"c.test\"]}"})).expect("JSON text");
         assert_eq!(o.rules_for(InterceptPhase::Ws).hosts, ["c.test"]);
+    }
+
+    #[tokio::test]
+    async fn icpt_show_and_get_mask_vault_secrets_in_text_and_binary_held_items() {
+        use kage_engine::Breakpoint as _;
+
+        let td = super::super::http::test_support::TestDaemon::new("icpt-mask");
+        let secret = "sk_live_icpt_secret_42";
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "token", "icpt_tok", secret.as_bytes(), &json!({}))
+            .expect("secret");
+        install_hooks(&td.cx.d);
+        td.call("icpt.on", json!({"sources": [""], "scope": "all"}))
+            .await
+            .expect("icpt.on");
+
+        // Hold two requests: one UTF-8 body, one binary (base64) body, both carrying the vault secret.
+        let spawn_hold = |d: Arc<Daemon>, body: Vec<u8>| {
+            tokio::spawn(async move {
+                let mut headers = kage_engine::Headers::new();
+                headers.set("Host", "a.test");
+                headers.set("X-Api-Key", secret);
+                headers.set("Authorization", format!("Bearer {secret}"));
+                let mut req = kage_engine::FlowRequest::new(
+                    "POST".into(),
+                    format!("http://a.test/hit?k={secret}")
+                        .parse()
+                        .expect("uri"),
+                    "HTTP/1.1".into(),
+                    headers,
+                    "a.test".into(),
+                );
+                req.body = body;
+                let mut flow = kage_engine::Flow::new(
+                    Arc::new(kage_engine::ConnContext::new(Arc::new(
+                        kage_engine::ClientConn::new(None),
+                    ))),
+                    req,
+                );
+                let ic = d.traffic.intercept();
+                ic.request(&mut flow).await
+            })
+        };
+
+        let mut bin_body = vec![0xff, 0xfe, 0x00];
+        bin_body.extend_from_slice(secret.as_bytes());
+        bin_body.push(0x80);
+        let t1 = spawn_hold(
+            Arc::clone(&td.cx.d),
+            format!("payload={secret}").into_bytes(),
+        );
+        let t2 = spawn_hold(Arc::clone(&td.cx.d), bin_body);
+
+        for _ in 0..100 {
+            if td.cx.d.traffic.intercept().held_len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let items = td.cx.d.traffic.intercept().items();
+        assert_eq!(items.len(), 2);
+        let text_item = items.iter().find(|i| !i.body_base64).expect("text item");
+        let bin_item = items.iter().find(|i| i.body_base64).expect("binary item");
+
+        // In exec mode (and direct mode) with vault.reveal=never: icpt.show and icpt.get must mask!
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "never".into());
+        let mut exec_cx = td.cx.clone();
+        exec_cx.exec = true;
+        let show_res = td
+            .cx
+            .d
+            .registry()
+            .call(
+                exec_cx.clone(),
+                "icpt.show",
+                json!({"id": text_item.id.to_string()}),
+            )
+            .await
+            .expect("icpt.show");
+        let show_text = show_res["text"].as_str().expect("text");
+        assert!(
+            !show_text.contains(secret),
+            "icpt.show leaked secret: {show_text}"
+        );
+        assert!(show_text.contains("‹"), "{show_text}");
+
+        let get_text = td
+            .cx
+            .d
+            .registry()
+            .call(
+                exec_cx.clone(),
+                "icpt.get",
+                json!({"id": text_item.id.to_string()}),
+            )
+            .await
+            .expect("icpt.get text");
+        let dump = get_text.to_string();
+        assert!(
+            !dump.contains(secret),
+            "icpt.get text leaked secret: {dump}"
+        );
+        assert!(get_text["url"].as_str().unwrap().contains("‹"));
+        assert!(get_text["body"].as_str().unwrap().contains("‹"));
+
+        let get_bin = td
+            .cx
+            .d
+            .registry()
+            .call(
+                exec_cx.clone(),
+                "icpt.get",
+                json!({"id": bin_item.id.to_string()}),
+            )
+            .await
+            .expect("icpt.get bin");
+        assert_eq!(get_bin["body_base64"], true);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(get_bin["body"].as_str().unwrap())
+            .expect("valid base64");
+        assert!(
+            !decoded
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "icpt.get binary base64 body leaked secret"
+        );
+        assert!(
+            decoded.windows("‹".len()).any(|w| w == "‹".as_bytes()),
+            "icpt.get binary body missing mask"
+        );
+
+        // Under vault.reveal=always, icpt.get returns plaintext.
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "always".into());
+        let get_revealed = td
+            .cx
+            .d
+            .registry()
+            .call(exec_cx, "icpt.get", json!({"id": text_item.id.to_string()}))
+            .await
+            .expect("icpt.get revealed");
+        assert!(get_revealed["body"].as_str().unwrap().contains(secret));
+
+        td.cx.d.traffic.intercept().drop_all();
+        let _ = t1.await;
+        let _ = t2.await;
     }
 }

@@ -253,8 +253,9 @@ fn skipped(u: &Url) -> bool {
 /// script sources of the live DOM.
 const DOM_LINKS: &str = r#"(() => {
   const out = new Set();
+  const add = (u) => { if (u.protocol === 'http:' || u.protocol === 'https:') { u.hash = ''; out.add(u.href); } };
   for (const a of document.querySelectorAll('a[href], area[href], link[href], iframe[src], frame[src], script[src]')) {
-    try { out.add(new URL(a.href || a.src, location.href).href); } catch (e) {}
+    try { add(new URL(a.href || a.src, location.href)); } catch (e) {}
   }
   for (const f of document.querySelectorAll('form')) {
     try {
@@ -264,12 +265,12 @@ const DOM_LINKS: &str = r#"(() => {
           if (el.name && !['submit','button','image','reset','file'].includes(el.type)) u.searchParams.set(el.name, el.value || 'test');
         }
       }
-      out.add(u.href);
+      add(u);
     } catch (e) {}
   }
   for (const el of document.querySelectorAll('[onclick], [data-href], [data-url]')) {
     const v = el.getAttribute('data-href') || el.getAttribute('data-url');
-    if (v) { try { out.add(new URL(v, location.href).href); } catch (e) {} }
+    if (v) { try { add(new URL(v, location.href)); } catch (e) {} }
   }
   return Array.from(out);
 })()"#;
@@ -310,8 +311,14 @@ struct Crawl {
     avoid: Regex,
     /// Actions queued per state.
     max_actions: usize,
-    /// A send was refused for the request budget: the crawl stops.
-    budget_out: std::sync::atomic::AtomicBool,
+    /// The first request-budget refusal message: the crawl stops.
+    budget_error: std::sync::Mutex<Option<String>>,
+}
+
+/// Summary of a crawl run and whether it stopped due to request budget exhaustion.
+struct CrawlOutcome {
+    result: Value,
+    interrupted: bool,
 }
 
 /// The first queue of a crawl: every seed, then (`meta`) each new origin's robots.txt and
@@ -440,8 +447,10 @@ impl Crawl {
                         .headers
                         .iter()
                         .find(|h| h.name.eq_ignore_ascii_case("location"))
-                    && let Ok(next) = u.join(&loc.value)
+                    && let Ok(mut next) = u.join(&loc.value)
+                    && matches!(next.scheme(), "http" | "https")
                 {
+                    next.set_fragment(None);
                     found.push(next);
                 }
                 let body = String::from_utf8_lossy(&r.body[..r.body.len().min(MAX_PARSE)]);
@@ -462,8 +471,10 @@ impl Crawl {
             }
             Err(e) => {
                 if budget_spent(&e) {
-                    self.budget_out
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.budget_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_with(|| e.message.clone());
                 }
                 row.error = e.message;
                 (row, Vec::new(), Vec::new())
@@ -471,10 +482,13 @@ impl Crawl {
         }
     }
 
-    /// Whether the request budget ran out (a static send, or a browser page's request).
-    fn spent(&self, page: Option<&CrawlPage>) -> bool {
-        self.budget_out.load(std::sync::atomic::Ordering::Relaxed)
-            || page.is_some_and(CrawlPage::budget_spent)
+    /// The request-budget error if a static send or a browser page's request hit the budget.
+    fn budget_err(&self, page: Option<&CrawlPage>) -> Option<String> {
+        self.budget_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| page.and_then(CrawlPage::budget_error))
     }
 
     /// Loads `u` in the crawl page and reads the DOM's links (and POST forms).
@@ -502,16 +516,7 @@ impl Crawl {
             }
         };
         let found: Vec<Url> = match page.eval(DOM_LINKS).await {
-            Ok(v) => v
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s.as_str().and_then(|s| Url::parse(s).ok()))
-                .map(|mut u| {
-                    u.set_fragment(None);
-                    u
-                })
-                .collect(),
+            Ok(v) => super::crawl_browser::parse_http_links(&v),
             Err(e) => {
                 row.error = e;
                 Vec::new()
@@ -555,7 +560,7 @@ impl Crawl {
         seeds: Vec<Url>,
         cancel: kage_proxy::CancellationToken,
         resumed: Option<CrawlCursor>,
-    ) -> Value {
+    ) -> CrawlOutcome {
         let page = match &self.profile {
             Some(p) => {
                 match CrawlPage::open(
@@ -569,7 +574,10 @@ impl Crawl {
                 {
                     Ok(page) => Some(page),
                     Err(e) => {
-                        return json!({"pages": 0, "errors": 1, "error": format!("browser profile {p}: {}", e.message)});
+                        return CrawlOutcome {
+                            result: json!({"pages": 0, "errors": 1, "error": format!("browser profile {p}: {}", e.message)}),
+                            interrupted: false,
+                        };
                     }
                 }
             }
@@ -592,7 +600,7 @@ impl Crawl {
         seeds: Vec<Url>,
         cancel: &kage_proxy::CancellationToken,
         resumed: Option<CrawlCursor>,
-    ) -> Value {
+    ) -> CrawlOutcome {
         let mut queue: VecDeque<(Url, usize)> = VecDeque::new();
         let mut posts: VecDeque<(Url, String, usize)> = VecDeque::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -640,6 +648,7 @@ impl Crawl {
             spa: None,
         };
         let mut saved_at = pages;
+        let mut budget_stop: Option<String> = None;
         loop {
             // Between pages: the last page's links are queued, so the frontier is whole.
             if pages >= saved_at + 25 {
@@ -692,12 +701,19 @@ impl Crawl {
                 }
                 continue;
             }
-            errors += usize::from(!row.error.is_empty());
-            let budget_out = self.spent(page);
-            self.add_row(row).await;
-            if budget_out {
+            if let Some(err) = self.budget_err(page) {
+                budget_stop = Some(err);
+                if !row.error.is_empty() {
+                    // Refused for the budget: put back so job.resume fetches it after raising the cap.
+                    put_back(&mut queue, &mut posts, item);
+                    pages -= 1;
+                } else {
+                    self.add_row(row).await;
+                }
                 break;
             }
+            errors += usize::from(!row.error.is_empty());
+            self.add_row(row).await;
             if depth >= self.max_depth {
                 continue;
             }
@@ -724,7 +740,17 @@ impl Crawl {
         }
         self.save_cursor(snapshot(&queue, &posts, &seen, pages, errors, out_of_scope))
             .await;
-        json!({"pages": pages, "errors": errors, "queued": queue.len() + posts.len(), "shapes": seen.len(), "out_of_scope_links": out_of_scope})
+        let mut summary = json!({"pages": pages, "errors": errors, "queued": queue.len() + posts.len(), "shapes": seen.len(), "out_of_scope_links": out_of_scope});
+        let interrupted = if let Some(err) = budget_stop {
+            summary["error"] = json!(err);
+            true
+        } else {
+            false
+        };
+        CrawlOutcome {
+            result: summary,
+            interrupted,
+        }
     }
 
     /// Queues a state's links (as pages) and actions; `replay` leads to it from `state_url`.
@@ -739,6 +765,7 @@ impl Crawl {
         replay: &[ActionRef],
         depth: usize,
         with_links: bool,
+        skip_links: &[Url],
     ) {
         // A state the crawl landed in outside its scope (a redirect, an SSO hop) is not acted on.
         if Url::parse(state_url).map_or(true, |u| !self.allowed(&u)) {
@@ -749,8 +776,9 @@ impl Crawl {
             return;
         }
         if with_links {
+            let skip: HashSet<&Url> = skip_links.iter().collect();
             for u in &state.links {
-                if skipped(u) {
+                if !matches!(u.scheme(), "http" | "https") || skipped(u) || skip.contains(u) {
                     continue;
                 }
                 if !self.allowed(u) {
@@ -802,7 +830,7 @@ impl Crawl {
         seeds: Vec<Url>,
         cancel: &kage_proxy::CancellationToken,
         resumed: Option<CrawlCursor>,
-    ) -> Value {
+    ) -> CrawlOutcome {
         let mut seen: HashSet<String> = HashSet::new();
         let (mut pages, mut errors, mut out_of_scope) = (0usize, 0usize, 0usize);
         let mut f = SpaFrontier::default();
@@ -843,6 +871,7 @@ impl Crawl {
             ..CrawlCursor::default()
         };
         let mut saved_at = pages;
+        let mut budget_stop: Option<String> = None;
         loop {
             if pages >= saved_at + 25 {
                 self.save_cursor(save(
@@ -888,6 +917,7 @@ impl Crawl {
                             &[],
                             *depth,
                             true,
+                            &[],
                         );
                     }
                     row
@@ -913,10 +943,10 @@ impl Crawl {
                     };
                     let acted = async {
                         page.load(state_url).await?;
-                        let before = page.snapshot().await?;
                         for a in replay {
                             page.act(a).await?;
                         }
+                        let before = page.snapshot().await?;
                         page.take_requests();
                         page.act(action).await?;
                         let after = page.snapshot().await?;
@@ -949,7 +979,8 @@ impl Crawl {
                                         state_url,
                                         &path,
                                         *depth,
-                                        false,
+                                        true,
+                                        &before.links,
                                     );
                                 } else {
                                     let url = after.url.clone();
@@ -965,6 +996,7 @@ impl Crawl {
                                         &[],
                                         *depth,
                                         true,
+                                        &[],
                                     );
                                 }
                             }
@@ -984,12 +1016,18 @@ impl Crawl {
                 }
                 continue;
             }
-            errors += usize::from(!row.error.is_empty());
-            let budget_out = self.spent(Some(page));
-            self.add_row(row).await;
-            if budget_out {
+            if let Some(err) = self.budget_err(Some(page)) {
+                budget_stop = Some(err);
+                if !row.error.is_empty() {
+                    work.push_front(item);
+                    pages -= 1;
+                } else {
+                    self.add_row(row).await;
+                }
                 break;
             }
+            errors += usize::from(!row.error.is_empty());
+            self.add_row(row).await;
         }
         self.save_cursor(save(
             &work,
@@ -1001,7 +1039,17 @@ impl Crawl {
             out_of_scope,
         ))
         .await;
-        json!({"pages": pages, "errors": errors, "queued": work.len(), "states": states.len(), "shapes": seen.len(), "out_of_scope_links": out_of_scope})
+        let mut summary = json!({"pages": pages, "errors": errors, "queued": work.len(), "states": states.len(), "shapes": seen.len(), "out_of_scope_links": out_of_scope});
+        let interrupted = if let Some(err) = budget_stop {
+            summary["error"] = json!(err);
+            true
+        } else {
+            false
+        };
+        CrawlOutcome {
+            result: summary,
+            interrupted,
+        }
     }
 }
 
@@ -1056,12 +1104,18 @@ pub(super) fn start_crawl(
     }
     let avoid = a.str_or("avoid", DEFAULT_AVOID);
     let avoid = Regex::new(&avoid).map_err(|e| CallError::usage(format!("avoid: {e}")))?;
+    let persona = a.str("persona");
+    if let Some(p) = &persona
+        && cx.d.traffic.sessions().snapshot(p).is_none()
+    {
+        return Err(CallError::not_found(format!("persona {p}")));
+    }
     let crawl = Crawl {
         cx: cx.clone(),
         job: 0,
         max_pages,
         max_depth: usize::try_from(a.i64_or("max_depth", 5)?.clamp(0, 100)).unwrap_or(5),
-        persona: a.str("persona"),
+        persona,
         profile,
         rps: Some(super::jobs::rps(cx, a)?),
         hosts: seeds
@@ -1072,7 +1126,7 @@ pub(super) fn start_crawl(
         submit_forms: a.bool("submit_forms")?,
         avoid,
         max_actions: usize::try_from(max_actions).unwrap_or(30),
-        budget_out: std::sync::atomic::AtomicBool::new(false),
+        budget_error: std::sync::Mutex::new(None),
     };
     let spec = json!({"seeds": seeds.iter().map(Url::as_str).collect::<Vec<_>>(), "max_pages": max_pages, "browser": crawl.profile, "spa": spa});
     let job = jobs::Resume::or_new(resume, || {
@@ -1094,17 +1148,22 @@ pub(super) fn start_crawl(
     let session = cx.s.id.clone();
     tokio::spawn(async move {
         let cancel = live.cancel.clone();
-        let result = crawl.run(seeds, cancel.clone(), resumed).await;
-        let error = result["error"].as_str().unwrap_or_default().to_owned();
+        let outcome = crawl.run(seeds, cancel.clone(), resumed).await;
+        let error = outcome.result["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let state = if cancel.is_cancelled() {
             "cancelled"
+        } else if outcome.interrupted {
+            "interrupted"
         } else if error.is_empty() {
             "done"
         } else {
             "failed"
         };
         let _ = tokio::task::spawn_blocking(move || {
-            finish(&d, id, &session, state, &error, result);
+            finish(&d, id, &session, state, &error, outcome.result);
         })
         .await;
     });
@@ -1286,5 +1345,115 @@ mod tests {
         let old = json!({"queue": [["https://t.test/a", 1]], "seen": [], "pages": 1, "errors": 0, "out_of_scope": 0});
         let old: CrawlCursor = serde_json::from_value(old).unwrap();
         assert!(old.posts.is_empty() && old.spa.is_none());
+    }
+
+    #[tokio::test]
+    async fn start_crawl_rejects_unknown_persona_upfront() {
+        let td = super::super::jobs::tests::TestDaemon::new("crawl-persona");
+        let v = json!({"url": "https://t.test/", "persona": "ghost"});
+        let err =
+            start_crawl(&td.cx, &Args::new("job.start", &v), None).expect_err("unknown persona");
+        assert_eq!(err.code, "not_found");
+        assert_eq!(err.message, "persona ghost");
+        assert_eq!(jobs::list(&td.d.state, 10).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn static_crawl_budget_stop_finishes_interrupted_and_keeps_frontier() {
+        let td = super::super::jobs::tests::TestDaemon::new("crawl-budget");
+        td.set_budget("0");
+        let v = json!({"url": "https://t.test/start"});
+        let started = start_crawl(&td.cx, &Args::new("job.start", &v), None).expect("start_crawl");
+        let id = super::super::jobs::job_id(started["job"].as_str().unwrap()).unwrap();
+        let finished = td.wait_job(id).await;
+        assert_eq!(finished["state"], json!("interrupted"), "{finished}");
+        assert!(
+            finished["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("request budget"),
+            "{finished}"
+        );
+        assert_eq!(finished["result"]["pages"], json!(0), "{finished}");
+        assert_eq!(finished["result"]["errors"], json!(0), "{finished}");
+        assert!(
+            finished["result"]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("request budget"),
+            "{finished}"
+        );
+        assert_eq!(jobs::ranked(&td.d.state, id).unwrap().len(), 0);
+        let cur: CrawlCursor =
+            serde_json::from_value(jobs::cursor(&td.d.state, id).expect("cursor")).expect("parse");
+        assert_eq!(
+            cur.queue.first().map(|(u, _)| u.as_str()),
+            Some("https://t.test/start"),
+            "refused seed must be put back at the front of the queue"
+        );
+    }
+
+    #[tokio::test]
+    async fn expand_state_same_url_queues_new_links_and_skips_before_and_non_http() {
+        let td = super::super::jobs::tests::TestDaemon::new("crawl-expand-state");
+        let crawl = Crawl {
+            cx: td.cx.clone(),
+            job: 1,
+            max_pages: 50,
+            max_depth: 3,
+            persona: None,
+            profile: None,
+            rps: None,
+            hosts: HashSet::from(["t.test".to_owned()]),
+            spa: true,
+            submit_forms: false,
+            avoid: Regex::new(DEFAULT_AVOID).unwrap(),
+            max_actions: 10,
+            budget_error: std::sync::Mutex::new(None),
+        };
+        let before_links = vec![
+            Url::parse("https://t.test/old").unwrap(),
+            Url::parse("https://other.test/old-oos").unwrap(),
+        ];
+        let after = crate::fns::crawl_browser::PageState {
+            url: "https://t.test/app".to_owned(),
+            key: "afterkey".to_owned(),
+            links: vec![
+                Url::parse("https://t.test/old").unwrap(),
+                Url::parse("https://other.test/old-oos").unwrap(),
+                Url::parse("https://t.test/revealed").unwrap(),
+                Url::parse("https://other.test/new-oos").unwrap(),
+                Url::parse("ftp://t.test/file").unwrap(),
+                Url::parse("mailto:a@b.test").unwrap(),
+            ],
+            actions: Vec::new(),
+        };
+        let mut f = SpaFrontier::default();
+        let mut seen = HashSet::new();
+        let mut oos = 0;
+        crawl.expand_state(
+            &mut f,
+            &mut seen,
+            &mut oos,
+            &after,
+            "https://t.test/app",
+            &[],
+            0,
+            true,
+            &before_links,
+        );
+        assert_eq!(
+            f.work,
+            vec![Work::Page {
+                url: "https://t.test/revealed".to_owned(),
+                depth: 1
+            }]
+        );
+        assert_eq!(oos, 1, "only new-oos counted; old-oos and non-http skipped");
+    }
+
+    #[test]
+    fn dom_links_js_filters_http_and_https_only() {
+        assert!(DOM_LINKS.contains("u.protocol === 'http:' || u.protocol === 'https:'"));
     }
 }

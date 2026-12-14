@@ -26,12 +26,14 @@ pub const REPLAY_NONCE_HEADER: &str = "X-Kage-Replay-Nonce";
 
 /// Connect timeout of the replay client (to the local proxy).
 const REPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest wait for a proxy-mode replay's recording oneshot to resolve.
+const REPLAY_RECORD_TIMEOUT: Duration = Duration::from_secs(10);
 
 static REPLAY_NONCES: LazyLock<Mutex<HashMap<String, NonceInfo>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// What a replay nonce tells the recording addon about its request.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct NonceInfo {
     /// Skip rewrite rules and tamper hooks.
     pub bypass_rules: bool,
@@ -39,8 +41,8 @@ pub(crate) struct NonceInfo {
     pub origin: String,
     /// `exchanges.parent_id` of the recorded exchange.
     pub parent_id: String,
-    /// The nonce itself: recording reports the exchange id under it (see [`take_replay_id`]).
-    pub nonce: String,
+    /// Resolves to the committed exchange id once recording finishes (dropped on skip/error).
+    pub replay_tx: Option<tokio::sync::oneshot::Sender<String>>,
 }
 
 pub(crate) fn register_replay_nonce(info: NonceInfo) -> Result<String, ReplayError> {
@@ -50,36 +52,8 @@ pub(crate) fn register_replay_nonce(info: NonceInfo) -> Result<String, ReplayErr
     REPLAY_NONCES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            nonce.clone(),
-            NonceInfo {
-                nonce: nonce.clone(),
-                ..info
-            },
-        );
+        .insert(nonce.clone(), info);
     Ok(nonce)
-}
-
-/// Exchange ids of recorded proxy-mode replays, by nonce (taken once by the replay).
-static REPLAY_IDS: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Recording assigned `id` to the replay of `nonce`.
-pub(crate) fn note_replay_id(nonce: &str, id: &str) {
-    let mut m = REPLAY_IDS.lock().unwrap_or_else(|e| e.into_inner());
-    // Replays that never collect their id (errors, timeouts) must not grow the map forever.
-    if m.len() >= 4096 {
-        m.clear();
-    }
-    m.insert(nonce.to_owned(), id.to_owned());
-}
-
-/// The exchange id recorded for `nonce`, once.
-pub(crate) fn take_replay_id(nonce: &str) -> Option<String> {
-    REPLAY_IDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(nonce)
 }
 
 pub(crate) fn delete_replay_nonce(nonce: &str) {
@@ -680,21 +654,20 @@ impl Traffic {
         Ok((url, resp_headers, res.body))
     }
 
-    /// The id the proxy recorded a proxy-mode replay under: recording runs on the proxy's
-    /// response path, so it is normally there when the body has been read; it is waited for
-    /// briefly otherwise. Empty when the replay was not recorded.
-    async fn recorded_replay_id(&self, nonce: &str) -> String {
-        if nonce.is_empty() {
+    /// Awaits the committed exchange id of a proxy-mode replay (resolved only after SQLite
+    /// commit + FTS queue + event emission, or closed immediately when skipped/failed).
+    async fn recorded_replay_id(
+        &self,
+        rx: Option<tokio::sync::oneshot::Receiver<String>>,
+    ) -> String {
+        let Some(rx) = rx else {
             return String::new();
-        }
-        for _ in 0..200 {
-            if let Some(id) = take_replay_id(nonce) {
-                self.flush();
-                return id;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        String::new()
+        };
+        tokio::time::timeout(REPLAY_RECORD_TIMEOUT, rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
     }
 
     async fn replay_once(
@@ -825,26 +798,26 @@ impl Traffic {
         let http_method = Method::from_bytes(method.as_bytes()).map_err(|_| invalid_method())?;
 
         let mut _nonce_guard = NonceGuard(None);
-        let mut sent_nonce = String::new();
+        let mut replay_rx: Option<tokio::sync::oneshot::Receiver<String>> = None;
         // A passthrough host is tunneled, not recorded: no nonce to wait for.
-        let recorded = self.replay_recorded(scheme, &kage_engine::uri_addr(&target));
-        if recorded {
+        if self.replay_recorded(scheme, &kage_engine::uri_addr(&target)) {
             let origin = if req.origin.is_empty() {
                 crate::origin::REPEATER.to_owned()
             } else {
                 req.origin.clone()
             };
+            let (tx, rx) = tokio::sync::oneshot::channel();
             let nonce = register_replay_nonce(NonceInfo {
                 bypass_rules: !req.apply_rules,
                 origin,
                 parent_id: req.parent_id.clone(),
-                nonce: String::new(),
+                replay_tx: Some(tx),
             })?;
             let value = HeaderValue::from_str(&nonce)
                 .map_err(|source| ReplayError::NonceHeader { source })?;
             // REPLAY_NONCE_HEADER, lowercased as `HeaderName` requires.
             header.insert(HeaderName::from_static("x-kage-replay-nonce"), value);
-            sent_nonce.clone_from(&nonce);
+            replay_rx = Some(rx);
             _nonce_guard = NonceGuard(Some(nonce));
         }
 
@@ -921,7 +894,11 @@ impl Traffic {
         let (data, dec_trunc, _) = decode_replay_body(resp.status().as_u16(), &pairs, data);
         truncated |= dec_trunc;
         let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
-        let exchange_id = self.recorded_replay_id(&sent_nonce).await;
+        // Drop any unconsumed nonce (e.g. host entered passthrough mid-flight) so its sender
+        // closes immediately instead of stalling until `REPLAY_RECORD_TIMEOUT`.
+        drop(_nonce_guard);
+        let exchange_id = self.recorded_replay_id(replay_rx).await;
+        let recorded = !exchange_id.is_empty();
         let status = resp.status();
         let raw = format!(
             "{:?} {} {}\n{}\n{}",
@@ -1377,6 +1354,9 @@ impl Traffic {
                     )
                 }
             };
+            if ja4.is_empty() {
+                sent_fp = None;
+            }
             return Ok(self
                 .direct_result(&req, &wire, &target, mode, start, outcome, ja4, sent_fp)
                 .await);
@@ -1546,12 +1526,14 @@ impl Traffic {
             .unwrap_or_default();
         let mut head_text = String::from_utf8_lossy(head.strip_suffix(b"\r\n").unwrap_or(head))
             .replace("\r\n", "\n");
-        if outcome.http == ReplayHttp::Http3 {
-            // History shows the protocol actually spoken: the request line ends in HTTP/3.
-            let line_end = head_text.find('\n').unwrap_or(head_text.len());
-            if let Some(sp) = head_text[..line_end].rfind(' ') {
-                head_text.replace_range(sp + 1..line_end, "HTTP/3");
-            }
+        let proto = match outcome.http {
+            ReplayHttp::Http2 => "HTTP/2",
+            ReplayHttp::Http3 => "HTTP/3",
+            ReplayHttp::Http1 => "",
+        };
+        if !proto.is_empty() {
+            // History shows the protocol actually spoken on the start line.
+            set_start_line_proto(&mut head_text, proto);
         }
         let origin = if req.origin.is_empty() {
             crate::origin::REPEATER.to_owned()
@@ -1581,6 +1563,7 @@ impl Traffic {
             tag: req.tag.clone(),
             parent_id: req.parent_id.clone(),
             request_head_raw: Some(head_text),
+            proto: proto.to_owned(),
         };
         let t = Arc::clone(self);
         match tokio::task::spawn_blocking(move || t.record_raw_with_fp(exchange, sent_fp)).await {
@@ -1594,6 +1577,41 @@ impl Traffic {
                 String::new()
             }
         }
+    }
+}
+
+/// Rewrites the request-line version token of `head_text` to `ver` (e.g. `HTTP/2` or `HTTP/3`):
+/// replaces the trailing version token on >=3-token lines, or appends ` {ver}` on 2-token lines
+/// so the request target is never overwritten.
+fn set_start_line_proto(head_text: &mut String, ver: &str) {
+    let line_end = head_text.find('\n').unwrap_or(head_text.len());
+    let line = &head_text[..line_end];
+    let trimmed_end = line.trim_end_matches(' ').len();
+    let trimmed = &line[..trimmed_end];
+    let lead = trimmed.len() - trimmed.trim_start_matches(' ').len();
+    let core = &trimmed[lead..];
+    let mut gaps = core
+        .match_indices(' ')
+        .filter(|(i, _)| *i > 0 && core.as_bytes()[*i - 1] != b' ');
+    let Some((_sp1, _)) = gaps.next() else {
+        return;
+    };
+    if let Some((sp2, _)) = gaps.next() {
+        let last_sp = core.rfind(' ').unwrap_or(sp2);
+        if last_sp > sp2
+            && core[last_sp + 1..]
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("HTTP/"))
+        {
+            head_text.replace_range(lead + last_sp + 1..line_end, ver);
+        } else if last_sp == sp2 {
+            let tok_start = lead + sp2 + core[sp2..].find(|c: char| c != ' ').unwrap_or(1);
+            head_text.replace_range(tok_start..line_end, ver);
+        } else {
+            head_text.replace_range(trimmed_end..line_end, &format!(" {ver}"));
+        }
+    } else {
+        head_text.replace_range(trimmed_end..line_end, &format!(" {ver}"));
     }
 }
 
@@ -1978,7 +1996,7 @@ async fn fp_h2_send(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_REPLAY_RESPONSE, decode_replay_body};
+    use super::*;
 
     #[test]
     fn an_undecoded_body_read_under_the_compressed_cap_is_cut_to_the_replay_cap() {
@@ -1993,5 +2011,114 @@ mod tests {
             );
             assert!(truncated, "{coding}");
         }
+    }
+
+    #[test]
+    fn set_start_line_proto_handles_2_3_and_space_target_lines() {
+        let mut h = "GET /v1 HTTP/1.1\nHost: a.test\n".to_owned();
+        set_start_line_proto(&mut h, "HTTP/2");
+        assert_eq!(h, "GET /v1 HTTP/2\nHost: a.test\n");
+
+        // 2-token raw start line must append version instead of clobbering target.
+        let mut h2 = "GET /v1\nHost: a.test\n".to_owned();
+        set_start_line_proto(&mut h2, "HTTP/3");
+        assert_eq!(h2, "GET /v1 HTTP/3\nHost: a.test\n");
+
+        // Target containing spaces followed by version replaces only the trailing version.
+        let mut h3 = "GET /a b HTTP/1.1\nHost: a.test\n".to_owned();
+        set_start_line_proto(&mut h3, "HTTP/2");
+        assert_eq!(h3, "GET /a b HTTP/2\nHost: a.test\n");
+    }
+
+    #[tokio::test]
+    async fn record_direct_records_h2_h3_proto_and_emits_event() {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-direct-proto-{}-{}",
+            std::process::id(),
+            crate::store::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let mut evs = tr.subscribe();
+
+        let target: Uri = "https://a.test/path".parse().expect("uri");
+        let req = ReplayRequest {
+            method: "GET".into(),
+            url: target.to_string(),
+            ..ReplayRequest::default()
+        };
+
+        // Direct HTTP/2 replay built from HTTP/1.1 wire bytes must record HTTP/2.
+        let raw_h2 = b"GET /path HTTP/1.1\r\nHost: a.test\r\n\r\n".to_vec();
+        let wire_h2 = WireRequest {
+            method: "GET".into(),
+            head_end: raw_h2.len(),
+            bytes: raw_h2,
+        };
+        let out_h2 = DirectOutcome::multiplexed(
+            ReplayHttp::Http2,
+            200,
+            vec![("content-type".into(), "text/plain".into())],
+            b"ok".to_vec(),
+            false,
+            false,
+        );
+        let id_h2 = tr
+            .record_direct(&req, &wire_h2, &target, &out_h2, None)
+            .await;
+        assert!(!id_h2.is_empty());
+        let parts_h2 = tr.exchange_parts(&id_h2).expect("parts h2");
+        assert_eq!(parts_h2.meta.proto, "HTTP/2");
+        assert!(
+            parts_h2.req_head.starts_with("GET /path HTTP/2\n"),
+            "{}",
+            parts_h2.req_head
+        );
+        let ev_h2 = evs.try_recv().expect("ev h2");
+        assert_eq!(ev_h2.id, id_h2);
+        assert_eq!(ev_h2.proto, "HTTP/2");
+
+        // 2-token raw HTTP/3 start line must preserve `/path` and append `HTTP/3`.
+        let raw_h3 = b"GET /path\r\nHost: a.test\r\n\r\n".to_vec();
+        let wire_h3 = WireRequest {
+            method: "GET".into(),
+            head_end: raw_h3.len(),
+            bytes: raw_h3,
+        };
+        let out_h3 = DirectOutcome::multiplexed(
+            ReplayHttp::Http3,
+            200,
+            vec![],
+            b"ok".to_vec(),
+            false,
+            false,
+        );
+        let id_h3 = tr
+            .record_direct(&req, &wire_h3, &target, &out_h3, None)
+            .await;
+        let parts_h3 = tr.exchange_parts(&id_h3).expect("parts h3");
+        assert_eq!(parts_h3.meta.proto, "HTTP/3");
+        assert!(
+            parts_h3.req_head.starts_with("GET /path HTTP/3\n"),
+            "{}",
+            parts_h3.req_head
+        );
+        let ev_h3 = evs.try_recv().expect("ev h3");
+        assert_eq!(ev_h3.id, id_h3);
+        assert_eq!(ev_h3.proto, "HTTP/3");
+
+        // Dropped replay_tx resolves recorded_replay_id immediately (no 2s polling stall).
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(tx);
+        let t0 = Instant::now();
+        let empty = tr.recorded_replay_id(Some(rx)).await;
+        assert!(empty.is_empty());
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "dropped replay_tx must return immediately"
+        );
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

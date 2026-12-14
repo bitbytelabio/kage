@@ -955,7 +955,7 @@ fn host_is_proxy(host: &str, local: Option<SocketAddr>) -> bool {
     let h = h.trim_matches(|c| c == '[' || c == ']');
     h.eq_ignore_ascii_case("localhost")
         || h.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip == local.ip() || ip.is_loopback() || ip.is_unspecified())
+            .is_ok_and(|ip| is_self_addr(SocketAddr::new(ip, port), local))
 }
 
 /// Whether `host` (default port 80) resolves to the address the client reached the proxy on.
@@ -975,7 +975,7 @@ async fn resolves_to_proxy(host: &str, local: Option<SocketAddr>) -> bool {
     )
     .await
     {
-        Ok(Ok(mut addrs)) => addrs.any(|a| a.ip() == local.ip() || a.ip().is_loopback()),
+        Ok(Ok(mut addrs)) => addrs.any(|a| is_self_addr(a, local)),
         _ => false,
     }
 }
@@ -1053,6 +1053,34 @@ async fn serve_entry_request(
         }
     }
 
+    if crate::websocket::is_ws_upgrade(req.headers(), req.version()) {
+        let authority = req
+            .uri()
+            .authority()
+            .map(|a| a.as_str().to_owned())
+            .or_else(|| {
+                req.headers()
+                    .get(http::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let tls = req
+            .uri()
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("wss"));
+        return crate::forward::upgrade_websocket(
+            core,
+            conn_ctx,
+            &authority,
+            tls,
+            disconnect_guard,
+            None,
+            req,
+        )
+        .await;
+    }
+
     // `Upgrade: h2c` on a proxied (absolute-form) or invisible request (past the self-loop
     // checks above): the rest of the connection is HTTP/2, this request its stream 1.
     let absolute = req.uri().scheme().is_some() && req.uri().authority().is_some();
@@ -1071,7 +1099,7 @@ async fn serve_entry_request(
                 async move { Ok(serve_entry_http(core, ctx, transport, guard, local, r).await) },
             )
         });
-        return crate::h2c::upgrade(req, settings, block, service);
+        return crate::h2c::upgrade(req, settings, block, service, None);
     }
 
     forward_flow(
@@ -1438,20 +1466,25 @@ async fn handle_connect(
             initial.extend_from_slice(&tmp[..n]);
         }
 
-        // If client started an HTTP upgrade request split across TCP frames, allow a brief read
-        // to complete the headers before deciding plain WS vs blind tunnel.
+        // If client started an HTTP upgrade request split across TCP frames or with large headers,
+        // read up to `MAX_PLAIN_WS_HEAD` within a bounded deadline before deciding plain WS vs
+        // blind tunnel.
         if up_initial.is_empty()
             && !client_eof
             && initial.starts_with(b"GET ")
             && crate::detect::find_header_end(&initial).is_none()
         {
-            while initial.len() < 4096 && crate::detect::find_header_end(&initial).is_none() {
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(25),
-                    client_io.read(&mut tmp),
-                )
-                .await
-                {
+            let head_deadline = tokio::time::Instant::now() + TUNNEL_PEEK_TIMEOUT;
+            while initial.len() < crate::websocket::MAX_PLAIN_WS_HEAD
+                && crate::detect::find_header_end(&initial).is_none()
+            {
+                let remaining =
+                    head_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let step = remaining.min(std::time::Duration::from_millis(50));
+                match tokio::time::timeout(step, client_io.read(&mut tmp)).await {
                     Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&tmp[..n]),
                     _ => break,
                 }
@@ -1588,5 +1621,263 @@ mod tunnel_tests {
         assert!(!is_http1_request_line(b"SET k v\r\n"));
         assert!(!is_http1_request_line(b"GET / HTTP/1.1"));
         assert!(!looks_like_http1(b"\x16\x03\x01"));
+    }
+
+    #[tokio::test]
+    async fn dual_stack_ipv4_mapped_self_loop_guards_match_canonically() {
+        let dual_local: SocketAddr = "[::ffff:192.168.1.5]:8080".parse().unwrap();
+        let v4_local: SocketAddr = "192.168.1.5:8080".parse().unwrap();
+
+        assert!(host_is_proxy("192.168.1.5:8080", Some(dual_local)));
+        assert!(host_is_proxy("[::ffff:192.168.1.5]:8080", Some(v4_local)));
+        assert!(host_is_proxy("0.0.0.0:8080", Some(dual_local)));
+        assert!(!host_is_proxy("192.168.1.9:8080", Some(dual_local)));
+        assert!(!host_is_proxy("192.168.1.5:9090", Some(dual_local)));
+
+        assert!(resolves_to_proxy("192.168.1.5:8080", Some(dual_local)).await);
+        assert!(resolves_to_proxy("0.0.0.0:8080", Some(dual_local)).await);
+        assert!(!resolves_to_proxy("192.168.1.9:8080", Some(dual_local)).await);
+    }
+
+    #[tokio::test]
+    async fn serve_entry_upgrades_plain_ws_in_invisible_and_direct_proxy_modes() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+
+        for (invisible, req_uri) in [
+            (true, "ws://example.test:8080/ws"),
+            (false, "http://example.test:8080/ws"),
+        ] {
+            let proxy = crate::Proxy::new(crate::ProxyOptions::default()).expect("proxy");
+            proxy.set_invisible(invisible);
+
+            let dialed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let dialed_cb = Arc::clone(&dialed);
+            proxy.set_direct_tcp_dialer(Some(Arc::new(move |addr: String| {
+                dialed_cb.lock().expect("lock").push(addr);
+                Box::pin(async move {
+                    let (proxy_side, origin_side) = tokio::io::duplex(1 << 16);
+                    tokio::spawn(async move {
+                        let mut ws = tokio_tungstenite::accept_async(origin_side)
+                            .await
+                            .expect("origin accept ws");
+                        while let Some(Ok(msg)) = ws.next().await {
+                            if let Ok(t) = msg.to_text() {
+                                let _ = ws.send(Message::Text(format!("ok:{t}").into())).await;
+                            } else if msg.is_close() {
+                                break;
+                            }
+                        }
+                    });
+                    Ok::<BoxUpstreamIo, std::io::Error>(Box::new(proxy_side))
+                })
+            })));
+
+            let (client_io, server_io) = tokio::io::duplex(1 << 16);
+            let core = Arc::clone(&proxy.core);
+            let srv = tokio::spawn(async move {
+                let client_conn = Arc::new(ClientConn::new(None));
+                let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
+                let guard = Arc::new(ClientDisconnectGuard {
+                    core: Arc::clone(&core),
+                    client: client_conn,
+                });
+                let transport = UpstreamTransport::PlainHttp(Arc::default());
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let (core, ctx, transport, guard) = (
+                        Arc::clone(&core),
+                        Arc::clone(&conn_ctx),
+                        transport.clone(),
+                        Arc::clone(&guard),
+                    );
+                    async move {
+                        Ok::<_, Infallible>(
+                            serve_entry_http(core, ctx, transport, guard, None, req).await,
+                        )
+                    }
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection_with_upgrades(TokioIo::new(server_io), svc)
+                    .await;
+            });
+
+            if invisible {
+                // Origin-form request (what an invisible-mode client actually sends).
+                let req = http::Request::builder()
+                    .uri(req_uri)
+                    .header("Host", "example.test:8080")
+                    .header("Connection", "Upgrade")
+                    .header("Upgrade", "websocket")
+                    .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .header("Sec-WebSocket-Version", "13")
+                    .body(())
+                    .expect("ws req");
+                let (mut ws, resp) = tokio_tungstenite::client_async(req, client_io)
+                    .await
+                    .expect("invisible ws handshake");
+                assert_eq!(resp.status(), 101);
+                ws.send(Message::Text("hello".into())).await.expect("send");
+                let reply = ws.next().await.expect("reply").expect("ok");
+                assert_eq!(reply.to_text().expect("text"), "ok:hello");
+                let _ = ws.close(None).await;
+            } else {
+                // Absolute-form direct HTTP proxy WebSocket upgrade request.
+                use tokio::io::AsyncWriteExt as _;
+                let mut client_io = client_io;
+                let raw = format!(
+                    "GET {req_uri} HTTP/1.1\r\n\
+                     Host: example.test:8080\r\n\
+                     Connection: Upgrade\r\n\
+                     Upgrade: websocket\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Sec-WebSocket-Version: 13\r\n\
+                     \r\n"
+                );
+                client_io.write_all(raw.as_bytes()).await.expect("write");
+                let mut head = Vec::new();
+                let mut tmp = [0u8; 512];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = client_io.read(&mut tmp).await.expect("read 101");
+                    assert!(n > 0);
+                    head.extend_from_slice(&tmp[..n]);
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                assert!(head_str.starts_with("HTTP/1.1 101"), "{head_str}");
+                let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    client_io,
+                    tokio_tungstenite::tungstenite::protocol::Role::Client,
+                    None,
+                )
+                .await;
+                ws.send(Message::Text("direct".into())).await.expect("send");
+                let reply = ws.next().await.expect("reply").expect("ok");
+                assert_eq!(reply.to_text().expect("text"), "ok:direct");
+                let _ = ws.close(None).await;
+            }
+
+            assert_eq!(*dialed.lock().expect("lock"), vec!["example.test:8080"]);
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_plain_ws_with_headers_over_4096_bytes_is_captured_not_blind_tunneled() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio::io::AsyncWriteExt as _;
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct StartCounter(Arc<std::sync::atomic::AtomicUsize>);
+        impl crate::addon::Addon for StartCounter {
+            fn websocket_start(&self, _flow: &Flow) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let proxy = crate::Proxy::new(crate::ProxyOptions::default()).expect("proxy");
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        proxy.add_addon(Arc::new(StartCounter(Arc::clone(&starts))));
+        proxy.set_direct_tcp_dialer(Some(Arc::new(|_addr: String| {
+            Box::pin(async move {
+                let (proxy_side, origin_side) = tokio::io::duplex(1 << 16);
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(origin_side)
+                        .await
+                        .expect("origin accept ws");
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let Ok(t) = msg.to_text() {
+                            let _ = ws.send(Message::Text(format!("big:{t}").into())).await;
+                        } else if msg.is_close() {
+                            break;
+                        }
+                    }
+                });
+                Ok::<BoxUpstreamIo, std::io::Error>(Box::new(proxy_side))
+            })
+        })));
+
+        let (mut client_io, server_io) = tokio::io::duplex(1 << 17);
+        let core = Arc::clone(&proxy.core);
+        let srv = tokio::spawn(async move {
+            let client_conn = Arc::new(ClientConn::new(None));
+            let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
+            let guard = Arc::new(ClientDisconnectGuard {
+                core: Arc::clone(&core),
+                client: client_conn,
+            });
+            let transport = UpstreamTransport::PlainHttp(Arc::default());
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let (core, ctx, transport, guard) = (
+                    Arc::clone(&core),
+                    Arc::clone(&conn_ctx),
+                    transport.clone(),
+                    Arc::clone(&guard),
+                );
+                async move {
+                    Ok::<_, Infallible>(
+                        serve_entry_http(core, ctx, transport, guard, None, req).await,
+                    )
+                }
+            });
+            let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                .serve_connection_with_upgrades(TokioIo::new(server_io), svc)
+                .await;
+        });
+
+        client_io
+            .write_all(b"CONNECT ws.example:80 HTTP/1.1\r\nHost: ws.example:80\r\n\r\n")
+            .await
+            .expect("write connect");
+        let mut resp = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client_io.read(&mut tmp).await.expect("read 200");
+            assert!(n > 0);
+            resp.extend_from_slice(&tmp[..n]);
+        }
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"));
+
+        // Send a plain ws:// upgrade with >8 KiB of Cookie headers split across multiple writes.
+        let big_cookie = "a".repeat(8 * 1024);
+        let ws_head = format!(
+            "GET /ws HTTP/1.1\r\n\
+             Host: ws.example:80\r\n\
+             Cookie: session={big_cookie}\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             \r\n"
+        );
+        assert!(ws_head.len() > 4096);
+        let (part1, part2) = ws_head.as_bytes().split_at(4096);
+        client_io.write_all(part1).await.expect("write part1");
+        tokio::task::yield_now().await;
+        client_io.write_all(part2).await.expect("write part2");
+
+        let mut ws_resp = Vec::new();
+        while !ws_resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client_io.read(&mut tmp).await.expect("read 101");
+            assert!(n > 0);
+            ws_resp.extend_from_slice(&tmp[..n]);
+        }
+        assert!(String::from_utf8_lossy(&ws_resp).starts_with("HTTP/1.1 101"));
+
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            client_io,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        ws.send(Message::Text("ok".into())).await.expect("send");
+        let reply = ws.next().await.expect("reply").expect("ok");
+        assert_eq!(reply.to_text().expect("text"), "big:ok");
+        let _ = ws.close(None).await;
+
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "large-header plain WS over CONNECT must fire websocket_start instead of blind tunneling"
+        );
+        srv.abort();
     }
 }

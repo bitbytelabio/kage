@@ -394,8 +394,9 @@ impl FnDesc {
                     Value::Null => {}
                     other => {
                         return Err(CallError::usage(format!(
-                            "{}: options must be a map, got {other}",
-                            self.name
+                            "{}: options must be a map, got {}",
+                            self.name,
+                            json_type_name(&other)
                         )));
                     }
                 }
@@ -491,6 +492,33 @@ pub type SecretHook<C> =
 pub type CallGate<C> =
     Arc<dyn Fn(&C, Effect) -> Option<BoxFuture<Result<(), CallError>>> + Send + Sync>;
 
+/// Transforms a failed [`Registry::call`]'s error before it is returned (and observed), e.g.
+/// masking vault plaintexts out of `message` and `hint`.
+pub type ErrorHook<C> = Arc<dyn Fn(&C, CallError) -> CallError + Send + Sync>;
+
+std::thread_local! {
+    static CALL_CARRIES_SECRET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the [`Registry::call`] currently being dispatched from a Rhai script carries a
+/// `Secret` argument. Handlers that move work onto another thread (e.g. `spawn_blocking`)
+/// should read this synchronously before spawning.
+pub fn call_carries_secret() -> bool {
+    CALL_CARRIES_SECRET.get()
+}
+
+/// Runs `f` with [`call_carries_secret`] set to `carries`, restoring the prior value on exit.
+pub fn with_secret_call<R>(carries: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CALL_CARRIES_SECRET.set(self.0);
+        }
+    }
+    let _guard = Guard(CALL_CARRIES_SECRET.replace(carries));
+    f()
+}
+
 /// Registered functions, by dotted name.
 pub struct Registry<C> {
     fns: BTreeMap<String, Entry<C>>,
@@ -498,6 +526,7 @@ pub struct Registry<C> {
     guard: std::sync::OnceLock<CallGuard<C>>,
     gate: std::sync::OnceLock<CallGate<C>>,
     secrets: std::sync::OnceLock<SecretHook<C>>,
+    error_hook: std::sync::OnceLock<ErrorHook<C>>,
 }
 
 impl<C> Default for Registry<C> {
@@ -508,6 +537,7 @@ impl<C> Default for Registry<C> {
             guard: std::sync::OnceLock::new(),
             gate: std::sync::OnceLock::new(),
             secrets: std::sync::OnceLock::new(),
+            error_hook: std::sync::OnceLock::new(),
         }
     }
 }
@@ -555,7 +585,10 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
 
     /// Calls `name` with an argument object (`null` is `{}`), checked against its descriptor.
     pub async fn call(&self, cx: C, name: &str, args: Value) -> Result<Value, CallError> {
-        let (desc, h) = self.handler(name)?;
+        let (desc, h) = match self.handler(name) {
+            Ok(pair) => pair,
+            Err(e) => return Err(self.map_error(&cx, e)),
+        };
         let args = if args.is_null() {
             Value::Object(Map::new())
         } else {
@@ -569,11 +602,17 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
         };
         let wait = |cx: &C, args: &Value| self.gate.get().and_then(|g| g(cx, desc.effect_of(args)));
         let Some(o) = self.observer.get() else {
-            check(&cx, &args)?;
-            if let Some(w) = wait(&cx, &args) {
-                w.await?;
-            }
-            return h(cx, args).await;
+            let res = match check(&cx, &args) {
+                Ok(()) => match wait(&cx, &args) {
+                    Some(w) => match w.await {
+                        Ok(()) => h(cx.clone(), args).await,
+                        Err(e) => Err(e),
+                    },
+                    None => h(cx.clone(), args).await,
+                },
+                Err(e) => Err(e),
+            };
+            return res.map_err(|e| self.map_error(&cx, e));
         };
         let started = std::time::Instant::now();
         let res = match check(&cx, &args) {
@@ -586,6 +625,7 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
             },
             Err(e) => Err(e),
         };
+        let res = res.map_err(|e| self.map_error(&cx, e));
         o(&cx, desc, &args, &res, started.elapsed());
         res
     }
@@ -611,6 +651,19 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
         let _ = self.secrets.set(f);
     }
 
+    /// Installs the hook applied to every failed call before returning or observing (once).
+    pub fn on_error(&self, f: ErrorHook<C>) {
+        let _ = self.error_hook.set(f);
+    }
+
+    /// Transforms `e` through the installed [`on_error`](Self::on_error) hook, if any.
+    pub fn map_error(&self, cx: &C, e: CallError) -> CallError {
+        match self.error_hook.get() {
+            Some(h) => h(cx, e),
+            None => e,
+        }
+    }
+
     /// Tells the hook about `pairs` (plaintext, mask).
     pub fn remember_secrets(&self, cx: &C, pairs: &[(String, String)]) -> Result<(), CallError> {
         match self.secrets.get() {
@@ -622,6 +675,17 @@ impl<C: Clone + Send + Sync + 'static> Registry<C> {
     /// The registered name closest to `name` (method part or whole name), when close enough.
     pub fn suggest(&self, name: &str) -> Option<String> {
         suggest(name, self.fns.keys().map(String::as_str))
+    }
+}
+
+fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "map",
     }
 }
 
@@ -804,7 +868,12 @@ impl<'a> Args<'a> {
         match self.get(k) {
             None => Ok(false),
             Some(Value::Bool(b)) => Ok(*b),
-            Some(Value::Number(n)) => Ok(n.as_i64().unwrap_or(0) != 0),
+            Some(Value::Number(n)) => Ok(n
+                .as_i64()
+                .map(|i| i != 0)
+                .or_else(|| n.as_u64().map(|u| u != 0))
+                .or_else(|| n.as_f64().map(|f| f != 0.0 && !f.is_nan()))
+                .unwrap_or(false)),
             Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
                 "" | "0" | "false" | "no" | "off" => Ok(false),
                 "1" | "true" | "yes" | "on" => Ok(true),
@@ -1046,5 +1115,175 @@ mod tests {
             a.req_text("missing").unwrap_err().message,
             "f: missing argument `missing`"
         );
+    }
+
+    #[test]
+    fn args_bool_and_flag_handle_float_and_u64_numbers() {
+        let v = json!({
+            "one_f": 1.0,
+            "frac_f": 0.5,
+            "neg_f": -1.5,
+            "zero_f": 0.0,
+            "neg_zero_f": -0.0,
+            "one_i": 1,
+            "neg_i": -1,
+            "zero_i": 0,
+            "big_u": u64::MAX,
+        });
+        let a = Args::new("f", &v);
+        for truthy in ["one_f", "frac_f", "neg_f", "one_i", "neg_i", "big_u"] {
+            assert!(a.bool(truthy).unwrap(), "bool({truthy}) should be true");
+            assert!(a.flag(truthy), "flag({truthy}) should be true");
+        }
+        for falsy in ["zero_f", "neg_zero_f", "zero_i"] {
+            assert!(!a.bool(falsy).unwrap(), "bool({falsy}) should be false");
+            assert!(!a.flag(falsy), "flag({falsy}) should be false");
+        }
+
+        // Effect escalation also respects float booleans via Args::flag.
+        let d = FnDesc::new("x", Effect::Reads)
+            .opts(&[("reveal", "bool", "")])
+            .escalates("reveal", Effect::Mutates);
+        assert_eq!(d.effect_of(&json!({"reveal": 1.0})), Effect::Mutates);
+        assert_eq!(d.effect_of(&json!({"reveal": 0.0})), Effect::Reads);
+    }
+
+    #[test]
+    fn bind_positional_reports_type_name_not_value() {
+        let r = reg();
+        let d = r.get("history.ls").unwrap();
+        for (val, ty) in [
+            (json!("s3cr3t_token"), "string"),
+            (json!(42), "number"),
+            (json!(true), "bool"),
+            (json!([1, 2]), "array"),
+        ] {
+            let err = d.bind_positional(vec![val]).unwrap_err();
+            assert_eq!(
+                err.message,
+                format!("history.ls: options must be a map, got {ty}")
+            );
+            assert!(!err.message.contains("s3cr3t_token"), "{}", err.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn on_error_hook_transforms_all_error_paths_before_observer() {
+        use std::sync::Mutex;
+
+        let mut r: Registry<()> = Registry::new();
+        r.register(
+            FnDesc::new("demo.fail", Effect::Sends)
+                .arg("mode", "string", "mode")
+                .enum_values("mode", &["ok"]),
+            |(), _| async {
+                Err(CallError::runtime("boom TOPSECRET").with_hint("try without TOPSECRET"))
+            },
+        );
+        r.register(FnDesc::new("demo.gated", Effect::Sends), |(), _| async {
+            Ok(json!({}))
+        });
+        r.guard(Arc::new(|(), desc, args| {
+            if args.get("mode").and_then(Value::as_str) == Some("guard_fail") {
+                return Err(CallError::usage(format!(
+                    "{}: blocked TOPSECRET",
+                    desc.name
+                )));
+            }
+            Ok(())
+        }));
+        r.gate(Arc::new(|(), eff| {
+            if eff == Effect::Sends {
+                Some(Box::pin(async {
+                    Err(CallError::runtime("gate TOPSECRET"))
+                }))
+            } else {
+                None
+            }
+        }));
+        r.on_error(Arc::new(|(), mut e| {
+            e.message = e.message.replace("TOPSECRET", "<masked>");
+            e.hint = e.hint.replace("TOPSECRET", "<masked>");
+            e
+        }));
+        let observed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let obs = Arc::clone(&observed);
+        r.observe(Arc::new(move |(), _d, _a, res, _dur| {
+            if let Err(e) = res {
+                obs.lock().unwrap().push(e.message.clone());
+            }
+        }));
+
+        // Unknown function name containing secret
+        let e1 = r
+            .call((), "no_such_TOPSECRET", json!({}))
+            .await
+            .unwrap_err();
+        assert!(!e1.message.contains("TOPSECRET"), "{}", e1.message);
+        assert!(e1.message.contains("<masked>"), "{}", e1.message);
+
+        // check_args enum error quoting secret
+        let e2 = r
+            .call((), "demo.fail", json!({"mode": "TOPSECRET"}))
+            .await
+            .unwrap_err();
+        assert!(!e2.message.contains("TOPSECRET"), "{}", e2.message);
+        assert!(e2.message.contains("<masked>"), "{}", e2.message);
+
+        // guard error
+        let e3 = r
+            .call((), "demo.fail", json!({"mode": "guard_fail"}))
+            .await
+            .unwrap_err();
+        assert!(!e3.message.contains("TOPSECRET"), "{}", e3.message);
+        assert!(e3.message.contains("<masked>"), "{}", e3.message);
+
+        // gate error
+        let e4 = r.call((), "demo.gated", json!({})).await.unwrap_err();
+        assert!(!e4.message.contains("TOPSECRET"), "{}", e4.message);
+        assert!(e4.message.contains("<masked>"), "{}", e4.message);
+
+        // handler error (without gate blocking)
+        let mut r2: Registry<()> = Registry::new();
+        r2.register(FnDesc::new("demo.err", Effect::Reads), |(), _| async {
+            Err(CallError::runtime("boom TOPSECRET").with_hint("hint TOPSECRET"))
+        });
+        r2.on_error(Arc::new(|(), mut e| {
+            e.message = e.message.replace("TOPSECRET", "<masked>");
+            e.hint = e.hint.replace("TOPSECRET", "<masked>");
+            e
+        }));
+        let e5 = r2.call((), "demo.err", json!({})).await.unwrap_err();
+        assert_eq!(e5.message, "boom <masked>");
+        assert_eq!(e5.hint, "hint <masked>");
+
+        // Observer never received an unmasked secret.
+        let seen = observed.lock().unwrap();
+        assert!(!seen.is_empty());
+        for msg in seen.iter() {
+            assert!(!msg.contains("TOPSECRET"), "observer leaked: {msg}");
+        }
+    }
+
+    #[test]
+    fn with_secret_call_scopes_and_restores_on_unwind() {
+        assert!(!call_carries_secret());
+        with_secret_call(true, || {
+            assert!(call_carries_secret());
+            with_secret_call(false, || {
+                assert!(!call_carries_secret());
+            });
+            assert!(call_carries_secret());
+        });
+        assert!(!call_carries_secret());
+
+        let res = std::panic::catch_unwind(|| {
+            with_secret_call(true, || {
+                assert!(call_carries_secret());
+                panic!("boom");
+            });
+        });
+        assert!(res.is_err());
+        assert!(!call_carries_secret());
     }
 }

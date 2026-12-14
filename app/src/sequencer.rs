@@ -38,6 +38,34 @@ const LOCATIONS: [&str; 5] = [
 /// Pages of sequencer job rows read by Save tokens….
 const ROWS_PAGE: i64 = 1000;
 
+/// Which input tab produced [`SequencerView::report`], so Export → Tokens (.txt)… matches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportSource {
+    Job(i64),
+    Manual,
+    History,
+}
+
+/// Whether the Cookie dropdown (from Live capture's response) is active instead of the free-text
+/// cookie name input.
+fn use_cookie_dropdown(tab: usize, cookies: &[String]) -> bool {
+    tab == 0 && !cookies.is_empty()
+}
+
+/// `job.rows` arguments for exporting raw captured sequencer tokens.
+fn token_rows_args(job: i64, after: Option<i64>) -> Value {
+    let mut args = json!({
+        "job": job.to_string(),
+        "sort": "n",
+        "limit": ROWS_PAGE,
+        "reveal": true,
+    });
+    if let Some(c) = after {
+        args["after"] = json!(c);
+    }
+    args
+}
+
 /// The cookie names a response sets.
 fn set_cookie_names(msg: &Message) -> Vec<String> {
     let mut names: Vec<String> = msg
@@ -95,6 +123,7 @@ pub(super) struct SequencerView {
     job_state: String,
     job_progress: (i64, i64),
     report: Option<Value>,
+    report_source: Option<ReportSource>,
     task: Option<Task<()>>,
     cookie_task: Option<Task<()>>,
     file_task: Option<Task<()>>,
@@ -159,6 +188,7 @@ impl SequencerView {
             job_state: String::new(),
             job_progress: (0, 0),
             report: None,
+            report_source: None,
             task: None,
             cookie_task: None,
             file_task: None,
@@ -184,6 +214,7 @@ impl SequencerView {
         self.job = None;
         self.job_state.clear();
         self.report = None;
+        self.report_source = None;
         self.task = None;
         self.cookie_task = None;
         self.file_task = None;
@@ -204,7 +235,10 @@ impl SequencerView {
                 self.update_table(cx);
                 self.load_cookies(window, cx);
             }
-            Handoff::WebSocket(_) | Handoff::Request { .. } | Handoff::RepeaterTab(_) => {}
+            Handoff::WebSocket(_)
+            | Handoff::Request { .. }
+            | Handoff::RepeaterTab(_)
+            | Handoff::Bytes(_) => {}
             Handoff::Text(text) => {
                 self.tab = 1;
                 self.tokens
@@ -281,13 +315,17 @@ impl SequencerView {
             }
         };
         let (key, value) = match self.location {
-            0 => match self.cookies.get(self.cookie) {
+            0 => match self.cookies.get(self.cookie).filter(|_| self.tab == 0) {
                 Some(name) => ("cookie", name.clone()),
                 None => (
                     "cookie",
                     need(
                         text(&self.cookie_name),
-                        "The response sets no cookie: enter a cookie name or pick another token location.",
+                        if self.tab == 0 {
+                            "The response sets no cookie: enter a cookie name or pick another token location."
+                        } else {
+                            "Enter a cookie name or pick another token location."
+                        },
                     )?,
                 ),
             },
@@ -339,7 +377,7 @@ impl SequencerView {
         };
         args.insert("host".into(), json!(host));
         args.insert("limit".into(), json!(limit));
-        self.analyze(Value::Object(args), window, cx);
+        self.analyze(Value::Object(args), ReportSource::History, window, cx);
     }
 
     /// Pause, resume or stop the capture job.
@@ -380,29 +418,32 @@ impl SequencerView {
         ));
     }
 
-    /// Tokens (.txt): every token the capture job collected (else the pasted sample), one per
-    /// line.
+    /// Tokens (.txt): every token from the source that produced the current report, one per line.
     fn save_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab == 2 {
-            self.error = Some("From history analysis has no token list to export.".into());
-            cx.notify();
-            return;
-        }
-        let Some(job) = self.job.filter(|_| self.tab == 0) else {
-            let text = self.tokens.read(cx).value().to_string();
-            self.save_task = Some(shared::save_as(
-                window,
-                cx,
-                "sequencer-tokens.txt",
-                move |_| async move { Ok(text) },
-                |view: &mut Self, result, _, _| {
-                    view.save_task = None;
-                    if let Err(e) = result {
-                        view.error = Some(format!("Save tokens: {e}"));
-                    }
-                },
-            ));
-            return;
+        let job = match self.report_source {
+            Some(ReportSource::History) => {
+                self.error = Some("From history analysis has no token list to export.".into());
+                cx.notify();
+                return;
+            }
+            Some(ReportSource::Manual) => {
+                let text = self.tokens.read(cx).value().to_string();
+                self.save_task = Some(shared::save_as(
+                    window,
+                    cx,
+                    "sequencer-tokens.txt",
+                    move |_| async move { Ok(text) },
+                    |view: &mut Self, result, _, _| {
+                        view.save_task = None;
+                        if let Err(e) = result {
+                            view.error = Some(format!("Save tokens: {e}"));
+                        }
+                    },
+                ));
+                return;
+            }
+            Some(ReportSource::Job(job)) => job,
+            None => return,
         };
         self.save_task = Some(shared::save_as(
             window,
@@ -412,10 +453,7 @@ impl SequencerView {
                 let mut out = String::new();
                 let mut after: Option<i64> = None;
                 loop {
-                    let mut args = json!({"job": job.to_string(), "sort": "n", "limit": ROWS_PAGE});
-                    if let Some(c) = after {
-                        args["after"] = json!(c);
-                    }
+                    let args = token_rows_args(job, after);
                     let page: Value = super::live::call(&mut api, false, "job.rows", args).await?;
                     let items = page["items"].as_array().cloned().unwrap_or_default();
                     for row in &items {
@@ -470,6 +508,7 @@ impl SequencerView {
         }
         self.error = None;
         self.report = None;
+        self.report_source = None;
         self.task = Some(shared::request(
             window,
             cx,
@@ -520,7 +559,12 @@ impl SequencerView {
         self.job_progress = (job.done, job.planned);
         if was_running && job.state != "running" && job.state != "paused" {
             if job.error.is_empty() {
-                self.analyze(json!({"job": job.id.to_string()}), window, cx);
+                self.analyze(
+                    json!({"job": job.id.to_string()}),
+                    ReportSource::Job(job.id),
+                    window,
+                    cx,
+                );
             } else {
                 self.error = Some(job.error.clone());
             }
@@ -529,10 +573,16 @@ impl SequencerView {
     }
 
     /// `seq.analyze` with `args` and every position (`full`).
-    fn analyze(&mut self, mut args: Value, window: &mut Window, cx: &mut Context<Self>) {
+    fn analyze(
+        &mut self,
+        mut args: Value,
+        source: ReportSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         args["full"] = json!(true);
         // Without a job or pasted tokens, seq.analyze reads recorded traffic: a read-write call.
-        let rw = args.get("job").is_none() && args.get("tokens").is_none();
+        let rw = matches!(source, ReportSource::History);
         self.error = None;
         self.task = Some(shared::request(
             window,
@@ -540,10 +590,13 @@ impl SequencerView {
             rw,
             "seq.analyze",
             args,
-            |view: &mut Self, result: Result<Value, String>, _, _| {
+            move |view: &mut Self, result: Result<Value, String>, _, _| {
                 view.task = None;
                 match result {
-                    Ok(report) => view.report = Some(report),
+                    Ok(report) => {
+                        view.report = Some(report);
+                        view.report_source = Some(source);
+                    }
                     Err(e) => view.error = Some(e),
                 }
             },
@@ -574,29 +627,26 @@ impl SequencerView {
         v_flex()
             .gap_2()
             .child(widgets::heading("Token location within response", cx))
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(location(0))
-                    .child(if cookies.is_empty() {
-                        div()
-                            .w(px(200.))
-                            .child(widgets::input(&self.cookie_name, "Cookie name", cx))
-                            .into_any_element()
-                    } else {
-                        widgets::choice_list(
-                            "seq-cookie",
-                            cookies,
-                            self.cookie,
-                            cx,
-                            |view: &mut Self, i, _, cx| {
-                                view.cookie = i;
-                                cx.notify();
-                            },
-                        )
+            .child(h_flex().gap_3().child(location(0)).child(
+                if !use_cookie_dropdown(self.tab, &self.cookies) {
+                    div()
+                        .w(px(200.))
+                        .child(widgets::input(&self.cookie_name, "Cookie name", cx))
                         .into_any_element()
-                    }),
-            )
+                } else {
+                    widgets::choice_list(
+                        "seq-cookie",
+                        cookies,
+                        self.cookie,
+                        cx,
+                        |view: &mut Self, i, _, cx| {
+                            view.cookie = i;
+                            cx.notify();
+                        },
+                    )
+                    .into_any_element()
+                },
+            ))
             .child(row(1, &self.form_field, "Form field name", Some(200.)))
             .child(row(2, &self.header, "Response header name", Some(200.)))
             .child(row(3, &self.pointer, "JSON pointer", Some(200.)))
@@ -624,6 +674,9 @@ impl SequencerView {
                                 {
                                     view.requests.remove(i);
                                 }
+                                view.cookie_task = None;
+                                view.cookies.clear();
+                                view.cookie = 0;
                                 view.update_table(cx);
                             })),
                     )
@@ -634,6 +687,9 @@ impl SequencerView {
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.requests.clear();
                                 view.selected = None;
+                                view.cookie_task = None;
+                                view.cookies.clear();
+                                view.cookie = 0;
                                 view.update_table(cx);
                             })),
                     ),
@@ -711,7 +767,12 @@ impl SequencerView {
                                         .tooltip("Analyze the tokens collected so far")
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             if let Some(job) = view.job {
-                                                view.analyze(json!({"job": job.to_string()}), window, cx);
+                                                view.analyze(
+                                                    json!({"job": job.to_string()}),
+                                                    ReportSource::Job(job),
+                                                    window,
+                                                    cx,
+                                                );
                                             }
                                         })),
                                 ),
@@ -773,13 +834,19 @@ impl SequencerView {
                                 view.file_task = Some(shared::pick_file(
                                     window,
                                     cx,
-                                    |view: &mut Self, result, window, cx| match result {
-                                        Ok(bytes) => {
-                                            let text = String::from_utf8_lossy(&bytes).into_owned();
-                                            view.tokens
-                                                .update(cx, |t, cx| t.set_value(text, window, cx));
+                                    |view: &mut Self, result, window, cx| {
+                                        view.file_task = None;
+                                        match result {
+                                            Ok(Some(bytes)) => {
+                                                let text =
+                                                    String::from_utf8_lossy(&bytes).into_owned();
+                                                view.tokens.update(cx, |t, cx| {
+                                                    t.set_value(text, window, cx)
+                                                });
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => view.error = Some(e),
                                         }
-                                        Err(e) => view.error = Some(e),
                                     },
                                 ));
                             },
@@ -796,7 +863,12 @@ impl SequencerView {
                                     cx.notify();
                                     return;
                                 }
-                                view.analyze(json!({"tokens": tokens}), window, cx);
+                                view.analyze(
+                                    json!({"tokens": tokens}),
+                                    ReportSource::Manual,
+                                    window,
+                                    cx,
+                                );
                             })),
                     ),
             )
@@ -914,17 +986,21 @@ impl SequencerView {
                     .child({
                         use gpui::component::menu::{DropdownMenu, PopupMenuItem};
                         let (a, b) = (cx.weak_entity(), cx.weak_entity());
+                        let tokens_disabled =
+                            matches!(self.report_source, Some(ReportSource::History) | None);
                         widgets::button("seq-export", "Export", cx)
                             .ghost()
                             .dropdown_caret(true)
                             .disabled(self.save_task.is_some())
                             .dropdown_menu(move |menu, _, _| {
                                 let (a, b) = (a.clone(), b.clone());
-                                menu.item(PopupMenuItem::new("Tokens (.txt)…").on_click(
-                                    move |_, window, cx| {
-                                        let _ = a.update(cx, |v, cx| v.save_tokens(window, cx));
-                                    },
-                                ))
+                                menu.item(
+                                    PopupMenuItem::new("Tokens (.txt)…")
+                                        .disabled(tokens_disabled)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = a.update(cx, |v, cx| v.save_tokens(window, cx));
+                                        }),
+                                )
                                 .item(
                                     PopupMenuItem::new("Analysis (.json)…").on_click(
                                         move |_, window, cx| {
@@ -1191,5 +1267,23 @@ mod tests {
             form_regex("csrf.token"),
             r#"name="csrf\.token"[^>]*value="([^"]*)""#
         );
+    }
+
+    #[test]
+    fn token_export_and_cookie_dropdown_scope() {
+        let first = token_rows_args(7, None);
+        assert_eq!(
+            first,
+            json!({"job": "7", "sort": "n", "limit": ROWS_PAGE, "reveal": true})
+        );
+        let next = token_rows_args(7, Some(100));
+        assert_eq!(next["after"], 100);
+        assert_eq!(next["reveal"], true);
+
+        let cookies = vec!["sid".to_owned()];
+        assert!(use_cookie_dropdown(0, &cookies));
+        assert!(!use_cookie_dropdown(0, &[]));
+        assert!(!use_cookie_dropdown(1, &cookies));
+        assert!(!use_cookie_dropdown(2, &cookies));
     }
 }

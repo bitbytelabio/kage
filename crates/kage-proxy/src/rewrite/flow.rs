@@ -803,20 +803,16 @@ impl Sink {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key_of(flow));
-        let (origin, parent_id, replay_nonce) = match replay {
-            Some(info) => (info.origin, info.parent_id, info.nonce),
-            None => (
-                crate::origin::PROXY.to_owned(),
-                String::new(),
-                String::new(),
-            ),
+        let (origin, parent_id, replay_tx) = match replay {
+            Some(info) => (info.origin, info.parent_id, info.replay_tx),
+            None => (crate::origin::PROXY.to_owned(), String::new(), None),
         };
         RecordMeta {
             origin,
             tag: self.conn_tag(flow),
             parent_id,
             fp: flow_fingerprint(flow),
-            replay_nonce,
+            replay_tx,
             annotation: self
                 .t
                 .upgrade()
@@ -824,15 +820,7 @@ impl Sink {
                 .unwrap_or_default(),
             proto: flow.request.proto.clone(),
             // Through an upstream proxy this is the proxy's address.
-            ip: flow
-                .conn_context
-                .server_conn
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .and_then(|s| s.remote_addr)
-                .map(|a| a.ip().to_string())
-                .unwrap_or_default(),
+            ip: flow_server_ip(flow),
         }
     }
 
@@ -916,6 +904,10 @@ impl Sink {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(fk);
+    }
+
+    pub(crate) fn forget_flow_by_ref(&self, flow: &Flow) {
+        self.forget_flow(&key_of(flow));
     }
 
     fn apply_response(
@@ -1087,9 +1079,16 @@ impl Sink {
         t: &Traffic,
         f: &Flow,
         kind: &str,
-    ) -> (RequestView, ResponseView, Vec<TraceLine>, ApplyResult) {
+    ) -> (
+        RequestView,
+        ResponseView,
+        Vec<TraceLine>,
+        ApplyResult,
+        Option<NonceInfo>,
+    ) {
         let fk = key_of(f);
-        self.replays
+        let replay = self
+            .replays
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&fk);
@@ -1108,7 +1107,7 @@ impl Sink {
             } else {
                 ResponseView::default()
             };
-            return (rq, rs, Vec::new(), ApplyResult::default());
+            return (rq, rs, Vec::new(), ApplyResult::default(), replay);
         }
         let snap = t.snaps.take(fk);
         let (set, hooks) = if let Some(ref s) = snap {
@@ -1146,7 +1145,7 @@ impl Sink {
                 },
             );
             lines.extend(res.lines.clone());
-            return (rq, rs, lines, res);
+            return (rq, rs, lines, res, replay);
         }
 
         let total_rules = set
@@ -1156,7 +1155,7 @@ impl Sink {
                 .as_deref()
                 .map_or(0, |h| h.len(PHASE_REQUEST) + h.len(PHASE_RESPONSE));
         if total_rules == 0 {
-            return (rq, rs, lines, ApplyResult::default());
+            return (rq, rs, lines, ApplyResult::default(), replay);
         }
         if rewrite::header_get(&cur.header, "Upgrade").is_empty() {
             cur.header
@@ -1188,8 +1187,20 @@ impl Sink {
             },
         );
         lines.extend(r.lines);
-        (rq, rs, lines, ApplyResult::default())
+        (rq, rs, lines, ApplyResult::default(), replay)
     }
+}
+
+/// Address of the upstream server `flow` connected to, or `""` when unknown.
+pub(crate) fn flow_server_ip(flow: &Flow) -> String {
+    flow.conn_context
+        .server_conn
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|s| s.remote_addr)
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default()
 }
 
 impl Addon for Sink {

@@ -203,7 +203,7 @@ fn flatten_req_opts(mut v: Value) -> Value {
     let Some(Value::Object(r)) = m.get_mut("req") else {
         return v;
     };
-    let request = r.contains_key("url") || r.contains_key("raw");
+    let request = (r.contains_key("url") || r.contains_key("raw")) && !r.contains_key("from");
     let keys: Vec<String> = r
         .keys()
         .filter(|k| !request || !REQUEST_KEYS.contains(&k.as_str()))
@@ -220,6 +220,106 @@ fn flatten_req_opts(mut v: Value) -> Value {
         m.entry(k).or_insert(val);
     }
     v
+}
+
+/// Length of a `{{...}}` placeholder span starting at `s`, requiring non-empty interior with
+/// no nested braces or whitespace.
+fn placeholder_len(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix("{{")?;
+    let mut len = 0;
+    for (i, c) in rest.char_indices() {
+        if c == '}' {
+            return (rest[i..].starts_with("}}") && len > 0).then_some(2 + i + 2);
+        }
+        if c == '{' || c.is_whitespace() {
+            return None;
+        }
+        len += c.len_utf8();
+    }
+    None
+}
+
+/// Replaces `url`'s path (and query when `new_path` contains `?`) while preserving `{{...}}`
+/// placeholders verbatim — including a leading `{{...}}` origin such as `{{env:base}}/old`.
+fn replace_url_path(url: &str, new_path: &str) -> Result<String, url::ParseError> {
+    const DUMMY_ORIGIN: &str = "http://kage-ph-origin.invalid";
+    let trimmed = url.trim();
+    let mut next_idx = 0usize;
+    let mut make_sentinel = |lower_only: bool| -> String {
+        loop {
+            let s = if lower_only {
+                format!("kgph{next_idx}end")
+            } else {
+                format!("__KGPH{next_idx}__")
+            };
+            next_idx += 1;
+            if !trimmed.contains(&s) && !new_path.contains(&s) {
+                return s;
+            }
+        }
+    };
+    let mut swaps: Vec<(String, String)> = Vec::new();
+    let mut swap_placeholders = |input: &str, lower_only: bool| -> String {
+        if !input.contains("{{") {
+            return input.to_owned();
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0;
+        while i < input.len() {
+            if input[i..].starts_with("{{")
+                && let Some(len) = placeholder_len(&input[i..])
+            {
+                let ph = &input[i..i + len];
+                let sentinel = make_sentinel(lower_only);
+                out.push_str(&sentinel);
+                swaps.push((sentinel, ph.to_owned()));
+                i += len;
+                continue;
+            }
+            let ch = input[i..].chars().next().expect("non-empty slice");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    };
+    let (origin_ph, url_rest) = if trimmed.starts_with("{{")
+        && let Some(len) = placeholder_len(trimmed)
+        && {
+            let after = &trimmed[len..];
+            after.is_empty()
+                || after.starts_with('/')
+                || after.starts_with('?')
+                || after.starts_with('#')
+                || (after.starts_with(':') && !after.starts_with("://"))
+        } {
+        (Some(&trimmed[..len]), &trimmed[len..])
+    } else {
+        (None, trimmed)
+    };
+    let url_swapped = match origin_ph {
+        Some(_) => format!("{DUMMY_ORIGIN}{}", swap_placeholders(url_rest, false)),
+        None => swap_placeholders(url_rest, true),
+    };
+    let path_swapped = swap_placeholders(new_path, false);
+
+    let mut u = url::Url::parse(&url_swapped)?;
+    match path_swapped.split_once('?') {
+        Some((path, q)) => {
+            u.set_path(path);
+            u.set_query(Some(q));
+        }
+        None => u.set_path(&path_swapped),
+    }
+    let mut out = u.to_string();
+    if let Some(orig) = origin_ph
+        && let Some(rest) = out.strip_prefix(DUMMY_ORIGIN)
+    {
+        out = format!("{orig}{rest}");
+    }
+    for (sentinel, ph) in swaps {
+        out = out.replace(&sentinel, &ph);
+    }
+    Ok(out)
 }
 
 /// Builds the draft from `req`, `from` (+ patches) or `url`.
@@ -252,13 +352,21 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
             ..Draft::default()
         }
     };
-    // On a recorded request only the caller's edits may name placeholders: vault values are
-    // expanded here, the others (OAST, mail) noted to be filled in at send.
+    // On a recorded request only the caller's edits may name placeholders: collect non-vault
+    // placeholders from the unexpanded edit BEFORE expanding vault values so literal `{{...}}`
+    // inside a vault secret is never rescanned or double-expanded at send time.
     let recorded = d.recorded;
     let mut noted: Vec<String> = Vec::new();
     let mut mine = |t: String| -> Result<String, CallError> {
         if !recorded {
             return Ok(t);
+        }
+        for p in kage_vault::template::placeholders(&t) {
+            let vault =
+                p.starts_with("{{acct:") || p.starts_with("{{secret:") || p.starts_with("{{env:");
+            if !vault && !noted.iter().any(|x| x == p) {
+                noted.push(p.to_owned());
+            }
         }
         let e = super::expand::expand_kinds(
             cx,
@@ -267,11 +375,6 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
             super::expand::Kinds::VaultOnly,
         )?;
         cx.s.remember_secrets(&e.secrets);
-        for p in kage_vault::template::placeholders(&e.text) {
-            if !noted.iter().any(|x| x == p) {
-                noted.push(p.to_owned());
-            }
-        }
         Ok(e.text)
     };
     if let Some(m) = a.str("method") {
@@ -281,21 +384,14 @@ pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
         d.url = mine(u)?;
     }
     if let Some(p) = a.str("path").map(&mut mine).transpose()? {
-        let mut u = url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("url: {e}")))?;
-        match p.split_once('?') {
-            Some((path, q)) => {
-                u.set_path(path);
-                u.set_query(Some(q));
-            }
-            None => u.set_path(&p),
-        }
-        d.url = u.to_string();
+        d.url = replace_url_path(&d.url, &p).map_err(|e| CallError::usage(format!("url: {e}")))?;
     }
-    // A new body is framed by the sender: a recorded length or chunked coding would lie.
+    // A new body is framed by the sender: a recorded length, chunked coding or compression would lie.
     if a.get("body").is_some() {
         d.headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("content-length")
                 && !k.eq_ignore_ascii_case("transfer-encoding")
+                && !k.eq_ignore_ascii_case("content-encoding")
         });
     }
     for (k, v) in header_list(a, "set_header") {
@@ -397,24 +493,40 @@ pub(crate) fn fingerprint(headers: &[(String, String)], body: &[u8]) -> Value {
     fp
 }
 
-/// Decoded body, status and content type of a recorded response.
-fn response_of(cx: &Cx, id: &str) -> Result<(u16, String, Vec<u8>), CallError> {
-    let meta = cx.d.traffic.meta(id).map_err(proxy_err)?;
+/// Decoded body, status (0 for requests) and content type of one side of a recorded exchange.
+fn part_of(cx: &Cx, id: &str, side: BodySide) -> Result<(u16, String, Vec<u8>), CallError> {
+    let (status, content_type) = match side {
+        BodySide::Resp => {
+            let meta = cx.d.traffic.meta(id).map_err(proxy_err)?;
+            (u16::try_from(meta.status).unwrap_or(0), meta.content_type)
+        }
+        BodySide::Req => {
+            let parts = cx.d.traffic.exchange_parts(id).map_err(proxy_err)?;
+            let ct = parts
+                .req_head
+                .lines()
+                .skip(1)
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-type")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap_or_default();
+            (0, ct)
+        }
+    };
     let b =
         cx.d.traffic
-            .read_body(id, BodySide::Resp, true, 0, DIFF_BODY)
+            .read_body(id, side, true, 0, DIFF_BODY)
             .map_err(proxy_err)?;
-    Ok((
-        u16::try_from(meta.status).unwrap_or(0),
-        meta.content_type,
-        b.data,
-    ))
+    Ok((status, content_type, b.data))
 }
 
-/// `kage_diff::compare` of two recorded responses.
-pub(crate) fn diff_ids(cx: &Cx, a: &str, b: &str) -> Result<Value, CallError> {
-    let (sa, ca, ba) = response_of(cx, a)?;
-    let (sb, cb, bb) = response_of(cx, b)?;
+/// `kage_diff::compare` of two recorded exchanges on `side`.
+fn diff_ids_side(cx: &Cx, a: &str, b: &str, side: BodySide) -> Result<Value, CallError> {
+    let (sa, ca, ba) = part_of(cx, a, side)?;
+    let (sb, cb, bb) = part_of(cx, b, side)?;
     let r = kage_diff::compare(
         &kage_diff::Resp {
             status: sa,
@@ -430,6 +542,11 @@ pub(crate) fn diff_ids(cx: &Cx, a: &str, b: &str) -> Result<Value, CallError> {
     let mut v = serde_json::to_value(&r).unwrap_or_default();
     v["similarity"] = json!((r.similarity * 1000.0).round() / 1000.0);
     Ok(v)
+}
+
+/// `kage_diff::compare` of two recorded responses.
+pub(crate) fn diff_ids(cx: &Cx, a: &str, b: &str) -> Result<Value, CallError> {
+    diff_ids_side(cx, a, b, BodySide::Resp)
 }
 
 /// A session's `budget.requests` cap. A cap above i64::MAX is as good as none, but still a
@@ -550,33 +667,11 @@ pub(crate) struct SendOpts {
     pub(crate) profile: Option<String>,
 }
 
-/// Sends a draft as the session (placeholders expanded, budget spent) and returns the
-/// replay result and the expansion's probes.
-pub(crate) async fn send_draft(
-    cx: &Cx,
-    d: Draft,
-    o: SendOpts,
-) -> Result<(ReplayResult, Probes, String), CallError> {
-    let SendOpts {
-        persona,
-        mode,
-        http,
-        hooks,
-        origin,
-        timeout,
-        rps,
-        after_persona,
-        raw_verbatim,
-        refresh,
-        profile,
-    } = o;
-    let rps = rps.or(cx.rps);
-    // When `raw_verbatim` is set (e.g. `scan.probe`), `d.raw` is already expanded and sent
-    // verbatim; recorded `d.url`/`d.body`/`d.headers` are not sent, so do not create orphan
-    // OAST probes or expand target-written placeholders in them.
-    let probes = if raw_verbatim {
-        Probes::default()
-    } else if d.recorded {
+/// Expands placeholders in `d` once (minting any OAST probes, normalizing `raw` head line
+/// endings and updating `Content-Length` if expansion changed body length) and returns an
+/// already-expanded `Draft` (`recorded: true, placeholders: []`) plus its `Probes`.
+async fn prepare_draft(cx: &Cx, d: Draft) -> Result<(Draft, Probes), CallError> {
+    let probes = if d.recorded {
         // Only the caller's own placeholders: never one the target wrote.
         let texts: Vec<&str> = d.placeholders.iter().map(String::as_str).collect();
         oast_probes(cx, &texts).await?
@@ -591,7 +686,7 @@ pub(crate) async fn send_draft(
     };
     let cx2 = cx.clone();
     let probes2 = probes.clone();
-    let (req, secrets) = tokio::task::spawn_blocking(move || -> Result<_, CallError> {
+    let (expanded, secrets) = tokio::task::spawn_blocking(move || -> Result<_, CallError> {
         let mut secrets = Vec::new();
         let kinds = if d.recorded {
             super::expand::Kinds::Only(&d.placeholders)
@@ -603,69 +698,30 @@ pub(crate) async fn send_draft(
             secrets.extend(e.secrets);
             Ok(e.text)
         };
-        let (url, body, headers) = if raw_verbatim {
-            let headers = d
-                .headers
-                .into_iter()
-                .map(|(name, value)| ReplayHeader { name, value })
-                .collect();
-            (d.url, d.body, headers)
-        } else {
-            let url = ex(&d.url)?;
-            // A body that is not text is sent byte-exact, never expanded.
-            let body = match std::str::from_utf8(&d.body) {
-                Ok(t) => ex(t)?.into_bytes(),
-                Err(_) => d.body.clone(),
-            };
-            let mut headers = Vec::with_capacity(d.headers.len());
-            for (k, v) in &d.headers {
-                headers.push(ReplayHeader {
-                    name: k.clone(),
-                    value: ex(v)?,
-                });
-            }
-            (url, body, headers)
+        let url = ex(&d.url)?;
+        // A body that is not text is sent byte-exact, never expanded.
+        let body = match std::str::from_utf8(&d.body) {
+            Ok(t) => ex(t)?.into_bytes(),
+            Err(_) => d.body.clone(),
         };
+        let mut headers = Vec::with_capacity(d.headers.len());
+        for (k, v) in &d.headers {
+            headers.push((k.clone(), ex(v)?));
+        }
         let raw = match &d.raw {
-            Some(r) if raw_verbatim => Some(r.clone().into_bytes()),
-            Some(r) => Some(wire_raw(r, &ex(r)?).into_bytes()),
+            Some(r) => Some(wire_raw(r, &ex(r)?)),
             None => None,
         };
-        let url = if raw.is_some() {
-            raw_dial_url(&url)
-        } else {
-            url
-        };
-        let mode = if raw.is_some() && mode == ReplayMode::Proxy {
-            ReplayMode::Raw
-        } else {
-            mode
-        };
         Ok((
-            ReplayRequest {
-                method: d.method.clone(),
+            Draft {
+                method: d.method,
                 url,
                 headers,
                 body,
-                apply_rules: hooks,
-                mode,
-                http_version: http,
+                parent: d.parent,
                 raw,
-                macro_gate: (persona.is_some() && refresh)
-                    .then(|| super::persona::macro_gate(&cx2)),
-                macro_expand: persona
-                    .is_some()
-                    .then(|| super::persona::macro_expand(&cx2)),
-                macro_browser: persona
-                    .is_some()
-                    .then(|| super::browser_login::macro_browser(&cx2)),
-                persona,
-                profile,
-                parent_id: d.parent.clone(),
-                tag: cx2.s.tag.clone(),
-                origin,
-                after_persona,
-                ..ReplayRequest::default()
+                recorded: true,
+                placeholders: Vec::new(),
             },
             secrets,
         ))
@@ -673,8 +729,69 @@ pub(crate) async fn send_draft(
     .await
     .map_err(|e| CallError::runtime(e.to_string()))??;
     cx.s.remember_secrets(&secrets);
-    let mut req = req;
-    let url = req.url.clone();
+    Ok((expanded, probes))
+}
+
+/// Sends an already-prepared draft (zero placeholder expansion) and returns the replay result,
+/// its probes, and the dialed URL.
+async fn send_prepared(
+    cx: &Cx,
+    d: Draft,
+    probes: Probes,
+    o: SendOpts,
+) -> Result<(ReplayResult, Probes, String), CallError> {
+    let SendOpts {
+        persona,
+        mode,
+        http,
+        hooks,
+        origin,
+        timeout,
+        rps,
+        after_persona,
+        raw_verbatim: _,
+        refresh,
+        profile,
+    } = o;
+    let rps = rps.or(cx.rps);
+    let headers: Vec<ReplayHeader> = d
+        .headers
+        .into_iter()
+        .map(|(name, value)| ReplayHeader { name, value })
+        .collect();
+    let raw = d.raw.map(String::into_bytes);
+    let url = if raw.is_some() {
+        raw_dial_url(&d.url)
+    } else {
+        d.url
+    };
+    let mode = if raw.is_some() && mode == ReplayMode::Proxy {
+        ReplayMode::Raw
+    } else {
+        mode
+    };
+    let mut req = ReplayRequest {
+        method: d.method,
+        url: url.clone(),
+        headers,
+        body: d.body,
+        apply_rules: hooks,
+        mode,
+        http_version: http,
+        raw,
+        macro_gate: (persona.is_some() && refresh).then(|| super::persona::macro_gate(cx)),
+        macro_expand: persona.is_some().then(|| super::persona::macro_expand(cx)),
+        macro_browser: persona
+            .is_some()
+            .then(|| super::browser_login::macro_browser(cx)),
+        persona,
+        profile,
+        parent_id: d.parent,
+        tag: cx.s.tag.clone(),
+        origin,
+        after_persona,
+        ..ReplayRequest::default()
+    };
     crate::egress::check(cx, &url).await?;
     // A raw request goes where its own request line and Host say: that URL is checked too.
     if let Some(raw) = &req.raw {
@@ -720,11 +837,19 @@ pub(crate) async fn send_draft(
             req.mode = ReplayMode::Auto;
         }
     }
+    if let Some(p) = &req.persona {
+        cx.d.traffic
+            .sessions()
+            .snapshot(p)
+            .ok_or_else(|| CallError::not_found(format!("persona {p}")))?;
+    }
     // A paused job spends nothing until it resumes.
     if let Some(j) = &cx.job {
         j.gate().await?;
     }
-    spend_async(cx, 1).await?;
+    let pool =
+        cx.d.pools
+            .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
     let host = url::Url::parse(&url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
@@ -732,12 +857,12 @@ pub(crate) async fn send_draft(
     // Pace before taking a pool concurrency permit so pacer sleeps never hold a pool slot.
     if !host.is_empty() {
         let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
-        cx.d.pacer.acquire(&host, rps).await;
+        cx.d.pacer
+            .acquire_ctl(&host, rps, cx.job.as_deref())
+            .await?;
     }
-    let pool =
-        cx.d.pools
-            .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))?;
     let _permit = pool.acquire(&host, cx.job.as_deref()).await?;
+    spend_async(cx, 1).await?;
     let deadline = tokio::time::Instant::now() + timeout;
     let res =
         cx.d.traffic
@@ -766,6 +891,24 @@ pub(crate) async fn send_draft(
         );
     }
     Ok((res, probes, url))
+}
+
+/// Sends a draft as the session (placeholders expanded, budget spent) and returns the
+/// replay result and the expansion's probes.
+pub(crate) async fn send_draft(
+    cx: &Cx,
+    d: Draft,
+    o: SendOpts,
+) -> Result<(ReplayResult, Probes, String), CallError> {
+    // When `raw_verbatim` is set (e.g. `scan.probe`), `d.raw` is already expanded and sent
+    // verbatim; recorded `d.url`/`d.body`/`d.headers` are not sent, so do not create orphan
+    // OAST probes or expand target-written placeholders in them.
+    let (prepared, probes) = if o.raw_verbatim {
+        (d, Probes::default())
+    } else {
+        prepare_draft(cx, d).await?
+    };
+    send_prepared(cx, prepared, probes, o).await
 }
 
 /// Bytes `http::Uri` refuses in a path or query (plus the WHATWG path set); `%`, `?` and `#`
@@ -971,30 +1114,58 @@ fn shared_endpoint(endpoints: &[String]) -> Result<String, CallError> {
     Ok(first)
 }
 
-/// A group item's request text as sent: placeholders expanded (on a recorded request only the
-/// caller's), head lines CRLF, and its `scheme://host:port`.
-async fn group_text(cx: &Cx, d: &Draft) -> Result<(String, String), CallError> {
-    let (text, endpoint) = super::redirects::raw_request(d)?;
-    let probes = if d.recorded {
-        let texts: Vec<&str> = d.placeholders.iter().map(String::as_str).collect();
-        oast_probes(cx, &texts).await?
+/// Parses an HTTP/1.1 redirect request into a structured [`Draft`] (`raw: None`, framing
+/// headers stripped) so proxy-mode sends with `hooks: true` can follow redirects.
+fn structured_redirect_draft(next: &str, next_url: String, parent: String) -> Draft {
+    let (head, body) = split_head(next);
+    let mut lines = head.lines();
+    let method = lines
+        .next()
+        .and_then(|l| l.split_whitespace().next())
+        .filter(|m| !m.is_empty())
+        .unwrap_or("GET")
+        .to_owned();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("host")
+                && !k.eq_ignore_ascii_case("content-length")
+                && !k.eq_ignore_ascii_case("transfer-encoding")
+        })
+        .collect();
+    Draft {
+        method,
+        url: next_url,
+        headers,
+        body: body.unwrap_or_default().as_bytes().to_vec(),
+        parent,
+        raw: None,
+        recorded: true,
+        placeholders: Vec::new(),
+    }
+}
+
+/// Per-hop replay mode/profile for redirect following: downgrades `Fingerprint` to `Raw`
+/// without a profile when an `https://` target redirects to plain `http://`.
+fn redirect_hop_mode(
+    mode: ReplayMode,
+    profile: Option<String>,
+    url: &str,
+) -> (ReplayMode, Option<String>) {
+    if mode == ReplayMode::Fingerprint && !url.trim().to_ascii_lowercase().starts_with("https://") {
+        (ReplayMode::Raw, None)
     } else {
-        oast_probes(cx, &[text.as_str()]).await?
-    };
-    let (cx2, recorded, placeholders) = (cx.clone(), d.recorded, d.placeholders.clone());
-    let expanded = tokio::task::spawn_blocking(move || {
-        let kinds = if recorded {
-            super::expand::Kinds::Only(&placeholders)
-        } else {
-            super::expand::Kinds::All
-        };
-        let e = super::expand::expand_kinds(&cx2, &text, &probes, kinds)?;
-        cx2.s.remember_secrets(&e.secrets);
-        Ok::<_, CallError>(wire_raw(&text, &e.text))
-    })
-    .await
-    .map_err(|e| CallError::runtime(e.to_string()))??;
-    Ok((expanded, endpoint))
+        (mode, profile)
+    }
+}
+
+/// A group item's request text as sent: placeholders expanded FIRST (on a recorded request only
+/// the caller's), then rendered as CRLF HTTP/1.1, returning `(text, endpoint, expanded_url, probes)`.
+async fn group_text(cx: &Cx, d: Draft) -> Result<(String, String, String, Probes), CallError> {
+    let (expanded, probes) = prepare_draft(cx, d).await?;
+    let (text, endpoint) = super::redirects::raw_request(&expanded)?;
+    Ok((text, endpoint, expanded.url, probes))
 }
 
 pub(super) fn register(r: &mut Registry<Cx>) {
@@ -1046,16 +1217,46 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             };
             let parent = d.parent.clone();
             let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
+            // Validate all send options BEFORE expanding hop 1 so bad arguments never mint OAST
+            // probes or consume one-time OTP/recovery codes.
+            let base_mode = mode_of(&a)?;
+            let http = http_of(&a)?;
+            let hooks = a.bool("hooks")?;
             let fp = fingerprint_arg(&a)?;
-            let (mode, profile) = fingerprint_send(fp.as_deref(), &d, mode_of(&a)?)?;
-            let endpoint = url::Url::parse(&d.url).map(|u| super::redirects::endpoint_of(&u)).unwrap_or_default();
+            if fp.as_deref() == Some("source") && d.parent.is_empty() {
+                return Err(CallError::usage(
+                    "fingerprint source needs from (the exchange whose browser to mimic)",
+                ));
+            }
+            let _ = super::redirects::redirects_of(&cx, &a, "")?;
+            let persona = a.str("persona");
+            let (expanded, probes) = prepare_draft(&cx, d).await?;
+            let (mode, profile) = fingerprint_send(fp.as_deref(), &expanded, base_mode)?;
+            let endpoint = url::Url::parse(&expanded.url).map(|u| super::redirects::endpoint_of(&u)).unwrap_or_default();
             let follow = super::redirects::redirects_of(&cx, &a, &endpoint)?;
             let origin = endpoint.clone();
-            let mut draft = follow.as_ref().map(|_| d.clone());
-            let persona = a.str("persona");
-            let (http, hooks) = (http_of(&a)?, a.bool("hooks")?);
-            let opts = |profile: Option<String>, persona: Option<String>| SendOpts { persona, mode, http, hooks, origin: String::new(), timeout, rps: None, after_persona: None, raw_verbatim: false, refresh: true, profile };
-            let (mut res, probes, mut url) = send_draft(&cx, d, opts(profile.clone(), persona.clone())).await?;
+            let mut draft = follow.as_ref().map(|_| expanded.clone());
+            let hop_opts = |mode: ReplayMode, profile: Option<String>, persona: Option<String>, raw_verbatim: bool| SendOpts {
+                persona,
+                mode,
+                http,
+                hooks,
+                origin: String::new(),
+                timeout,
+                rps: None,
+                after_persona: None,
+                raw_verbatim,
+                refresh: true,
+                profile,
+            };
+            let hop1_verbatim = expanded.raw.is_some();
+            let (mut res, probes, mut url) = send_prepared(
+                &cx,
+                expanded,
+                probes,
+                hop_opts(mode, profile.clone(), persona.clone(), hop1_verbatim),
+            )
+            .await?;
             let mut hops = vec![Hop { id: res.exchange_id.clone(), status: res.status, url: url.clone() }];
             let mut follow_note = None;
             if let (Some(policy), Some(draft)) = (&follow, draft.as_mut()) {
@@ -1064,6 +1265,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     if hops.len() > policy.max as usize {
                         follow_note = Some(format!("stopped at max_redirects {}", policy.max));
                         break;
+                    }
+                    if matches!(res.status, 301..=303)
+                        && !draft.method.eq_ignore_ascii_case("HEAD")
+                        && draft.raw.is_none()
+                    {
+                        draft.body.clear();
                     }
                     let Ok((sent, endpoint)) = super::redirects::raw_request(draft) else {
                         follow_note = Some("redirect not followed: the request body is not text".to_owned());
@@ -1076,21 +1283,32 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         follow_note = Some(format!("redirect to {next_url} not followed ({})", a.str_or("follow_redirects", "never")));
                         break;
                     }
-                    *draft = Draft {
-                        method: next.split(' ').next().unwrap_or("GET").to_owned(),
-                        url: next_url,
-                        raw: Some(next),
-                        parent: hop_parent.clone(),
-                        recorded: draft.recorded,
-                        placeholders: draft.placeholders.clone(),
-                        ..Draft::default()
+                    *draft = if hooks {
+                        structured_redirect_draft(&next, next_url, hop_parent.clone())
+                    } else {
+                        Draft {
+                            method: next.split(' ').next().unwrap_or("GET").to_owned(),
+                            url: next_url,
+                            raw: Some(next),
+                            parent: hop_parent.clone(),
+                            recorded: true,
+                            placeholders: Vec::new(),
+                            ..Draft::default()
+                        }
                     };
                     // The persona's headers go to its own origin only (its cookies are
                     // domain-matched anyway).
                     let same_origin = url::Url::parse(&draft.url)
                         .is_ok_and(|u| super::redirects::endpoint_of(&u) == origin);
                     let hop_persona = persona.clone().filter(|_| same_origin);
-                    let (r, _, u) = send_draft(&cx, draft.clone(), opts(profile.clone(), hop_persona)).await?;
+                    let (hop_mode, hop_profile) = redirect_hop_mode(mode, profile.clone(), &draft.url);
+                    let (r, _, u) = send_prepared(
+                        &cx,
+                        draft.clone(),
+                        Probes::default(),
+                        hop_opts(hop_mode, hop_profile, hop_persona, draft.raw.is_some()),
+                    )
+                    .await?;
                     hops.push(Hop { id: r.exchange_id.clone(), status: r.status, url: u.clone() });
                     (res, url) = (r, u);
                 }
@@ -1152,8 +1370,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if id_empty(&out) {
                 out["note"] = json!("not recorded (tunneled host); the response is not in history");
             }
-            let masked = cx.s.mask(&out.to_string());
-            Ok(serde_json::from_str(&masked).unwrap_or(out))
+            Ok(cx.d.mask_output(&cx.s, out))
         },
     );
 
@@ -1201,12 +1418,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .await
                 .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))??
             };
-            let opts = || SendOpts { persona: persona.clone(), mode: ReplayMode::Proxy, http, hooks: false, origin: String::new(), timeout, rps: None, after_persona: None, raw_verbatim: false, refresh: true, profile: None };
+            let send_mode = if http.is_some() { ReplayMode::Auto } else { ReplayMode::Proxy };
+            let opts = || SendOpts { persona: persona.clone(), mode: send_mode, http, hooks: false, origin: String::new(), timeout, rps: None, after_persona: None, raw_verbatim: false, refresh: true, profile: None };
             let item = |i: usize, r: Result<(ReplayResult, Probes, String), CallError>| match r {
                 Ok((res, _, _)) => json!({"i": i, "id": res.exchange_id, "s": res.status, "ms": res.duration_ms, "len": res.body.len()}),
                 Err(e) => json!({"i": i, "error": e.message}),
             };
             let mut out: Vec<Value> = Vec::with_capacity(drafts.len());
+            let mut oast_handles: Vec<Value> = Vec::new();
+            let mut collect_probes = |probes: &Probes| {
+                if let Value::Array(arr) = probes.handles() {
+                    oast_handles.extend(arr);
+                }
+            };
             match mode.as_str() {
                 "sequence" => {
                     for (i, d) in drafts.into_iter().enumerate() {
@@ -1215,21 +1439,28 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         if let Err(e) = &r && e.code == "budget" {
                             return Err(e.clone());
                         }
+                        if let Ok((_, ref probes, _)) = r {
+                            collect_probes(probes);
+                        }
                         out.push(item(i, r));
                     }
                 }
                 "parallel" => {
                     let sends = drafts.into_iter().map(|d| send_draft(&cx, d, opts()));
                     for (i, r) in futures_util::future::join_all(sends).await.into_iter().enumerate() {
+                        if let Ok((_, ref probes, _)) = r {
+                            collect_probes(probes);
+                        }
                         out.push(item(i, r));
                     }
                 }
                 "single_packet" => {
                     let mut texts = Vec::with_capacity(drafts.len());
                     let mut endpoints = Vec::with_capacity(drafts.len());
-                    for d in &drafts {
-                        crate::egress::check(&cx, &d.url).await?;
-                        let (t, e) = group_text(&cx, d).await?;
+                    for d in drafts {
+                        let (t, e, expanded_url, probes) = group_text(&cx, d).await?;
+                        crate::egress::check(&cx, &expanded_url).await?;
+                        collect_probes(&probes);
                         texts.push(t);
                         endpoints.push(e);
                     }
@@ -1251,11 +1482,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }
             let group = out.first().and_then(|v| v.get("id")).cloned().unwrap_or(Value::Null);
             let mut reply = json!({"mode": mode, "group": group, "items": out});
+            if !oast_handles.is_empty() {
+                reply["oast"] = Value::Array(oast_handles);
+            }
             if let Some(l) = a.str("label") {
                 reply["label"] = json!(l);
             }
-            let masked = cx.s.mask(&reply.to_string());
-            Ok(serde_json::from_str(&masked).unwrap_or(reply))
+            Ok(cx.d.mask_output(&cx.s, reply))
         },
     );
 
@@ -1310,7 +1543,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 };
                 let context = usize::try_from(a.i64_or("context", 3)?.clamp(0, 100)).unwrap_or(3);
                 let (ia, ib) = (id("a")?, id("b")?);
-                let mut out = diff_ids(&cx, &ia, &ib)?;
+                let mut out = diff_ids_side(&cx, &ia, &ib, side)?;
                 if let Some(unit) = unit {
                     let body = |id: &str| -> Result<String, CallError> {
                         let b = cx.d.traffic.read_body(id, side, true, 0, DIFF_BODY).map_err(proxy_err)?;
@@ -1394,15 +1627,43 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 )
                 .await
                 .map_err(|e| CallError::runtime(format!("ws: {e}")))?;
+            let pairs = (!cx.s.reveal_always())
+                .then(|| cx.d.mask_pairs(&cx.s))
+                .filter(|p| !p.is_empty());
             let msgs: Vec<Value> = res
                 .messages
                 .iter()
                 .take(100)
-                .map(|m| json!({"dir": m.direction, "text": kage_proxy::stream_tool_preview(m).chars().take(512).collect::<String>()}))
+                .map(|m| json!({"dir": m.direction, "text": ws_message_preview(m, pairs.as_deref())}))
                 .collect();
             Ok(json!({"id": res.exchange_id, "s": res.status, "sent": res.sent, "received": res.received, "closed": res.closed, "close_code": res.close_code, "ms": res.duration_ms, "messages": msgs}))
         },
     );
+}
+
+/// Preview of one `http.ws` message, vault-masked before hex/text clipping when `pairs` is set.
+fn ws_message_preview(m: &kage_proxy::StreamMessage, pairs: Option<&[(String, String)]>) -> String {
+    /// Half of `kage_proxy`'s `TOOL_STREAM_PREVIEW` (1024): hex-encoding doubles byte length.
+    const HEX_CLIP: usize = 512;
+    let Some(p) = pairs.filter(|p| !p.is_empty()) else {
+        return kage_proxy::stream_tool_preview(m)
+            .chars()
+            .take(512)
+            .collect();
+    };
+    if m.encoding == "base64" {
+        let raw = STANDARD.decode(&m.payload).unwrap_or_default();
+        let masked = crate::daemon::mask_bytes(&raw, p);
+        let clip = &masked[..masked.len().min(HEX_CLIP)];
+        return format!("hex:{}", hex::encode(clip))
+            .chars()
+            .take(512)
+            .collect();
+    }
+    crate::daemon::mask_text(&m.payload, p)
+        .chars()
+        .take(512)
+        .collect()
 }
 
 /// `http.ws` messages: strings (base64 when `binary`, each after `delay_ms`) or maps
@@ -1756,5 +2017,663 @@ mod tests {
             wire("GET / HTTP/1.1\nHost: a\n\n", "GET / HTTP/1.1\nHost: a\n\n"),
             "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn flatten_req_opts_preserves_from_with_url_or_raw() {
+        assert_eq!(
+            flatten_req_opts(json!({"req": {"from": "1-a", "url": "https://other.test/x"}})),
+            json!({"from": "1-a", "url": "https://other.test/x"})
+        );
+        assert_eq!(
+            flatten_req_opts(
+                json!({"req": {"from": "1-a", "raw": "GET / HTTP/1.1\r\nHost: a\r\n\r\n"}})
+            ),
+            json!({"from": "1-a", "raw": "GET / HTTP/1.1\r\nHost: a\r\n\r\n"})
+        );
+    }
+
+    #[test]
+    fn replace_url_path_preserves_placeholders_and_origin() {
+        assert_eq!(
+            replace_url_path("https://target.test/old?keep=1", "/api/{{oast}}").expect("ok"),
+            "https://target.test/api/{{oast}}?keep=1"
+        );
+        assert_eq!(
+            replace_url_path(
+                "https://target.test/old",
+                "/users/{{env:id}}?k={{secret:tok}}"
+            )
+            .expect("ok"),
+            "https://target.test/users/{{env:id}}?k={{secret:tok}}"
+        );
+        assert_eq!(
+            replace_url_path("{{env:base}}/old?keep=1", "/new/{{oast}}").expect("ok"),
+            "{{env:base}}/new/{{oast}}?keep=1"
+        );
+        assert_eq!(
+            replace_url_path("{{env:staging/base}}", "/v2/{{env:staging/id}}").expect("ok"),
+            "{{env:staging/base}}/v2/{{env:staging/id}}"
+        );
+        assert_eq!(
+            replace_url_path("https://{{env:host}}/old?x={{env:q}}", "/new").expect("ok"),
+            "https://{{env:host}}/new?x={{env:q}}"
+        );
+    }
+
+    #[test]
+    fn structured_redirect_draft_and_hop_mode_downgrade() {
+        let next = "POST /done?x=1 HTTP/1.1\r\nHost: target.test\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nX-A: 1\r\nX-A: 2\r\n\r\nhello";
+        let d = structured_redirect_draft(next, "http://target.test/done?x=1".into(), "p1".into());
+        assert_eq!(d.method, "POST");
+        assert_eq!(d.url, "http://target.test/done?x=1");
+        assert!(d.raw.is_none());
+        assert!(d.recorded);
+        assert!(d.placeholders.is_empty());
+        assert_eq!(d.body, b"hello");
+        assert_eq!(
+            d.headers,
+            vec![
+                ("Content-Type".into(), "text/plain".into()),
+                ("X-A".into(), "1".into()),
+                ("X-A".into(), "2".into()),
+            ]
+        );
+        assert_eq!(
+            redirect_hop_mode(
+                ReplayMode::Fingerprint,
+                Some("chrome-133".into()),
+                "http://target.test/done"
+            ),
+            (ReplayMode::Raw, None)
+        );
+        assert_eq!(
+            redirect_hop_mode(
+                ReplayMode::Fingerprint,
+                Some("chrome-133".into()),
+                "https://target.test/done"
+            ),
+            (ReplayMode::Fingerprint, Some("chrome-133".into()))
+        );
+        assert_eq!(
+            redirect_hop_mode(ReplayMode::Proxy, None, "http://target.test/done"),
+            (ReplayMode::Proxy, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn build_draft_strips_content_encoding_preserves_path_ph_and_avoids_secret_double_expand()
+    {
+        let td = test_support::TestDaemon::new("build-draft");
+        td.cx
+            .d
+            .vault
+            .secret_set(
+                None,
+                "secret",
+                "tricky",
+                b"pw{{oast}}{{secret:other}}",
+                &json!({}),
+            )
+            .expect("set secret");
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "secret", "other", b"LEAKED", &json!({}))
+            .expect("set other");
+
+        let ex_id = td
+            .cx
+            .d
+            .traffic
+            .record_raw(kage_proxy::RawExchange {
+                method: "POST".into(),
+                url: "https://target.test/upload".into(),
+                request_headers: vec![
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Content-Encoding".into(), "gzip".into()),
+                    ("X-Keep".into(), "yes".into()),
+                ],
+                request_body: vec![0x1f, 0x8b, 0x08, 0x00],
+                status: 200,
+                response_body: b"ok".to_vec(),
+                ..kage_proxy::RawExchange::default()
+            })
+            .expect("record");
+
+        // 10_daemon_fns_traffic-10 + 12-12 + 10_daemon_fns_traffic-09:
+        let v = json!({
+            "from": ex_id,
+            "path": "/api/{{oast}}",
+            "body": "secret={{secret:tricky}}",
+        });
+        let d = build_draft(&td.cx, &Args::new("http.send", &v)).expect("draft");
+        assert!(
+            !d.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding")),
+            "stale Content-Encoding must be stripped when body is replaced: {:?}",
+            d.headers
+        );
+        assert!(
+            d.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-keep")),
+            "unrelated headers stay"
+        );
+        assert_eq!(d.url, "https://target.test/api/{{oast}}");
+        assert_eq!(d.body, b"secret=pw{{oast}}{{secret:other}}");
+        assert_eq!(
+            d.placeholders,
+            vec!["{{oast}}".to_owned()],
+            "only caller-authored non-vault placeholders are recorded, never vault contents"
+        );
+
+        // Explicit set_header Content-Encoding still wins over stripping.
+        let v2 = json!({
+            "from": ex_id,
+            "body": "raw",
+            "set_header": ["Content-Encoding: br"],
+        });
+        let d2 = build_draft(&td.cx, &Args::new("http.send", &v2)).expect("draft2");
+        assert!(
+            d2.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "br")
+        );
+
+        // A vault secret containing {{secret:other}} without any caller {{oast}} produces zero
+        // recorded placeholders and is NOT double-expanded in prepare_draft.
+        let v3 = json!({
+            "from": ex_id,
+            "body": "p={{secret:tricky}}",
+        });
+        let d3 = build_draft(&td.cx, &Args::new("http.send", &v3)).expect("draft3");
+        assert!(d3.placeholders.is_empty(), "{:?}", d3.placeholders);
+        let (expanded, probes) = prepare_draft(&td.cx, d3).await.expect("prepare");
+        assert!(probes.made.is_empty());
+        assert_eq!(expanded.body, b"p=pw{{oast}}{{secret:other}}");
+    }
+
+    #[tokio::test]
+    async fn diff_respects_side_req() {
+        let td = test_support::TestDaemon::new("diff-side-req");
+        let rec = |body: &[u8]| {
+            td.cx
+                .d
+                .traffic
+                .record_raw(kage_proxy::RawExchange {
+                    method: "POST".into(),
+                    url: "https://target.test/api".into(),
+                    request_headers: vec![("Content-Type".into(), "application/json".into())],
+                    request_body: body.to_vec(),
+                    status: 200,
+                    response_headers: vec![("Content-Type".into(), "application/json".into())],
+                    response_body: br#"{"ok":true}"#.to_vec(),
+                    ..kage_proxy::RawExchange::default()
+                })
+                .expect("record")
+        };
+        let a = rec(br#"{"role":"user","id":1}"#);
+        let b = rec(br#"{"role":"admin","id":1}"#);
+
+        // Response diff: identical responses -> similarity 1.0, no json changes.
+        let resp_diff = td
+            .call("diff", json!({"a": a, "b": b}))
+            .await
+            .expect("resp diff");
+        assert_eq!(resp_diff["similarity"], json!(1.0));
+
+        // Request diff: different JSON request bodies -> similarity < 1.0 and changed path!
+        let req_diff = td
+            .call("diff", json!({"a": a, "b": b, "side": "req"}))
+            .await
+            .expect("req diff");
+        assert!(
+            req_diff["similarity"].as_f64().unwrap_or(1.0) < 1.0,
+            "expected request diff similarity < 1.0: {req_diff}"
+        );
+        assert!(
+            req_diff.to_string().contains("role"),
+            "expected changed JSON field `role` in req diff: {req_diff}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_draft_validates_persona_and_cancels_pacer_without_spending_budget() {
+        let td = test_support::TestDaemon::new("send-budget-order");
+        td.call(
+            "session.set",
+            json!({"key": "budget.requests", "value": "1"}),
+        )
+        .await
+        .expect("set budget cap");
+
+        // 1) Unknown persona fails with not_found BEFORE spending budget.
+        let err = send_draft(
+            &td.cx,
+            Draft {
+                method: "GET".into(),
+                url: "http://127.0.0.1:9/test".into(),
+                ..Draft::default()
+            },
+            SendOpts {
+                persona: Some("missing-persona".into()),
+                mode: ReplayMode::Raw,
+                http: None,
+                hooks: false,
+                origin: String::new(),
+                timeout: Duration::from_secs(2),
+                rps: None,
+                after_persona: None,
+                raw_verbatim: false,
+                refresh: false,
+                profile: None,
+            },
+        )
+        .await
+        .expect_err("unknown persona");
+        assert_eq!(err.code, "not_found");
+
+        // 2) Cancelled pacer wait returns `cancelled` promptly BEFORE spending budget.
+        assert_eq!(
+            td.cx.d.pacer.reserve("127.0.0.1", 0.05),
+            Duration::ZERO,
+            "drain burst"
+        );
+        let ctl = std::sync::Arc::new(crate::jobs::JobCtl::for_test(99));
+        let mut job_cx = td.cx.clone();
+        job_cx.job = Some(std::sync::Arc::clone(&ctl));
+        let send_task = tokio::spawn(async move {
+            send_draft(
+                &job_cx,
+                Draft {
+                    method: "GET".into(),
+                    url: "http://127.0.0.1:9/test".into(),
+                    ..Draft::default()
+                },
+                SendOpts {
+                    persona: None,
+                    mode: ReplayMode::Raw,
+                    http: None,
+                    hooks: false,
+                    origin: String::new(),
+                    timeout: Duration::from_secs(2),
+                    rps: Some(0.05),
+                    after_persona: None,
+                    raw_verbatim: false,
+                    refresh: false,
+                    profile: None,
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!send_task.is_finished(), "should be waiting on pacer");
+        ctl.cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_millis(300), send_task)
+            .await
+            .expect("cancel must wake promptly")
+            .expect("join")
+            .expect_err("cancelled");
+        assert_eq!(err.code, "cancelled");
+
+        // Budget of 1 is STILL completely unspent!
+        spend(&td.cx, 1).expect("budget should still have 1 remaining");
+        assert_eq!(spend(&td.cx, 1).expect_err("now exhausted").code, "budget");
+    }
+
+    #[tokio::test]
+    async fn http_send_redirects_expand_once_follow_placeholder_url_and_binary_post() {
+        let td = test_support::TestDaemon::new("send-redirects");
+        td.call(
+            "environment.set",
+            json!({"env": "dev", "name": "base", "value": "http://target.test:8080"}),
+        )
+        .await
+        .expect("env set");
+        td.call("environment.use", json!({"env": "dev"}))
+            .await
+            .expect("env use");
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "secret", "tok", b"val{{env:missing}}", &json!({}))
+            .expect("secret");
+
+        // 1) Option validation runs BEFORE placeholder expansion: invalid `follow_redirects`
+        //    or `fingerprint` fails with usage error before touching `{{env:missing}}` or OAST.
+        let err = td
+            .call(
+                "http.send",
+                json!({
+                    "url": "{{env:missing}}/start",
+                    "fingerprint": "source",
+                }),
+            )
+            .await
+            .expect_err("source without from must fail before expansion");
+        assert_eq!(err.code, "usage");
+        assert!(
+            err.message.contains("fingerprint source needs from"),
+            "{}",
+            err.message
+        );
+
+        // 2) `prepare_draft` expands `{{env:base}}/start` and `{{secret:tok}}` ONCE, returning
+        //    `recorded: true, placeholders: []` so hop 2 cannot re-expand `{{env:missing}}`.
+        let d = Draft {
+            method: "GET".into(),
+            url: "{{env:base}}/start".into(),
+            headers: vec![("X-Tok".into(), "{{secret:tok}}".into())],
+            ..Draft::default()
+        };
+        let (expanded, probes) = prepare_draft(&td.cx, d).await.expect("prepare hop 1");
+        assert!(probes.made.is_empty());
+        assert_eq!(expanded.url, "http://target.test:8080/start");
+        assert!(expanded.recorded && expanded.placeholders.is_empty());
+        assert_eq!(
+            expanded.headers,
+            vec![("X-Tok".to_owned(), "val{{env:missing}}".to_owned())]
+        );
+        // Computing endpoint + on_site redirect from `expanded.url` works on placeholder URLs.
+        let endpoint = url::Url::parse(&expanded.url)
+            .map(|u| super::super::redirects::endpoint_of(&u))
+            .expect("expanded url parses");
+        assert_eq!(endpoint, "http://target.test:8080");
+        let (sent, ep) =
+            super::super::redirects::raw_request(&expanded).expect("raw_request expanded");
+        let resp302 = ReplayResult {
+            status: 302,
+            headers: vec![ReplayHeader {
+                name: "Location".into(),
+                value: "/final".into(),
+            }],
+            ..ReplayResult::default()
+        };
+        let (next_url, next_raw) =
+            kage_intruder::redirect(&sent, &response_head(&resp302), &ep).expect("redirect");
+        assert_eq!(next_url, "http://target.test:8080/final");
+        let hop2 = structured_redirect_draft(&next_raw, next_url, "p1".into());
+        assert!(hop2.raw.is_none() && hop2.recorded && hop2.placeholders.is_empty());
+        // Calling `prepare_draft` again on hop 2 would NOT re-expand `{{env:missing}}`.
+        let (hop2_again, _) = prepare_draft(&td.cx, hop2).await.expect("no re-expand");
+        assert!(
+            hop2_again
+                .headers
+                .iter()
+                .any(|(k, v)| k == "X-Tok" && v == "val{{env:missing}}"),
+            "{:?}",
+            hop2_again.headers
+        );
+
+        // 3) Binary POST returning 302 clears body before `raw_request` so redirect succeeds.
+        let mut bin_post = Draft {
+            method: "POST".into(),
+            url: "http://target.test:8080/bin".into(),
+            body: vec![0xff, 0xfe, 0x00],
+            ..Draft::default()
+        };
+        assert!(super::super::redirects::raw_request(&bin_post).is_err());
+        if matches!(resp302.status, 301..=303)
+            && !bin_post.method.eq_ignore_ascii_case("HEAD")
+            && bin_post.raw.is_none()
+        {
+            bin_post.body.clear();
+        }
+        let (sent_bin, ep_bin) =
+            super::super::redirects::raw_request(&bin_post).expect("cleared binary");
+        let (next_url, next_raw) =
+            kage_intruder::redirect(&sent_bin, &response_head(&resp302), &ep_bin)
+                .expect("binary 302 follows");
+        assert_eq!(next_url, "http://target.test:8080/final");
+        assert!(
+            next_raw.starts_with("GET /final HTTP/1.1\r\n"),
+            "{next_raw}"
+        );
+
+        // 4) `group_text` expands placeholder URL BEFORE `raw_request` and emits CL: 0 on POST.
+        let (raw, ep, exp_url, probes) = group_text(
+            &td.cx,
+            Draft {
+                method: "POST".into(),
+                url: "{{env:base}}/group".into(),
+                ..Draft::default()
+            },
+        )
+        .await
+        .expect("group_text");
+        assert!(probes.made.is_empty());
+        assert_eq!(exp_url, "http://target.test:8080/group");
+        assert_eq!(ep, "http://target.test:8080");
+        assert!(raw.contains("Content-Length: 0\r\n"), "{raw}");
+    }
+
+    #[test]
+    fn ws_message_preview_masks_text_and_binary_before_clipping() {
+        let secret = "sk_live_ws_secret_99";
+        let pairs = vec![(secret.to_owned(), "‹ws…›".to_owned())];
+
+        // Text frame with secret straddling the 512-char boundary is masked before clipping.
+        let mut payload = "a".repeat(505);
+        payload.push_str(secret);
+        payload.push_str("tail");
+        let text_msg = kage_proxy::StreamMessage {
+            direction: "c2s".into(),
+            payload,
+            encoding: String::new(),
+            ..kage_proxy::StreamMessage::default()
+        };
+        let preview = ws_message_preview(&text_msg, Some(&pairs));
+        assert!(!preview.contains("sk_live"), "{preview}");
+        assert!(preview.contains("‹ws…›"), "{preview}");
+        assert!(preview.chars().count() <= 512, "len={}", preview.len());
+
+        // Binary (base64) frame: raw bytes are masked BEFORE hex encoding.
+        let mut raw = vec![0x01, 0x02];
+        raw.extend_from_slice(secret.as_bytes());
+        raw.extend_from_slice(&[0xfe, 0xff]);
+        let bin_msg = kage_proxy::StreamMessage {
+            direction: "c2s".into(),
+            payload: STANDARD.encode(&raw),
+            encoding: "base64".into(),
+            ..kage_proxy::StreamMessage::default()
+        };
+        let hex_preview = ws_message_preview(&bin_msg, Some(&pairs));
+        assert!(hex_preview.starts_with("hex:"), "{hex_preview}");
+        assert!(
+            !hex_preview.contains(&hex::encode(secret.as_bytes())),
+            "secret hex leaked: {hex_preview}"
+        );
+        assert!(
+            hex_preview.contains(&hex::encode("‹ws…›".as_bytes())),
+            "mask bytes missing: {hex_preview}"
+        );
+
+        // With pairs == None (reveal_always), unmasked hex is returned.
+        let revealed = ws_message_preview(&bin_msg, None);
+        assert!(
+            revealed.contains(&hex::encode(secret.as_bytes())),
+            "{revealed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mask_output_handles_trailing_backslash_vault_secrets_and_reveal_always() {
+        let td = test_support::TestDaemon::new("http-mask-output");
+        // Secret ending in `\` previously broke `mask_text` over JSON and fell back unmasked.
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "password", "bs", br#"pass12\"#, &json!({}))
+            .expect("secret");
+        // Another vault secret never remembered on `td.cx.s.masked`.
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "token", "other", b"sk_live_other_session", &json!({}))
+            .expect("other");
+
+        let out = json!({
+            "url": "https://t.test/",
+            "fp": {"title": r#"hi pass12\ and sk_live_other_session"#},
+        });
+        let masked = td.cx.d.mask_output(&td.cx.s, out.clone());
+        let title = masked["fp"]["title"].as_str().expect("title");
+        assert!(!title.contains(r#"pass12\"#), "{title}");
+        assert!(!title.contains("sk_live_other_session"), "{title}");
+        assert!(title.contains("‹"), "{title}");
+
+        // Under vault.reveal=always, output is returned unmasked.
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "always".into());
+        let revealed = td.cx.d.mask_output(&td.cx.s, out.clone());
+        assert_eq!(revealed, out);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, AtomicUsize};
+    use std::time::Duration;
+
+    use kage_proxy::{CancellationToken, Traffic, TrafficOptions};
+    use kage_rpc::paths::DaemonPaths;
+    use kage_script::CallError;
+    use kage_script::engine::Engine;
+    use serde_json::Value;
+
+    use crate::daemon::{Cx, Daemon};
+    use crate::events::EventBus;
+    use crate::scope::ScopeMgr;
+    use crate::sessions::{OpenReq, Sessions};
+
+    pub(crate) struct TestDaemon {
+        pub root: PathBuf,
+        pub data: PathBuf,
+        pub cx: Cx,
+    }
+
+    impl Drop for TestDaemon {
+        fn drop(&mut self) {
+            let _ = self.cx.d.traffic.close();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl TestDaemon {
+        pub(crate) fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "kage-fn-{}-{name}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let data = root.join("kage-data");
+            let paths = DaemonPaths::new(&data);
+            paths.ensure_dirs().expect("dirs");
+            let config = Arc::new(crate::config::ConfigFile::load(
+                data.join("kage.toml"),
+                None,
+            ));
+            let traffic =
+                Traffic::open(&data, TrafficOptions::new("127.0.0.1:0")).expect("traffic");
+            let scope = ScopeMgr::load(data.join("scope.toml"), Arc::clone(&traffic));
+            let events = EventBus::new(Arc::clone(&traffic));
+            let sessions =
+                Sessions::load(paths.dir.join("sessions.json"), Duration::from_secs(3600));
+            let registry = Arc::new(crate::fns::build());
+            registry.guard(crate::fns::call_guard());
+            registry.on_error(Arc::new(|cx: &Cx, e| cx.d.mask_error(&cx.s, e)));
+            let vault = Arc::new(kage_vault::Vault::open(&data.join("_vault")).expect("vault"));
+            let state = Arc::new(
+                crate::state::StateDb::open(&paths.dir.join("state.sqlite")).expect("state"),
+            );
+            let oast =
+                crate::oast::Oast::new(Arc::clone(&state), Arc::clone(&config), Arc::clone(&vault));
+            let (passive, _) = crate::fns::issues::Passive::load(&data, &config.get().scan);
+            let engine = Engine::new(registry, tokio::runtime::Handle::current());
+            let d = Arc::new(Daemon {
+                traffic,
+                paths,
+                managed: true,
+                started_at: crate::util::now(),
+                sessions,
+                events,
+                scope,
+                engine,
+                last_traffic: AtomicI64::new(crate::util::now()),
+                execs: AtomicUsize::new(0),
+                shutdown: CancellationToken::new(),
+                idle_exit: Duration::ZERO,
+                out_seq: AtomicI64::new(0),
+                protocol: kage_rpc::PROTOCOL,
+                vault,
+                state,
+                config,
+                oast,
+                icpt: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                rewrite_errors: Arc::default(),
+                rewrite_reload: std::sync::Mutex::new(()),
+                taps: crate::fns::tap::Taps::default(),
+                ws_owned: std::sync::Mutex::default(),
+                jobs: crate::jobs::Jobs::default(),
+                pacer: crate::pacer::Pacer::default(),
+                pools: crate::pools::Pools::default(),
+                passive,
+                browser: tokio::sync::OnceCell::new(),
+                browsers: std::sync::Mutex::new(std::collections::HashMap::new()),
+                browser_start: tokio::sync::Mutex::new(()),
+                recordings: crate::fns::browser_login::recordings(),
+                control: std::sync::Mutex::new(None),
+                idem_inflight: std::sync::Mutex::default(),
+                pkcs11_modules: Vec::new(),
+                cli_upstream: None,
+                listeners: tokio::sync::Mutex::new(Vec::new()),
+                next_listener: std::sync::atomic::AtomicU64::new(1),
+                net_lock: std::sync::Mutex::new(()),
+                scan_lock: std::sync::Mutex::new(()),
+                backup_lock: std::sync::Mutex::new(()),
+                captcha_inflight: std::sync::Mutex::default(),
+                masks: std::sync::Mutex::new((
+                    u64::MAX,
+                    std::time::Instant::now(),
+                    Arc::new(Vec::new()),
+                )),
+            });
+            d.pools.sync(&d.config.get().pools);
+            let (s, _) = d
+                .sessions
+                .open(OpenReq {
+                    name: "test".into(),
+                    ..OpenReq::default()
+                })
+                .expect("open session");
+            let cx = Cx {
+                d,
+                s,
+                exec: false,
+                persona: None,
+                job: None,
+                rps: None,
+                scan_threshold: None,
+                browser: None,
+            };
+            Self { root, data, cx }
+        }
+
+        pub(crate) async fn call(&self, func: &str, args: Value) -> Result<Value, CallError> {
+            let (desc, f) = self.cx.d.registry().handler(func)?;
+            desc.check_args(&args)?;
+            f(self.cx.clone(), args).await
+        }
     }
 }

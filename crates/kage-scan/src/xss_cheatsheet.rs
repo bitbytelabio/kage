@@ -38,11 +38,9 @@ pub struct Vector {
     /// `angularjs`: the version range text; `vuejs`: the major version; `prototype-pollution`:
     /// the affected library versions.
     pub version: &'static str,
-    /// Packed ([`version`]) lowest version the vector works in; `since` and `until` both 0 =
-    /// no version range.
-    pub since: u32,
-    /// Packed highest version the vector works in.
-    pub until: u32,
+    /// Inclusive packed ([`version`]) version intervals the vector works in; empty = no version
+    /// range.
+    pub ranges: &'static [(u32, u32)],
     /// `angularjs` / `vuejs`: `reflected` or `dom`.
     pub kind: &'static str,
     /// `angularjs` / `vuejs`: the vector works under a Content-Security-Policy.
@@ -99,7 +97,7 @@ impl Vector {
             && f.event.is_none_or(|e| self.event == e)
             && f.context.is_none_or(|c| self.context == c)
             && f.version
-                .is_none_or(|v| self.until != 0 && self.since <= v && v <= self.until)
+                .is_none_or(|v| self.ranges.iter().any(|&(lo, hi)| lo <= v && v <= hi))
             && f.kind.is_none_or(|k| self.kind == k)
             && f.csp.is_none_or(|c| self.csp == c)
     }
@@ -415,6 +413,87 @@ mod tests {
                 vectors.iter().any(|v| re.is_match(v.setup)),
                 "{} detect misses its setup",
                 g.name
+            );
+        }
+    }
+
+    #[test]
+    fn content_types_and_response_content_types_keep_all_entries() {
+        let ct: Vec<_> = select("content-types", Filter::default())
+            .expect("content-types")
+            .collect();
+        assert_eq!(ct.len(), 12, "all 12 content-types must be preserved");
+        for want in ["application/xml", "text/xml", "image/svg+xml", "text/vtt"] {
+            assert!(
+                ct.iter().any(|v| v.content_type == want),
+                "missing {want} in content-types"
+            );
+        }
+
+        let rct: Vec<_> = select("response-content-types", Filter::default())
+            .expect("response-content-types")
+            .collect();
+        assert_eq!(
+            rct.len(),
+            6,
+            "all 6 response-content-types must be preserved"
+        );
+        let edge_count = select(
+            "response-content-types",
+            Filter {
+                browsers: BROWSER_EDGE,
+                ..Filter::default()
+            },
+        )
+        .expect("edge")
+        .count();
+        let safari_count = select(
+            "response-content-types",
+            Filter {
+                browsers: BROWSER_SAFARI,
+                ..Filter::default()
+            },
+        )
+        .expect("safari")
+        .count();
+        assert_eq!(edge_count, 3);
+        assert_eq!(safari_count, 2);
+    }
+
+    #[test]
+    fn angularjs_disjoint_ranges_do_not_match_patched_1_2_30_to_32() {
+        for patched in ["1.2.30", "1.2.31", "1.2.32"] {
+            let hits: Vec<_> = select(
+                "angularjs",
+                Filter {
+                    version: version(patched),
+                    csp: Some(false),
+                    ..Filter::default()
+                },
+            )
+            .expect("angularjs")
+            .collect();
+            assert!(
+                hits.is_empty(),
+                "patched AngularJS {patched} must not match disjoint 1.2.27-1.2.29/1.3.0-1.3.20 vectors: {hits:?}"
+            );
+        }
+        // Boundary versions on either side of the gap still match the disjoint vectors.
+        for vuln in ["1.2.27", "1.2.29", "1.3.0", "1.3.20"] {
+            let hits: Vec<_> = select(
+                "angularjs",
+                Filter {
+                    version: version(vuln),
+                    csp: Some(false),
+                    ..Filter::default()
+                },
+            )
+            .expect("angularjs")
+            .collect();
+            assert!(
+                hits.iter()
+                    .any(|v| v.version == "1.2.27-1.2.29/1.3.0-1.3.20"),
+                "AngularJS {vuln} should match 1.2.27-1.2.29/1.3.0-1.3.20"
             );
         }
     }

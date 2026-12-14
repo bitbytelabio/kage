@@ -191,6 +191,17 @@ impl Decoder {
         self.inserted.notify_waiters();
     }
 
+    /// Queues a QPACK Stream Cancellation instruction (RFC 9204 §4.4.2) so the peer encoder
+    /// releases dynamic-table references and blocked-stream slots held by `stream_id`.
+    pub fn cancel_stream(&self, stream_id: u64) {
+        let mut st = self.lock();
+        if st.closed {
+            return;
+        }
+        super::put_int(&mut st.out, 0x40, 6, stream_id);
+        self.output.notify_one();
+    }
+
     /// Applies bytes from the peer's encoder stream; partial instructions are kept for later.
     pub fn feed_encoder(&self, data: &[u8]) -> Result<(), DecodeError> {
         let mut st = self.lock();
@@ -330,16 +341,43 @@ impl Decoder {
             ric.checked_add(delta)
                 .ok_or(DecodeError::Decompression("base overflow"))?
         };
-        self.wait_for(ric).await?;
+        struct CancelGuard<'a> {
+            decoder: &'a Decoder,
+            stream_id: u64,
+            armed: bool,
+        }
+        impl Drop for CancelGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.decoder.cancel_stream(self.stream_id);
+                }
+            }
+        }
+        let mut cancel = CancelGuard {
+            decoder: self,
+            stream_id,
+            armed: ric > 0,
+        };
+        if let Err(e) = self.wait_for(ric).await {
+            cancel.armed = false;
+            return Err(e);
+        }
         let section = {
             let st = self.lock();
-            self.lines(&st.table, block, pos, ric, base)?
+            self.lines(&st.table, block, pos, ric, base)
         };
+        let section = match section {
+            Ok(s) => s,
+            Err(DecodeError::TooLarge) => return Err(DecodeError::TooLarge),
+            Err(e) => {
+                cancel.armed = false;
+                return Err(e);
+            }
+        };
+        cancel.armed = false;
         if ric > 0 {
             let mut st = self.lock();
-            let mut out = std::mem::take(&mut st.out);
-            super::put_int(&mut out, 0x80, 7, stream_id);
-            st.out = out;
+            super::put_int(&mut st.out, 0x80, 7, stream_id);
             st.acked = st.acked.max(ric);
             self.output.notify_one();
         }
@@ -606,5 +644,111 @@ mod tests {
             .expect("insert");
         let s = waiter.await.expect("join").expect("unblocked after cancel");
         assert_eq!(pairs(&s), [p(":authority", "www.example.com")]);
+    }
+
+    #[tokio::test]
+    async fn cancel_stream_encodes_and_notifies_and_skips_when_closed() {
+        let d = Decoder::new(220, 10, None);
+        d.cancel_stream(0);
+        d.cancel_stream(4);
+        d.cancel_stream(62);
+        d.cancel_stream(63);
+        d.cancel_stream(64);
+        // 6-bit prefix with flags 0x40: 0->0x40, 4->0x44, 62->0x7e, 63->[0x7f,0x00], 64->[0x7f,0x01]
+        assert_eq!(
+            d.take_output(),
+            vec![0x40, 0x44, 0x7e, 0x7f, 0x00, 0x7f, 0x01]
+        );
+
+        let d2 = std::sync::Arc::new(Decoder::new(220, 10, None));
+        let waiter = tokio::spawn({
+            let d2 = d2.clone();
+            async move {
+                d2.output_ready().await;
+                d2.take_output()
+            }
+        });
+        tokio::task::yield_now().await;
+        d2.cancel_stream(8);
+        assert_eq!(waiter.await.expect("join"), vec![0x48]);
+
+        d2.close();
+        d2.cancel_stream(12);
+        assert!(d2.take_output().is_empty());
+    }
+
+    #[tokio::test]
+    async fn decode_cancel_while_blocked_emits_stream_cancellation() {
+        let d = Decoder::new(220, 1, None);
+        d.feed_encoder(&h("3fbd01")).expect("capacity");
+        let _ = d.take_output();
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            d.decode(4, &h("0200 80")),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert_eq!(d.take_output(), h("44"));
+    }
+
+    #[tokio::test]
+    async fn decode_too_large_emits_stream_cancellation_when_ric_nonzero() {
+        // Entry `:authority: www.example.com` has size 10 + 15 + 32 = 57 > max_field_section (40).
+        let d = Decoder::new(220, 10, Some(40));
+        d.feed_encoder(&h("3fbd01 c00f 7777 772e 6578 616d 706c 652e 636f 6d"))
+            .expect("insert");
+        let _ = d.take_output(); // drain Insert Count Increment
+
+        assert_eq!(d.decode(4, &h("0200 80")).await, Err(DecodeError::TooLarge));
+        // Must emit Stream Cancellation (0x44), NOT Section Ack (0x84).
+        assert_eq!(d.take_output(), h("44"));
+
+        // With ric == 0 (static-only section), TooLarge does not emit Stream Cancellation.
+        assert_eq!(
+            d.decode(8, &h("0000 510b 2f69 6e64 6578 2e68 746d 6c"))
+                .await,
+            Err(DecodeError::TooLarge)
+        );
+        assert!(d.take_output().is_empty());
+    }
+
+    #[tokio::test]
+    async fn decode_connection_errors_and_ack_do_not_emit_stream_cancellation() {
+        let d = std::sync::Arc::new(Decoder::new(220, 1, None));
+        d.feed_encoder(&h("3fbd01")).expect("capacity");
+        let _ = d.take_output();
+
+        // Fill the single blocked slot on stream 0.
+        let d2 = d.clone();
+        let waiter = tokio::spawn(async move { d2.decode(0, &h("0200 80")).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Second blocked stream hits connection-level Decompression error -> no cancellation.
+        assert_eq!(
+            d.decode(4, &h("0200 80")).await,
+            Err(DecodeError::Decompression("too many blocked streams"))
+        );
+        assert!(d.take_output().is_empty());
+
+        // Insert entry -> stream 0 succeeds with Section Ack (0x80) and no Stream Cancellation.
+        d.feed_encoder(&h("c00f 7777 772e 6578 616d 706c 652e 636f 6d"))
+            .expect("insert");
+        waiter.await.expect("join").expect("decoded");
+        assert_eq!(d.take_output(), h("01 80"));
+
+        // Invalid dynamic index (ric=1, base=1, idx=1 -> abs underflow) -> connection error, no cancel.
+        assert!(matches!(
+            d.decode(8, &h("0200 81")).await,
+            Err(DecodeError::Decompression(_))
+        ));
+        assert!(d.take_output().is_empty());
+
+        // Closed while blocked -> no Stream Cancellation.
+        let d3 = d.clone();
+        let blocked = tokio::spawn(async move { d3.decode(12, &h("0300 80")).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        d.close();
+        assert_eq!(blocked.await.expect("join"), Err(DecodeError::Closed));
+        assert!(d.take_output().is_empty());
     }
 }

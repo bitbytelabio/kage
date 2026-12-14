@@ -36,6 +36,51 @@ impl Default for TunConfig {
     }
 }
 
+/// Lifecycle slot of `Traffic::tun` preventing concurrent `start_tun` TOCTOU races.
+#[derive(Default)]
+pub(crate) enum TunSlot {
+    #[default]
+    Stopped,
+    Starting,
+    Running(Arc<TunServer>),
+}
+
+impl TunSlot {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn running(&self) -> Option<&Arc<TunServer>> {
+        match self {
+            Self::Running(s) => Some(s),
+            Self::Stopped | Self::Starting => None,
+        }
+    }
+
+    pub(crate) fn take_running(&mut self) -> Option<Arc<TunServer>> {
+        match std::mem::replace(self, Self::Stopped) {
+            Self::Running(s) => Some(s),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
+struct StartGuard<'a> {
+    traffic: &'a Traffic,
+    committed: bool,
+}
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut slot = self.traffic.tun.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*slot, TunSlot::Starting) {
+                *slot = TunSlot::Stopped;
+            }
+        }
+    }
+}
+
 pub(crate) struct TunServer {
     t: Weak<Traffic>,
     pacer: Arc<dyn Pacer>,
@@ -347,9 +392,17 @@ impl Traffic {
         let tun_err = |e: io::Error| Error::Tun(e.to_string());
         let (addr, prefix) = parse_cidr(&cfg.cidr)
             .ok_or_else(|| Error::Tun(format!("TUN address {:?} must be ADDR/PREFIX", cfg.cidr)))?;
-        if self.tun.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            return Err(Error::Tun("a TUN device is already running".to_owned()));
+        {
+            let mut slot = self.tun.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(*slot, TunSlot::Stopped) {
+                return Err(Error::Tun("a TUN device is already running".to_owned()));
+            }
+            *slot = TunSlot::Starting;
         }
+        let mut guard = StartGuard {
+            traffic: self,
+            committed: false,
+        };
         // Before the device exists, so its routes cannot be mistaken for the default one.
         #[cfg(target_os = "macos")]
         let bound_if = kage_sys::route::default_ipv4_ifindex().map_err(|e| {
@@ -375,6 +428,30 @@ impl Traffic {
             Arc::new(std::sync::atomic::AtomicU32::new(bound_if.get())),
             Arc::<str>::from(name.as_str()),
         );
+        let srv = Arc::new(TunServer {
+            t: Arc::downgrade(self),
+            pacer: Arc::clone(&self.pacer),
+            sem: Arc::new(Semaphore::new(DEFAULT_SOCKS5_MAX_CONCURRENT)),
+            stop_tx,
+            tasks: Mutex::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            bound_if: Arc::clone(&bound_if_slot),
+            #[cfg(target_os = "macos")]
+            tun_name: Arc::clone(&tun_name),
+        });
+        let stack = netstack::spawn(Arc::clone(&srv) as Arc<dyn StackHost>, usize::from(cfg.mtu))
+            .map_err(tun_err)?;
+
+        let mut slot = self.tun.lock().unwrap_or_else(|e| e.into_inner());
+        if *self.closed.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            *slot = TunSlot::Stopped;
+            guard.committed = true;
+            drop(slot);
+            for t in stack.tasks {
+                t.abort();
+            }
+            return Err(Error::Tun("traffic store is closed".to_owned()));
+        }
         #[cfg(target_os = "macos")]
         {
             let b_slot = Arc::clone(&bound_if_slot);
@@ -390,26 +467,6 @@ impl Traffic {
                 })));
             self.proxy.set_allow_tunnel_h3(false);
         }
-        let srv = Arc::new(TunServer {
-            t: Arc::downgrade(self),
-            pacer: Arc::clone(&self.pacer),
-            sem: Arc::new(Semaphore::new(DEFAULT_SOCKS5_MAX_CONCURRENT)),
-            stop_tx,
-            tasks: Mutex::new(Vec::new()),
-            #[cfg(target_os = "macos")]
-            bound_if: bound_if_slot,
-            #[cfg(target_os = "macos")]
-            tun_name,
-        });
-        let stack =
-            match netstack::spawn(Arc::clone(&srv) as Arc<dyn StackHost>, usize::from(cfg.mtu)) {
-                Ok(s) => s,
-                Err(e) => {
-                    // Nothing runs: the proxy dials as before.
-                    srv.close();
-                    return Err(tun_err(e));
-                }
-            };
         let mut tasks = stack.tasks;
         tasks.push(tokio::spawn(dev_in(
             Arc::clone(&dev),
@@ -423,7 +480,9 @@ impl Traffic {
             srv.stop_tx.subscribe(),
         )));
         *srv.tasks.lock().unwrap_or_else(|e| e.into_inner()) = tasks;
-        *self.tun.lock().unwrap_or_else(|e| e.into_inner()) = Some(srv);
+        *slot = TunSlot::Running(srv);
+        guard.committed = true;
+        drop(slot);
         Ok(name)
     }
 }
@@ -473,7 +532,8 @@ async fn dev_out(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cidr;
+    use super::{StartGuard, TunConfig, TunSlot, parse_cidr};
+    use crate::{Traffic, TrafficOptions};
 
     #[test]
     fn cidrs_parse() {
@@ -483,5 +543,53 @@ mod tests {
         );
         assert_eq!(parse_cidr("10.0.86.1"), None);
         assert_eq!(parse_cidr("10.0.86.1/33"), None);
+    }
+
+    #[tokio::test]
+    async fn tun_slot_prevents_concurrent_start_and_rolls_back_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-tun-slot-{}-{}",
+            std::process::id(),
+            crate::store::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+
+        // Hold Starting slot: a concurrent start_tun must fail immediately.
+        {
+            *tr.tun.lock().unwrap_or_else(|e| e.into_inner()) = TunSlot::Starting;
+            let _guard = StartGuard {
+                traffic: &tr,
+                committed: false,
+            };
+            let err = tr
+                .start_tun(TunConfig::default())
+                .await
+                .expect_err("concurrent start_tun must be rejected");
+            assert!(
+                err.to_string().contains("already running"),
+                "unexpected error: {err}"
+            );
+            // take_running does not clear Starting.
+            assert!(
+                tr.tun
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_running()
+                    .is_none()
+            );
+            assert!(matches!(
+                *tr.tun.lock().unwrap_or_else(|e| e.into_inner()),
+                TunSlot::Starting
+            ));
+        }
+        // Dropping StartGuard without commit resets Starting back to Stopped.
+        assert!(matches!(
+            *tr.tun.lock().unwrap_or_else(|e| e.into_inner()),
+            TunSlot::Stopped
+        ));
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

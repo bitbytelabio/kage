@@ -2,12 +2,34 @@
 
 use std::collections::BTreeMap;
 
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::Value;
 
 use super::{
     Op, OpResult, SpecImportOptions, ensure_header, is_absolute_http, multipart,
     multipart_content_type, op_error, urlencode_pairs, value_text,
 };
+
+/// Bytes percent-encoded in a Postman `:name` path variable segment: controls, non-ASCII,
+/// spaces, URI delimiters (`/`, `?`, `#`, `%`, `&`), and unsafe characters.
+const PATH_VAR_ENCODE: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'&')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
 
 /// Folder nesting followed before giving up.
 const MAX_FOLDER_DEPTH: usize = 32;
@@ -107,6 +129,16 @@ fn pairs(list: Option<&Value>, vars: &Vars) -> Vec<(String, String)> {
         .collect()
 }
 
+fn check_unresolved(text: &str) -> Result<(), String> {
+    if let Some(start) = text.find("{{") {
+        let end = text[start..]
+            .find("}}")
+            .map_or(text.len(), |e| start + e + 2);
+        return Err(format!("unresolved variable {}", &text[start..end]));
+    }
+    Ok(())
+}
+
 fn build_request(label: String, req: &Value, vars: &Vars) -> OpResult {
     let (method, url_v) = match req {
         Value::String(_) => ("GET".to_owned(), req),
@@ -119,14 +151,11 @@ fn build_request(label: String, req: &Value, vars: &Vars) -> OpResult {
             )
         }
     };
-    let url = substitute(&raw_url(url_v), vars);
-    let url = fill_path_vars(&url, url_v);
-    if let Some(start) = url.find("{{") {
-        let end = url[start..].find("}}").map_or(url.len(), |e| start + e + 2);
-        return Err(op_error(
-            label,
-            format!("unresolved variable {}", &url[start..end]),
-        ));
+    let url = raw_url(url_v, vars).map_err(|reason| op_error(label.clone(), reason))?;
+    let url =
+        fill_path_vars(&url, url_v, vars).map_err(|reason| op_error(label.clone(), reason))?;
+    if let Err(reason) = check_unresolved(&url) {
+        return Err(op_error(label, reason));
     }
     if !is_absolute_http(&url) {
         return Err(op_error(label, "url is not absolute http(s)"));
@@ -142,20 +171,29 @@ fn build_request(label: String, req: &Value, vars: &Vars) -> OpResult {
     })
 }
 
-/// The URL text of a Postman `url` (a string, or an object with `raw` or its parts).
-fn raw_url(url: &Value) -> String {
+/// The URL text of a Postman `url` (a string, or an object with `raw` or its parts), with
+/// `{{var}}` references substituted and checked before structured query encoding.
+fn raw_url(url: &Value, vars: &Vars) -> Result<String, String> {
     match url {
-        Value::String(s) => s.clone(),
+        Value::String(s) => {
+            let out = substitute(s, vars);
+            check_unresolved(&out)?;
+            Ok(out)
+        }
         Value::Object(_) => {
             let raw = str_field(url, "raw");
             if !raw.is_empty() {
-                return raw.to_owned();
+                let out = substitute(raw, vars);
+                check_unresolved(&out)?;
+                return Ok(out);
             }
-            let protocol = str_field(url, "protocol");
-            let protocol = if protocol.is_empty() {
+            let raw_protocol = substitute(str_field(url, "protocol"), vars);
+            check_unresolved(&raw_protocol)?;
+            let raw_protocol = raw_protocol.trim();
+            let protocol = if raw_protocol.is_empty() {
                 "https"
             } else {
-                protocol
+                raw_protocol
             };
             let join = |key: &str, sep: &str| match url.get(key) {
                 Some(Value::Array(parts)) => {
@@ -164,38 +202,63 @@ fn raw_url(url: &Value) -> String {
                 Some(v) => value_text(v),
                 None => String::new(),
             };
-            let host = join("host", ".");
-            let path = join("path", "/");
-            let mut out = format!("{protocol}://{host}");
-            if !path.is_empty() {
-                out.push('/');
-                out.push_str(path.trim_start_matches('/'));
+            let host = substitute(&join("host", "."), vars);
+            check_unresolved(&host)?;
+            let host = host.trim();
+            let port = substitute(&url.get("port").map(value_text).unwrap_or_default(), vars);
+            check_unresolved(&port)?;
+            let port = port.trim();
+            let path = substitute(&join("path", "/"), vars);
+            check_unresolved(&path)?;
+            let mut out = if raw_protocol.is_empty()
+                && (host.starts_with("http://") || host.starts_with("https://"))
+            {
+                host.trim_end_matches('/').to_owned()
+            } else if host.matches(':').count() > 1 && !host.starts_with('[') {
+                format!("{protocol}://[{host}]")
+            } else {
+                format!("{protocol}://{host}")
+            };
+            if !port.is_empty() {
+                out.push(':');
+                out.push_str(port);
             }
-            let query: Vec<String> = url
+            let path_trimmed = path.trim_start_matches('/');
+            if !path_trimmed.is_empty() {
+                out.push('/');
+                out.push_str(path_trimmed);
+            }
+            let mut query = Vec::new();
+            for q in url
                 .get("query")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter(|q| enabled(q))
-                .map(|q| {
-                    let value = q.get("value").map(value_text).unwrap_or_default();
-                    format!("{}={value}", str_field(q, "key"))
-                })
-                .collect();
+            {
+                let key = substitute(str_field(q, "key"), vars);
+                check_unresolved(&key)?;
+                let value = substitute(&q.get("value").map(value_text).unwrap_or_default(), vars);
+                check_unresolved(&value)?;
+                let k_enc: String = form_urlencoded::byte_serialize(key.as_bytes()).collect();
+                let v_enc: String = form_urlencoded::byte_serialize(value.as_bytes()).collect();
+                query.push(format!("{k_enc}={v_enc}"));
+            }
             if !query.is_empty() {
                 out.push('?');
                 out.push_str(&query.join("&"));
             }
-            out
+            Ok(out)
         }
-        _ => String::new(),
+        _ => Ok(String::new()),
     }
 }
 
-/// Replaces `:name` path segments with `url.variable` values (`1` when undeclared).
-fn fill_path_vars(url: &str, url_v: &Value) -> String {
+/// Replaces `:name` path segments with `url.variable` values (`1` when undeclared), substituting
+/// `{{var}}` references and checking unresolved variables before percent-encoding each segment.
+fn fill_path_vars(url: &str, url_v: &Value, vars: &Vars) -> Result<String, String> {
     let Some(scheme_end) = url.find("://") else {
-        return url.to_owned();
+        return Ok(url.to_owned());
     };
     let after = scheme_end + 3;
     let path_start = url[after..].find('/').map_or(url.len(), |i| after + i);
@@ -212,23 +275,31 @@ fn fill_path_vars(url: &str, url_v: &Value) -> String {
             Some((key, v.get("value").map(value_text).unwrap_or_default()))
         })
         .collect();
-    let path: Vec<String> = url[path_start..path_end]
-        .split('/')
-        .map(|seg| match seg.strip_prefix(':') {
-            Some(name) if !name.is_empty() => declared
-                .get(name)
-                .filter(|v| !v.is_empty())
-                .cloned()
-                .unwrap_or_else(|| "1".to_owned()),
+    let mut path = Vec::new();
+    for seg in url[path_start..path_end].split('/') {
+        let replaced = match seg.strip_prefix(':') {
+            Some(name) if !name.is_empty() => match declared.get(name) {
+                Some(raw_val) => {
+                    let sub = substitute(raw_val, vars);
+                    check_unresolved(&sub)?;
+                    if sub.is_empty() {
+                        "1".to_owned()
+                    } else {
+                        utf8_percent_encode(&sub, PATH_VAR_ENCODE).to_string()
+                    }
+                }
+                None => "1".to_owned(),
+            },
             _ => seg.to_owned(),
-        })
-        .collect();
-    format!(
+        };
+        path.push(replaced);
+    }
+    Ok(format!(
         "{}{}{}",
         &url[..path_start],
         path.join("/"),
         &url[path_end..]
-    )
+    ))
 }
 
 fn request_body(body: Option<&Value>, vars: &Vars, headers: &mut Vec<(String, String)>) -> Vec<u8> {
@@ -286,5 +357,84 @@ fn request_body(body: Option<&Value>, vars: &Vars, headers: &mut Vec<(String, St
                 .unwrap_or_default()
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn structured_url_keeps_port_resolves_vars_and_encodes_query_and_path_vars() {
+        let doc = json!({
+            "info": {"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+            "variable": [
+                {"key": "userId", "value": "a/b?c#d%e&f g"},
+                {"key": "qVal", "value": "1 & 2 #3"}
+            ],
+            "item": [{
+                "name": "get-user",
+                "request": {
+                    "method": "GET",
+                    "url": {
+                        "protocol": "http",
+                        "host": ["api", "test"],
+                        "port": "8080",
+                        "path": ["users", ":id", "profile"],
+                        "variable": [{"key": "id", "value": "{{userId}}"}],
+                        "query": [{"key": "q", "value": "{{qVal}}"}]
+                    }
+                }
+            }]
+        });
+        let ops = operations(&doc, &SpecImportOptions::default());
+        assert_eq!(ops.len(), 1);
+        let op = ops[0].as_ref().expect("valid op");
+        assert_eq!(
+            op.url,
+            "http://api.test:8080/users/a%2Fb%3Fc%23d%25e%26f%20g/profile?q=1+%26+2+%233"
+        );
+    }
+
+    #[test]
+    fn unresolved_vars_in_structured_query_and_path_vars_are_rejected_before_encoding() {
+        let doc = json!({
+            "item": [
+                {
+                    "name": "bad-query",
+                    "request": {
+                        "method": "GET",
+                        "url": {
+                            "protocol": "https",
+                            "host": ["api", "test"],
+                            "query": [{"key": "k", "value": "{{missingQuery}}"}]
+                        }
+                    }
+                },
+                {
+                    "name": "bad-path-var",
+                    "request": {
+                        "method": "GET",
+                        "url": {
+                            "raw": "https://api.test/items/:id",
+                            "variable": [{"key": "id", "value": "{{missingPath}}"}]
+                        }
+                    }
+                }
+            ]
+        });
+        let ops = operations(&doc, &SpecImportOptions::default());
+        assert_eq!(ops.len(), 2);
+        let e0 = ops[0].as_ref().expect_err("unresolved query var");
+        assert!(
+            e0.reason.contains("unresolved variable {{missingQuery}}"),
+            "{e0:?}"
+        );
+        let e1 = ops[1].as_ref().expect_err("unresolved path var");
+        assert!(
+            e1.reason.contains("unresolved variable {{missingPath}}"),
+            "{e1:?}"
+        );
     }
 }

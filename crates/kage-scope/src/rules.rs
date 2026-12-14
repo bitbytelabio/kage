@@ -399,22 +399,18 @@ impl ScopeRules {
         {
             return HostVerdict::Out;
         }
+        if !self.include.iter().any(|r| r.host.matches(&host)) {
+            return HostVerdict::Out;
+        }
         let mixed = self
             .include
             .iter()
             .chain(&self.exclude)
             .any(|r| !r.host_only() && r.host.matches(&host));
         if mixed {
-            return HostVerdict::Mixed;
-        }
-        if self
-            .include
-            .iter()
-            .any(|r| r.host_only() && r.host.matches(&host))
-        {
-            HostVerdict::In
+            HostVerdict::Mixed
         } else {
-            HostVerdict::Out
+            HostVerdict::In
         }
     }
 
@@ -626,6 +622,36 @@ mod tests {
         let r = scope(&["*.t"], &["x.t"]);
         assert!(!r.authority_in("x.t", 443));
         assert!(!ScopeRules::default().authority_in("a.com", 443));
+    }
+
+    #[test]
+    fn out_of_scope_host_with_scoped_exclude_is_out() {
+        let r = scope(
+            &["app.target.com"],
+            &[
+                "https://other.com/logout",
+                "other2.com:8443",
+                "http://other3.com",
+            ],
+        );
+        assert_eq!(r.host_verdict("other.com"), HostVerdict::Out);
+        assert_eq!(r.host_verdict("other2.com"), HostVerdict::Out);
+        assert_eq!(r.host_verdict("other3.com"), HostVerdict::Out);
+        assert_eq!(r.host_verdict("app.target.com"), HostVerdict::In);
+
+        let r = scope(
+            &["app.target.com"],
+            &["https://app.target.com/logout", "https://other.com/logout"],
+        );
+        assert_eq!(r.host_verdict("app.target.com"), HostVerdict::Mixed);
+        assert_eq!(r.host_verdict("other.com"), HostVerdict::Out);
+
+        let r = scope(
+            &["https://app.target.com/api/"],
+            &["https://other.com/logout"],
+        );
+        assert_eq!(r.host_verdict("app.target.com"), HostVerdict::Mixed);
+        assert_eq!(r.host_verdict("other.com"), HostVerdict::Out);
     }
 
     #[test]

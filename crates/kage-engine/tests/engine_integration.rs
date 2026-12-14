@@ -3901,3 +3901,216 @@ async fn reverse_ws_upgrade_holds_client_disconnect_until_ws_closes() {
     let _ = proxy_task.await;
     ws_task.abort();
 }
+
+#[tokio::test]
+async fn connect_wss_dials_connect_authority_and_preserves_edited_host() {
+    let tmp = TempDirGuard(unique_temp_dir("wss-host-edit"));
+    let (origin_tls, _) = make_self_signed_origin_tls("app.local", &[b"http/1.1"]);
+    let seen_hosts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_cb = Arc::clone(&seen_hosts);
+    let origin_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_ln.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(origin_tls);
+        while let Ok((tcp, _)) = origin_ln.accept().await {
+            let acc = acceptor.clone();
+            let seen_inner = Arc::clone(&seen_cb);
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let cb = move |req: &WsReq, resp: WsResp| {
+                    if let Some(h) = req
+                        .headers()
+                        .get(http::header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        seen_inner.lock().unwrap().push(h.to_owned());
+                    }
+                    Ok(resp)
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(tls, cb).await else {
+                    return;
+                };
+                while let Some(Ok(msg)) = ws.next().await {
+                    if msg.is_text() {
+                        let reply = format!("echo:{}", msg.to_text().unwrap());
+                        let _ = ws.send(WsMessage::Text(reply.into())).await;
+                    } else if msg.is_close() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    struct EditHostAddon;
+    impl Addon for EditHostAddon {
+        fn request_headers(&self, flow: &mut Flow) {
+            if flow.request.method == "GET" {
+                flow.request
+                    .header
+                    .set("Host", b"injected.internal".to_vec());
+            }
+        }
+    }
+
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ca_root_path: Some(tmp.0.clone()),
+        ssl_insecure: true,
+        ..ProxyOptions::default()
+    })
+    .unwrap();
+    proxy.add_addon(Arc::new(EditHostAddon));
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+
+    // CONNECT to 127.0.0.1:<port> with SNI app.local and Host: vhost.invalid (unresolvable DNS).
+    // The proxy must dial 127.0.0.1:<port> (not vhost.invalid:443) and send the addon-edited Host.
+    let authority = origin_addr.to_string();
+    let (tcp, head) = connect_tunnel(proxy_addr, &authority).await;
+    assert!(head.starts_with("HTTP/1.1 200"));
+    let tls_cfg = tls_client_config_for_ca_pem(proxy.ca().root_cert_pem().as_bytes());
+    let tls = TlsConnector::from(tls_cfg)
+        .connect(ServerName::try_from("app.local").unwrap(), tcp)
+        .await
+        .expect("tls handshake");
+    let req = http::Request::builder()
+        .uri("wss://vhost.invalid/ws")
+        .header("Host", "vhost.invalid")
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    let (mut ws, _) = tokio_tungstenite::client_async(req, tls)
+        .await
+        .expect("wss handshake must dial connect_authority");
+    ws.send(WsMessage::Text("hi".into())).await.unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    assert_eq!(reply.to_text().unwrap(), "echo:hi");
+    let _ = ws.close(None).await;
+
+    assert_eq!(*seen_hosts.lock().unwrap(), vec!["injected.internal"]);
+
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}
+
+#[tokio::test]
+async fn stopping_reverse_listener_closes_upgraded_ws_and_h2c() {
+    let proxy = Proxy::new(ProxyOptions {
+        addr: "127.0.0.1:0".to_owned(),
+        ..ProxyOptions::default()
+    })
+    .expect("proxy");
+    let (n, notify) = count_disconnects(&proxy);
+    let (_proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+
+    // 1. Reverse listener with active WebSocket session: stopping listener closes WS & disconnects.
+    let (ws_origin, ws_task) = spawn_ws_origin(false).await;
+    let rl_ws = TcpListener::bind("127.0.0.1:0").await.expect("bind ws rev");
+    let ws_rev = rl_ws.local_addr().expect("ws rev addr");
+    let target_ws =
+        kage_engine::ReverseTarget::parse(&format!("http://{ws_origin}")).expect("target");
+    let stop_ws = Arc::new(Notify::new());
+    let stop_ws_rx = Arc::clone(&stop_ws);
+    let p1 = Arc::clone(&proxy);
+    let rev_ws_task = tokio::spawn(async move {
+        let _ = p1
+            .serve_reverse(rl_ws, target_ws, stop_ws_rx.notified())
+            .await;
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{ws_rev}/chat"))
+        .await
+        .expect("ws handshake");
+    ws.send(WsMessage::Text("alive".into())).await.unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    assert_eq!(reply.to_text().unwrap(), "echo:alive");
+
+    stop_ws.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(2), rev_ws_task)
+        .await
+        .expect("reverse ws listener stopped");
+    let ws_closed = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("ws client closed on listener stop");
+    assert!(matches!(ws_closed, None | Some(Err(_))));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while n.load(Ordering::SeqCst) < 1 {
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("client_disconnected after reverse WS stop");
+
+    // 2. Reverse listener with active h2c upgraded connection: stopping listener closes h2c.
+    let (http_origin, http_task) = spawn_echo_origin().await;
+    let rl_h2c = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind h2c rev");
+    let h2c_rev = rl_h2c.local_addr().expect("h2c rev addr");
+    let target_h2c =
+        kage_engine::ReverseTarget::parse(&format!("http://{http_origin}")).expect("target");
+    let stop_h2c = Arc::new(Notify::new());
+    let stop_h2c_rx = Arc::clone(&stop_h2c);
+    let p2 = Arc::clone(&proxy);
+    let rev_h2c_task = tokio::spawn(async move {
+        let _ = p2
+            .serve_reverse(rl_h2c, target_h2c, stop_h2c_rx.notified())
+            .await;
+    });
+    let mut s = TcpStream::connect(h2c_rev).await.expect("connect h2c rev");
+    s.write_all(
+        format!(
+            "GET /one HTTP/1.1\r\n\
+             Host: {h2c_rev}\r\n\
+             Connection: Upgrade, HTTP2-Settings\r\n\
+             Upgrade: h2c\r\n\
+             HTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\
+             \r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        s.read_exact(&mut b).await.unwrap();
+        head.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
+    s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    s.write_all(&h2_frame(0x4, 0, 0, &[])).await.unwrap();
+    let mut decoder = loona_hpack::Decoder::new();
+    let (status1, body1) = h2_response(&mut s, &mut decoder, 1).await;
+    assert_eq!(status1, "200");
+    assert_eq!(body1, format!("host={http_origin} path=/one"));
+
+    stop_h2c.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(2), rev_h2c_task)
+        .await
+        .expect("reverse h2c listener stopped");
+    let h2c_closed = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut buf = [0u8; 256];
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("h2c connection closed on listener stop");
+    assert!(h2c_closed);
+
+    proxy.close();
+    let _ = proxy_task.await;
+    ws_task.abort();
+    http_task.abort();
+}

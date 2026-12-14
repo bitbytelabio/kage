@@ -98,7 +98,6 @@
 
 mod bruteforce;
 mod bundled;
-#[cfg(feature = "proxy")]
 mod capture;
 mod engine;
 mod error;
@@ -113,6 +112,7 @@ mod script;
 mod template;
 
 pub use bundled::{EXAMPLES, WORDLISTS, example, wordlist};
+pub use capture::RawCapture;
 pub use error::Error;
 pub use kage_wire::endpoint::{Endpoint, Scheme};
 pub use kage_wire::http1::split_message;

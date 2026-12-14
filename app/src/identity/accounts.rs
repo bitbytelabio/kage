@@ -280,7 +280,12 @@ impl AccountsPanel {
                     view.selected = Some(a.name.clone());
                     view.detail = None;
                     view.form = None;
+                    view.otp_edit = false;
+                    view.fujin = false;
                     view.confirm_delete = None;
+                    for f in view.otp_fields.clone() {
+                        fill(&f, "", window, cx);
+                    }
                     view.load_detail(window, cx);
                     cx.notify();
                 }
@@ -329,7 +334,13 @@ impl AccountsPanel {
             otp_edit: false,
             otp_fields: OTP_FIELDS
                 .iter()
-                .map(|(_, label, _)| field(label, window, cx))
+                .map(|(key, label, _)| {
+                    if *key == "secret" {
+                        secret_field(label, window, cx)
+                    } else {
+                        field(label, window, cx)
+                    }
+                })
                 .collect(),
             fujin: false,
             fujin_files: FUJIN_FILES
@@ -370,8 +381,17 @@ impl AccountsPanel {
         self.list_error = None;
         self.confirm_delete = None;
         self.form = None;
+        self.otp_edit = false;
+        self.fujin = false;
+        self.file_task = None;
         self.debounce.cancel();
-        for f in self.inputs() {
+        for f in self
+            .inputs()
+            .into_iter()
+            .chain(self.otp_fields.clone())
+            .chain(self.fujin_files.clone())
+            .chain([self.fujin_key.clone(), self.fujin_task.clone()])
+        {
             fill(&f, "", window, cx);
         }
         self.f_notes.update(cx, |s, cx| s.set_value("", window, cx));
@@ -440,7 +460,11 @@ impl AccountsPanel {
             .and_then(|n| self.accounts.iter().position(|a| &a.name == n))
             .or_else(|| (!self.accounts.is_empty()).then_some(0));
         // Set before the table selects, so its SelectRow event is a no-op.
+        let prev = self.selected.clone();
         self.selected = key.map(|k| self.accounts[k].name.clone());
+        if self.selected != prev {
+            self.otp_edit = false;
+        }
         if self.detail.as_ref().map(|d| &d.name) != self.selected.as_ref() {
             self.detail = None;
         }
@@ -636,13 +660,19 @@ impl AccountsPanel {
         let Some(name) = self.selected.clone() else {
             return;
         };
+        let generation = cx.global::<shared::Shared>().generation;
         self.file_task = Some(shared::pick_file(
             window,
             cx,
             move |view: &mut Self, result, window, cx| {
                 view.file_task = None;
+                if cx.global::<shared::Shared>().generation != generation
+                    || view.selected.as_deref() != Some(name.as_str())
+                {
+                    return;
+                }
                 match result {
-                    Ok(bytes) => {
+                    Ok(Some(bytes)) => {
                         use base64::Engine as _;
                         let qr = base64::engine::general_purpose::STANDARD.encode(bytes);
                         let account = name.clone();
@@ -658,6 +688,7 @@ impl AccountsPanel {
                             cx,
                         );
                     }
+                    Ok(None) => {}
                     Err(e) => view.fail(e, cx),
                 }
             },
@@ -721,6 +752,9 @@ impl AccountsPanel {
             "Choose",
             move |view: &mut Self, path, window, cx| {
                 view.file_task = None;
+                let Some(path) = path else {
+                    return;
+                };
                 match super::super::net_settings::project_relative(&root, &path) {
                     Ok(rel) => {
                         if let Some(f) = view.fujin_files.get(i) {
@@ -906,6 +940,8 @@ impl AccountsPanel {
             generate: true,
             mailbox: false,
         });
+        self.otp_edit = false;
+        self.fujin = false;
         self.confirm_delete = None;
         for f in self.inputs() {
             fill(&f, "", window, cx);
@@ -918,6 +954,8 @@ impl AccountsPanel {
 
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(a) = self.detail.clone() else { return };
+        self.otp_edit = false;
+        self.fujin = false;
         self.confirm_delete = None;
         let values = [
             (&self.f_target, a.target),
@@ -1071,6 +1109,11 @@ impl AccountsPanel {
                     .ghost()
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.fujin = !view.fujin;
+                        if view.fujin {
+                            view.form = None;
+                            view.otp_edit = false;
+                            view.confirm_delete = None;
+                        }
                         cx.notify();
                     })),
             )

@@ -115,12 +115,15 @@ const EXPORT_COLS: [&str; 11] = [
 
 fn items_csv(rows: &[[String; 11]]) -> String {
     let mut out = transfer::csv_line(&EXPORT_COLS);
-    out.push('\n');
     for r in rows {
         out.push_str(&transfer::csv_line(&r.each_ref().map(String::as_str)));
-        out.push('\n');
     }
     out
+}
+
+/// Whether `collection` is a user collection that no longer exists in `collections`.
+fn collection_missing(collection: i64, collections: &[Collection]) -> bool {
+    collection != 0 && collections.iter().all(|c| c.id != collection)
 }
 
 fn items_json(rows: &[[String; 11]]) -> String {
@@ -409,13 +412,23 @@ impl OrganizerView {
                 .await?;
                 Ok((collections.items, items.items))
             },
-            |view: &mut Self, result, window, cx| {
+            move |view: &mut Self, result, window, cx| {
                 view.list_task = None;
+                if view.collection != collection {
+                    return;
+                }
                 match result {
                     Ok((collections, items)) => {
                         view.collections = collections;
-                        if view.collections.iter().all(|c| c.id != view.collection) {
+                        if collection_missing(view.collection, &view.collections) {
                             view.collection = 0;
+                            view.selected = None;
+                            fill(&view.tags, "", window, cx);
+                            view.request.update(cx, |v, cx| v.load(None, window, cx));
+                            view.response.update(cx, |v, cx| v.load(None, window, cx));
+                            view.note.update(cx, |n, cx| n.set_value("", window, cx));
+                            view.reload(window, cx);
+                            return;
                         }
                         view.items = items;
                         if view
@@ -423,6 +436,7 @@ impl OrganizerView {
                             .is_some_and(|id| view.items.iter().all(|i| i.id != id))
                         {
                             view.selected = None;
+                            fill(&view.tags, "", window, cx);
                             view.request.update(cx, |v, cx| v.load(None, window, cx));
                             view.response.update(cx, |v, cx| v.load(None, window, cx));
                             view.note.update(cx, |n, cx| n.set_value("", window, cx));
@@ -697,6 +711,7 @@ impl OrganizerView {
                         if view.collection != id {
                             view.collection = id;
                             view.selected = None;
+                            fill(&view.tags, "", window, cx);
                             view.request.update(cx, |v, cx| v.load(None, window, cx));
                             view.response.update(cx, |v, cx| v.load(None, window, cx));
                             view.note.update(cx, |n, cx| n.set_value("", window, cx));
@@ -755,6 +770,7 @@ impl OrganizerView {
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.renaming = None;
                                 view.naming = true;
+                                fill(&view.new_name, "", window, cx);
                                 view.new_name.focus_handle(cx).focus(window, cx);
                                 cx.notify();
                             })),
@@ -812,13 +828,11 @@ impl OrganizerView {
                             .h(relative(1.)),
                     ),
             )
-            .child(
-                h_flex().gap_2().child(widgets::label("Tags", cx)).child(
-                    div()
-                        .flex_1()
-                        .child(widgets::input(&self.tags, "Item tags", cx)),
+            .child(h_flex().gap_2().child(widgets::label("Tags", cx)).child(
+                div().flex_1().child(
+                    widgets::input(&self.tags, "Item tags", cx).disabled(selected.is_none()),
                 ),
-            )
+            ))
             .child(
                 h_flex()
                     .gap_2()
@@ -1010,5 +1024,44 @@ mod tests {
         let json: Value = serde_json::from_str(&items_json(&rows)).unwrap();
         assert_eq!(json[0]["color"], "red");
         assert_eq!(json[0]["exchange"], "e2");
+    }
+
+    #[test]
+    fn csv_has_no_blank_lines_and_missing_collection_check() {
+        let item_a = Item {
+            id: 1,
+            url: "http://a/1".into(),
+            status: "new".into(),
+            ..Item::default()
+        };
+        let item_b = Item {
+            id: 2,
+            url: "http://a/2".into(),
+            status: "done".into(),
+            ..Item::default()
+        };
+        let csv = items_csv(&[item_a.fields("Inbox"), item_b.fields("Inbox")]);
+        assert!(
+            !csv.contains("\n\n"),
+            "no blank lines between rows: {csv:?}"
+        );
+        assert_eq!(csv.lines().count(), 3);
+        assert!(csv.ends_with('\n') && !csv.ends_with("\n\n"));
+
+        let cols = [
+            Collection {
+                id: 0,
+                name: "Inbox".into(),
+                count: 2,
+            },
+            Collection {
+                id: 3,
+                name: "Auth".into(),
+                count: 1,
+            },
+        ];
+        assert!(!collection_missing(0, &[]));
+        assert!(!collection_missing(3, &cols));
+        assert!(collection_missing(5, &cols));
     }
 }

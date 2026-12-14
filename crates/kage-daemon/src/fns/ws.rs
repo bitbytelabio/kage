@@ -318,6 +318,7 @@ fn msg_json(
     m: &StreamMessage,
     whole: Option<&StreamMessage>,
     pairs: Option<&[(String, String)]>,
+    clipped: bool,
 ) -> Value {
     let base64 = m.encoding == "base64";
     let raw = payload_bytes(m);
@@ -340,7 +341,7 @@ fn msg_json(
         "size": m.size,
         "data": data,
         "base64": base64,
-        "clipped": i64::try_from(clip).unwrap_or(i64::MAX) < i64::from(m.size),
+        "clipped": clipped,
         "truncated": m.truncated,
     });
     if m.msg_type == "event" {
@@ -349,6 +350,17 @@ fn msg_json(
         v["retry"] = json!(m.retry);
     }
     v
+}
+
+/// Validates `ws.ls`'s `kind` (`ws`, `sse` or `all`).
+fn ws_kind(a: &Args<'_>) -> Result<String, CallError> {
+    let kind = a.str_or("kind", "ws");
+    if !matches!(kind.as_str(), "ws" | "sse" | "all") {
+        return Err(CallError::usage(format!(
+            "kind must be ws, sse or all, got {kind:?}"
+        )));
+    }
+    Ok(kind)
 }
 
 /// The vault values `cx` must not see, when there are any.
@@ -441,11 +453,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("url", "string", "URL substring"),
                 ("limit", "int", "with all: rows (default 200, 1-500)"),
                 ("cursor", "string", "with all: meta.next of the previous page"),
-            ]),
+            ])
+            .enum_values("kind", &["ws", "sse", "all"]),
         |cx: Cx, v| async move {
             let a = Args::new("ws.ls", &v);
             let url = a.str_or("url", "");
-            let kind = a.str_or("kind", "ws");
+            let kind = ws_kind(&a)?;
             if kind != "ws" && !a.bool("all")? {
                 return Err(CallError::usage(format!("kind {kind} needs all=true")));
             }
@@ -555,7 +568,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                             let input = FilterInput {
                                 phase: "ws",
                                 tag: &h.tag,
-                                origin: "proxy",
+                                origin: &h.origin,
                                 method: &h.method,
                                 url: &h.url,
                                 req_headers: &[],
@@ -575,7 +588,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                             }
                         }
                     }
-                    items.push(msg_json(m, whole.as_ref(), pairs.as_deref()));
+                    items.push(msg_json(m, whole.as_ref(), pairs.as_deref(), clipped));
                 }
                 let scanned = page.items.len();
                 let end = offset + i64::try_from(scanned).unwrap_or(0);
@@ -603,7 +616,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .ok_or_else(|| {
                         CallError::not_found(format!("no message {seq} in {}", Handle::exchange(&id)))
                     })?;
-                Ok(msg_json(&m, None, mask_pairs(&cx).as_deref()))
+                Ok(msg_json(&m, None, mask_pairs(&cx).as_deref(), false))
             })
         },
     );
@@ -672,7 +685,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 "text" if binary => {
                     return Err(CallError::usage("type text takes a text message; drop binary=true"));
                 }
-                "text" | "binary" => a.req_str("message")?,
+                "text" | "binary" => a.req_text("message")?,
                 "ping" | "pong" => a.str_or("message", ""),
                 o => {
                     return Err(CallError::usage(format!(
@@ -801,7 +814,7 @@ async fn send_and_wait(
         )
         .await?;
         out["reply"] = reply.map_or(Value::Null, |m| {
-            msg_json(&m, None, mask_pairs(cx).as_deref())
+            msg_json(&m, None, mask_pairs(cx).as_deref(), false)
         });
     }
     Ok(out)
@@ -920,7 +933,7 @@ mod tests {
             size: 12,
             ..StreamMessage::default()
         };
-        let v = msg_json(&page, Some(&whole), Some(&pairs));
+        let v = msg_json(&page, Some(&whole), Some(&pairs), true);
         assert_eq!(v["data"], "xxx«vault»");
         assert_eq!(v["clipped"], true);
         let bin = |b: &[u8]| StreamMessage {
@@ -929,12 +942,17 @@ mod tests {
             size: 12,
             ..StreamMessage::default()
         };
-        let v = msg_json(&bin(b"xxxSEC"), Some(&bin(b"xxxSECRETyyy")), Some(&pairs));
+        let v = msg_json(
+            &bin(b"xxxSEC"),
+            Some(&bin(b"xxxSECRETyyy")),
+            Some(&pairs),
+            true,
+        );
         let data = base64::engine::general_purpose::STANDARD
             .decode(v["data"].as_str().expect("base64 data"))
             .expect("valid base64");
         assert_eq!(data, "xxx«vault»".as_bytes());
-        let v = msg_json(&whole, None, None);
+        let v = msg_json(&whole, None, None, false);
         assert_eq!(
             (v["data"].as_str(), v["clipped"].as_bool()),
             (Some("xxxSECRETyyy"), Some(false))
@@ -943,6 +961,16 @@ mod tests {
             v.get("event").is_none(),
             "only SSE events carry event fields"
         );
+        // A >1 MiB storage-truncated message fetched whole via ws.message is NOT clipped.
+        let truncated_whole = StreamMessage {
+            payload: "x".repeat(16),
+            size: 2_000_000,
+            truncated: true,
+            ..StreamMessage::default()
+        };
+        let v = msg_json(&truncated_whole, None, None, false);
+        assert_eq!(v["clipped"], false);
+        assert_eq!(v["truncated"], true);
         let ev = StreamMessage {
             msg_type: "event".into(),
             event: "tick".into(),
@@ -952,7 +980,7 @@ mod tests {
             size: 6,
             ..StreamMessage::default()
         };
-        let v = msg_json(&ev, None, Some(&pairs));
+        let v = msg_json(&ev, None, Some(&pairs), false);
         assert_eq!(
             (&v["event"], &v["event_id"], &v["retry"], &v["data"]),
             (&json!("tick"), &json!("7"), &json!(3000), &json!("«vault»"))
@@ -1111,6 +1139,90 @@ mod tests {
         assert_eq!(
             err.message,
             "control frame payload must be at most 125 bytes"
+        );
+    }
+
+    #[test]
+    fn ws_ls_kind_rejects_invalid_values() {
+        for ok in [
+            json!({}),
+            json!({"kind": "ws"}),
+            json!({"kind": "sse"}),
+            json!({"kind": "all"}),
+        ] {
+            assert!(ws_kind(&Args::new("ws.ls", &ok)).is_ok(), "{ok}");
+        }
+        let err = ws_kind(&Args::new("ws.ls", &json!({"kind": "bogus"}))).expect_err("bogus");
+        assert_eq!(err.code, "usage");
+        assert!(
+            err.message.contains("kind must be ws, sse or all"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_send_accepts_empty_message_and_ws_messages_filter_uses_handshake_origin() {
+        let td = super::super::http::test_support::TestDaemon::new("ws-empty-and-origin");
+        // Empty string message passes `req_text` validation and reaches the NotLive check
+        // (whereas `req_str` previously failed with "missing argument `message`").
+        let err = td
+            .call("ws.send", json!({"id": "1-1", "message": ""}))
+            .await
+            .expect_err("not live socket");
+        assert_eq!(err.code, "not_found", "got {err:?}");
+        let err_missing = td
+            .call("ws.send", json!({"id": "1-1"}))
+            .await
+            .expect_err("missing message");
+        assert_eq!(err_missing.code, "usage", "got {err_missing:?}");
+
+        // Record a WebSocket exchange with `origin = "repeater"` and one text message.
+        let ex_id = td
+            .cx
+            .d
+            .traffic
+            .record_raw(kage_proxy::RawExchange {
+                method: "GET".into(),
+                url: "wss://target.test/socket".into(),
+                status: 101,
+                origin: kage_proxy::origin::REPEATER.into(),
+                ..kage_proxy::RawExchange::default()
+            })
+            .expect("record ws");
+        let conn = rusqlite::Connection::open(td.data.join("_index/index.sqlite"))
+            .expect("open traffic index");
+        conn.execute(
+            "INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated) \
+             VALUES(?1,1,1,'c2s',1,'','',0,5,?2,NULL,0)",
+            rusqlite::params![&ex_id, &b"hello"[..]],
+        )
+        .expect("insert ws msg");
+
+        let matched = td
+            .call(
+                "ws.messages",
+                json!({"id": ex_id, "filter": "f.origin == \"repeater\""}),
+            )
+            .await
+            .expect("ws.messages repeater");
+        assert_eq!(
+            matched["items"].as_array().map(Vec::len),
+            Some(1),
+            "{matched}"
+        );
+
+        let mismatched = td
+            .call(
+                "ws.messages",
+                json!({"id": ex_id, "filter": "f.origin == \"proxy\""}),
+            )
+            .await
+            .expect("ws.messages proxy");
+        assert_eq!(
+            mismatched["items"].as_array().map(Vec::len),
+            Some(0),
+            "{mismatched}"
         );
     }
 }

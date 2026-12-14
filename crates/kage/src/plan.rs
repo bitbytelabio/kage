@@ -78,6 +78,7 @@ struct JobSpec {
 
 const FAIL_ON: &[&str] = &["info", "low", "medium", "high", "critical", "none"];
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const MAX_TIMEOUT_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// One daemon call of a plan, in order.
 struct Call {
@@ -104,7 +105,7 @@ fn desc(name: &str) -> Result<&'static FnDesc, RpcError> {
         .ok_or_else(|| bad(format!("{name} is not registered")))
 }
 
-/// `30m`, `2h`, `90s` or plain seconds.
+/// `30m`, `2h`, `90s` or plain seconds (capped at 30 days).
 fn parse_timeout(s: &str) -> Result<Duration, RpcError> {
     let s = s.trim();
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
@@ -117,7 +118,11 @@ fn parse_timeout(s: &str) -> Result<Duration, RpcError> {
         "h" => 3600,
         _ => return Err(bad(format!("timeout {s:?}: use 90s, 30m or 2h"))),
     };
-    Ok(Duration::from_secs(n.saturating_mul(mul)))
+    let secs = n
+        .checked_mul(mul)
+        .filter(|&secs| secs <= MAX_TIMEOUT_SECS)
+        .ok_or_else(|| bad(format!("timeout {s:?} exceeds maximum (30d)")))?;
+    Ok(Duration::from_secs(secs))
 }
 
 /// `args` with every relative value of a `path`-typed parameter joined onto `dir`.
@@ -261,20 +266,38 @@ fn step_key(base: Option<&str>, step: usize) -> String {
     base.map(|b| format!("{b}:{step}")).unwrap_or_default()
 }
 
+/// Validates a plan file without connecting to kaged or creating a data directory.
+pub(crate) fn check(file: &Path) -> Result<u8, RpcError> {
+    let l = load(file)?;
+    println!(
+        "{}",
+        json!({"ok": true, "calls": l.calls.iter().map(|c| c.func).collect::<Vec<_>>()})
+    );
+    Ok(exit::OK)
+}
+
+/// Checks whether the plan's overall deadline has already elapsed before dispatching `func`.
+fn check_deadline(deadline: Instant, func: &str) -> Result<(), RpcError> {
+    if Instant::now() >= deadline {
+        eprintln!("plan: deadline passed before {func}");
+        return Err(RpcError::new(
+            "cancelled",
+            format!("plan deadline passed before {func}"),
+            exit::CANCELLED,
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(data: &Path, session: String, cmd: PlanCmd) -> Result<u8, RpcError> {
     let file = match cmd {
-        PlanCmd::Check { file } => {
-            let l = load(&file)?;
-            println!(
-                "{}",
-                json!({"ok": true, "calls": l.calls.iter().map(|c| c.func).collect::<Vec<_>>()})
-            );
-            return Ok(exit::OK);
-        }
+        PlanCmd::Check { file } => return check(&file),
         PlanCmd::Run { file } => file,
     };
     let plan = load(&file)?;
-    let deadline = Instant::now() + plan.timeout;
+    let deadline = Instant::now()
+        .checked_add(plan.timeout)
+        .ok_or_else(|| bad("plan timeout overflows clock"))?;
     let mut c = client::connect(data, session, true).await?;
     let mut jobs = Vec::new();
     let mut report = Value::Null;
@@ -283,6 +306,7 @@ pub(crate) async fn run(data: &Path, session: String, cmd: PlanCmd) -> Result<u8
     // with the first step's stored result. Polls carry none.
     let base = client::idempotency_key();
     for (i, call) in plan.calls.into_iter().enumerate() {
+        check_deadline(deadline, call.func)?;
         let key = step_key(base, i);
         match call.func {
             "job.start" => {
@@ -355,11 +379,31 @@ mod tests {
 
     #[test]
     fn timeouts_parse() {
+        assert_eq!(parse_timeout("0s").unwrap(), Duration::ZERO);
         assert_eq!(parse_timeout("90").unwrap(), Duration::from_secs(90));
         assert_eq!(parse_timeout("30m").unwrap(), Duration::from_secs(1800));
         assert_eq!(parse_timeout("2h").unwrap(), Duration::from_secs(7200));
+        assert_eq!(
+            parse_timeout("720h").unwrap(),
+            Duration::from_secs(MAX_TIMEOUT_SECS)
+        );
+        assert_eq!(parse_timeout("721h").unwrap_err().exit, exit::USAGE);
+        assert_eq!(
+            parse_timeout("999999999999999999h").unwrap_err().exit,
+            exit::USAGE
+        );
         assert!(parse_timeout("2d").is_err());
         assert!(parse_timeout("m").is_err());
+    }
+
+    #[test]
+    fn expired_deadline_fails_before_dispatch() {
+        let now = Instant::now();
+        let err = check_deadline(now, "job.start").unwrap_err();
+        assert_eq!(err.code, "cancelled");
+        assert_eq!(err.exit, exit::CANCELLED);
+        assert_eq!(err.message, "plan deadline passed before job.start");
+        assert!(check_deadline(now + Duration::from_secs(60), "job.start").is_ok());
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub(crate) struct OastArgs {
     allow_public_server: bool,
     /// Print probes and interactions as JSON lines.
     #[arg(long)]
-    json: bool,
+    pub(crate) json: bool,
     /// Stop after this many seconds instead of waiting for Ctrl-C.
     #[arg(long)]
     duration: Option<u64>,

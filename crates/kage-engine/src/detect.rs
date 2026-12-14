@@ -39,7 +39,9 @@ pub fn is_websocket_plain(buf: &[u8]) -> bool {
 /// Parsed HTTP/1 request head used for plain WebSocket upgrades inside CONNECT.
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedHttp1Head {
+    pub method: String,
     pub target: String,
+    pub version: String,
     pub headers: Vec<(String, String)>,
     pub head_len: usize,
 }
@@ -69,7 +71,9 @@ pub(crate) fn parse_http1_request_head(buf: &[u8]) -> Option<ParsedHttp1Head> {
         headers.push((name.to_owned(), val.to_owned()));
     }
     Some(ParsedHttp1Head {
+        method,
         target,
+        version,
         headers,
         head_len: head_end + sep_len,
     })
@@ -423,7 +427,9 @@ pub(crate) mod hello_fixtures {
 #[cfg(test)]
 mod tests {
     use super::hello_fixtures::{client_hello, record};
-    use super::{HelloScan, detect_content_type, scan_client_hello, sni_alpn};
+    use super::{
+        HelloScan, detect_content_type, parse_http1_request_head, scan_client_hello, sni_alpn,
+    };
 
     #[test]
     fn hellos_reassemble_across_records() {
@@ -466,5 +472,22 @@ mod tests {
             detect_content_type(&[0x80, 0x81, 0x00, 0x00]),
             "application/octet-stream"
         );
+    }
+
+    #[test]
+    fn parses_http1_head_with_method_and_version() {
+        let raw = b"GET /chat?room=1 HTTP/1.1\r\nHost: ws.example\r\nCookie: sid=1\r\n\r\nextra";
+        let head = parse_http1_request_head(raw).expect("parsed head");
+        assert_eq!(head.method, "GET");
+        assert_eq!(head.target, "/chat?room=1");
+        assert_eq!(head.version, "HTTP/1.1");
+        assert_eq!(
+            head.headers,
+            vec![
+                ("Host".to_owned(), "ws.example".to_owned()),
+                ("Cookie".to_owned(), "sid=1".to_owned()),
+            ]
+        );
+        assert_eq!(&raw[head.head_len..], b"extra");
     }
 }

@@ -510,10 +510,30 @@ impl Vault {
         .ok_or_else(|| VaultError::NotFound(format!("account {name}")))
     }
 
+    pub(crate) fn with_tx<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut c = self.db();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     // ---- accounts ----
 
-    /// Creates an account (`source`: `user`, `agent` or `import:<from>`).
-    pub fn account_new(&self, a: &Account) -> Result<Account> {
+    pub(crate) fn account_get_tx(c: &Connection, name: &str) -> Result<Account> {
+        c.query_row(
+            &format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE name=?"),
+            params![name],
+            account_of,
+        )
+        .optional()?
+        .ok_or_else(|| VaultError::NotFound(format!("account {name}")))
+    }
+
+    pub(crate) fn account_new_tx(c: &Connection, a: &Account) -> Result<Account> {
         let name = a.name.trim();
         if name.is_empty()
             || !name
@@ -524,8 +544,7 @@ impl Vault {
                 "account name: letters, digits, - _ . @".to_owned(),
             ));
         }
-        let c = self.db();
-        if Self::account_id(&c, name).is_ok() {
+        if Self::account_id(c, name).is_ok() {
             return Err(VaultError::Exists(format!("account {name}")));
         }
         let t = now();
@@ -560,19 +579,17 @@ impl Vault {
                 t
             ],
         )?;
-        drop(c);
-        self.account_get(name)
+        Self::account_get_tx(c, name)
+    }
+
+    /// Creates an account (`source`: `user`, `agent` or `import:<from>`).
+    pub fn account_new(&self, a: &Account) -> Result<Account> {
+        let c = self.db();
+        Self::account_new_tx(&c, a)
     }
 
     pub fn account_get(&self, name: &str) -> Result<Account> {
-        self.db()
-            .query_row(
-                &format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE name=?"),
-                params![name],
-                account_of,
-            )
-            .optional()?
-            .ok_or_else(|| VaultError::NotFound(format!("account {name}")))
+        Self::account_get_tx(&self.db(), name)
     }
 
     pub fn account_ls(&self, f: &AccountFilter) -> Result<Vec<Account>> {
@@ -585,7 +602,9 @@ impl Vault {
     }
 
     pub fn account_set(&self, name: &str, p: &AccountPatch) -> Result<Account> {
-        let mut a = self.account_get(name)?;
+        let mut c = self.db();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut a = Self::account_get_tx(&tx, name)?;
         macro_rules! apply {
             ($($f:ident),*) => {$( if let Some(v) = &p.$f { a.$f = v.clone(); } )*};
         }
@@ -603,7 +622,7 @@ impl Vault {
             notes,
             tags
         );
-        self.db().execute(
+        tx.execute(
             "UPDATE accounts SET target=?,username=?,email=?,display_name=?,role=?,tenant=?,status=?,mailbox=?,browser_profile=?,persona=?,notes=?,tags=?,updated=? WHERE name=?",
             params![
                 a.target,
@@ -622,7 +641,9 @@ impl Vault {
                 name
             ],
         )?;
-        self.account_get(name)
+        let out = Self::account_get_tx(&tx, name)?;
+        tx.commit()?;
+        Ok(out)
     }
 
     /// Deletes an account with its secrets, OTP seeds and passkeys.
@@ -649,9 +670,9 @@ impl Vault {
 
     // ---- secrets ----
 
-    /// Stores (or replaces) a secret; `account` `None` is a vault-wide secret (tool keys).
-    pub fn secret_set(
+    pub(crate) fn secret_set_tx(
         &self,
+        c: &Connection,
         account: Option<&str>,
         kind: &str,
         label: &str,
@@ -667,15 +688,13 @@ impl Vault {
                 "secret kind {DERIVED_KIND:?} is reserved"
             )));
         }
-        let c = self.db();
         let aid = match account {
-            Some(a) => Self::account_id(&c, a)?,
+            Some(a) => Self::account_id(c, a)?,
             None => 0,
         };
         // The row as written: a concurrent writer of the same label cannot swap it.
         let (id, created, updated, last_revealed) =
-            self.secret_put(&c, aid, kind, label, value, meta)?;
-        drop(c);
+            self.secret_put(c, aid, kind, label, value, meta)?;
         Ok(SecretInfo {
             id,
             account: account.map(str::to_owned),
@@ -687,6 +706,19 @@ impl Vault {
             updated,
             last_revealed,
         })
+    }
+
+    /// Stores (or replaces) a secret; `account` `None` is a vault-wide secret (tool keys).
+    pub fn secret_set(
+        &self,
+        account: Option<&str>,
+        kind: &str,
+        label: &str,
+        value: &[u8],
+        meta: &Value,
+    ) -> Result<SecretInfo> {
+        let c = self.db();
+        self.secret_set_tx(&c, account, kind, label, value, meta)
     }
 
     /// Keeps `value`, derived from a secret, as a [`DERIVED_KIND`] secret labelled `label` so
@@ -752,7 +784,7 @@ impl Vault {
         };
         let row = c
             .query_row(
-                "SELECT id,kind,label,value,meta,created,updated,last_revealed FROM secrets WHERE account_id=? AND label=? AND (?3 IS NULL OR kind=?3) AND kind<>'derived' ORDER BY id LIMIT 1",
+                "SELECT id,kind,label,value,meta,created,updated,last_revealed FROM secrets WHERE account_id=? AND label=? AND (?3 IS NULL OR kind=?3) AND kind<>'derived' ORDER BY updated DESC, id DESC LIMIT 1",
                 params![aid, label, kind],
                 |r| {
                     Ok((
@@ -886,21 +918,63 @@ impl Vault {
             .collect()
     }
 
-    pub fn secret_rm(&self, account: Option<&str>, label: &str) -> Result<()> {
-        let c = self.db();
+    /// Deletes a secret; when `kind` is `None`, refuses with [`VaultError::Invalid`] if more
+    /// than one non-derived kind shares `label`.
+    pub fn secret_rm_kind(
+        &self,
+        account: Option<&str>,
+        kind: Option<&str>,
+        label: &str,
+    ) -> Result<()> {
+        if let Some(k) = kind {
+            let c = self.db();
+            let aid = match account {
+                Some(a) => Self::account_id(&c, a)?,
+                None => 0,
+            };
+            if c.execute(
+                "DELETE FROM secrets WHERE account_id=?1 AND kind=?2 AND label=?3 AND kind<>'derived'",
+                params![aid, k, label],
+            )? == 0
+            {
+                return Err(VaultError::NotFound(format!("secret {label} ({k})")));
+            }
+            self.bump();
+            return Ok(());
+        }
+        let mut c = self.db();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let aid = match account {
-            Some(a) => Self::account_id(&c, a)?,
+            Some(a) => Self::account_id(&tx, a)?,
             None => 0,
         };
-        if c.execute(
-            "DELETE FROM secrets WHERE account_id=? AND label=? AND kind<>'derived'",
-            params![aid, label],
-        )? == 0
-        {
-            return Err(VaultError::NotFound(format!("secret {label}")));
+        let mut stmt = tx.prepare(
+            "SELECT kind FROM secrets WHERE account_id=?1 AND label=?2 AND kind<>'derived' ORDER BY kind",
+        )?;
+        let kinds: Vec<String> = stmt
+            .query_map(params![aid, label], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        match kinds.len() {
+            0 => Err(VaultError::NotFound(format!("secret {label}"))),
+            1 => {
+                tx.execute(
+                    "DELETE FROM secrets WHERE account_id=?1 AND label=?2 AND kind<>'derived'",
+                    params![aid, label],
+                )?;
+                tx.commit()?;
+                self.bump();
+                Ok(())
+            }
+            _ => Err(VaultError::Invalid(format!(
+                "multiple secrets labelled {label:?} ({}); specify kind",
+                kinds.join(", ")
+            ))),
         }
-        self.bump();
-        Ok(())
+    }
+
+    pub fn secret_rm(&self, account: Option<&str>, label: &str) -> Result<()> {
+        self.secret_rm_kind(account, None, label)
     }
 
     /// The account's password (kind `password`, label `password`).
@@ -938,31 +1012,42 @@ impl Vault {
         Ok(codes.len())
     }
 
-    /// The next unused recovery code, marked used (one statement: two callers never get the
-    /// same code).
-    pub fn recovery_next(&self, account: &str) -> Result<String> {
+    /// The next unused recovery code as `(label, code)`, marked used (one statement: two
+    /// callers never get the same code).
+    pub fn recovery_next_with_label(&self, account: &str) -> Result<(String, String)> {
         let mut c = self.db();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let aid = Self::account_id(&tx, account)?;
         let sealed = self.sealing(&tx)?;
-        let stored: Vec<u8> = tx
+        let (label, stored): (String, Vec<u8>) = tx
             .query_row(
-                "UPDATE secrets SET meta=?, updated=? WHERE id=(SELECT id FROM secrets WHERE account_id=? AND kind='recovery_code' AND json_type(meta,'$.used') IS NOT 'true' ORDER BY id LIMIT 1) RETURNING value",
+                "UPDATE secrets SET meta=?, updated=? WHERE id=(SELECT id FROM secrets WHERE account_id=? AND kind='recovery_code' AND json_type(meta,'$.used') IS NOT 'true' ORDER BY id LIMIT 1) RETURNING label, value",
                 params![json!({"used": true, "used_at": now()}).to_string(), now(), aid],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| VaultError::NotFound(format!("unused recovery code of {account}")))?;
         let value = self.get(sealed, "secrets.value", &stored)?;
         tx.commit()?;
         self.bump();
-        Ok(String::from_utf8_lossy(&value).into_owned())
+        Ok((label, String::from_utf8_lossy(&value).into_owned()))
+    }
+
+    /// The next unused recovery code, marked used (one statement: two callers never get the
+    /// same code).
+    pub fn recovery_next(&self, account: &str) -> Result<String> {
+        self.recovery_next_with_label(account).map(|(_, code)| code)
     }
 
     // ---- OTP ----
 
-    /// Stores an OTP seed under `label` (default `default`), replacing one with that label.
-    pub fn otp_add(&self, account: &str, label: &str, spec: &OtpSpec) -> Result<()> {
+    pub(crate) fn otp_add_tx(
+        &self,
+        c: &Connection,
+        account: &str,
+        label: &str,
+        spec: &OtpSpec,
+    ) -> Result<()> {
         if spec.secret.is_empty() {
             return Err(VaultError::Invalid("OTP secret is empty".to_owned()));
         }
@@ -971,9 +1056,8 @@ impl Vault {
                 "OTP period must be at least 1 second".to_owned(),
             ));
         }
-        let c = self.db();
-        let aid = Self::account_id(&c, account)?;
-        let stored = self.put(&c, "otp.secret", &spec.secret)?;
+        let aid = Self::account_id(c, account)?;
+        let stored = self.put(c, "otp.secret", &spec.secret)?;
         c.execute(
             "INSERT INTO otp(account_id,label,kind,secret,algorithm,digits,period,t0,counter,issuer) VALUES(?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(account_id,label) DO UPDATE SET kind=excluded.kind, secret=excluded.secret, algorithm=excluded.algorithm,
@@ -994,6 +1078,12 @@ impl Vault {
         Ok(())
     }
 
+    /// Stores an OTP seed under `label` (default `default`), replacing one with that label.
+    pub fn otp_add(&self, account: &str, label: &str, spec: &OtpSpec) -> Result<()> {
+        let c = self.db();
+        self.otp_add_tx(&c, account, label, spec)
+    }
+
     /// Labels of the OTP seeds of `account`.
     pub fn otp_labels(&self, account: &str) -> Result<Vec<String>> {
         let c = self.db();
@@ -1005,8 +1095,7 @@ impl Vault {
         Ok(out)
     }
 
-    /// The OTP seed of `account` (label `default` unless given).
-    pub fn otp_get(&self, account: &str, label: Option<&str>) -> Result<OtpSpec> {
+    fn otp_query(&self, account: &str, label: Option<&str>, decrypt: bool) -> Result<OtpSpec> {
         let c = self.db();
         let aid = Self::account_id(&c, account)?;
         let row = c
@@ -1016,7 +1105,11 @@ impl Vault {
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
+                        if decrypt {
+                            r.get::<_, Vec<u8>>(1)?
+                        } else {
+                            Vec::new()
+                        },
                         r.get::<_, String>(2)?,
                         r.get::<_, u32>(3)?,
                         r.get::<_, i64>(4)?,
@@ -1028,12 +1121,17 @@ impl Vault {
             )
             .optional()?
             .ok_or_else(|| VaultError::NotFound(format!("OTP seed of {account}")))?;
-        let sealed = self.sealing(&c)?;
+        let sealed = if decrypt { self.sealing(&c)? } else { false };
         drop(c);
         let (kind, stored, alg, digits, period, t0, counter, issuer) = row;
+        let secret = if decrypt {
+            self.get(sealed, "otp.secret", &stored)?
+        } else {
+            Vec::new()
+        };
         Ok(OtpSpec {
             kind: OtpKind::parse(&kind).unwrap_or_default(),
-            secret: self.get(sealed, "otp.secret", &stored)?,
+            secret,
             algorithm: Algorithm::parse(&alg).unwrap_or_default(),
             digits,
             period: u64::try_from(period).ok().filter(|p| *p > 0).unwrap_or(30),
@@ -1044,6 +1142,91 @@ impl Vault {
         })
     }
 
+    /// The OTP seed of `account` (label `default` unless given).
+    pub fn otp_get(&self, account: &str, label: Option<&str>) -> Result<OtpSpec> {
+        self.otp_query(account, label, true)
+    }
+
+    /// Metadata of an OTP seed of `account` without decrypting `secret` (returned empty); works
+    /// on sealed vaults even when the key is not loaded.
+    pub fn otp_meta(&self, account: &str, label: Option<&str>) -> Result<OtpSpec> {
+        self.otp_query(account, label, false)
+    }
+
+    /// Changes OTP parameters atomically; if `f` returns `Err(e)`, the transaction is rolled
+    /// back without writing and `Ok(Err(e))` is returned.
+    pub fn otp_set_checked<E>(
+        &self,
+        account: &str,
+        label: Option<&str>,
+        f: impl FnOnce(&mut OtpSpec) -> std::result::Result<(), E>,
+    ) -> Result<std::result::Result<OtpSpec, E>> {
+        let mut c = self.db();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let aid = Self::account_id(&tx, account)?;
+        let row = tx
+            .query_row(
+                "SELECT id,kind,secret,algorithm,digits,period,t0,counter,issuer FROM otp WHERE account_id=?1 AND (?2 IS NULL OR label=?2) ORDER BY id LIMIT 1",
+                params![aid, label],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, u32>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, String>(8)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| VaultError::NotFound(format!("OTP seed of {account}")))?;
+        let sealed = self.sealing(&tx)?;
+        let (id, kind, stored, alg, digits, period, t0, counter, issuer) = row;
+        let mut spec = OtpSpec {
+            kind: OtpKind::parse(&kind).unwrap_or_default(),
+            secret: self.get(sealed, "otp.secret", &stored)?,
+            algorithm: Algorithm::parse(&alg).unwrap_or_default(),
+            digits,
+            period: u64::try_from(period).ok().filter(|p| *p > 0).unwrap_or(30),
+            t0,
+            counter: u64::try_from(counter).unwrap_or(0),
+            issuer,
+            account: account.to_owned(),
+        };
+        if let Err(e) = f(&mut spec) {
+            return Ok(Err(e));
+        }
+        if spec.secret.is_empty() {
+            return Err(VaultError::Invalid("OTP secret is empty".to_owned()));
+        }
+        if spec.period == 0 {
+            return Err(VaultError::Invalid(
+                "OTP period must be at least 1 second".to_owned(),
+            ));
+        }
+        let new_stored = self.put(&tx, "otp.secret", &spec.secret)?;
+        tx.execute(
+            "UPDATE otp SET kind=?, secret=?, algorithm=?, digits=?, period=?, t0=?, counter=?, issuer=? WHERE id=?",
+            params![
+                spec.kind.as_str(),
+                new_stored,
+                spec.algorithm.as_str(),
+                spec.digits,
+                i64::try_from(spec.period).unwrap_or(30),
+                spec.t0,
+                i64::try_from(spec.counter).unwrap_or(i64::MAX),
+                spec.issuer,
+                id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Ok(spec))
+    }
+
     /// Changes OTP parameters (any of them, counter rollback included).
     pub fn otp_set(
         &self,
@@ -1051,22 +1234,13 @@ impl Vault {
         label: Option<&str>,
         f: impl FnOnce(&mut OtpSpec),
     ) -> Result<OtpSpec> {
-        let mut spec = self.otp_get(account, label)?;
-        f(&mut spec);
-        let label = match label {
-            Some(l) => l.to_owned(),
-            None => {
-                let c = self.db();
-                let aid = Self::account_id(&c, account)?;
-                c.query_row(
-                    "SELECT label FROM otp WHERE account_id=? ORDER BY id LIMIT 1",
-                    params![aid],
-                    |r| r.get(0),
-                )?
-            }
-        };
-        self.otp_add(account, &label, &spec)?;
-        Ok(spec)
+        match self.otp_set_checked::<std::convert::Infallible>(account, label, |s| {
+            f(s);
+            Ok(())
+        })? {
+            Ok(spec) => Ok(spec),
+            Err(never) => match never {},
+        }
     }
 
     /// The current code of a TOTP/Steam seed at `at` shifted by `window` periods; for HOTP,
@@ -1100,38 +1274,70 @@ impl Vault {
 
     /// The HOTP code of the stored counter; the counter then advances by one.
     pub fn hotp_next(&self, account: &str, label: Option<&str>) -> Result<(String, u64)> {
-        // One UPDATE … RETURNING: concurrent callers each get their own counter value.
         let mut c = self.db();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let aid = Self::account_id(&tx, account)?;
         let sealed = self.sealing(&tx)?;
-        let (counter, stored, alg, digits) = tx
-            .query_row(
-                "UPDATE otp SET counter = CASE WHEN counter < 9223372036854775807 THEN counter + 1 ELSE counter END
-                 WHERE id = (SELECT id FROM otp WHERE account_id=?1 AND (?2 IS NULL OR label=?2) ORDER BY id LIMIT 1)
-                 RETURNING counter, secret, algorithm, digits",
-                params![aid, label],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, u32>(3)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| VaultError::NotFound(format!("OTP seed of {account}")))?;
+        let row = match label {
+            None => tx
+                .query_row(
+                    "SELECT id, kind, counter, secret, algorithm, digits FROM otp WHERE account_id=?1 AND kind='hotp' ORDER BY id LIMIT 1",
+                    params![aid],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Vec<u8>>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, u32>(5)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| VaultError::NotFound(format!("HOTP seed of {account}")))?,
+            Some(lbl) => {
+                let row = tx
+                    .query_row(
+                        "SELECT id, kind, counter, secret, algorithm, digits FROM otp WHERE account_id=?1 AND label=?2 LIMIT 1",
+                        params![aid, lbl],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, Vec<u8>>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, u32>(5)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                    .ok_or_else(|| VaultError::NotFound(format!("OTP seed {lbl} of {account}")))?;
+                if row.1 != "hotp" {
+                    return Err(VaultError::Invalid(format!(
+                        "OTP seed {lbl} of {account} is {}, not hotp",
+                        row.1
+                    )));
+                }
+                row
+            }
+        };
+        let (id, _, counter, stored, alg, digits) = row;
         let secret = self.get(sealed, "otp.secret", &stored)?;
+        let used = u64::try_from(counter).unwrap_or(0);
+        tx.execute(
+            "UPDATE otp SET counter = CASE WHEN counter < 9223372036854775807 THEN counter + 1 ELSE counter END WHERE id = ?1",
+            params![id],
+        )?;
         tx.commit()?;
-        let used = u64::try_from(counter).unwrap_or(0).saturating_sub(1);
         let alg = Algorithm::parse(&alg).unwrap_or_default();
         Ok((otp::hotp(alg, &secret, used, digits), used))
     }
 
     // ---- passkeys ----
 
-    fn passkey_of(&self, r: &Row<'_>) -> rusqlite::Result<(PasskeyRecord, Vec<u8>)> {
+    fn passkey_of(&self, r: &Row<'_>, decrypt: bool) -> rusqlite::Result<(PasskeyRecord, Vec<u8>)> {
         Ok((
             PasskeyRecord {
                 id: r.get(0)?,
@@ -1155,7 +1361,7 @@ impl Vault {
                 created: r.get(16)?,
                 last_used: r.get(17)?,
             },
-            r.get(7)?,
+            if decrypt { r.get(7)? } else { Vec::new() },
         ))
     }
 
@@ -1165,18 +1371,22 @@ impl Vault {
         &self,
         cond: &str,
         args: &[&dyn rusqlite::ToSql],
+        decrypt: bool,
     ) -> Result<Vec<PasskeyRecord>> {
         let c = self.db();
         let mut stmt = c.prepare(&format!("{} {cond} ORDER BY p.id", Self::PK_SELECT))?;
         let rows: Vec<(PasskeyRecord, Vec<u8>)> = stmt
-            .query_map(args, |r| self.passkey_of(r))?
+            .query_map(args, |r| self.passkey_of(r, decrypt))?
             .collect::<rusqlite::Result<_>>()?;
         drop(stmt);
-        let sealed = self.sealing(&c)?;
+        let sealed = if decrypt { self.sealing(&c)? } else { false };
         drop(c);
         rows.into_iter()
             .map(|(mut p, stored)| {
-                p.private_key_pkcs8 = self.get(sealed, "passkeys.private_key_pkcs8", &stored)?;
+                if decrypt {
+                    p.private_key_pkcs8 =
+                        self.get(sealed, "passkeys.private_key_pkcs8", &stored)?;
+                }
                 Ok(p)
             })
             .collect()
@@ -1216,7 +1426,7 @@ impl Vault {
     }
 
     pub fn passkey_get(&self, id: i64) -> Result<PasskeyRecord> {
-        self.passkey_query("WHERE p.id=?", &[&id])?
+        self.passkey_query("WHERE p.id=?", &[&id], true)?
             .pop()
             .ok_or_else(|| VaultError::NotFound(format!("passkey {id}")))
     }
@@ -1230,12 +1440,27 @@ impl Vault {
         self.passkey_query(
             "WHERE (?1 IS NULL OR a.name=?1) AND (?2 IS NULL OR p.rp_id=?2)",
             &[&account, &rp_id],
+            true,
+        )
+    }
+
+    /// Passkeys of an account (optionally of one RP) without decrypting `private_key_pkcs8`
+    /// (returned empty); works on sealed vaults even when the key is not loaded.
+    pub fn passkey_ls_meta(
+        &self,
+        account: Option<&str>,
+        rp_id: Option<&str>,
+    ) -> Result<Vec<PasskeyRecord>> {
+        self.passkey_query(
+            "WHERE (?1 IS NULL OR a.name=?1) AND (?2 IS NULL OR p.rp_id=?2)",
+            &[&account, &rp_id],
+            false,
         )
     }
 
     pub fn passkey_by_credential(&self, credential_id: &[u8]) -> Result<Option<PasskeyRecord>> {
         Ok(self
-            .passkey_query("WHERE p.credential_id=?", &[&credential_id])?
+            .passkey_query("WHERE p.credential_id=?", &[&credential_id], true)?
             .pop())
     }
 
@@ -1812,6 +2037,301 @@ mod tests {
             },
         );
         assert!(matches!(err, Err(VaultError::Invalid(_))));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn hotp_next_filters_kind_and_handles_i64_max() {
+        let (d, v) = vault("hotp-kind");
+        v.account_new(&Account {
+            name: "u".into(),
+            ..Account::default()
+        })
+        .unwrap();
+        // TOTP added first under `default`.
+        v.otp_add(
+            "u",
+            "default",
+            &OtpSpec {
+                kind: OtpKind::Totp,
+                secret: b"totp-secret-12345678".to_vec(),
+                ..OtpSpec::default()
+            },
+        )
+        .unwrap();
+        // With no HOTP seed enrolled, hotp_next(None) must fail with NotFound and not touch TOTP.
+        assert!(matches!(
+            v.hotp_next("u", None),
+            Err(VaultError::NotFound(_))
+        ));
+        // Explicit TOTP label must be rejected with Invalid, not mutate counter.
+        assert!(matches!(
+            v.hotp_next("u", Some("default")),
+            Err(VaultError::Invalid(_))
+        ));
+        assert_eq!(v.otp_get("u", Some("default")).unwrap().counter, 0);
+
+        // Add an HOTP seed under a later label: hotp_next(None) picks it over the earlier TOTP.
+        let key = b"12345678901234567890".to_vec();
+        v.otp_add(
+            "u",
+            "hw",
+            &OtpSpec {
+                kind: OtpKind::Hotp,
+                secret: key.clone(),
+                counter: (i64::MAX - 1) as u64,
+                ..OtpSpec::default()
+            },
+        )
+        .unwrap();
+        let (c1, u1) = v.hotp_next("u", None).unwrap();
+        assert_eq!(u1, (i64::MAX - 1) as u64);
+        assert_eq!(c1, otp::hotp(Algorithm::Sha1, &key, u1, 6));
+        // At i64::MAX, must emit the i64::MAX code (not i64::MAX - 1) and saturate.
+        let (c2, u2) = v.hotp_next("u", None).unwrap();
+        assert_eq!(u2, i64::MAX as u64);
+        assert_eq!(c2, otp::hotp(Algorithm::Sha1, &key, u2, 6));
+        let (c3, u3) = v.hotp_next("u", Some("hw")).unwrap();
+        assert_eq!(u3, i64::MAX as u64);
+        assert_eq!(c3, c2);
+        // Earlier TOTP remained completely untouched.
+        assert_eq!(v.otp_get("u", Some("default")).unwrap().counter, 0);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn otp_set_checked_aborts_on_closure_error_and_validates() {
+        let (d, v) = vault("otp-checked");
+        v.account_new(&Account {
+            name: "u".into(),
+            ..Account::default()
+        })
+        .unwrap();
+        v.otp_add(
+            "u",
+            "default",
+            &OtpSpec {
+                secret: b"12345678901234567890".to_vec(),
+                digits: 6,
+                period: 30,
+                ..OtpSpec::default()
+            },
+        )
+        .unwrap();
+
+        let res: Result<std::result::Result<OtpSpec, &'static str>> =
+            v.otp_set_checked("u", None, |s| {
+                s.digits = 8;
+                Err("bad param")
+            });
+        assert_eq!(res.unwrap(), Err("bad param"));
+        assert_eq!(v.otp_get("u", None).unwrap().digits, 6);
+
+        assert!(matches!(
+            v.otp_set_checked::<()>("u", None, |s| {
+                s.secret.clear();
+                Ok(())
+            }),
+            Err(VaultError::Invalid(_))
+        ));
+        assert!(matches!(
+            v.otp_set_checked::<()>("u", None, |s| {
+                s.period = 0;
+                Ok(())
+            }),
+            Err(VaultError::Invalid(_))
+        ));
+        assert_eq!(v.otp_get("u", None).unwrap().period, 30);
+
+        let updated = v
+            .otp_set_checked::<()>("u", None, |s| {
+                s.digits = 8;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.digits, 8);
+        assert_eq!(v.otp_get("u", None).unwrap().digits, 8);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn account_set_is_atomic_under_concurrency() {
+        let (d, v) = vault("acct-race");
+        v.account_new(&Account {
+            name: "u".into(),
+            ..Account::default()
+        })
+        .unwrap();
+        let v = std::sync::Arc::new(v);
+        let v1 = std::sync::Arc::clone(&v);
+        let v2 = std::sync::Arc::clone(&v);
+        let t1 = std::thread::spawn(move || {
+            for i in 0..30 {
+                v1.account_set(
+                    "u",
+                    &AccountPatch {
+                        role: Some(format!("role-{i}")),
+                        ..AccountPatch::default()
+                    },
+                )
+                .unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0..30 {
+                v2.account_set(
+                    "u",
+                    &AccountPatch {
+                        tenant: Some(format!("tenant-{i}")),
+                        ..AccountPatch::default()
+                    },
+                )
+                .unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let a = v.account_get("u").unwrap();
+        assert_eq!(a.role, "role-29");
+        assert_eq!(a.tenant, "tenant-29");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn duplicate_label_secrets_prefer_newest_and_require_kind_on_rm() {
+        let (d, v) = vault("dup-secret");
+        v.secret_set(None, "token", "api", b"old-tok", &json!({}))
+            .unwrap();
+        v.secret_set(None, "api_key", "api", b"new-key", &json!({}))
+            .unwrap();
+        // Newest (higher updated, then higher id) wins when kind is None.
+        let (info, val) = v.secret_get(None, None, "api").unwrap();
+        assert_eq!(info.kind, "api_key");
+        assert_eq!(val, b"new-key");
+        // Updating the older kind to a newer timestamp makes it win via updated DESC.
+        v.db()
+            .execute(
+                "UPDATE secrets SET updated = updated + 10 WHERE label='api' AND kind='token'",
+                [],
+            )
+            .unwrap();
+        let (info_updated, val_updated) = v.secret_get(None, None, "api").unwrap();
+        assert_eq!(info_updated.kind, "token");
+        assert_eq!(val_updated, b"old-tok");
+        // Explicit kind still fetches the other one.
+        let (info_key, val_key) = v.secret_get(None, Some("api_key"), "api").unwrap();
+        assert_eq!(info_key.kind, "api_key");
+        assert_eq!(val_key, b"new-key");
+
+        // secret_rm without kind refuses when multiple kinds share the label.
+        assert!(matches!(
+            v.secret_rm(None, "api"),
+            Err(VaultError::Invalid(ref m)) if m.contains("multiple secrets labelled") && m.contains("specify kind")
+        ));
+        assert_eq!(v.secret_ls(None).unwrap().len(), 2);
+
+        // Removing a specific kind deletes only that row.
+        v.secret_rm_kind(None, Some("token"), "api").unwrap();
+        assert_eq!(v.secret_ls(None).unwrap().len(), 1);
+        assert_eq!(v.secret_get(None, None, "api").unwrap().1, b"new-key");
+
+        // Now that only one kind remains, secret_rm without kind succeeds.
+        v.secret_rm(None, "api").unwrap();
+        assert!(v.secret_ls(None).unwrap().is_empty());
+
+        // secret_rm_kind never deletes derived rows even with explicit kind="derived".
+        assert!(v.derived_put("d1", b"abcdefgh", 10).unwrap());
+        assert!(matches!(
+            v.secret_rm_kind(None, Some(DERIVED_KIND), "d1"),
+            Err(VaultError::NotFound(_))
+        ));
+        assert_eq!(v.derived_clear().unwrap(), 1);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn otp_meta_and_passkey_ls_meta_work_when_sealed_without_key() {
+        let (d, v) = vault("sealed-meta");
+        v.account_new(&Account {
+            name: "m".into(),
+            ..Account::default()
+        })
+        .unwrap();
+        v.otp_add(
+            "m",
+            "default",
+            &OtpSpec {
+                kind: OtpKind::Totp,
+                secret: b"12345678901234567890".to_vec(),
+                algorithm: Algorithm::Sha256,
+                digits: 8,
+                period: 60,
+                t0: 5,
+                counter: 7,
+                issuer: "Acme".into(),
+                account: "m".into(),
+            },
+        )
+        .unwrap();
+        v.passkey_new(&crate::passkey::NewPasskey {
+            account: "m".into(),
+            rp_id: "acme.test".into(),
+            ..crate::passkey::NewPasskey::default()
+        })
+        .unwrap();
+        let key_path = v.seal().unwrap().unwrap();
+        drop(v);
+        fs::remove_file(&key_path).unwrap();
+
+        let locked = Vault::open(&d).unwrap();
+        assert!(matches!(locked.otp_get("m", None), Err(VaultError::Sealed)));
+        assert!(matches!(
+            locked.passkey_ls(Some("m"), None),
+            Err(VaultError::Sealed)
+        ));
+
+        let om = locked.otp_meta("m", None).unwrap();
+        assert!(om.secret.is_empty());
+        assert_eq!(om.kind, OtpKind::Totp);
+        assert_eq!(om.algorithm, Algorithm::Sha256);
+        assert_eq!(om.digits, 8);
+        assert_eq!(om.period, 60);
+        assert_eq!(om.t0, 5);
+        assert_eq!(om.counter, 7);
+        assert_eq!(om.issuer, "Acme");
+        assert_eq!(om.account, "m");
+
+        let pks = locked.passkey_ls_meta(Some("m"), None).unwrap();
+        assert_eq!(pks.len(), 1);
+        assert_eq!(pks[0].rp_id, "acme.test");
+        assert!(pks[0].private_key_pkcs8.is_empty());
+        assert!(!pks[0].credential_id.is_empty());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_next_with_label_returns_label_and_value() {
+        let (d, v) = vault("rc-label");
+        v.account_new(&Account {
+            name: "r".into(),
+            ..Account::default()
+        })
+        .unwrap();
+        v.recovery_add("r", &["code-a".into(), "code-b".into()])
+            .unwrap();
+        assert_eq!(
+            v.recovery_next_with_label("r").unwrap(),
+            ("rc1".to_owned(), "code-a".to_owned())
+        );
+        assert_eq!(
+            v.recovery_next_with_label("r").unwrap(),
+            ("rc2".to_owned(), "code-b".to_owned())
+        );
+        assert!(matches!(
+            v.recovery_next_with_label("r"),
+            Err(VaultError::NotFound(_))
+        ));
         fs::remove_dir_all(d).unwrap();
     }
 }

@@ -232,13 +232,15 @@ enum Record<'a> {
     I32(u32),
 }
 
-/// Why [`parse_records`] stopped.
+/// Why [`parse_records`] or [`records_to_map`] stopped.
 #[derive(Debug)]
 enum ParseErr {
     /// A malformed record at this offset.
     At(usize),
     /// More records than the field budget allows.
     TooMany,
+    /// More distinct field numbers in one message than the map entry limit allows.
+    TooManyEntries,
 }
 
 /// Parses every record of `buf`, each charged against `left`.
@@ -310,24 +312,37 @@ pub(crate) const MAX_HOOK_FIELDS: usize = 16_384;
 /// Decodes protobuf bytes into the JSON grammar of [`encode`], guessing LEN payloads:
 /// empty → `""`, printable UTF-8 → string, a well-formed message → object, else `$bytes`.
 pub fn decode(bytes: &[u8]) -> Result<Value, String> {
-    decode_bounded(bytes, usize::MAX).map(Value::Object)
+    decode_with_limits(bytes, usize::MAX, usize::MAX).map(Value::Object)
 }
 
 /// [`decode`] of at most `max` fields in all.
+#[cfg(test)]
 fn decode_bounded(bytes: &[u8], max: usize) -> Result<Map<String, Value>, String> {
-    let mut left = max;
+    decode_with_limits(bytes, max, usize::MAX)
+}
+
+/// [`decode`] of at most `max_fields` fields in all and at most `max_entries` distinct keys per
+/// message map.
+fn decode_with_limits(
+    bytes: &[u8],
+    max_fields: usize,
+    max_entries: usize,
+) -> Result<Map<String, Value>, String> {
+    let mut left = max_fields;
     let err = |e: ParseErr| match e {
         ParseErr::At(at) => format!("malformed protobuf at byte {at}"),
-        ParseErr::TooMany => format!("more than {max} protobuf fields"),
+        ParseErr::TooMany => format!("more than {max_fields} protobuf fields"),
+        ParseErr::TooManyEntries => format!("a map holds more than {max_entries} entries"),
     };
     let records = parse_records(bytes, &mut left).map_err(err)?;
-    records_to_map(records, 0, &mut left).map_err(err)
+    records_to_map(records, 0, &mut left, max_entries).map_err(err)
 }
 
 fn records_to_map(
     records: Vec<(u64, Record<'_>)>,
     depth: usize,
     left: &mut usize,
+    max_entries: usize,
 ) -> Result<Map<String, Value>, ParseErr> {
     let mut m = Map::new();
     for (field, rec) in records {
@@ -337,23 +352,32 @@ fn records_to_map(
             Record::I32(n) => {
                 serde_json::json!({"$fixed32": n, "$as_float": f64::from(f32::from_bits(n))})
             }
-            Record::Len(b) => decode_len(b, depth, left)?,
+            Record::Len(b) => decode_len(b, depth, left, max_entries)?,
         };
-        match m.get_mut(&field.to_string()) {
+        let key = field.to_string();
+        match m.get_mut(&key) {
             Some(Value::Array(items)) => items.push(v),
             Some(prev) => {
                 let first = prev.take();
                 *prev = Value::Array(vec![first, v]);
             }
             None => {
-                m.insert(field.to_string(), v);
+                if m.len() >= max_entries {
+                    return Err(ParseErr::TooManyEntries);
+                }
+                m.insert(key, v);
             }
         }
     }
     Ok(m)
 }
 
-fn decode_len(b: &[u8], depth: usize, left: &mut usize) -> Result<Value, ParseErr> {
+fn decode_len(
+    b: &[u8],
+    depth: usize,
+    left: &mut usize,
+    max_entries: usize,
+) -> Result<Value, ParseErr> {
     if b.is_empty() {
         return Ok(Value::String(String::new()));
     }
@@ -367,10 +391,11 @@ fn decode_len(b: &[u8], depth: usize, left: &mut usize) -> Result<Value, ParseEr
         let saved = *left;
         match parse_records(b, left) {
             Ok(records) if !records.is_empty() => {
-                return records_to_map(records, depth + 1, left).map(Value::Object);
+                return records_to_map(records, depth + 1, left, max_entries).map(Value::Object);
             }
             Ok(_) => {}
             Err(ParseErr::TooMany) => return Err(ParseErr::TooMany),
+            Err(ParseErr::TooManyEntries) => return Err(ParseErr::TooManyEntries),
             // Not a message after all: the fields it charged come back.
             Err(ParseErr::At(_)) => *left = saved,
         }
@@ -384,13 +409,16 @@ pub(crate) fn register(engine: &mut Engine) {
             "protobuf_decode_raw",
             |data: Dynamic| -> Fallible<rhai::Map> {
                 let fields = with_bytes(&data, "protobuf_decode_raw", |b| {
-                    decode_bounded(b, MAX_HOOK_FIELDS)
+                    decode_with_limits(b, MAX_HOOK_FIELDS, crate::stdlib::MAX_MAP_ENTRIES)
                 })?
                 .map_err(|e| format!("protobuf_decode_raw: {e}"))?;
-                Ok(fields
+                let map: rhai::Map = fields
                     .into_iter()
                     .map(|(k, v)| (k.into(), json_to_dynamic(v)))
-                    .collect())
+                    .collect();
+                let dyn_map = Dynamic::from_map(map);
+                crate::stdlib::check_shape(&dyn_map, "protobuf_decode_raw")?;
+                Ok(dyn_map.cast::<rhai::Map>())
             },
         )
         .register_fn(
@@ -546,6 +574,48 @@ mod tests {
             "more than 16384 protobuf fields"
         );
         assert_eq!(decode(&b).unwrap()["1"].as_array().unwrap().len(), 20_000);
+    }
+
+    #[test]
+    fn hook_decode_enforces_map_entries_and_check_shape() {
+        // 1,001 distinct field numbers must exceed MAX_MAP_ENTRIES in protobuf_decode_raw,
+        // while unbounded decode() still succeeds and 1,000 distinct fields succeed.
+        let build_fields = |count: u64| {
+            let mut buf = Vec::new();
+            for f in 1..=count {
+                put_tag(&mut buf, f, WT_VARINT);
+                put_varint(&mut buf, 1);
+            }
+            buf
+        };
+        let ok_1000 = build_fields(crate::stdlib::MAX_MAP_ENTRIES as u64);
+        assert!(
+            crate::codec_api::run_recipe(&ok_1000, &json!(["protobuf_decode_raw"]), false).is_ok()
+        );
+
+        let too_many_keys = build_fields(crate::stdlib::MAX_MAP_ENTRIES as u64 + 1);
+        assert_eq!(
+            decode(&too_many_keys).unwrap().as_object().unwrap().len(),
+            crate::stdlib::MAX_MAP_ENTRIES + 1
+        );
+        let err =
+            crate::codec_api::run_recipe(&too_many_keys, &json!(["protobuf_decode_raw"]), false)
+                .unwrap_err();
+        assert!(err.contains("more than 1000 entries"), "{err}");
+
+        // Nested message with > MAX_MAP_ENTRIES distinct keys also bails early.
+        let mut nested = Vec::new();
+        put_len(&mut nested, 1, &too_many_keys);
+        let err = crate::codec_api::run_recipe(&nested, &json!(["protobuf_decode_raw"]), false)
+            .unwrap_err();
+        assert!(err.contains("more than 1000 entries"), "{err}");
+
+        // 800 KiB raw binary LEN field expands to > 1 MiB as `$bytes` base64 -> check_shape rejects.
+        let mut big_bin = Vec::new();
+        put_len(&mut big_bin, 1, &vec![0xffu8; 800_000]);
+        let err = crate::codec_api::run_recipe(&big_bin, &json!(["protobuf_decode_raw"]), false)
+            .unwrap_err();
+        assert!(err.contains("exceeds 1048576 bytes"), "{err}");
     }
 
     #[test]

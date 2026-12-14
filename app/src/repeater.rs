@@ -728,6 +728,42 @@ fn grouped_order(groups: &[&str]) -> Vec<usize> {
     order
 }
 
+/// Reorders `groups` when moving tab `ix` one place left (`step < 0`) or right (`step > 0`),
+/// keeping every group's tabs contiguous: moving inside a group (or between two ungrouped tabs)
+/// swaps the pair; crossing a group boundary swaps the two adjacent contiguous group units.
+fn move_tab_order(groups: &[&str], ix: usize, step: isize) -> Option<Vec<usize>> {
+    if step == 0 || ix >= groups.len() {
+        return None;
+    }
+    let dir = step.signum();
+    let to = ix.checked_add_signed(dir).filter(|&j| j < groups.len())?;
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    if groups[ix] == groups[to] {
+        order.swap(ix, to);
+        return Some(order);
+    }
+    let unit = |i: usize| {
+        if groups[i].is_empty() {
+            return i..i + 1;
+        }
+        let mut start = i;
+        while start > 0 && groups[start - 1] == groups[i] {
+            start -= 1;
+        }
+        let mut end = i + 1;
+        while end < groups.len() && groups[end] == groups[i] {
+            end += 1;
+        }
+        start..end
+    };
+    let a = unit(ix);
+    let b = unit(to);
+    let (left, right) = if a.start < b.start { (a, b) } else { (b, a) };
+    debug_assert_eq!(left.end, right.start);
+    order[left.start..right.end].rotate_left(left.len());
+    Some(order)
+}
+
 pub(super) struct RepeaterView {
     tabs: Vec<Tab>,
     active: usize,
@@ -826,9 +862,13 @@ impl RepeaterView {
         self.renaming = None;
         self.personas.clear();
         self.personas_task = None;
+        self.profiles_task = None;
         self.file = None;
         self.load_task = None;
         self.notice = None;
+        self.collapsed.clear();
+        self.group_task = None;
+        self.group_error = None;
         cx.notify();
     }
 
@@ -893,6 +933,7 @@ impl RepeaterView {
         } else {
             self.active = active;
         }
+        self.regroup();
     }
 
     fn restore_tab(&mut self, tab: SavedTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1207,7 +1248,11 @@ impl RepeaterView {
                 }
             }
             Handoff::WebSocket(h) => self.new_ws_tab(h, window, cx),
-            Handoff::RepeaterTab(saved) => self.restore_tab(*saved, window, cx),
+            Handoff::RepeaterTab(saved) => {
+                self.restore_tab(*saved, window, cx);
+                self.regroup();
+            }
+            Handoff::Bytes(_) => {}
         }
     }
 
@@ -1221,6 +1266,7 @@ impl RepeaterView {
         for tab in tabs {
             self.restore_tab(tab, window, cx);
         }
+        self.regroup();
     }
 
     /// Tabs of a Repeater window closed with no window to show them in (quit, project switch):
@@ -1312,29 +1358,35 @@ impl RepeaterView {
         }
     }
 
-    /// Moves tab `ix` one place left (`-1`) or right (`1`); the shown tab stays shown.
+    /// Moves tab `ix` one place left (`-1`) or right (`1`), moving whole groups across group
+    /// boundaries; the shown tab stays shown.
     fn move_by(&mut self, ix: usize, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(to) = ix.checked_add_signed(step).filter(|&j| j < self.tabs.len()) else {
+        let order = {
+            let groups: Vec<&str> = self.tabs.iter().map(|t| t.group.as_str()).collect();
+            move_tab_order(&groups, ix, step)
+        };
+        let Some(order) = order else {
             return;
         };
-        if ix >= self.tabs.len() {
-            return;
-        }
-        self.tabs.swap(ix, to);
-        if self.active == ix {
-            self.active = to;
-        } else if self.active == to {
-            self.active = ix;
+        let active = self.tabs.get(self.active).map(|t| t.key);
+        let mut old: Vec<Option<Tab>> = std::mem::take(&mut self.tabs)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.tabs = order.into_iter().filter_map(|i| old[i].take()).collect();
+        if let Some(key) = active {
+            self.active = self.tabs.iter().position(|t| t.key == key).unwrap_or(0);
         }
         self.changed(window, cx);
         cx.notify();
     }
 
-    /// A copy of HTTP tab `ix` beside it: target, request and options, no sends.
+    /// A copy of HTTP tab `ix` beside it: target, request, group and options, no sends.
     fn duplicate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Tab {
             name,
             color,
+            group,
             body: Body::Http(tab),
             ..
         }) = self.tabs.get(ix)
@@ -1342,12 +1394,14 @@ impl RepeaterView {
             return;
         };
         let mut state = tab.state(name, color, cx);
+        state.group = group.clone();
         state.sends.clear();
         state.at = 0;
         let copy = self.restore_http(state, window, cx);
         let tab = self.tabs.remove(copy);
         self.tabs.insert(ix + 1, tab);
         self.active = ix + 1;
+        self.regroup();
         self.changed(window, cx);
         cx.notify();
     }
@@ -1584,6 +1638,9 @@ impl RepeaterView {
                         t: events::now(),
                     };
                     tab.error = None;
+                    tab.outcome = None;
+                    tab.diff = None;
+                    tab.diff_task = None;
                     tab.summary = Some(send_summary(&summary));
                     tab.history.push(summary);
                     tab.at = tab.history.len() - 1;
@@ -1603,6 +1660,7 @@ impl RepeaterView {
                     tab.response
                         .update(cx, |r, cx| r.load(Some(id.clone()), window, cx));
                     view.reflect(key, id, window, cx);
+                    view.refresh_diff(key, window, cx);
                 }
                 view.changed(window, cx);
                 cx.notify();
@@ -2001,6 +2059,7 @@ impl RepeaterView {
         tab.response
             .update(cx, |r, cx| r.load(Some(id.clone()), window, cx));
         self.reflect(key, id, window, cx);
+        self.refresh_diff(key, window, cx);
     }
 
     /// Opens the latest send's response and the one it was compared with in Comparer.
@@ -2087,7 +2146,7 @@ impl RepeaterView {
                 let folded = self.collapsed.contains(&group);
                 let n = self.tabs.iter().filter(|x| x.group == group).count();
                 items.push(
-                    Button::new(ElementId::Name(format!("repeater-group-{group}").into()))
+                    Button::new(("repeater-group", i))
                         .ghost()
                         .xsmall()
                         .icon(if folded {
@@ -2830,6 +2889,52 @@ mod tests {
             [0, 1, 4, 2, 3, 5, 6]
         );
         assert_eq!(grouped_order(&[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn move_tab_order_preserves_group_contiguity() {
+        fn apply<'a>(groups: &[&'a str], ix: usize, step: isize) -> (Vec<usize>, Vec<&'a str>) {
+            let order = move_tab_order(groups, ix, step).expect("valid move");
+            let moved: Vec<&'a str> = order.iter().map(|&i| groups[i]).collect();
+            assert_eq!(
+                grouped_order(&moved),
+                (0..moved.len()).collect::<Vec<_>>(),
+                "groups must stay contiguous: {moved:?}"
+            );
+            (order, moved)
+        }
+        // Edges and zero step are no-ops.
+        assert_eq!(move_tab_order(&["a", "b"], 0, -1), None);
+        assert_eq!(move_tab_order(&["a", "b"], 1, 1), None);
+        assert_eq!(move_tab_order(&["a", "b"], 0, 0), None);
+        assert_eq!(move_tab_order(&["a", "b"], 2, 1), None);
+
+        // Moving inside a group or between ungrouped tabs swaps only that pair.
+        assert_eq!(apply(&["a", "a", "b"], 0, 1).0, [1, 0, 2]);
+        assert_eq!(apply(&["", "", "a"], 0, 1).0, [1, 0, 2]);
+
+        // Ungrouped tab crossing a group hops over the entire group.
+        let (order, moved) = apply(&["", "a", "a", ""], 0, 1);
+        assert_eq!(order, [1, 2, 0, 3]);
+        assert_eq!(moved, ["a", "a", "", ""]);
+
+        let (order, moved) = apply(&["", "a", "a", ""], 3, -1);
+        assert_eq!(order, [0, 3, 1, 2]);
+        assert_eq!(moved, ["", "", "a", "a"]);
+
+        // Group edge crossing an ungrouped tab moves the whole group.
+        let (order, moved) = apply(&["", "a", "a", ""], 1, -1);
+        assert_eq!(order, [1, 2, 0, 3]);
+        assert_eq!(moved, ["a", "a", "", ""]);
+
+        // Group edge crossing another group swaps both whole groups.
+        let (order, moved) = apply(&["a", "a", "b", "b"], 1, 1);
+        assert_eq!(order, [2, 3, 0, 1]);
+        assert_eq!(moved, ["b", "b", "a", "a"]);
+
+        let (order, moved) = apply(&["a", "a", "b", "b"], 2, -1);
+        assert_eq!(order, [2, 3, 0, 1]);
+        assert_eq!(moved, ["b", "b", "a", "a"]);
     }
 
     #[test]

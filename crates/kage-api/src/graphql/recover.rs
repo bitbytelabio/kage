@@ -26,6 +26,7 @@ struct Rx {
     single: Regex,
     double: Regex,
     multi: Regex,
+    unknown_field: Regex,
     arg_single: Regex,
     arg_double: Regex,
     arg_multi: Regex,
@@ -87,6 +88,9 @@ static RX: LazyLock<Rx> = LazyLock::new(|| {
         )),
         multi: rx(&format!(
             r"Cannot query field {q}(?P<invalid_field>{m}){q} on type {q}{m}{q}{mean} (?P<multi>({q}{m}{q}, )+)(or {q}(?P<last>{m}){q})?\?"
+        )),
+        unknown_field: rx(&format!(
+            r"Cannot query field {q}(?P<invalid_field>{m}){q} on type .+"
         )),
         arg_single: rx(&format!(
             r"Unknown argument {q}(?P<invalid_arg>{m}){q} on field {q}{m}{q}(?: of type {q}{m}{q})?{mean} {q}(?P<arg>{m}){q}\?"
@@ -311,8 +315,8 @@ fn valid_name(name: &str) -> bool {
         && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
-fn quoted(msg: &str, word: &str) -> bool {
-    msg.contains(&format!("\"{word}\"")) || msg.contains(&format!("'{word}'"))
+fn is_recoverable_field(name: &str) -> bool {
+    !name.starts_with("__") && name != WRONG_FIELD
 }
 
 fn wrong_typename(msgs: &[String]) -> Option<String> {
@@ -347,10 +351,13 @@ fn note_required(m: &str, fields: &mut Fields) -> bool {
     let Some(c) = RX.required_arg.captures(m) else {
         return false;
     };
-    let f = fields.entry(c["field"].to_owned()).or_default();
-    f.args
-        .insert(c["arg"].to_owned(), Some(c["typeref"].to_owned()));
-    f.required.insert(c["arg"].to_owned());
+    let field = &c["field"];
+    if is_recoverable_field(field) {
+        let f = fields.entry(field.to_owned()).or_default();
+        f.args
+            .insert(c["arg"].to_owned(), Some(c["typeref"].to_owned()));
+        f.required.insert(c["arg"].to_owned());
+    }
     true
 }
 
@@ -365,23 +372,42 @@ fn collect_fields(msgs: &[String], bucket: &[String], fields: &mut Fields) {
             continue;
         }
         if let Some(c) = RX.valid_field.iter().find_map(|r| r.captures(m)) {
-            let f = fields.entry(c["field"].to_owned()).or_default();
-            f.typeref = Some(c["typeref"].to_owned());
-            f.object = Some(true);
+            let name = &c["field"];
+            if is_recoverable_field(name) {
+                let f = fields.entry(name.to_owned()).or_default();
+                f.typeref = Some(c["typeref"].to_owned());
+                f.object = Some(true);
+            }
         } else if let Some(c) = RX.single.captures(m) {
-            fields.entry(c["field"].to_owned()).or_default();
+            let name = &c["field"];
+            if is_recoverable_field(name) {
+                fields.entry(name.to_owned()).or_default();
+            }
         } else if let Some(c) = RX.double.captures(m) {
-            fields.entry(c["one"].to_owned()).or_default();
-            fields.entry(c["two"].to_owned()).or_default();
+            for name in [&c["one"], &c["two"]] {
+                if is_recoverable_field(name) {
+                    fields.entry(name.to_owned()).or_default();
+                }
+            }
         } else if let Some(c) = RX.multi.captures(m) {
             for n in suggestion_names(&c) {
-                fields.entry(n).or_default();
+                if is_recoverable_field(&n) {
+                    fields.entry(n).or_default();
+                }
             }
         }
     }
     if wrong_typename(msgs).is_some() {
         for w in bucket {
-            if !msgs.iter().any(|m| quoted(m, w)) {
+            if !is_recoverable_field(w) {
+                continue;
+            }
+            let unknown = msgs.iter().any(|m| {
+                RX.unknown_field
+                    .captures(m)
+                    .is_some_and(|c| c["invalid_field"] == **w)
+            });
+            if !unknown {
                 fields.entry(w.clone()).or_default();
             }
         }
@@ -414,7 +440,7 @@ pub async fn recover(
         .candidates
         .iter()
         .map(|n| n.trim())
-        .filter(|n| valid_name(n) && seen.insert(*n))
+        .filter(|n| valid_name(n) && is_recoverable_field(n) && seen.insert(*n))
         .map(str::to_owned)
         .collect();
     if candidates.is_empty() {
@@ -1115,5 +1141,65 @@ mod tests {
             .unwrap();
         assert_eq!(r.requests_used, 4);
         assert!(!r.complete);
+    }
+
+    #[test]
+    fn collect_fields_keeps_leaf_quoted_in_unrelated_error_and_skips_meta() {
+        let mut f = Fields::new();
+        let msgs = vec![
+            "Field \"user\" argument \"id\" of type \"ID!\" is required, but it was not provided."
+                .into(),
+            "Field \"user\" of type \"User\" must have a selection of subfields. Did you mean \"user { ... }\"?"
+                .into(),
+            "Cannot query field \"nope\" on type \"Query\". Did you mean \"__typename\" or \"email\"?"
+                .into(),
+            "Cannot query field \"IAmWrongField\" on type \"Query\".".into(),
+        ];
+        let bucket = vec![
+            "id".into(),
+            "Query".into(),
+            "user".into(),
+            "nope".into(),
+            "__typename".into(),
+            WRONG_FIELD.into(),
+        ];
+        collect_fields(&msgs, &bucket, &mut f);
+        let names: Vec<&str> = f.keys().map(String::as_str).collect();
+        assert_eq!(names, ["Query", "email", "id", "user"]);
+        assert!(!f.contains_key("__typename"));
+        assert!(!f.contains_key(WRONG_FIELD));
+        assert!(!f.contains_key("nope"));
+    }
+
+    #[tokio::test]
+    async fn recover_filters_meta_fields_and_wrong_field() {
+        let oracle = Oracle {
+            docs: Mutex::new(Vec::new()),
+            mutation_executed: AtomicBool::new(false),
+        };
+        let cfg = RecoverConfig {
+            candidates: vec![
+                "__typename".into(),
+                "__schema".into(),
+                "__type".into(),
+                WRONG_FIELD.into(),
+                "version".into(),
+            ],
+            ..RecoverConfig::default()
+        };
+        let r = recover(&oracle, "http://x/graphql", &[], &cfg)
+            .await
+            .unwrap();
+        for (ty, fields) in &r.types {
+            for f in fields {
+                assert!(
+                    !f.name.starts_with("__") && f.name != WRONG_FIELD,
+                    "unexpected meta/sentinel field {} on {ty}",
+                    f.name
+                );
+            }
+        }
+        assert_eq!(r.types["Query"].len(), 1);
+        assert_eq!(r.types["Query"][0].name, "version");
     }
 }

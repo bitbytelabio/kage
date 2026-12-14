@@ -32,7 +32,7 @@ use super::{
     history::table::sender,
     httpx, identity,
     live::{self, Api, Job},
-    message::{self, Message, MessageView, Part, raw_text},
+    message::{Message, MessageView, Part, raw_text},
     preferences::Tool,
     shared::{self, Debounce, Handoff, Items, JobRow, JobRows, ToolEvent},
     theme::{CAPTION, Typeset},
@@ -601,6 +601,50 @@ impl PayloadSet {
     }
 }
 
+/// Builds `set_process` lists from each set's rules, appending `"encode:url"` last when
+/// `url_encode` is enabled so URL-encoding runs after per-set processing rules.
+fn build_set_process<'a>(
+    sets: impl IntoIterator<Item = &'a [String]>,
+    url_encode: bool,
+) -> Vec<Vec<String>> {
+    sets.into_iter()
+        .map(|rules| {
+            let mut out = rules.to_vec();
+            if url_encode {
+                out.push("encode:url".to_owned());
+            }
+            out
+        })
+        .collect()
+}
+
+/// Parses an optional RPS input: blank means unset, otherwise a finite number above 0.
+fn parse_rps(raw: &str) -> Result<Option<f64>, &'static str> {
+    let rps = raw.trim();
+    if rps.is_empty() {
+        return Ok(None);
+    }
+    rps.parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(Some)
+        .ok_or("RPS must be a number above 0.")
+}
+
+/// Whether a live job update changes the attack's cached state, progress, or surfaced error.
+fn job_needs_update(
+    job_state: &str,
+    job_progress: (i64, i64),
+    job_error: &str,
+    cached_state: &str,
+    cached_progress: (i64, i64),
+    cached_error: Option<&str>,
+) -> bool {
+    job_state != cached_state
+        || job_progress != cached_progress
+        || (!job_error.is_empty() && cached_error != Some(job_error))
+}
+
 struct Attack {
     /// Stable identity: callbacks find the attack by it after tabs close or move.
     key: usize,
@@ -869,7 +913,10 @@ impl IntruderView {
         self.renaming = None;
         self.hosted.clear();
         self.hosted_task = None;
+        self.pools.clear();
         self.pools_task = None;
+        self.wordlists_task = None;
+        self.profiles_task = None;
         self.file_task = None;
         self.debounce.cancel();
         self.job_check = None;
@@ -1141,7 +1188,7 @@ impl IntruderView {
 
     pub(super) fn open(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         match handoff {
-            Handoff::RepeaterTab(_) => {}
+            Handoff::RepeaterTab(_) | Handoff::Bytes(_) => {}
             Handoff::WebSocket(h) => self.open_ws(h, window, cx),
             Handoff::Text(text) => {
                 let ix = self.new_attack("", window, cx);
@@ -1249,6 +1296,9 @@ impl IntruderView {
         let Some(a) = self.attacks.get(ix) else {
             return;
         };
+        if a.task.is_some() || matches!(a.job_state.as_str(), "running" | "queued" | "paused") {
+            return;
+        }
         if a.mode == SCRIPT_MODE {
             return self.start_script(window, cx);
         }
@@ -1283,11 +1333,6 @@ impl IntruderView {
             return;
         };
         let a = &self.attacks[ix];
-        let process: Vec<&str> = if a.url_encode {
-            vec!["encode:url"]
-        } else {
-            Vec::new()
-        };
         let url = httpx::target_url(&target, raw.lines().next().unwrap_or_default());
         let offsets: Vec<[usize; 2]> = offsets.iter().map(|r| [r.start, r.end]).collect();
         let mut args = json!({
@@ -1296,9 +1341,8 @@ impl IntruderView {
             "url": url,
             "offsets": offsets,
             "sets": sets,
-            "set_process": Self::set_process(a, sets.len()),
+            "set_process": Self::set_process(a, sets.len(), a.url_encode),
             "attack": ATTACK_KEYS[a.attack],
-            "process": process,
             "label": format!("Intruder {}", a.name),
         });
         if let Err(e) = Self::settings_args(a, &mut args, true, cx)
@@ -1312,12 +1356,11 @@ impl IntruderView {
     }
 
     /// Each used set's processing rules, in set order (`set_process`).
-    fn set_process(a: &Attack, sets: usize) -> Vec<Vec<String>> {
-        a.sets
-            .iter()
-            .take(sets)
-            .map(|s| s.process.clone())
-            .collect()
+    fn set_process(a: &Attack, sets: usize, url_encode: bool) -> Vec<Vec<String>> {
+        build_set_process(
+            a.sets.iter().take(sets).map(|s| s.process.as_slice()),
+            url_encode,
+        )
     }
 
     /// The Settings section's `grep` and `extract`, and with `http` the redirect and retry
@@ -1380,13 +1423,7 @@ impl IntruderView {
 
     /// Pacing shared by every mode: `rps` and the resource pool.
     fn pacing_args(&self, a: &Attack, args: &mut Value, cx: &App) -> Result<(), String> {
-        let rps = a.rps.read(cx).value().trim().to_owned();
-        if !rps.is_empty() {
-            let n: f64 = rps
-                .parse()
-                .ok()
-                .filter(|n: &f64| *n > 0.0)
-                .ok_or("RPS must be a number above 0.")?;
+        if let Some(n) = parse_rps(&a.rps.read(cx).value())? {
             args["rps"] = json!(n);
         }
         if let Some(pool) = self.pool_name(a.pool) {
@@ -1473,7 +1510,7 @@ impl IntruderView {
             "offsets": offsets,
             "sets": sets,
             "attack": ATTACK_KEYS[a.attack],
-            "set_process": Self::set_process(a, sets.len()),
+            "set_process": Self::set_process(a, sets.len(), false),
             "idle_ms": idle,
             "label": format!("Intruder {}", a.name),
         });
@@ -1564,12 +1601,23 @@ impl IntruderView {
         let key = a.key;
         Personas::arg(&mut args, &a.persona);
         a.error = None;
+        a.job = None;
+        a.job_state.clear();
+        a.job_progress = (0, 0);
         a.rows.clear();
         a.rows_after = None;
         a.rows_complete = false;
         a.selected = None;
         a.rows_task = None;
         a.diff = None;
+        a.diff_task = None;
+        a.log_task = None;
+        a.log.update(cx, |e, cx| e.set_value("", window, cx));
+        a.result_request
+            .update(cx, |v, cx| v.load(None, window, cx));
+        a.result_response
+            .update(cx, |v, cx| v.load(None, window, cx));
+        a.transcript.update(cx, |t, cx| t.load(None, window, cx));
         a.task = Some(shared::request(
             window,
             cx,
@@ -1652,7 +1700,14 @@ impl IntruderView {
                 continue;
             };
             let progress = (job.done, job.planned);
-            if job.state == a.job_state && progress == a.job_progress {
+            if !job_needs_update(
+                &job.state,
+                progress,
+                &job.error,
+                &a.job_state,
+                a.job_progress,
+                a.error.as_deref(),
+            ) {
                 continue;
             }
             a.job_state = job.state.clone();
@@ -1913,51 +1968,32 @@ impl IntruderView {
             shared::hosted_name(&a.name),
             if csv { "csv" } else { "json" }
         );
-        let choice = cx.prompt_for_new_path(&message::downloads_dir(), Some(&name));
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = choice.await else {
-                return;
-            };
-            let _ = this.update_in(cx, |view, window, cx| {
-                let task = shared::spawn(
-                    window,
-                    cx,
-                    move |mut api| async move {
-                        let rows = fetch_rows(&mut api, job, None).await?;
-                        let text = if csv {
-                            rows_csv(&rows)
-                        } else {
-                            rows_json(&rows)
-                        };
-                        let n = rows.len();
-                        let dest = path.clone();
-                        tokio::task::spawn_blocking(move || std::fs::write(&dest, text))
-                            .await
-                            .map_err(|e| e.to_string())?
-                            .map_err(|e| e.to_string())?;
-                        Ok((n, path))
-                    },
-                    move |view: &mut Self,
-                          result: Result<(usize, std::path::PathBuf), String>,
-                          _,
-                          cx| {
-                        if let Some(a) = view.attack_mut(key) {
-                            a.export_task = None;
-                            if let Err(e) = result {
-                                a.error = Some(format!("Export: {e}"));
-                            }
-                        }
-                        cx.notify();
-                    },
-                );
+        let task = shared::save_as(
+            window,
+            cx,
+            &name,
+            move |mut api| async move {
+                let rows = fetch_rows(&mut api, job, None).await?;
+                Ok(if csv {
+                    rows_csv(&rows)
+                } else {
+                    rows_json(&rows)
+                })
+            },
+            move |view: &mut Self, result, _, cx| {
                 if let Some(a) = view.attack_mut(key) {
-                    a.export_task = Some(task);
+                    a.export_task = None;
+                    if let Err(e) = result {
+                        a.error = Some(format!("Export: {e}"));
+                    }
                 }
-            });
-        });
+                cx.notify();
+            },
+        );
         if let Some(a) = self.attack_mut(key) {
             a.export_task = Some(task);
         }
+        cx.notify();
     }
 
     // MARK: Tabs
@@ -2171,17 +2207,21 @@ impl IntruderView {
                                     view.file_task = Some(shared::pick_file(
                                         window,
                                         cx,
-                                        move |view: &mut Self, result, window, cx| match result {
-                                            Ok(bytes) => {
-                                                let text =
-                                                    String::from_utf8_lossy(&bytes).into_owned();
-                                                view.with_list(key, position, window, cx, |old| {
-                                                    format!("{}{text}", with_newline(old))
-                                                });
-                                            }
-                                            Err(e) => {
-                                                if let Some(a) = view.attack_mut(key) {
-                                                    a.error = Some(e);
+                                        move |view: &mut Self, result, window, cx| {
+                                            view.file_task = None;
+                                            match result {
+                                                Ok(Some(bytes)) => {
+                                                    let text = String::from_utf8_lossy(&bytes)
+                                                        .into_owned();
+                                                    view.with_list(key, position, window, cx, |old| {
+                                                        format!("{}{text}", with_newline(old))
+                                                    });
+                                                }
+                                                Ok(None) => {}
+                                                Err(e) => {
+                                                    if let Some(a) = view.attack_mut(key) {
+                                                        a.error = Some(e);
+                                                    }
                                                 }
                                             }
                                         },
@@ -2332,7 +2372,12 @@ impl IntruderView {
                                     else {
                                         return;
                                     };
-                                    if let Some(s) = view.attacks.get(view.active).and_then(|a| a.sets.get(position)) {
+                                    if let Some(s) = view
+                                        .attacks
+                                        .iter()
+                                        .find(|a| a.key == key)
+                                        .and_then(|a| a.sets.get(position))
+                                    {
                                         fill(&s.path, path, window, cx);
                                     }
                                     cx.notify();
@@ -2341,6 +2386,10 @@ impl IntruderView {
                             .child(widgets::button("runtime-browse", "Browse…", cx).on_click(cx.listener(
                                 move |view, _, window, cx| {
                                     view.file_task = Some(shared::pick_path(window, cx, "Upload", move |view: &mut Self, path, window, cx| {
+                                        view.file_task = None;
+                                        let Some(path) = path else {
+                                            return;
+                                        };
                                         view.file_task = Some(shared::upload_hosted(window, cx, path, move |view: &mut Self, result: Result<Value, String>, window, cx| {
                                             view.file_task = None;
                                             match result {
@@ -3873,7 +3922,7 @@ impl Render for IntruderView {
                         div().ml_auto().child(
                             widgets::button("attack-start", "Start attack", cx)
                                 .primary()
-                                .disabled(busy || running)
+                                .disabled(busy || running || paused)
                                 .on_click(cx.listener(|view, _, window, cx| view.start(window, cx))),
                         ),
                     ),
@@ -4105,5 +4154,73 @@ mod tests {
             lines.next(),
             Some("3,\"a,b\",200,0,0,2,0,0.00,ok,x | y,1,,kage://ex/1")
         );
+    }
+
+    #[test]
+    fn build_set_process_appends_url_encode_last() {
+        let s0 = vec!["hash:md5".to_owned(), "prefix:a&b=".to_owned()];
+        let s1: Vec<String> = Vec::new();
+        assert_eq!(
+            build_set_process([s0.as_slice(), s1.as_slice()], true),
+            vec![
+                vec![
+                    "hash:md5".to_owned(),
+                    "prefix:a&b=".to_owned(),
+                    "encode:url".to_owned(),
+                ],
+                vec!["encode:url".to_owned()],
+            ]
+        );
+        assert_eq!(
+            build_set_process([s0.as_slice(), s1.as_slice()], false),
+            vec![s0, s1]
+        );
+    }
+
+    #[test]
+    fn parse_rps_rejects_non_finite_and_non_positive() {
+        assert_eq!(parse_rps(""), Ok(None));
+        assert_eq!(parse_rps("  "), Ok(None));
+        assert_eq!(parse_rps("12.5"), Ok(Some(12.5)));
+        for bad in ["0", "-1", "inf", "Infinity", "-inf", "NaN", "abc"] {
+            assert!(parse_rps(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn job_needs_update_surfaces_error_with_same_state_and_progress() {
+        assert!(!job_needs_update("done", (5, 5), "", "done", (5, 5), None));
+        assert!(job_needs_update(
+            "failed",
+            (5, 5),
+            "budget hit",
+            "failed",
+            (5, 5),
+            None
+        ));
+        assert!(!job_needs_update(
+            "failed",
+            (5, 5),
+            "budget hit",
+            "failed",
+            (5, 5),
+            Some("budget hit")
+        ));
+        assert!(job_needs_update(
+            "failed",
+            (5, 5),
+            "timeout",
+            "failed",
+            (5, 5),
+            Some("budget hit")
+        ));
+        assert!(job_needs_update(
+            "done",
+            (5, 5),
+            "",
+            "running",
+            (5, 5),
+            None
+        ));
     }
 }

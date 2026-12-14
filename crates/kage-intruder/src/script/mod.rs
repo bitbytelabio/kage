@@ -198,6 +198,9 @@ pub struct RunOutcome {
     pub timed_out: bool,
 }
 
+/// `(hop_engine, owner_engine)` tracked for a redirect chain running on another engine.
+type HopOwner = (Arc<EngineCore>, Arc<EngineCore>);
+
 /// State one run's script handles and dispatcher share.
 pub(crate) struct RunShared {
     ast: OnceLock<Arc<AST>>,
@@ -238,8 +241,9 @@ pub(crate) struct RunShared {
     /// Engines made for redirects to another endpoint, by `scheme://host:port`.
     pub(crate) hop_engines: Mutex<HashMap<String, Arc<EngineCore>>>,
     /// A redirect chain that left its first engine keeps one count of that engine's
-    /// `outstanding` (so `complete()` waits for it), by the id of the chain's newest request.
-    pub(crate) hop_owner: Mutex<HashMap<u64, Arc<EngineCore>>>,
+    /// `outstanding` (so `complete()` waits for it), by the id of the chain's newest request,
+    /// stored as `(hop_engine, owner_engine)` so cancelled hop engines can be reaped.
+    pub(crate) hop_owner: Mutex<HashMap<u64, HopOwner>>,
 }
 
 impl RunShared {
@@ -538,5 +542,380 @@ mod tests {
             check("fn queue_requests(t, w) {"),
             Err(Error::Compile { .. })
         ));
+    }
+
+    fn make_test_shared(
+        rt: Handle,
+        slots: Option<Arc<dyn SendSlots>>,
+        sink: Option<TableSink>,
+    ) -> Arc<RunShared> {
+        let (events_tx, events_rx) = mpsc::channel();
+        Arc::new(RunShared {
+            ast: OnceLock::new(),
+            events_tx,
+            events_rx: Mutex::new(events_rx),
+            engines: Mutex::new(Vec::new()),
+            table: Mutex::new(Vec::new()),
+            sink,
+            filters: OnceLock::new(),
+            callback_errors: AtomicU64::new(0),
+            next_id: Arc::new(AtomicU64::new(1)),
+            rt,
+            log: Log(None),
+            open_file: None,
+            resolve: None,
+            resolve_udp: None,
+            scope_gate: None,
+            tls_policy: None,
+            check_request: None,
+            persona: None,
+            limits: Limits::default(),
+            cancel: CancellationToken::new(),
+            pause: None,
+            on_response: None,
+            slots,
+            upstream: None,
+            upstream_tls: None,
+            #[cfg(feature = "browser-fingerprint")]
+            fingerprint: None,
+            open_lines: Arc::default(),
+            state_bytes: Arc::default(),
+            blocked_ms: AtomicU64::new(0),
+            redirects: None,
+            hop_engines: Mutex::default(),
+            hop_owner: Mutex::default(),
+        })
+    }
+
+    fn dummy_job() -> crate::engine::Job {
+        crate::engine::Job {
+            record: Arc::default(),
+            bytes: Arc::from(&b"GET / HTTP/1.1\r\nHost: t\r\n\r\n"[..]),
+            callback: crate::engine::Callback::Sync(Arc::default()),
+            gate: None,
+            gate_reached: false,
+            pause_before: 0,
+            pause_time_ms: 0,
+            pause_markers: Vec::new(),
+            delay_ms: 0,
+            attempts: 0,
+            head_request: false,
+            kettled: false,
+            slot: None,
+        }
+    }
+
+    fn make_engine(
+        shared: &RunShared,
+        endpoint: &str,
+        max_queue_size: i64,
+        concurrent_connections: i64,
+    ) -> Arc<EngineCore> {
+        let mut opts = Map::new();
+        opts.insert("endpoint".into(), endpoint.into());
+        opts.insert("auto_start".into(), false.into());
+        opts.insert("max_queue_size".into(), max_queue_size.into());
+        opts.insert(
+            "concurrent_connections".into(),
+            concurrent_connections.into(),
+        );
+        let cfg = crate::engine::EngineConfig::from_map(&opts, 0).expect("cfg");
+        let core = api::engine_from_cfg(shared, cfg).expect("engine_from_cfg");
+        core.run_state
+            .store(crate::engine::STATE_LIVE, Ordering::SeqCst);
+        core
+    }
+
+    #[tokio::test]
+    async fn cancelled_hop_engine_releases_owner_outstanding_without_deadlock() {
+        let shared = make_test_shared(Handle::current(), None, None);
+        let target = TargetHandle {
+            req: "GET / HTTP/1.1\r\nHost: a\r\n\r\n".into(),
+            reqs: Array::new(),
+            raw: Vec::new(),
+            endpoint: "http://a.test:80".into(),
+            base_input: "".into(),
+        };
+        let engine = api::build(&shared, target, &[]);
+        let ast = Arc::new(
+            engine
+                .compile("fn queue_requests(t, w) {} fn handle_response(r, i) {}")
+                .unwrap(),
+        );
+        let _ = shared.ast.set(ast);
+
+        let owner = make_engine(&shared, "http://a.test:80", 10, 2);
+        let hop = make_engine(&shared, "http://b.test:80", 10, 2);
+
+        // Case 1: hop engine is cancelled while a redirected job is still queued/in-flight ->
+        // complete() reaps hop_owner and releases owner.outstanding without deadlocking.
+        owner.outstanding.store(1, Ordering::SeqCst);
+        hop.outstanding.store(1, Ordering::SeqCst);
+        lock(&shared.hop_owner).insert(42, (Arc::clone(&hop), Arc::clone(&owner)));
+        hop.cancel("cancelled by callback");
+
+        dispatch::complete(&engine, &shared, &owner, 5);
+        assert_eq!(owner.state(), crate::engine::STATE_COMPLETED);
+        assert_eq!(owner.outstanding.load(Ordering::SeqCst), 0);
+        assert!(lock(&shared.hop_owner).is_empty());
+
+        // Case 2: Event::Completed for a cancelled hop engine arrives in dispatch() directly ->
+        // dispatch removes hop_owner and decrements owner.outstanding before returning early.
+        let owner2 = make_engine(&shared, "http://a.test:80", 10, 2);
+        let hop2 = make_engine(&shared, "http://c.test:80", 10, 2);
+        owner2.outstanding.store(1, Ordering::SeqCst);
+        lock(&shared.hop_owner).insert(99, (Arc::clone(&hop2), Arc::clone(&owner2)));
+        hop2.cancel("cancelled");
+
+        let rec = Arc::new(Mutex::new(crate::record::ReqRecord {
+            id: 99,
+            ..Default::default()
+        }));
+        dispatch::dispatch(
+            &engine,
+            &shared,
+            Event::Completed {
+                engine: Arc::clone(&hop2),
+                record: rec,
+                callback: crate::engine::Callback::Sync(Arc::default()),
+                gate: None,
+            },
+        );
+        assert_eq!(owner2.outstanding.load(Ordering::SeqCst), 0);
+        assert!(lock(&shared.hop_owner).is_empty());
+        // Calling reap_cancelled_hops afterward must not underflow or double-release.
+        dispatch::reap_cancelled_hops(&shared);
+        assert_eq!(owner2.outstanding.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn queue_rejects_after_backpressure_pump_cancels_or_finishes_engine() {
+        // Subcase A: callback cancels engine during backpressure pump().
+        let shared = make_test_shared(Handle::current(), None, None);
+        let target = TargetHandle {
+            req: "GET / HTTP/1.1\r\nHost: a\r\n\r\n".into(),
+            reqs: Array::new(),
+            raw: Vec::new(),
+            endpoint: "http://a.test:80".into(),
+            base_input: "".into(),
+        };
+        let engine = api::build(&shared, target, &[]);
+        let ast = Arc::new(
+            engine
+                .compile(
+                    "fn queue_requests(t, w) {} fn handle_response(r, i) { r.engine.cancel(); }",
+                )
+                .unwrap(),
+        );
+        let _ = shared.ast.set(ast);
+        let core = make_engine(&shared, "http://a.test:80", 1, 2);
+        core.queue.push(dummy_job());
+        assert_eq!(core.queue.main_len(), 1);
+        shared
+            .events_tx
+            .send(Event::Completed {
+                engine: Arc::clone(&core),
+                record: Arc::default(),
+                callback: crate::engine::Callback::Default(
+                    rhai::FnPtr::new("handle_response").unwrap(),
+                ),
+                gate: None,
+            })
+            .unwrap();
+        let err = api::queue(
+            &engine,
+            &shared,
+            &core,
+            "GET / HTTP/1.1\r\nHost: a\r\n\r\n".into(),
+            Dynamic::UNIT,
+            None,
+            None,
+        )
+        .expect_err("queue must fail when engine was cancelled during pump()");
+        assert!(err.to_string().contains("finished"), "{err}");
+        assert_eq!(core.outstanding.load(Ordering::SeqCst), 0);
+        assert_eq!(core.queue.main_len(), 0);
+
+        // Subcase B: shared.cancel fires during backpressure pump().
+        let shared = make_test_shared(Handle::current(), None, None);
+        let target = TargetHandle {
+            req: "GET / HTTP/1.1\r\nHost: a\r\n\r\n".into(),
+            reqs: Array::new(),
+            raw: Vec::new(),
+            endpoint: "http://a.test:80".into(),
+            base_input: "".into(),
+        };
+        let engine = api::build(&shared, target, &[]);
+        let ast = Arc::new(
+            engine
+                .compile("fn queue_requests(t, w) {} fn handle_response(r, i) {}")
+                .unwrap(),
+        );
+        let _ = shared.ast.set(ast);
+        let core = make_engine(&shared, "http://a.test:80", 1, 2);
+        core.queue.push(dummy_job());
+        let cancel = shared.cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cancel.cancel();
+        });
+        let err = api::queue(
+            &engine,
+            &shared,
+            &core,
+            "GET / HTTP/1.1\r\nHost: a\r\n\r\n".into(),
+            Dynamic::UNIT,
+            None,
+            None,
+        )
+        .expect_err("queue must fail when run is cancelled during pump()");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(core.outstanding.load(Ordering::SeqCst), 0);
+    }
+
+    struct FixedSlots(usize);
+
+    impl SendSlots for FixedSlots {
+        fn capacity(&self) -> usize {
+            self.0
+        }
+
+        fn acquire<'a>(
+            &'a self,
+            _host: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<SendSlot, String>> + Send + 'a>,
+        > {
+            Box::pin(async { Ok(Box::new(()) as SendSlot) })
+        }
+
+        fn try_acquire(&self, _host: &str) -> Option<SendSlot> {
+            Some(Box::new(()) as SendSlot)
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_post_pump_gate_check_counts_sibling_engine_pool_slots() {
+        let e1_slot: Arc<Mutex<Option<Arc<EngineCore>>>> = Arc::new(Mutex::new(None));
+        let e1_for_sink = Arc::clone(&e1_slot);
+        let sink: TableSink = Arc::new(move |_| {
+            if let Some(e1) = lock(&e1_for_sink).as_ref() {
+                let _ = e1.queue.try_next();
+            }
+        });
+        let shared = make_test_shared(Handle::current(), Some(Arc::new(FixedSlots(2))), Some(sink));
+        let target = TargetHandle {
+            req: "GET / HTTP/1.1\r\nHost: a\r\n\r\n".into(),
+            reqs: Array::new(),
+            raw: Vec::new(),
+            endpoint: "http://a.test:80".into(),
+            base_input: "".into(),
+        };
+        let engine = api::build(&shared, target, &[]);
+        let ast = Arc::new(
+            engine
+                .compile(
+                    r#"
+fn queue_requests(t, w) {}
+fn handle_response(req, interesting) {
+    let e2 = req.engine.state("e2");
+    e2.queue(target.req, (), #{ gate: "g2" });
+    e2.queue(target.req, (), #{ gate: "g2" });
+    table.add(req);
+}
+"#,
+                )
+                .unwrap(),
+        );
+        let _ = shared.ast.set(ast);
+
+        let e1 = make_engine(&shared, "http://a.test:80", 1, 4);
+        let e2 = make_engine(&shared, "http://b.test:80", 10, 4);
+        *lock(&e1_slot) = Some(Arc::clone(&e1));
+        lock(&e1.user_state).insert("e2".into(), Dynamic::from(api::EngineHandle(e2)));
+        // Fill e1's queue to max_queue_size=1 so a gated queue() on e1 enters backpressure pump().
+        e1.queue.push(dummy_job());
+        shared
+            .events_tx
+            .send(Event::Completed {
+                engine: Arc::clone(&e1),
+                record: Arc::default(),
+                callback: crate::engine::Callback::Default(
+                    rhai::FnPtr::new("handle_response").unwrap(),
+                ),
+                gate: None,
+            })
+            .unwrap();
+
+        let mut opts = Map::new();
+        opts.insert("gate".into(), "g1".into());
+        let err = api::queue(
+            &engine,
+            &shared,
+            &e1,
+            "GET / HTTP/1.1\r\nHost: a\r\n\r\n".into(),
+            Dynamic::UNIT,
+            Some(&opts),
+            None,
+        )
+        .expect_err("post-pump gate check must include sibling engine gates in pool capacity");
+        assert!(err.to_string().contains("pool allows in flight"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn script_bruteforce_large_seed_and_randstr_default_cap() {
+        // 06_intruder-10: huge base-27 gap seed + i64::MAX must finish instantaneously with non-negative next.
+        let cfg = RunConfig {
+            script: r#"
+fn queue_requests(target, wordlists) {
+    let r = wordlists.bruteforce.generate(205891132094649, 1);
+    if r.words.len() != 1 || r.words[0] != "aaaaaaaaaaa" || r.next <= 0 {
+        throw "unexpected result: " + r.to_string();
+    }
+    let m = wordlists.bruteforce.generate(9223372036854775807, 1);
+    if m.next < 0 {
+        throw "negative next";
+    }
+}
+fn handle_response(req, interesting) {}
+"#
+            .to_owned(),
+            request: b"GET / HTTP/1.1\r\nHost: t\r\n\r\n".to_vec(),
+            endpoint: "http://t.test:80".to_owned(),
+            ..RunConfig::default()
+        };
+        let rt = Handle::current();
+        let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.script_error, None);
+
+        // 06_intruder-11: randstr(len) rejects huge lengths even with Limits::default() (max_randstr_len == 0).
+        let cfg = RunConfig {
+            script: r#"
+fn queue_requests(target, wordlists) {
+    let _s = randstr(100000000000);
+}
+fn handle_response(req, interesting) {}
+"#
+            .to_owned(),
+            request: b"GET / HTTP/1.1\r\nHost: t\r\n\r\n".to_vec(),
+            endpoint: "http://t.test:80".to_owned(),
+            ..RunConfig::default()
+        };
+        let rt = Handle::current();
+        let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+            .await
+            .unwrap()
+            .unwrap();
+        let err = out.script_error.expect("randstr above 16 MiB must error");
+        assert!(err.contains("exceeds the limit"), "{err}");
+
+        // Direct checks on api::randstr ceiling behavior.
+        assert!(api::randstr(10, true, 5).is_err());
+        assert_eq!(api::randstr(5, true, 5).unwrap().len(), 5);
+        assert!(api::randstr((16 << 20) + 1, true, 0).is_err());
+        assert!(api::randstr((16 << 20) + 1, true, 32 << 20).is_err());
     }
 }

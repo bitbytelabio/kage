@@ -175,14 +175,10 @@ impl Connection {
                     } else {
                         addrs.iter().map(ToString::to_string).collect()
                     };
-                    let proxy_tls = cfg
-                        .tls_policy
-                        .clone()
-                        .unwrap_or_else(|| Arc::new(kage_engine::UpstreamTlsPolicy::insecure()));
                     let mut last = format!("no addresses for {bare}");
                     let mut io = None;
                     for a in &dests {
-                        match kage_engine::dial_upstream(Some(proxy), a, &proxy_tls).await {
+                        match kage_engine::dial_upstream(Some(proxy), a, &policy).await {
                             Ok(c) => {
                                 io = Some(c);
                                 break;
@@ -547,6 +543,124 @@ mod tests {
             .map(drop)
             .expect_err("no h3 through a proxy");
         assert!(err.contains("upstream proxy"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn open_https_proxy_honors_verify_certificates() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio_rustls::rustls;
+
+        #[derive(Debug)]
+        struct FixedCert(Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for FixedCert {
+            fn resolve(
+                &self,
+                _: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+
+        let ca = kage_engine::SelfSignCa::new_memory().expect("ca");
+        let leaf = ca.get_cert("127.0.0.1").expect("leaf");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedCert(leaf)));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let proxy_addr = ln.local_addr().expect("addr");
+        let _srv = tokio::spawn(async move {
+            while let Ok((tcp, _)) = ln.accept().await {
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let mut got = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = tls.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        got.extend_from_slice(&buf[..n]);
+                    }
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await;
+                    let _ = tls.flush().await;
+                    // Keep stream alive until client drops.
+                    let _ = tls.read(&mut buf).await;
+                });
+            }
+        });
+
+        let proxy_url = url::Url::parse(&format!("https://{proxy_addr}")).expect("url");
+
+        // 1. verify_certificates = true with tls_policy = None must reject untrusted proxy cert.
+        let cfg_verify = ClientConfig {
+            verify_certificates: true,
+            tls_policy: None,
+            upstream: Some(proxy_url.clone()),
+            ..ClientConfig::default()
+        };
+        let err = Connection::open(&cfg_verify, "http://target.invalid:9/", Version::Http1)
+            .await
+            .map(drop)
+            .expect_err("untrusted https proxy must be rejected when verify_certificates=true");
+        assert!(
+            err.contains("TLS") || err.contains("tls") || err.contains("certificate"),
+            "{err}"
+        );
+
+        // 2. verify_certificates = true must override an insecure tls_policy for the proxy too.
+        let cfg_override = ClientConfig {
+            verify_certificates: true,
+            tls_policy: Some(Arc::new(kage_engine::UpstreamTlsPolicy::insecure())),
+            upstream: Some(proxy_url.clone()),
+            ..ClientConfig::default()
+        };
+        assert!(
+            Connection::open(&cfg_override, "http://target.invalid:9/", Version::Http1)
+                .await
+                .is_err(),
+            "verify_certificates=true must force verification even over insecure tls_policy"
+        );
+
+        // 3. Trusting the test CA with verify_certificates = true succeeds.
+        let trusted = kage_engine::UpstreamTlsPolicy::new(
+            false,
+            vec![ca.root_cert_der().clone()],
+            Vec::new(),
+        );
+        let cfg_trusted = ClientConfig {
+            verify_certificates: true,
+            tls_policy: Some(Arc::new(trusted)),
+            upstream: Some(proxy_url.clone()),
+            ..ClientConfig::default()
+        };
+        Connection::open(&cfg_trusted, "http://target.invalid:9/", Version::Http1)
+            .await
+            .expect("trusted CA should succeed");
+
+        // 4. verify_certificates = false with tls_policy = None allows self-signed proxy.
+        let cfg_insecure = ClientConfig {
+            verify_certificates: false,
+            tls_policy: None,
+            upstream: Some(proxy_url),
+            ..ClientConfig::default()
+        };
+        Connection::open(&cfg_insecure, "http://target.invalid:9/", Version::Http1)
+            .await
+            .expect("insecure config should accept self-signed proxy");
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

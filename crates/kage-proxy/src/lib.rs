@@ -85,7 +85,7 @@ pub use net::{
     AsyncConn, BoxConn, CancellationToken, DialError, DialFn, RouteFn, Udp4ResolverFn,
     direct_dialer, gated_dialer, gated_udp4_resolver, routed_dialer, system_udp4_resolver,
 };
-pub use net_rules::UpstreamRoute;
+pub use net_rules::{CompiledNet, UpstreamRoute};
 pub use pace::{NoopPacer, PACE_WAIT_MAX, PaceGuard, Pacer};
 pub use repeater::{
     FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroAdmit,

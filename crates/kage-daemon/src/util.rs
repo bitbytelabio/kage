@@ -24,13 +24,16 @@ pub(crate) fn parse_duration(s: &str) -> Result<Duration, String> {
         .find(|c: char| !c.is_ascii_digit())
         .map_or((s, ""), |i| s.split_at(i));
     let n: u64 = num.parse().map_err(|_| format!("invalid duration {s:?}"))?;
-    let secs = match unit {
-        "" | "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86_400,
+    let mult: u64 = match unit {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
         _ => return Err(format!("invalid duration unit in {s:?} (use s, m, h or d)")),
     };
+    let secs = n
+        .checked_mul(mult)
+        .ok_or_else(|| format!("duration {s:?} is too large"))?;
     Ok(Duration::from_secs(secs))
 }
 
@@ -44,7 +47,9 @@ pub(crate) fn parse_since(s: &str) -> Result<i64, CallError> {
         return Ok(n);
     }
     let d = parse_duration(s).map_err(CallError::usage)?;
-    Ok(now() - d.as_secs() as i64)
+    let secs = i64::try_from(d.as_secs())
+        .map_err(|_| CallError::usage(format!("duration {s:?} is too large")))?;
+    Ok(now().saturating_sub(secs))
 }
 
 /// Random lowercase hex of `n` bytes.
@@ -82,5 +87,17 @@ mod tests {
         assert!(parse_duration("5y").is_err());
         assert!(parse_since("10m").unwrap() > 0);
         assert_eq!(parse_since("1700000000").unwrap(), 1_700_000_000);
+    }
+
+    #[test]
+    fn overflow_durations_return_errors_without_panic() {
+        assert!(parse_duration("400000000000000000m").is_err());
+        assert!(parse_duration("9000000000000000h").is_err());
+        assert!(parse_duration("300000000000000d").is_err());
+        assert!(parse_since("400000000000000000m").is_err());
+        assert!(parse_since("18446744073709551615s").is_err());
+        assert!(parse_since("9223372036854775808s").is_err());
+        let ancient = parse_since("9223372036854775807s").unwrap();
+        assert!(ancient < 0, "huge valid age must not wrap to future");
     }
 }

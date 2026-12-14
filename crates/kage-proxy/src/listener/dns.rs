@@ -8,9 +8,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -24,6 +26,8 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MESSAGE: usize = 65_535;
 /// UDP queries forwarded at once; more are dropped (the client retries).
 const MAX_INFLIGHT_UDP: usize = 256;
+/// Concurrent UDP DNS queries allowed per netstack client port.
+const MAX_INFLIGHT_UDP_FLOW: usize = 16;
 /// TCP clients served at once; more are refused.
 const MAX_TCP_CONNS: usize = 64;
 /// Longest name on the wire, length octets and the root label included (RFC 1035 2.3.4).
@@ -699,10 +703,7 @@ impl Traffic {
             ),
             None => (504, "TIMEOUT", String::new()),
         };
-        let host = match name.trim_end_matches('.') {
-            "" => ".",
-            h => h,
-        };
+        let host = dns_uri_host(&name);
         let url = format!("dns://{host}/?type={qtype}");
         let res = self.record_raw(RawExchange {
             method: "QUERY".to_owned(),
@@ -836,6 +837,81 @@ pub(crate) async fn relay_tcp_dns<S>(
             break;
         }
     }
+}
+
+/// Escapes bytes outside `A-Z a-z 0-9 - . _` as `~xx` so DNS-SD spaces, binary labels, and
+/// URI delimiters always form a valid `dns://` URI host accepted by `http::Uri` (`http`'s
+/// `Authority` parser rejects `%` in hostnames with `InvalidPercent`, while `~` is RFC 3986
+/// unreserved and accepted verbatim).
+fn dns_uri_host(name: &str) -> String {
+    let trimmed = name.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return ".".to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for b in trimmed.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "~{b:02x}");
+        }
+    }
+    out
+}
+
+/// Callback preparing an upstream UDP socket (e.g. binding to the external interface under
+/// macOS `--tun`).
+pub(crate) type BindUdpFn = Arc<dyn Fn(&UdpSocket) -> io::Result<()> + Send + Sync>;
+
+/// Answers a netstack client's DNS-over-UDP queries through `upstream` (applying local
+/// overrides, ECH stripping, and recording each query identically to [`relay_tcp_dns`] and
+/// [`Traffic::start_dns`]), until `rx` closes or no activity occurs for `idle`.
+pub(crate) async fn relay_udp_dns(
+    tr: Arc<Traffic>,
+    mut rx: mpsc::Receiver<Bytes>,
+    reply: Arc<dyn Fn(Bytes) + Send + Sync>,
+    addr: SocketAddr,
+    upstream: SocketAddr,
+    idle: Duration,
+    bind_upstream: BindUdpFn,
+) {
+    let mut inflight = JoinSet::new();
+    let deadline = tokio::time::sleep(idle);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            Some(_) = inflight.join_next(), if !inflight.is_empty() => {
+                deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+            }
+            msg = rx.recv(), if inflight.len() < MAX_INFLIGHT_UDP_FLOW => match msg {
+                Some(d) => {
+                    deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+                    let query = d.to_vec();
+                    let tr = Arc::clone(&tr);
+                    let reply = Arc::clone(&reply);
+                    let bind = Arc::clone(&bind_upstream);
+                    inflight.spawn(async move {
+                        let (ans, note) = answer(
+                            &tr,
+                            &query,
+                            forward_udp(bind.as_ref(), &query, upstream),
+                        )
+                        .await;
+                        if let Some(r) = &ans {
+                            reply(Bytes::copy_from_slice(r));
+                        }
+                        let _ = tokio::task::spawn_blocking(move || {
+                            tr.record_dns(addr, &query, ans.as_deref(), "udp", note);
+                        })
+                        .await;
+                    });
+                }
+                None => break,
+            },
+            () = &mut deadline, if inflight.is_empty() => break,
+        }
+    }
+    while inflight.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
@@ -1255,6 +1331,125 @@ mod tests {
         .await
         .expect("relay ended");
         drop(tr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_dns_escapes_spaces_delimiters_and_binary_labels() {
+        assert_eq!(dns_uri_host("example.com."), "example.com");
+        assert_eq!(dns_uri_host("."), ".");
+        assert_eq!(
+            dns_uri_host("My Printer._ipp._tcp.local"),
+            "My~20Printer._ipp._tcp.local"
+        );
+        assert_eq!(
+            dns_uri_host("a@b/c:80?x#y%z~1.test"),
+            "a~40b~2fc~3a80~3fx~23y~25z~7e1.test"
+        );
+
+        let dir = std::env::temp_dir().join(format!("kage-dns-uri-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let client: SocketAddr = "10.66.0.2:53000".parse().unwrap();
+
+        let dnssd = query("My Printer._ipp._tcp.local", 12);
+        tr.record_dns(client, &dnssd, None, "udp", None);
+
+        let delims = query("a@b/c:80?x#y.test", 1);
+        tr.record_dns(client, &delims, None, "udp", None);
+
+        // Raw non-UTF8 label bytes (0xff 0xfe).
+        let mut bin_q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        bin_q.extend_from_slice(&[2, 0xff, 0xfe, 4, b't', b'e', b's', b't', 0, 0, 1, 0, 1]);
+        tr.record_dns(client, &bin_q, None, "udp", None);
+
+        let page = tr
+            .list(&crate::PageQuery::default(), None, 20)
+            .expect("list");
+        assert_eq!(page.rows.len(), 3, "{:?}", page.rows);
+        assert!(
+            page.rows
+                .iter()
+                .any(|r| r.url == "dns://My~20Printer._ipp._tcp.local/?type=PTR")
+        );
+        assert!(
+            page.rows
+                .iter()
+                .any(|r| r.url == "dns://a~40b~2fc~3a80~3fx~23y.test/?type=A")
+        );
+        assert!(
+            page.rows
+                .iter()
+                .any(|r| r.url == "dns://~ef~bf~bd~ef~bf~bd.test/?type=A")
+        );
+        // Raw name is preserved verbatim in request_body.
+        let dnssd_row = page
+            .rows
+            .iter()
+            .find(|r| r.url.contains("My~20Printer"))
+            .expect("dnssd row");
+        let (req_raw, _) = tr.get(&dnssd_row.id).expect("get");
+        assert!(
+            req_raw.contains("My Printer._ipp._tcp.local PTR"),
+            "{req_raw}"
+        );
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_udp_dns_applies_overrides_and_records_udp_exchange() {
+        let dir = std::env::temp_dir().join(format!("kage-dns-udp-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        tr.set_dns_rules(
+            &[("wg-override.test".to_owned(), "10.66.0.99".to_owned())],
+            true,
+        )
+        .expect("rules");
+
+        let (tx, rx) = mpsc::channel(8);
+        let (reply_tx, mut reply_rx) = mpsc::channel(8);
+        let reply: Arc<dyn Fn(Bytes) + Send + Sync> = Arc::new(move |b: Bytes| {
+            let _ = reply_tx.try_send(b);
+        });
+        tx.send(Bytes::from(query("wg-override.test", 1)))
+            .await
+            .expect("send");
+        drop(tx);
+
+        // Unreachable upstream proves local override answered without forwarding.
+        let bind: BindUdpFn = Arc::new(|_| Ok(()));
+        relay_udp_dns(
+            Arc::clone(&tr),
+            rx,
+            reply,
+            "10.66.0.2:40000".parse().unwrap(),
+            "127.0.0.1:1".parse().unwrap(),
+            Duration::from_secs(2),
+            bind,
+        )
+        .await;
+
+        let ans = reply_rx.recv().await.expect("override reply");
+        assert_eq!(
+            summarize(&ans).expect("parses").answers,
+            ["wg-override.test 60 A 10.66.0.99"]
+        );
+        let page = tr
+            .list(&crate::PageQuery::default(), None, 10)
+            .expect("list");
+        let row = page
+            .rows
+            .iter()
+            .find(|r| r.url == "dns://wg-override.test/?type=A")
+            .expect("recorded udp dns exchange");
+        let (req_raw, resp_raw) = tr.get(&row.id).expect("get");
+        assert!(req_raw.contains("x-dns-transport: udp"), "{req_raw}");
+        assert!(resp_raw.contains("x-kage-dns: override"), "{resp_raw}");
+
+        tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

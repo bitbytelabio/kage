@@ -1,16 +1,17 @@
 //! WebSocket MITM handling.
 //!
 //! Covers both paths:
-//! - `ws://` inside a plain CONNECT tunnel: reuses the CONNECT flow.
-//! - `wss://` inside MITM TLS, and `ws(s)://` behind a reverse listener: spawns a new Flow for
-//!   `websocket_start`.
-//! - Client headers go upstream minus the WebSocket handshake headers and `Host`.
+//! - `ws://` inside a plain CONNECT tunnel: finishes the outer CONNECT flow and starts a new Flow
+//!   for the inner WebSocket upgrade.
+//! - `wss://` inside MITM TLS, `ws(s)://` on direct/invisible HTTP requests, and `ws(s)://` behind
+//!   a reverse listener: spawns a new Flow for `websocket_start`.
+//! - Client headers go upstream minus the WebSocket handshake headers (preserving `Host` edits).
 //! - Every handshake step is bounded by [`HANDSHAKE_TIMEOUT`].
-//! - No message/frame size limits (`max_message_size: None, max_frame_size: None`), pings
-//!   answered locally and not forwarded, close sends `Close(1000, "")`, message hooked before
-//!   forwarding.
+//! - Bounded message/frame limits, pings answered locally and not forwarded, close sends
+//!   `Close(1000, "")`, message hooked before forwarding.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use base64::Engine as _;
@@ -31,13 +32,18 @@ use crate::breakpoint::{Breakpoint, Verdict, WsFrame};
 use crate::connection::{ConnContext, ServerConn};
 use crate::detect::{parse_http1_request_head, split_host_port, uri_addr, uri_host_port};
 use crate::error::ProxyError;
-use crate::flow::{Flow, FlowDoneGuard, FlowRequest, Headers, WebSocketData, WsInject};
+use crate::flow::{
+    Flow, FlowDoneGuard, FlowRequest, FlowResponse, Headers, WebSocketData, WsInject,
+};
 use crate::forward::ProxyCore;
 use crate::upstream::{
     BoxUpstreamIo, HANDSHAKE_TIMEOUT, UpstreamRequestInfo, server_name_for_upstream,
 };
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Maximum HTTP/1 request header size accepted for a plain `ws://` upgrade inside `CONNECT`.
+pub(crate) const MAX_PLAIN_WS_HEAD: usize = 64 * 1024;
 
 /// How long a closing relay waits for the peer's remaining frames and Close reply.
 const WS_CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
@@ -135,18 +141,24 @@ fn plain_ws_url(connect_authority: &str, target: &str) -> Result<Uri, ProxyError
         .map_err(|e| ProxyError::WebSocket(format!("parse ws url: {e}")))
 }
 
-/// Handles a plain `ws://` upgrade inside a `CONNECT` tunnel, reusing the CONNECT `flow`.
+/// Handles a plain `ws://` upgrade inside a `CONNECT` tunnel, finishing the outer `CONNECT` flow
+/// and recording the inner WebSocket handshake on a new [`Flow`].
 pub(crate) async fn handle_plain_ws<C>(
     server_conn: BoxUpstreamIo,
     mut client_conn: C,
     mut initial_buf: Vec<u8>,
-    mut flow: Flow,
+    connect_flow: Flow,
     addons: Vec<Arc<dyn Addon>>,
     breakpoint: Option<Arc<dyn Breakpoint>>,
 ) -> Result<(), ProxyError>
 where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    let connect_authority = uri_host_port(&connect_flow.request.url).to_owned();
+    let conn_ctx = Arc::clone(&connect_flow.conn_context);
+    connect_flow.finish();
+    drop(connect_flow);
+
     // Read until complete HTTP/1 request head.
     let mut tmp = [0u8; 4096];
     let read_head = async {
@@ -154,7 +166,7 @@ where
             if let Some(parsed) = parse_http1_request_head(&initial_buf) {
                 return Ok::<_, ProxyError>(parsed);
             }
-            if initial_buf.len() > 64 * 1024 {
+            if initial_buf.len() > MAX_PLAIN_WS_HEAD {
                 return Err(ProxyError::WebSocket(
                     "client WebSocket handshake header too large".to_owned(),
                 ));
@@ -198,11 +210,38 @@ where
     } else {
         head.target.clone()
     };
-    // The flow's URL is the dialed CONNECT authority plus the path, so the recorder and
-    // `ws.send` see an absolute ws:// URL (the CONNECT flow's is authority-form).
-    let connect_authority = uri_host_port(&flow.request.url).to_owned();
-    flow.request.url = plain_ws_url(&connect_authority, &head.target)?;
-    let server_url = format!("ws://{host}{target_path}");
+    // Build a new FlowRequest from the inner HTTP/1 WebSocket upgrade (not the outer CONNECT),
+    // with an absolute ws:// URL derived from the dialed CONNECT authority plus the target path.
+    let ws_url = plain_ws_url(&connect_authority, &head.target)?;
+    let mut req_headers = Headers::new();
+    let mut header_order = Vec::new();
+    for (k, v) in &head.headers {
+        req_headers.add(k, v.as_bytes().to_vec());
+        let canon = canonical_key(k);
+        if !header_order.contains(&canon) {
+            header_order.push(canon);
+        }
+    }
+    let raw_host = if !host.is_empty() {
+        host.to_owned()
+    } else {
+        connect_authority.clone()
+    };
+    let mut ws_req = FlowRequest::new(
+        head.method.clone(),
+        ws_url,
+        head.version.clone(),
+        req_headers,
+        raw_host,
+    );
+    ws_req.header_order = header_order;
+
+    let upstream_host = if !host.is_empty() {
+        host
+    } else {
+        connect_authority.as_str()
+    };
+    let server_url = format!("ws://{upstream_host}{target_path}");
     let mut upstream_req = server_url
         .into_client_request()
         .map_err(|e| ProxyError::WebSocket(format!("build upstream ws request: {e}")))?;
@@ -258,16 +297,154 @@ where
             .await
     };
 
+    conn_ctx.flow_count.fetch_add(1, Ordering::Relaxed);
+    let mut flow = Flow::new(conn_ctx, ws_req);
+    flow.response = Some(FlowResponse::new(
+        resp.status().as_u16(),
+        Headers::from_http_headers(resp.headers()),
+    ));
     flow.websocket = Some(Arc::new(WebSocketData::new()));
     let flow = Arc::new(flow);
     let _done_guard = FlowDoneGuard(flow.done());
 
     run_ws_hook_blocking(&addons, Arc::clone(&flow), WsHook::Start).await;
-    forward_messages(client_stream, server_ws, flow, addons, breakpoint).await
+    forward_messages(client_stream, server_ws, flow, addons, breakpoint, None).await
 }
 
-/// Dials the upstream `wss://` (`tls`) or `ws://` (honoring upstream proxy and stripping
-/// handshake headers) and returns the upstream WebSocket stream plus the
+/// Resolved dial target, TLS naming, and client-certificate key for an upstream WebSocket dial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WssDialTarget {
+    dial_addr: String,
+    server_conn_addr: String,
+    sni: String,
+    target_host: String,
+    cert_key: String,
+    server_url_str: String,
+    parsed_url: Uri,
+}
+
+fn resolve_wss_dial_target(
+    req: &FlowRequest,
+    connect_authority: &str,
+    conn_ctx: &ConnContext,
+    core: &ProxyCore,
+    tls: bool,
+    retargeted: bool,
+) -> Result<WssDialTarget, ProxyError> {
+    // Prefer req.url authority (honoring addon rewrites); if the host matches CONNECT authority
+    // without an explicit port while CONNECT specified a non-default port, retain CONNECT's port.
+    let url_host_port = uri_host_port(&req.url);
+    let mut host_str = if !url_host_port.is_empty() {
+        url_host_port.to_owned()
+    } else if !req.raw.host.is_empty() {
+        req.raw.host.clone()
+    } else {
+        connect_authority.to_owned()
+    };
+    let (h, p) = split_host_port(&host_str);
+    if p.is_none() {
+        let (ch, cp) = split_host_port(connect_authority);
+        if let Some(cp) = cp
+            && h.eq_ignore_ascii_case(ch)
+        {
+            host_str = kage_scope::join_host_port(h, cp);
+        }
+    }
+    let req_uri = req.url.path_and_query().map_or("/", PathAndQuery::as_str);
+    let ws_scheme = if tls { "wss" } else { "ws" };
+    let server_url_str = format!("{ws_scheme}://{host_str}{req_uri}");
+    let parsed_url = server_url_str
+        .parse::<Uri>()
+        .map_err(|e| ProxyError::WebSocket(format!("parse wss url: {e}")))?;
+    let target_addr = uri_addr(&parsed_url);
+
+    let default_port = if tls { "443" } else { "80" };
+    let (dial_addr, server_conn_addr, sni, target_host, cert_key) =
+        if !retargeted && !connect_authority.is_empty() {
+            let (connect_host, connect_port) = split_host_port(connect_authority);
+            let connect_addr =
+                kage_scope::join_host_port(connect_host, connect_port.unwrap_or(default_port));
+            let sni = conn_ctx
+                .client_sni
+                .get()
+                .map(String::as_str)
+                .unwrap_or(connect_host)
+                .to_owned();
+            // Client certificates follow the peer actually reached: an IP tunnel dials the
+            // tunnel's address whatever the Host says, so without verification only that address
+            // may pick one (preserving connect_authority's port).
+            let cert_key = if conn_ctx.tunnel_dial.get().is_some() {
+                let match_target = crate::entry::rule_target(
+                    &connect_addr,
+                    conn_ctx.client_sni.get().map(String::as_str),
+                );
+                crate::entry::cert_target(core, &connect_addr, match_target)
+            } else {
+                connect_addr.clone()
+            };
+            (
+                connect_addr,
+                connect_authority.to_owned(),
+                sni,
+                connect_host.to_owned(),
+                cert_key,
+            )
+        } else {
+            let hostname = split_host_port(&host_str).0.to_owned();
+            (
+                target_addr.clone(),
+                host_str,
+                hostname.clone(),
+                hostname,
+                target_addr,
+            )
+        };
+
+    Ok(WssDialTarget {
+        dial_addr,
+        server_conn_addr,
+        sni,
+        target_host,
+        cert_key,
+        server_url_str,
+        parsed_url,
+    })
+}
+
+fn build_upstream_ws_request(
+    server_url_str: &str,
+    req: &FlowRequest,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, ProxyError> {
+    let mut ws_req = server_url_str
+        .into_client_request()
+        .map_err(|e| ProxyError::WebSocket(format!("build wss request: {e}")))?;
+    let host_values: Vec<http::header::HeaderValue> = req
+        .header
+        .values("Host")
+        .iter()
+        .filter_map(|v| http::header::HeaderValue::from_bytes(v).ok())
+        .collect();
+    if !host_values.is_empty() {
+        ws_req.headers_mut().remove(http::header::HOST);
+        for val in host_values {
+            ws_req.headers_mut().append(http::header::HOST, val);
+        }
+    }
+    let filtered = clone_header_without_ws_handshake(&req.header);
+    for (k, vs) in filtered.iter() {
+        if let Ok(name) = http::header::HeaderName::from_bytes(k.as_bytes()) {
+            for v in vs {
+                if let Ok(val) = http::header::HeaderValue::from_bytes(v) {
+                    ws_req.headers_mut().append(name.clone(), val);
+                }
+            }
+        }
+    }
+    Ok(ws_req)
+}
+
+/// Dials the upstream `wss://` (`tls`) or `ws://` (honoring upstream proxy, `connect_authority`,
+/// and `Host` header edits) and returns the upstream WebSocket stream plus the
 /// `Sec-WebSocket-Accept` value for the client 101 reply.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dial_upstream_wss(
@@ -294,39 +471,16 @@ pub(crate) async fn dial_upstream_wss(
             "missing Sec-WebSocket-Key".to_owned(),
         ));
     }
-    // Prefer req.url authority (honoring addon rewrites); if the host matches CONNECT authority
-    // without an explicit port while CONNECT specified a non-default port, retain CONNECT's port.
-    let url_host_port = uri_host_port(&req.url);
-    let mut host_str = if !url_host_port.is_empty() {
-        url_host_port.to_owned()
-    } else {
-        req.raw.host.clone()
-    };
-    let (h, p) = split_host_port(&host_str);
-    if p.is_none() {
-        let (ch, cp) = split_host_port(connect_authority);
-        if let Some(cp) = cp
-            && h.eq_ignore_ascii_case(ch)
-        {
-            host_str = kage_scope::join_host_port(h, cp);
-        }
-    }
-    let req_uri = req.url.path_and_query().map_or("/", PathAndQuery::as_str);
-    let ws_scheme = if tls { "wss" } else { "ws" };
-    let server_url_str = format!("{ws_scheme}://{host_str}{req_uri}");
-    let parsed_url = server_url_str
-        .parse::<Uri>()
-        .map_err(|e| ProxyError::WebSocket(format!("parse wss url: {e}")))?;
-    let target_addr = uri_addr(&parsed_url);
+    let target = resolve_wss_dial_target(req, connect_authority, conn_ctx, core, tls, retargeted)?;
 
     let plain_conn = if retargeted {
-        core.dial(upstream_proxy_url, &target_addr).await?
+        core.dial(upstream_proxy_url, &target.dial_addr).await?
     } else {
-        core.dial_for(conn_ctx, upstream_proxy_url, &target_addr)
+        core.dial_for(conn_ctx, upstream_proxy_url, &target.dial_addr)
             .await?
     };
     let server_conn = Arc::new(ServerConn::new(
-        host_str.clone(),
+        target.server_conn_addr,
         plain_conn.local_addr_opt(),
         plain_conn.peer_addr_opt(),
     ));
@@ -335,22 +489,15 @@ pub(crate) async fn dial_upstream_wss(
         addon.server_connected(conn_ctx);
     }
 
-    let (hostname, _) = split_host_port(&host_str);
-    // Client certificates follow the peer actually reached: an IP tunnel dials the tunnel's
-    // address whatever the Host says, so without verification only that address may pick one.
-    let cert_key = if !retargeted && conn_ctx.tunnel_dial.get().is_some() {
-        crate::entry::cert_target(core, connect_authority, target_addr.clone())
-    } else {
-        target_addr.clone()
-    };
     let conn = if tls {
         wss_upstream_tls(
             conn_ctx,
             plain_conn,
-            hostname,
+            &target.sni,
+            &target.target_host,
             upstream_proxy_url,
-            &target_addr,
-            &cert_key,
+            &target.dial_addr,
+            &target.cert_key,
             core,
             retargeted,
         )
@@ -359,20 +506,7 @@ pub(crate) async fn dial_upstream_wss(
         plain_conn
     };
 
-    let mut ws_req = server_url_str
-        .as_str()
-        .into_client_request()
-        .map_err(|e| ProxyError::WebSocket(format!("build wss request: {e}")))?;
-    let filtered = clone_header_without_ws_handshake(&req.header);
-    for (k, vs) in filtered.iter() {
-        if let Ok(name) = http::header::HeaderName::from_bytes(k.as_bytes()) {
-            for v in vs {
-                if let Ok(val) = http::header::HeaderValue::from_bytes(v) {
-                    ws_req.headers_mut().append(name.clone(), val);
-                }
-            }
-        }
-    }
+    let ws_req = build_upstream_ws_request(&target.server_url_str, req)?;
 
     let (server_ws, resp) = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -384,7 +518,7 @@ pub(crate) async fn dial_upstream_wss(
 
     let accept = ws_accept_key(&sec_key);
     let extra_101 = extract_101_forward_headers(&resp);
-    Ok((server_ws, accept, parsed_url, extra_101))
+    Ok((server_ws, accept, target.parsed_url, extra_101))
 }
 
 /// TLS for an upstream `wss://` dial: the client's mirrored fingerprint (ALPN `http/1.1`, as
@@ -395,7 +529,8 @@ async fn wss_upstream_tls(
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
     conn_ctx: &ConnContext,
     plain_conn: BoxUpstreamIo,
-    hostname: &str,
+    sni: &str,
+    target_host: &str,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
     upstream_proxy_url: Option<&url::Url>,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] target_addr: &str,
@@ -407,12 +542,13 @@ async fn wss_upstream_tls(
     let plain_conn = match conn_ctx.client_hello() {
         Some(spec) if core.mirror_ok(cert_key) => {
             let alpn = [b"http/1.1".to_vec()];
+            let tls_host = if sni.is_empty() { target_host } else { sni };
             let mirrored = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
                 crate::fingerprint::tls::connect(
                     plain_conn,
                     spec,
-                    hostname,
+                    tls_host,
                     &alpn,
                     &core.tls_policy(),
                 ),
@@ -440,7 +576,7 @@ async fn wss_upstream_tls(
     };
     let tls_cfg = core.upstream_tls_config(cert_key, Vec::new())?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
-    let server_name = server_name_for_upstream(hostname, hostname)?;
+    let server_name = server_name_for_upstream(sni, target_host)?;
     let tls_conn = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         connector.connect(server_name, plain_conn),
@@ -452,6 +588,7 @@ async fn wss_upstream_tls(
 }
 
 /// Runs the post-upgrade `wss://` relay on a **new** Flow (distinct `id` from `Requestheaders`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_upgraded_wss<C, S>(
     client_io: C,
     server_ws: WebSocketStream<S>,
@@ -460,6 +597,7 @@ pub(crate) async fn run_upgraded_wss<C, S>(
     conn_ctx: Arc<ConnContext>,
     addons: Vec<Arc<dyn Addon>>,
     breakpoint: Option<Arc<dyn Breakpoint>>,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(), ProxyError>
 where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -475,7 +613,7 @@ where
     let _done_guard = FlowDoneGuard(flow.done());
 
     run_ws_hook_blocking(&addons, Arc::clone(&flow), WsHook::Start).await;
-    forward_messages(client_ws, server_ws, flow, addons, breakpoint).await
+    forward_messages(client_ws, server_ws, flow, addons, breakpoint, stop).await
 }
 
 #[derive(Clone, Copy)]
@@ -571,6 +709,15 @@ impl Relay {
     }
 }
 
+async fn wait_stop(stop: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+    match stop {
+        Some(rx) => {
+            let _ = rx.wait_for(|&c| c).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// Bidirectional WebSocket message relay; operator messages queued through
 /// [`WebSocketData::inject`] go out while it runs.
 async fn forward_messages<C, S>(
@@ -579,15 +726,12 @@ async fn forward_messages<C, S>(
     flow: Arc<Flow>,
     addons: Vec<Arc<dyn Addon>>,
     breakpoint: Option<Arc<dyn Breakpoint>>,
+    mut stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(), ProxyError>
 where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let (client_sink, mut client_stream) = client_ws.split();
-    let (server_sink, mut server_stream) = server_ws.split();
-    let client_sink = tokio::sync::Mutex::new(client_sink);
-    let server_sink = tokio::sync::Mutex::new(server_sink);
     let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
     if let Some(ws) = &flow.websocket {
         ws.set_injector(Some(inject_tx));
@@ -599,178 +743,191 @@ where
         hook_lock: tokio::sync::Mutex::new(()),
     };
 
-    let c2s = async {
-        while let Some(item) = client_stream.next().await {
-            let frame = match item {
-                Ok(Message::Text(text)) => WsFrame {
-                    from_client: true,
-                    binary: false,
-                    content: text.as_bytes().to_vec(),
-                },
-                Ok(Message::Binary(bin)) => WsFrame {
-                    from_client: true,
-                    binary: true,
-                    content: bin.to_vec(),
-                },
-                Ok(Message::Ping(payload)) => {
-                    // Gorilla answers pings locally and does not forward them.
-                    let _ = client_sink.lock().await.send(Message::Pong(payload)).await;
-                    continue;
-                }
-                Ok(Message::Pong(_) | Message::Frame(_)) => continue,
-                Ok(Message::Close(cf)) => {
-                    // Flush tungstenite's queued RFC 6455 Close reply back to the client.
-                    let _ = client_sink.lock().await.flush().await;
-                    let mut ssink = server_sink.lock().await;
-                    let _ = ssink.send(Message::Close(forwardable_close(cf))).await;
-                    let _ = ssink.flush().await;
-                    return;
-                }
-                Err(_) => break,
-            };
-            let Some(out) = relay.process(frame, false).await else {
-                continue;
-            };
-            if server_sink.lock().await.send(out).await.is_err() {
-                break;
-            }
-        }
-        let mut sink = server_sink.lock().await;
-        let _ = sink.send(Message::Close(None)).await;
-        let _ = sink.close().await;
-    };
+    {
+        let (client_sink, mut client_stream) = client_ws.split();
+        let (server_sink, mut server_stream) = server_ws.split();
+        let client_sink = tokio::sync::Mutex::new(client_sink);
+        let server_sink = tokio::sync::Mutex::new(server_sink);
 
-    let s2c = async {
-        while let Some(item) = server_stream.next().await {
-            let frame = match item {
-                Ok(Message::Text(text)) => WsFrame {
-                    from_client: false,
-                    binary: false,
-                    content: text.as_bytes().to_vec(),
-                },
-                Ok(Message::Binary(bin)) => WsFrame {
-                    from_client: false,
-                    binary: true,
-                    content: bin.to_vec(),
-                },
-                Ok(Message::Ping(payload)) => {
-                    let _ = server_sink.lock().await.send(Message::Pong(payload)).await;
-                    continue;
-                }
-                Ok(Message::Pong(_) | Message::Frame(_)) => continue,
-                Ok(Message::Close(cf)) => {
-                    // Flush tungstenite's queued RFC 6455 Close reply back to the server.
-                    let _ = server_sink.lock().await.flush().await;
-                    let mut csink = client_sink.lock().await;
-                    let _ = csink.send(Message::Close(forwardable_close(cf))).await;
-                    let _ = csink.flush().await;
-                    return;
-                }
-                Err(_) => break,
-            };
-            let Some(out) = relay.process(frame, false).await else {
-                continue;
-            };
-            if client_sink.lock().await.send(out).await.is_err() {
-                break;
-            }
-        }
-        let mut sink = client_sink.lock().await;
-        let _ = sink.send(Message::Close(None)).await;
-        let _ = sink.close().await;
-    };
-
-    // Operator messages: logged and hooked like relayed ones, but never held.
-    let inject = async {
-        while let Some(m) = inject_rx.recv().await {
-            let (to_server, out) = match m {
-                WsInject::Message {
-                    to_server,
-                    binary,
-                    content,
-                } => {
-                    let frame = WsFrame {
-                        from_client: to_server,
-                        binary,
-                        content,
-                    };
-                    let Some(out) = relay.process(frame, true).await else {
-                        continue;
-                    };
-                    (to_server, out)
-                }
-                // Control frames bypass the relay: not recorded, like peers' pings.
-                WsInject::Ping { to_server, payload } => (to_server, Message::Ping(payload.into())),
-                WsInject::Pong { to_server, payload } => (to_server, Message::Pong(payload.into())),
-                WsInject::Close { code, reason, to } => {
-                    let close = || {
-                        Message::Close(Some(CloseFrame {
-                            code: CloseCode::from(code),
-                            reason: reason.as_str().into(),
-                        }))
-                    };
-                    // One side: its Close reply reaches the other side through the relay,
-                    // which then ends as when a peer closes.
-                    if let Some(to_server) = to {
-                        if to_server {
-                            let mut sink = server_sink.lock().await;
-                            let _ = sink.send(close()).await;
-                            let _ = sink.flush().await;
-                        } else {
-                            let mut sink = client_sink.lock().await;
-                            let _ = sink.send(close()).await;
-                            let _ = sink.flush().await;
-                        }
+        let c2s = async {
+            while let Some(item) = client_stream.next().await {
+                let frame = match item {
+                    Ok(Message::Text(text)) => WsFrame {
+                        from_client: true,
+                        binary: false,
+                        content: text.as_bytes().to_vec(),
+                    },
+                    Ok(Message::Binary(bin)) => WsFrame {
+                        from_client: true,
+                        binary: true,
+                        content: bin.to_vec(),
+                    },
+                    Ok(Message::Ping(payload)) => {
+                        // Gorilla answers pings locally and does not forward them.
+                        let _ = client_sink.lock().await.send(Message::Pong(payload)).await;
                         continue;
                     }
-                    // Ends the relay within the drain even when a peer never reads or
-                    // answers the Close.
-                    let deadline = tokio::time::Instant::now() + WS_CLOSE_DRAIN;
-                    let to_server = async {
-                        let mut sink = server_sink.lock().await;
-                        let _ = sink.send(close()).await;
-                        let _ = sink.close().await;
-                    };
-                    let to_client = async {
-                        let mut sink = client_sink.lock().await;
-                        let _ = sink.send(close()).await;
-                        let _ = sink.close().await;
-                    };
-                    let _ = tokio::time::timeout_at(deadline, async {
-                        tokio::join!(to_server, to_client)
-                    })
-                    .await;
-                    tokio::time::sleep_until(deadline).await;
-                    return;
+                    Ok(Message::Pong(_) | Message::Frame(_)) => continue,
+                    Ok(Message::Close(cf)) => {
+                        // Flush tungstenite's queued RFC 6455 Close reply back to the client.
+                        let _ = client_sink.lock().await.flush().await;
+                        let mut ssink = server_sink.lock().await;
+                        let _ = ssink.send(Message::Close(forwardable_close(cf))).await;
+                        let _ = ssink.flush().await;
+                        return;
+                    }
+                    Err(_) => break,
+                };
+                let Some(out) = relay.process(frame, false).await else {
+                    continue;
+                };
+                if server_sink.lock().await.send(out).await.is_err() {
+                    break;
                 }
-            };
-            if to_server {
-                let _ = server_sink.lock().await.send(out).await;
-            } else {
-                let _ = client_sink.lock().await.send(out).await;
             }
-        }
-        // The sender lives on the flow until the relay ends: only a Close finishes it first.
-        std::future::pending::<()>().await;
-    };
+            let mut sink = server_sink.lock().await;
+            let _ = sink.send(Message::Close(None)).await;
+            let _ = sink.close().await;
+        };
 
-    // Once one side finishes, allow a brief drain window for the peer's remaining in-flight
-    // frames and Close reply before closing the bridge.
-    let mut c2s = std::pin::pin!(c2s);
-    let mut s2c = std::pin::pin!(s2c);
-    let bridge = async {
+        let s2c = async {
+            while let Some(item) = server_stream.next().await {
+                let frame = match item {
+                    Ok(Message::Text(text)) => WsFrame {
+                        from_client: false,
+                        binary: false,
+                        content: text.as_bytes().to_vec(),
+                    },
+                    Ok(Message::Binary(bin)) => WsFrame {
+                        from_client: false,
+                        binary: true,
+                        content: bin.to_vec(),
+                    },
+                    Ok(Message::Ping(payload)) => {
+                        let _ = server_sink.lock().await.send(Message::Pong(payload)).await;
+                        continue;
+                    }
+                    Ok(Message::Pong(_) | Message::Frame(_)) => continue,
+                    Ok(Message::Close(cf)) => {
+                        // Flush tungstenite's queued RFC 6455 Close reply back to the server.
+                        let _ = server_sink.lock().await.flush().await;
+                        let mut csink = client_sink.lock().await;
+                        let _ = csink.send(Message::Close(forwardable_close(cf))).await;
+                        let _ = csink.flush().await;
+                        return;
+                    }
+                    Err(_) => break,
+                };
+                let Some(out) = relay.process(frame, false).await else {
+                    continue;
+                };
+                if client_sink.lock().await.send(out).await.is_err() {
+                    break;
+                }
+            }
+            let mut sink = client_sink.lock().await;
+            let _ = sink.send(Message::Close(None)).await;
+            let _ = sink.close().await;
+        };
+
+        // Operator messages: logged and hooked like relayed ones, but never held.
+        let inject = async {
+            while let Some(m) = inject_rx.recv().await {
+                let (to_server, out) = match m {
+                    WsInject::Message {
+                        to_server,
+                        binary,
+                        content,
+                    } => {
+                        let frame = WsFrame {
+                            from_client: to_server,
+                            binary,
+                            content,
+                        };
+                        let Some(out) = relay.process(frame, true).await else {
+                            continue;
+                        };
+                        (to_server, out)
+                    }
+                    // Control frames bypass the relay: not recorded, like peers' pings.
+                    WsInject::Ping { to_server, payload } => {
+                        (to_server, Message::Ping(payload.into()))
+                    }
+                    WsInject::Pong { to_server, payload } => {
+                        (to_server, Message::Pong(payload.into()))
+                    }
+                    WsInject::Close { code, reason, to } => {
+                        let close = || {
+                            Message::Close(Some(CloseFrame {
+                                code: CloseCode::from(code),
+                                reason: reason.as_str().into(),
+                            }))
+                        };
+                        // One side: its Close reply reaches the other side through the relay,
+                        // which then ends as when a peer closes.
+                        if let Some(to_server) = to {
+                            if to_server {
+                                let mut sink = server_sink.lock().await;
+                                let _ = sink.send(close()).await;
+                                let _ = sink.flush().await;
+                            } else {
+                                let mut sink = client_sink.lock().await;
+                                let _ = sink.send(close()).await;
+                                let _ = sink.flush().await;
+                            }
+                            continue;
+                        }
+                        // Ends the relay within the drain even when a peer never reads or
+                        // answers the Close.
+                        let deadline = tokio::time::Instant::now() + WS_CLOSE_DRAIN;
+                        let to_server = async {
+                            let mut sink = server_sink.lock().await;
+                            let _ = sink.send(close()).await;
+                            let _ = sink.close().await;
+                        };
+                        let to_client = async {
+                            let mut sink = client_sink.lock().await;
+                            let _ = sink.send(close()).await;
+                            let _ = sink.close().await;
+                        };
+                        let _ = tokio::time::timeout_at(deadline, async {
+                            tokio::join!(to_server, to_client)
+                        })
+                        .await;
+                        tokio::time::sleep_until(deadline).await;
+                        return;
+                    }
+                };
+                if to_server {
+                    let _ = server_sink.lock().await.send(out).await;
+                } else {
+                    let _ = client_sink.lock().await.send(out).await;
+                }
+            }
+            // The sender lives on the flow until the relay ends: only a Close finishes it first.
+            std::future::pending::<()>().await;
+        };
+
+        // Once one side finishes, allow a brief drain window for the peer's remaining in-flight
+        // frames and Close reply before closing the bridge.
+        let mut c2s = std::pin::pin!(c2s);
+        let mut s2c = std::pin::pin!(s2c);
+        let bridge = async {
+            tokio::select! {
+                () = &mut c2s => {
+                    let _ = tokio::time::timeout(WS_CLOSE_DRAIN, &mut s2c).await;
+                }
+                () = &mut s2c => {
+                    let _ = tokio::time::timeout(WS_CLOSE_DRAIN, &mut c2s).await;
+                }
+            }
+        };
         tokio::select! {
-            () = &mut c2s => {
-                let _ = tokio::time::timeout(WS_CLOSE_DRAIN, &mut s2c).await;
-            }
-            () = &mut s2c => {
-                let _ = tokio::time::timeout(WS_CLOSE_DRAIN, &mut c2s).await;
-            }
+            biased;
+            () = wait_stop(stop.as_mut()) => {}
+            () = bridge => {}
+            () = inject => {}
         }
-    };
-    tokio::select! {
-        () = bridge => {}
-        () = inject => {}
     }
     if let Some(ws) = &flow.websocket {
         ws.set_injector(None);
@@ -793,10 +950,11 @@ fn forwardable_close(cf: Option<CloseFrame>) -> Option<CloseFrame> {
 
 /// Helper to build `UpstreamRequestInfo` for a WSS request.
 pub(crate) fn wss_upstream_info(req: &FlowRequest) -> UpstreamRequestInfo {
-    let host = if !req.raw.host.is_empty() {
-        req.raw.host.clone()
+    let url_host = uri_host_port(&req.url);
+    let host = if !url_host.is_empty() {
+        url_host.to_owned()
     } else {
-        uri_host_port(&req.url).to_owned()
+        req.raw.host.clone()
     };
     UpstreamRequestInfo {
         method: req.method.clone(),
@@ -807,7 +965,23 @@ pub(crate) fn wss_upstream_info(req: &FlowRequest) -> UpstreamRequestInfo {
 
 #[cfg(test)]
 mod plain_ws_tests {
-    use super::plain_ws_url;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::{
+        build_upstream_ws_request, handle_plain_ws, plain_ws_url, resolve_wss_dial_target,
+        run_upgraded_wss, wss_upstream_info,
+    };
+    use crate::addon::Addon;
+    use crate::connection::{ClientConn, ConnContext, TunnelDial};
+    use crate::error::ProxyError;
+    use crate::flow::{Flow, FlowRequest, Headers};
+    use crate::upstream::UpstreamTlsPolicy;
+    use crate::{Proxy, ProxyOptions};
 
     #[test]
     fn plain_ws_url_is_absolute() {
@@ -823,5 +997,352 @@ mod plain_ws_tests {
         assert_eq!(u("h:1", "*"), "ws://h:1/");
         let parsed = url::Url::parse(&u("example.com:8080", "/chat")).expect("parse");
         assert_eq!(parsed.host_str(), Some("example.com"));
+    }
+
+    #[test]
+    fn wss_upstream_info_prefers_rewritten_url_authority_over_stale_raw_host() {
+        let mut req = FlowRequest::new(
+            "GET".to_owned(),
+            "https://orig.example/ws".parse().expect("uri"),
+            "HTTP/1.1".to_owned(),
+            Headers::new(),
+            "orig.example".to_owned(),
+        );
+        req.url = "https://retargeted.example:8443/ws".parse().expect("uri");
+        let info = wss_upstream_info(&req);
+        assert_eq!(info.host, "retargeted.example:8443");
+
+        req.url = "/relative".parse().expect("uri");
+        let fallback = wss_upstream_info(&req);
+        assert_eq!(fallback.host, "orig.example");
+    }
+
+    #[test]
+    fn dial_target_uses_connect_authority_and_sni_when_not_retargeted() {
+        let proxy = Proxy::new(ProxyOptions::default()).expect("proxy");
+        let ctx = ConnContext::new(Arc::new(ClientConn::new(None)));
+        let _ = ctx.client_sni.set("app.local".to_owned());
+
+        let mut hdr = Headers::new();
+        hdr.set("Host", b"vhost.internal".to_vec());
+        let req = FlowRequest::new(
+            "GET".to_owned(),
+            "https://vhost.internal/ws".parse().expect("uri"),
+            "HTTP/1.1".to_owned(),
+            hdr,
+            "vhost.internal".to_owned(),
+        );
+
+        let target =
+            resolve_wss_dial_target(&req, "127.0.0.1:8443", &ctx, &proxy.core, true, false)
+                .expect("target");
+        assert_eq!(target.dial_addr, "127.0.0.1:8443");
+        assert_eq!(target.server_conn_addr, "127.0.0.1:8443");
+        assert_eq!(target.sni, "app.local");
+        assert_eq!(target.target_host, "127.0.0.1");
+        assert_eq!(target.cert_key, "127.0.0.1:8443");
+        assert_eq!(target.parsed_url.to_string(), "wss://vhost.internal/ws");
+
+        // Without client_sni, SNI falls back to connect_host and default port fills in.
+        let ctx_no_sni = ConnContext::new(Arc::new(ClientConn::new(None)));
+        let no_port_tls =
+            resolve_wss_dial_target(&req, "127.0.0.1", &ctx_no_sni, &proxy.core, true, false)
+                .expect("target");
+        assert_eq!(no_port_tls.dial_addr, "127.0.0.1:443");
+        assert_eq!(no_port_tls.sni, "127.0.0.1");
+        let no_port_plain =
+            resolve_wss_dial_target(&req, "127.0.0.1", &ctx_no_sni, &proxy.core, false, false)
+                .expect("target");
+        assert_eq!(no_port_plain.dial_addr, "127.0.0.1:80");
+
+        // On serve_tunnel IP tunnels (`tunnel_dial.is_some()`), cert_key preserves port 8443
+        // when upstream verification is enabled and falls back to connect_addr otherwise.
+        let _ = ctx.tunnel_dial.set(TunnelDial(Arc::new(|_| {
+            Box::pin(async { Err(ProxyError::UpstreamDial("unused".to_owned())) })
+        })));
+        let unverified =
+            resolve_wss_dial_target(&req, "127.0.0.1:8443", &ctx, &proxy.core, true, false)
+                .expect("unverified");
+        assert_eq!(unverified.cert_key, "127.0.0.1:8443");
+
+        proxy.set_upstream_tls(UpstreamTlsPolicy::new(true, Vec::new(), Vec::new()));
+        let verified =
+            resolve_wss_dial_target(&req, "127.0.0.1:8443", &ctx, &proxy.core, true, false)
+                .expect("verified");
+        assert_eq!(verified.cert_key, "app.local:8443");
+
+        // Retargeted upgrades dial the rewritten URL authority instead of connect_authority.
+        let mut retargeted_req = req.clone();
+        retargeted_req.url = "wss://other.example:9443/ws".parse().expect("uri");
+        let retargeted = resolve_wss_dial_target(
+            &retargeted_req,
+            "127.0.0.1:8443",
+            &ctx,
+            &proxy.core,
+            true,
+            true,
+        )
+        .expect("retargeted");
+        assert_eq!(retargeted.dial_addr, "other.example:9443");
+        assert_eq!(retargeted.sni, "other.example");
+        assert_eq!(retargeted.cert_key, "other.example:9443");
+    }
+
+    #[test]
+    fn upstream_ws_request_preserves_edited_and_multiple_host_headers() {
+        let mut hdr = Headers::new();
+        hdr.add("Host", b"edited.internal".to_vec());
+        hdr.add("Host", b"second.internal".to_vec());
+        hdr.set("X-Test", b"1".to_vec());
+        let req = FlowRequest::new(
+            "GET".to_owned(),
+            "https://orig.example:8443/ws".parse().expect("uri"),
+            "HTTP/1.1".to_owned(),
+            hdr,
+            "orig.example:8443".to_owned(),
+        );
+        let ws_req = build_upstream_ws_request("wss://orig.example:8443/ws", &req).expect("req");
+        let hosts: Vec<&str> = ws_req
+            .headers()
+            .get_all(http::header::HOST)
+            .iter()
+            .map(|v| v.to_str().expect("utf8"))
+            .collect();
+        assert_eq!(hosts, vec!["edited.internal", "second.internal"]);
+        assert_eq!(ws_req.headers()["x-test"], "1");
+
+        // Without Host in req.header, tungstenite's auto-generated Host remains.
+        let mut no_host = req;
+        no_host.header.del("Host");
+        let ws_req =
+            build_upstream_ws_request("wss://orig.example:8443/ws", &no_host).expect("req");
+        assert_eq!(ws_req.headers()[http::header::HOST], "orig.example:8443");
+    }
+
+    #[tokio::test]
+    async fn handle_plain_ws_creates_new_flow_with_inner_head_and_finishes_connect() {
+        #[derive(Default)]
+        struct Capture {
+            flow_id: Option<[u8; 16]>,
+            method: String,
+            proto: String,
+            url: String,
+            raw_host: String,
+            headers: Headers,
+            header_order: Vec<String>,
+            resp_status: Option<u16>,
+            resp_headers: Headers,
+            ended: bool,
+        }
+        struct Spy(Arc<Mutex<Capture>>);
+        impl Addon for Spy {
+            fn websocket_start(&self, flow: &Flow) {
+                let mut g = self.0.lock().expect("lock");
+                g.flow_id = Some(flow.id);
+                g.method = flow.request.method.clone();
+                g.proto = flow.request.proto.clone();
+                g.url = flow.request.url.to_string();
+                g.raw_host = flow.request.raw.host.clone();
+                g.headers = flow.request.header.clone();
+                g.header_order = flow.request.header_order.clone();
+                if let Some(r) = &flow.response {
+                    g.resp_status = Some(r.status_code);
+                    g.resp_headers = r.header.clone();
+                }
+            }
+            fn websocket_end(&self, _flow: &Flow) {
+                self.0.lock().expect("lock").ended = true;
+            }
+        }
+
+        let (mut client_end, proxy_client) = tokio::io::duplex(1 << 16);
+        let (proxy_server, server_end) = tokio::io::duplex(1 << 16);
+        let server_task = tokio::spawn(async move {
+            let cb = |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                      mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                resp.headers_mut().insert(
+                    "x-server-ws",
+                    http::HeaderValue::from_static("from-origin"),
+                );
+                resp.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    http::HeaderValue::from_static("chat"),
+                );
+                Ok(resp)
+            };
+            let mut ws = tokio_tungstenite::accept_hdr_async(server_end, cb)
+                .await
+                .expect("accept ws");
+            if let Some(Ok(Message::Text(t))) = ws.next().await {
+                let _ = ws.send(Message::Text(format!("echo:{t}").into())).await;
+            }
+            let _ = ws.close(None).await;
+        });
+
+        let ctx = Arc::new(ConnContext::new(Arc::new(ClientConn::new(None))));
+        let mut connect_hdrs = Headers::new();
+        connect_hdrs.set("Proxy-Authorization", b"Basic secret".to_vec());
+        connect_hdrs.set("X-Connect-Only", b"outer".to_vec());
+        let connect_flow = Flow::new(
+            Arc::clone(&ctx),
+            FlowRequest::new(
+                "CONNECT".to_owned(),
+                crate::entry::authority_uri("127.0.0.1:9000"),
+                "HTTP/1.1".to_owned(),
+                connect_hdrs,
+                "127.0.0.1:9000".to_owned(),
+            ),
+        );
+        let connect_id = connect_flow.id;
+        let connect_done = connect_flow.done();
+
+        let cap = Arc::new(Mutex::new(Capture::default()));
+        let addons: Vec<Arc<dyn Addon>> = vec![Arc::new(Spy(Arc::clone(&cap)))];
+        let initial = b"GET /chat?room=1 HTTP/1.1\r\n\
+            Host: ws.example\r\n\
+            Cookie: sid=42\r\n\
+            Origin: http://ws.example\r\n\
+            Connection: Upgrade\r\n\
+            Upgrade: websocket\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\
+            Sec-WebSocket-Protocol: chat\r\n\
+            \r\n"
+            .to_vec();
+
+        let proxy_task = tokio::spawn(async move {
+            handle_plain_ws(
+                Box::new(proxy_server),
+                proxy_client,
+                initial,
+                connect_flow,
+                addons,
+                None,
+            )
+            .await
+        });
+
+        // Read the 101 reply on the client end and complete a WebSocket message round-trip.
+        let mut head = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client_end.read(&mut tmp).await.expect("read 101");
+            assert!(n > 0);
+            head.extend_from_slice(&tmp[..n]);
+        }
+        let head_str = String::from_utf8_lossy(&head);
+        assert!(head_str.starts_with("HTTP/1.1 101"), "{head_str}");
+        let mut client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            client_end,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        client_ws
+            .send(Message::Text("hi".into()))
+            .await
+            .expect("send");
+        let reply = client_ws.next().await.expect("reply").expect("msg ok");
+        assert_eq!(reply.to_text().expect("text"), "echo:hi");
+        let _ = client_ws.close(None).await;
+
+        proxy_task
+            .await
+            .expect("proxy join")
+            .expect("handle_plain_ws ok");
+        server_task.await.expect("server join");
+
+        assert!(connect_done.is_done(), "outer CONNECT flow must finish");
+        let g = cap.lock().expect("lock");
+        assert_ne!(g.flow_id, Some(connect_id), "must allocate a new Flow UUID");
+        assert_eq!(g.method, "GET");
+        assert_eq!(g.proto, "HTTP/1.1");
+        assert_eq!(g.url, "ws://127.0.0.1:9000/chat?room=1");
+        assert_eq!(g.raw_host, "ws.example");
+        assert_eq!(g.headers.get("Cookie"), "sid=42");
+        assert_eq!(g.headers.get("Origin"), "http://ws.example");
+        assert!(!g.headers.has("Proxy-Authorization"));
+        assert!(!g.headers.has("X-Connect-Only"));
+        assert_eq!(
+            &g.header_order[..3],
+            &["Host".to_owned(), "Cookie".to_owned(), "Origin".to_owned()]
+        );
+        assert_eq!(g.resp_status, Some(101));
+        assert_eq!(g.resp_headers.get("X-Server-Ws"), "from-origin");
+        assert_eq!(g.resp_headers.get("Sec-Websocket-Protocol"), "chat");
+        assert!(g.ended);
+    }
+
+    #[tokio::test]
+    async fn run_upgraded_wss_closes_promptly_when_stop_fires() {
+        let (client_end, proxy_client) = tokio::io::duplex(1 << 16);
+        let (proxy_server, server_end) = tokio::io::duplex(1 << 16);
+
+        let mut client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            client_end,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let server_ws_proxy = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            proxy_server,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let mut origin_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            server_end,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+
+        let ended = Arc::new(tokio::sync::Notify::new());
+        struct EndSpy(Arc<tokio::sync::Notify>);
+        impl Addon for EndSpy {
+            fn websocket_end(&self, _flow: &Flow) {
+                self.0.notify_one();
+            }
+        }
+        let ctx = Arc::new(ConnContext::new(Arc::new(ClientConn::new(None))));
+        let req = FlowRequest::new(
+            "GET".to_owned(),
+            "ws://a.test/ws".parse().expect("uri"),
+            "HTTP/1.1".to_owned(),
+            Headers::new(),
+            "a.test".to_owned(),
+        );
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let relay_task = tokio::spawn(run_upgraded_wss(
+            proxy_client,
+            server_ws_proxy,
+            req,
+            "ws://a.test/ws".parse().expect("uri"),
+            ctx,
+            vec![Arc::new(EndSpy(Arc::clone(&ended)))],
+            None,
+            Some(stop_rx),
+        ));
+
+        // Relay one message to prove the session is active, then fire stop.
+        client_ws
+            .send(Message::Text("ping".into()))
+            .await
+            .expect("send");
+        let got = origin_ws.next().await.expect("origin msg").expect("ok");
+        assert_eq!(got.to_text().expect("text"), "ping");
+
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), ended.notified())
+            .await
+            .expect("websocket_end fires on stop");
+        relay_task.await.expect("relay join").expect("relay ok");
+
+        // Both client and origin observe closure without hanging.
+        let client_closed = tokio::time::timeout(Duration::from_secs(1), client_ws.next())
+            .await
+            .expect("client closes promptly");
+        assert!(matches!(client_closed, None | Some(Err(_))));
+        let _ = origin_ws.get_mut().shutdown().await;
     }
 }

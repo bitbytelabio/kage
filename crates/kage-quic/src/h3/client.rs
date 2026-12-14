@@ -93,7 +93,12 @@ pub async fn handshake(
             .unwrap_or(0),
         spec.setting(spec::SETTINGS_MAX_FIELD_SECTION_SIZE),
     ));
-    let mut order = spec.uni_order.clone();
+    let mut order = Vec::with_capacity(spec.uni_order.len().max(3));
+    for &kind in &spec.uni_order {
+        if kind == UniKind::Grease || !order.contains(&kind) {
+            order.push(kind);
+        }
+    }
     for required in [
         UniKind::Control,
         UniKind::QpackEncoder,
@@ -205,8 +210,8 @@ async fn drive(
 }
 
 fn close(conn: &Connection, e: &H3Error) {
-    if let H3Error::Protocol { code, reason } = e {
-        conn.close(frame::code(*code), reason.as_bytes());
+    if let Some((code, reason)) = e.connection_error() {
+        conn.close(frame::code(code), reason.as_bytes());
     }
 }
 
@@ -234,7 +239,9 @@ async fn peer_uni(
         match ty {
             frame::STREAM_CONTROL => {
                 claim(1 << 0, "control")?;
-                control_stream(&mut reader, &shared).await?;
+                control_stream(&mut reader, &shared)
+                    .await
+                    .map_err(|e| super::critical_stream_err(e, "control"))?;
                 Err(H3Error::protocol(
                     frame::H3_CLOSED_CRITICAL_STREAM,
                     "control stream closed",
@@ -242,7 +249,11 @@ async fn peer_uni(
             }
             frame::STREAM_QPACK_ENCODER => {
                 claim(1 << 1, "qpack encoder")?;
-                while let Some(chunk) = reader.raw(64 * 1024).await? {
+                while let Some(chunk) = reader
+                    .raw(64 * 1024)
+                    .await
+                    .map_err(|e| super::critical_stream_err(e, "qpack encoder"))?
+                {
                     decoder.feed_encoder(&chunk)?;
                 }
                 Err(H3Error::protocol(
@@ -252,7 +263,12 @@ async fn peer_uni(
             }
             frame::STREAM_QPACK_DECODER => {
                 claim(1 << 2, "qpack decoder")?;
-                while reader.raw(64 * 1024).await?.is_some() {}
+                while reader
+                    .raw(64 * 1024)
+                    .await
+                    .map_err(|e| super::critical_stream_err(e, "qpack decoder"))?
+                    .is_some()
+                {}
                 Err(H3Error::protocol(
                     frame::H3_CLOSED_CRITICAL_STREAM,
                     "qpack decoder stream closed",
@@ -347,7 +363,20 @@ pub struct ResponseReader {
     reader: StreamReader,
     decoder: Arc<Decoder>,
     stream_id: u64,
-    _keep: Arc<ClientShared>,
+    shared: Arc<ClientShared>,
+    finished: bool,
+}
+
+impl Drop for ResponseReader {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self
+                .reader
+                .recv
+                .stop(frame::code(frame::H3_REQUEST_CANCELLED));
+            self.decoder.cancel_stream(self.stream_id);
+        }
+    }
 }
 
 impl ResponseReader {
@@ -358,6 +387,22 @@ impl ResponseReader {
 
     /// Reads the final response; the body is cut at `max_response` bytes.
     pub async fn read(mut self, max_response: usize) -> Result<RawResponse, H3Error> {
+        let res = self.read_inner(max_response).await;
+        match &res {
+            Ok(_) => self.finished = true,
+            Err(e) => {
+                if e.connection_error().is_some()
+                    || matches!(e, H3Error::Connection(_) | H3Error::Closed)
+                {
+                    close(&self.shared.conn, e);
+                    self.finished = true;
+                }
+            }
+        }
+        res
+    }
+
+    async fn read_inner(&mut self, max_response: usize) -> Result<RawResponse, H3Error> {
         let (status, fields) = read_head(&mut self.reader, &self.decoder, self.stream_id).await?;
         let head_at = std::time::Instant::now();
         let mut out = RawResponse {
@@ -383,6 +428,8 @@ impl ResponseReader {
                                 .reader
                                 .recv
                                 .stop(frame::code(frame::H3_REQUEST_CANCELLED));
+                            self.decoder.cancel_stream(self.stream_id);
+                            self.finished = true;
                             out.end_at = std::time::Instant::now();
                             return Ok(out);
                         }
@@ -518,7 +565,12 @@ impl SendRequest {
             .or(host)
             .unwrap_or_default();
         let connect = parts.method == http::Method::CONNECT;
-        let mut order: Vec<&str> = self.inner.pseudo_order.iter().map(String::as_str).collect();
+        let mut order: Vec<&str> = Vec::with_capacity(4);
+        for p in self.inner.pseudo_order.iter().map(String::as_str) {
+            if matches!(p, ":method" | ":scheme" | ":authority" | ":path") && !order.contains(&p) {
+                order.push(p);
+            }
+        }
         for p in [":method", ":scheme", ":authority", ":path"] {
             if !order.contains(&p) {
                 order.push(p);
@@ -567,9 +619,19 @@ impl SendRequest {
             let mut payload = Vec::with_capacity(8 + priority.len());
             varint::put(&mut payload, stream_id);
             payload.extend_from_slice(priority.as_bytes());
-            control
+            if let Err(e) = control
                 .write_all(&frame::frame(frame::PRIORITY_UPDATE_REQUEST, &payload))
-                .await?;
+                .await
+            {
+                self.inner.closed.store(true, Ordering::Release);
+                if self.inner.conn.close_reason().is_none() {
+                    self.inner.conn.close(
+                        frame::code(frame::H3_CLOSED_CRITICAL_STREAM),
+                        b"control stream write failed",
+                    );
+                }
+                return Err(e.into());
+            }
         }
         let block = qpack::encode_fields(&fields, self.inner.huffman);
         send.write_all(&frame::frame(frame::HEADERS, &block))
@@ -585,8 +647,46 @@ impl SendRequest {
                 let _ = send.reset(frame::code(frame::H3_REQUEST_CANCELLED));
             }
         });
-        let mut reader = StreamReader::new(recv);
-        let (status, head) = read_head(&mut reader, &self.inner.decoder, stream_id).await?;
+        struct HeadGuard<'a> {
+            reader: Option<StreamReader>,
+            decoder: &'a Decoder,
+            stream_id: u64,
+            close_conn: bool,
+        }
+        impl Drop for HeadGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(mut reader) = self.reader.take()
+                    && !self.close_conn
+                {
+                    let _ = reader.recv.stop(frame::code(frame::H3_REQUEST_CANCELLED));
+                    self.decoder.cancel_stream(self.stream_id);
+                }
+            }
+        }
+        let mut guard = HeadGuard {
+            reader: Some(StreamReader::new(recv)),
+            decoder: &self.inner.decoder,
+            stream_id,
+            close_conn: false,
+        };
+        let (status, head) = match read_head(
+            guard.reader.as_mut().expect("reader held until RecvBody"),
+            &self.inner.decoder,
+            stream_id,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                if e.connection_error().is_some()
+                    || matches!(e, H3Error::Connection(_) | H3Error::Closed)
+                {
+                    close(&self.inner.conn, &e);
+                    guard.close_conn = true;
+                }
+                return Err(e);
+            }
+        };
         let mut builder = Response::builder()
             .status(status)
             .version(http::Version::HTTP_3);
@@ -603,8 +703,15 @@ impl SendRequest {
             };
             headers.append(n, v);
         }
+        let reader = guard.reader.take().expect("reader held until RecvBody");
         let keep: Arc<dyn Any + Send + Sync> = self.inner.clone();
-        let body = RecvBody::spawn(reader, self.inner.decoder.clone(), stream_id, Some(keep));
+        let body = RecvBody::spawn(
+            self.inner.conn.clone(),
+            reader,
+            self.inner.decoder.clone(),
+            stream_id,
+            Some(keep),
+        );
         builder
             .body(body)
             .map_err(|e| H3Error::protocol(frame::H3_MESSAGE_ERROR, e.to_string()))
@@ -620,7 +727,8 @@ impl SendRequest {
                 reader: StreamReader::new(recv),
                 decoder: self.inner.decoder.clone(),
                 stream_id,
-                _keep: self.inner.clone(),
+                shared: self.inner.clone(),
+                finished: false,
             },
         })
     }

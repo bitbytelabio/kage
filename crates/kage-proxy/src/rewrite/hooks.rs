@@ -507,7 +507,6 @@ impl HookSet {
             lines.push(self.make_applied_line(
                 h,
                 PHASE_REQUEST,
-                lines.is_empty(),
                 "method",
                 &before,
                 &after,
@@ -535,7 +534,6 @@ impl HookSet {
             lines.push(self.make_applied_line(
                 h,
                 PHASE_REQUEST,
-                lines.is_empty(),
                 "url",
                 orig_uri.as_bytes(),
                 new_uri.as_bytes(),
@@ -551,7 +549,6 @@ impl HookSet {
             &vm_req.headers,
             &mut next_req.header,
             tainted,
-            lines.is_empty(),
         )?;
         lines.extend(hdr_lines);
 
@@ -570,12 +567,15 @@ impl HookSet {
             lines.push(self.make_applied_line(
                 h,
                 PHASE_REQUEST,
-                lines.is_empty(),
                 "body",
                 &orig_req.body,
                 &next_req.body,
                 is_tainted("body"),
             ));
+        }
+
+        if let Some(first) = lines.first_mut() {
+            first.rule_snapshot.clone_from(&h.snapshot);
         }
 
         Ok((next_req, orig_resp.clone(), lines))
@@ -601,7 +601,6 @@ impl HookSet {
             &vm_resp.headers,
             &mut next_resp.header,
             tainted,
-            lines.is_empty(),
         )?;
         lines.extend(hdr_lines);
 
@@ -620,7 +619,6 @@ impl HookSet {
             lines.push(self.make_applied_line(
                 h,
                 PHASE_RESPONSE,
-                lines.is_empty(),
                 "body",
                 &orig_resp.body,
                 &next_resp.body,
@@ -639,12 +637,15 @@ impl HookSet {
             lines.push(self.make_applied_line(
                 h,
                 PHASE_RESPONSE,
-                lines.is_empty(),
                 "status",
                 before.as_bytes(),
                 after.as_bytes(),
                 is_tainted("status"),
             ));
+        }
+
+        if let Some(first) = lines.first_mut() {
+            first.rule_snapshot.clone_from(&h.snapshot);
         }
 
         Ok((orig_req.clone(), next_resp, lines))
@@ -659,7 +660,6 @@ impl HookSet {
         mutated: &VmHeaders,
         dst: &mut Header,
         tainted: Option<&BTreeSet<String>>,
-        first_line: bool,
     ) -> Result<Vec<TraceLine>, &'static str> {
         // Canonicalize mutated headers so case variants merge cleanly.
         let mut canon_mut: Header = BTreeMap::new();
@@ -712,25 +712,15 @@ impl HookSet {
             let before = join_bytes(old_vals, b'\n');
             let after = join_bytes(new_vals, b'\n');
             let masked = tainted.is_some_and(|t| t.contains(&field));
-            lines.push(self.make_applied_line(
-                h,
-                phase,
-                first_line && lines.is_empty(),
-                &field,
-                &before,
-                &after,
-                masked,
-            ));
+            lines.push(self.make_applied_line(h, phase, &field, &before, &after, masked));
         }
         Ok(lines)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn make_applied_line(
         &self,
         h: &CompiledHook,
         phase: &str,
-        include_snap: bool,
         field: &str,
         before: &[u8],
         after: &[u8],
@@ -742,11 +732,7 @@ impl HookSet {
             rule_id: 0,
             hook_id: h.id,
             hook_version: i64::from(h.version),
-            rule_snapshot: if include_snap {
-                h.snapshot.clone()
-            } else {
-                String::new()
-            },
+            rule_snapshot: String::new(),
             action: "hook".to_owned(),
             field: field.to_owned(),
             outcome: OUTCOME_APPLIED.to_owned(),
@@ -890,4 +876,101 @@ fn join_bytes(slices: &[Vec<u8>], sep: u8) -> Vec<u8> {
         out.extend_from_slice(s);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_trace_keeps_rule_snapshot_when_body_dependent_header_is_stripped() {
+        let req_hook = HookDef {
+            id: 1,
+            name: "edit-etag-x-body".into(),
+            phase: PHASE_REQUEST.into(),
+            enabled: true,
+            priority: 1,
+            source: r#"fn on_request(req) {
+                req.set_header("Etag", "\"v2\"");
+                req.set_header("X-Custom", "yes");
+                req.body = "new-body";
+            }"#
+            .into(),
+            version: 1,
+            ..HookDef::default()
+        };
+        let resp_hook = HookDef {
+            id: 2,
+            name: "resp-etag-x-body".into(),
+            phase: PHASE_RESPONSE.into(),
+            enabled: true,
+            priority: 1,
+            source: r#"fn on_response(req, resp) {
+                resp.set_header("Content-Encoding", "gzip");
+                resp.set_header("X-Custom", "yes");
+                resp.body = "new-resp";
+            }"#
+            .into(),
+            version: 1,
+            ..HookDef::default()
+        };
+        let (set, errs) = compile_hooks(&[req_hook, resp_hook], &[0u8; 32]);
+        assert!(errs.is_empty(), "hook compile errors: {errs:?}");
+
+        let req = Request {
+            method: "POST".into(),
+            url: "https://a.test/x".parse().expect("uri"),
+            header: BTreeMap::new(),
+            body: b"old-body".to_vec(),
+        };
+        let resp = Response {
+            status: 200,
+            header: BTreeMap::new(),
+            body: b"old-resp".to_vec(),
+        };
+
+        let r1 = set.apply(
+            PHASE_REQUEST,
+            Input {
+                request: req.clone(),
+                response: resp.clone(),
+                stream: false,
+                is_binary: None,
+                in_scope: Some(true),
+            },
+            None,
+        );
+        assert!(r1.changed);
+        assert!(!r1.lines.iter().any(|l| l.field == "header:Etag"));
+        assert_eq!(r1.lines.len(), 2);
+        assert!(
+            !r1.lines[0].rule_snapshot.is_empty(),
+            "first remaining line must carry rule_snapshot"
+        );
+        assert!(r1.lines[1].rule_snapshot.is_empty());
+
+        let r2 = set.apply(
+            PHASE_RESPONSE,
+            Input {
+                request: req,
+                response: resp,
+                stream: false,
+                is_binary: None,
+                in_scope: Some(true),
+            },
+            None,
+        );
+        assert!(r2.changed);
+        assert!(
+            !r2.lines
+                .iter()
+                .any(|l| l.field == "header:Content-Encoding")
+        );
+        assert_eq!(r2.lines.len(), 2);
+        assert!(
+            !r2.lines[0].rule_snapshot.is_empty(),
+            "first remaining response line must carry rule_snapshot"
+        );
+        assert!(r2.lines[1].rule_snapshot.is_empty());
+    }
 }

@@ -86,6 +86,9 @@ pub struct Socks5Config {
     /// Serves CONNECT tunnels through the MITM proxy: TLS and HTTP/1 are recorded as exchanges,
     /// anything else as a raw stream. Default `true`.
     pub mitm: bool,
+    /// Accepts connections from non-loopback peer addresses (required when bound on `0.0.0.0` or
+    /// a LAN interface). Default `false` (loopback peers only).
+    pub allow_non_loopback: bool,
 }
 
 impl Default for Socks5Config {
@@ -109,6 +112,7 @@ impl Default for Socks5Config {
             resolve_udp4: None,
             on_record_udp: None,
             mitm: true,
+            allow_non_loopback: false,
         }
     }
 }
@@ -361,7 +365,12 @@ async fn handle_socks5_conn(
         .unwrap_or_else(|| now + Duration::from_secs(365 * 86_400));
     let auth_res = tokio::time::timeout_at(
         hs_deadline,
-        negotiate_auth(&mut client, remote, srv.pacer.pace_user()),
+        negotiate_auth(
+            &mut client,
+            remote,
+            srv.pacer.pace_user(),
+            srv.cfg.allow_non_loopback,
+        ),
     )
     .await;
     let Ok(Some(SocksAuth {
@@ -491,11 +500,15 @@ struct SocksAuth {
     proxy_authorization: Option<String>,
 }
 
-async fn negotiate_auth(
-    conn: &mut TcpStream,
+async fn negotiate_auth<S>(
+    conn: &mut S,
     remote: SocketAddr,
     pace_user: &str,
-) -> Option<SocksAuth> {
+    allow_non_loopback: bool,
+) -> Option<SocksAuth>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut hdr = [0u8; 2];
     conn.read_exact(&mut hdr).await.ok()?;
     if hdr[0] != SOCKS5_VERSION || hdr[1] == 0 {
@@ -507,8 +520,8 @@ async fn negotiate_auth(
     let has_none = methods.contains(&SOCKS5_AUTH_NONE);
     let has_user_pass = methods.contains(&SOCKS5_AUTH_USER_PASS);
 
-    // Loopback-only guard: non-loopback clients are refused regardless of method.
-    if !is_loopback_addr(remote) {
+    // Loopback-only guard unless the listener explicitly opted into non-loopback peers.
+    if !allow_non_loopback && !is_loopback_addr(remote) {
         let _ = conn
             .write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NO_ACCEPT])
             .await;
@@ -535,7 +548,10 @@ async fn negotiate_auth(
     None
 }
 
-async fn read_socks5_user_pass(conn: &mut TcpStream, pace_user: &str) -> Option<SocksAuth> {
+async fn read_socks5_user_pass<S>(conn: &mut S, pace_user: &str) -> Option<SocksAuth>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut head = [0u8; 2];
     conn.read_exact(&mut head).await.ok()?;
     if head[0] != SOCKS5_USER_PASS_VER {
@@ -1093,5 +1109,45 @@ mod tests {
             .expect("peer sees the close")
             .expect("read");
         assert_eq!(n, 0, "the client gets EOF");
+    }
+
+    #[tokio::test]
+    async fn negotiate_auth_enforces_or_allows_non_loopback_per_config() {
+        let lan_peer: SocketAddr = "192.168.1.50:44444".parse().expect("sa");
+        let lo_peer: SocketAddr = "127.0.0.1:44444".parse().expect("sa");
+
+        // Default (allow_non_loopback = false) rejects non-loopback peer with 0xFF.
+        let (mut srv_io, mut cli_io) = tokio::io::duplex(64);
+        cli_io
+            .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
+            .await
+            .expect("write");
+        let res = negotiate_auth(&mut srv_io, lan_peer, "", false).await;
+        assert!(res.is_none());
+        let mut rep = [0u8; 2];
+        cli_io.read_exact(&mut rep).await.expect("read");
+        assert_eq!(rep, [SOCKS5_VERSION, SOCKS5_AUTH_NO_ACCEPT]);
+
+        // allow_non_loopback = true accepts non-loopback peer.
+        let (mut srv_io, mut cli_io) = tokio::io::duplex(64);
+        cli_io
+            .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
+            .await
+            .expect("write");
+        let res = negotiate_auth(&mut srv_io, lan_peer, "", true).await;
+        assert!(res.is_some());
+        cli_io.read_exact(&mut rep).await.expect("read");
+        assert_eq!(rep, [SOCKS5_VERSION, SOCKS5_AUTH_NONE]);
+
+        // Loopback peer is always accepted even when allow_non_loopback = false.
+        let (mut srv_io, mut cli_io) = tokio::io::duplex(64);
+        cli_io
+            .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
+            .await
+            .expect("write");
+        let res = negotiate_auth(&mut srv_io, lo_peer, "", false).await;
+        assert!(res.is_some());
+        cli_io.read_exact(&mut rep).await.expect("read");
+        assert_eq!(rep, [SOCKS5_VERSION, SOCKS5_AUTH_NONE]);
     }
 }

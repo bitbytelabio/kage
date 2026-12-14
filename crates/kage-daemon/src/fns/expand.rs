@@ -13,7 +13,7 @@ use rusqlite::params;
 use crate::daemon::Cx;
 
 static OAST: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{\{oast(?::([^{}\s]*))?\}\}").expect("valid literal regex"));
+    LazyLock::new(|| Regex::new(r"\{\{oast(?::([^{}\s]+))?\}\}").expect("valid literal regex"));
 
 /// Probes created for one send, by placeholder text.
 #[derive(Debug, Default, Clone)]
@@ -99,10 +99,28 @@ pub(crate) fn expand_kinds(
     probes: &Probes,
     kinds: Kinds,
 ) -> Result<Expansion, CallError> {
+    // Protect empty-label `{{oast:}}` so it passes through verbatim without trying to resolve
+    // as `{{oast}}` (matching `OAST`, which requires a non-empty label after `:`).
+    let (input, empty_oast_sentinel) = if text.contains("{{oast:}}") {
+        let mut n = 0usize;
+        let sentinel = loop {
+            let s = format!("__KGOASTEMPTY{n}__");
+            if !text.contains(&s) {
+                break s;
+            }
+            n += 1;
+        };
+        (
+            std::borrow::Cow::Owned(text.replace("{{oast:}}", &sentinel)),
+            Some(sentinel),
+        )
+    } else {
+        (std::borrow::Cow::Borrowed(text), None)
+    };
     let mut cache: HashMap<String, Resolved> = HashMap::new();
     // An environment lookup's own error (no active environment, variable not set).
     let mut env_err: Option<CallError> = None;
-    expand(text, |kind, arg| {
+    let mut out = expand(&input, |kind, arg| {
         // User-authored values: never filled into text the target wrote.
         let vault = matches!(kind, "acct" | "secret" | "env");
         let wanted = match kinds {
@@ -174,5 +192,53 @@ pub(crate) fn expand_kinds(
                 "placeholders: {{acct:NAME.FIELD}}, {{secret:LABEL}}, {{env:NAME}}, {{oast[:label]}}, {{mail:BOX}}",
             )
         })
-    })
+    })?;
+    if let Some(sentinel) = empty_oast_sentinel {
+        out.text = out.text.replace(&sentinel, "{{oast:}}");
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oast_regex_ignores_empty_label_and_matches_valid_forms() {
+        assert!(!OAST.is_match("{{oast:}}"));
+        assert!(!OAST.is_match("prefix {{oast:}} suffix"));
+        assert_eq!(OAST.find("{{oast}}").map(|m| m.as_str()), Some("{{oast}}"));
+        let c = OAST.captures("x={{oast:ssrf}}").expect("labeled");
+        assert_eq!(&c[0], "{{oast:ssrf}}");
+        assert_eq!(c.get(1).map(|m| m.as_str()), Some("ssrf"));
+        let found: Vec<&str> = OAST
+            .find_iter("a={{oast}}&b={{oast:}}&c={{oast:x}}")
+            .map(|m| m.as_str())
+            .collect();
+        assert_eq!(found, vec!["{{oast}}", "{{oast:x}}"]);
+    }
+
+    #[tokio::test]
+    async fn empty_oast_label_mints_zero_probes_and_expands_without_error() {
+        let td = super::super::http::test_support::TestDaemon::new("oast-empty-label");
+        let probes = oast_probes(&td.cx, &["https://t.test/?x={{oast:}}"])
+            .await
+            .expect("no probe attempt");
+        assert!(probes.made.is_empty(), "must mint 0 probes");
+        let e = expand_text(&td.cx, "https://t.test/?x={{oast:}}", &probes)
+            .expect("empty-label oast passes through");
+        assert_eq!(e.text, "https://t.test/?x={{oast:}}");
+        assert!(e.used.is_empty());
+
+        // When both `{{oast}}` and `{{oast:}}` appear, only `{{oast}}` expands.
+        let mut fake_probes = Probes::default();
+        fake_probes.made.push((
+            "{{oast}}".to_owned(),
+            "n1".to_owned(),
+            "n1.oast.test".to_owned(),
+        ));
+        let e2 =
+            expand_text(&td.cx, "a={{oast}}&b={{oast:}}", &fake_probes).expect("mixed expansion");
+        assert_eq!(e2.text, "a=n1.oast.test&b={{oast:}}");
+    }
 }

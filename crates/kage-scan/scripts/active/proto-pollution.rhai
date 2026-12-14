@@ -17,7 +17,7 @@ fn shows(r, status) {
 
 fn check(ex) {
     let found = [];
-    if kg_strength() == "low" || !["POST", "PUT", "PATCH"].contains(ex.m) {
+    if kg_strength() == "low" || !["POST", "PUT", "PATCH"].contains(ex.method) {
         return found;
     }
     let body = history.request(ex.id).body;

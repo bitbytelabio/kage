@@ -10,7 +10,8 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,6 +31,57 @@ pub(crate) const WIDEVINE_RECHECK: Duration = Duration::from_secs(5 * 3600);
 /// How long a start waits for a first CDM; it starts without one after that.
 pub(crate) const WIDEVINE_FIRST_WAIT: Duration = Duration::from_secs(45);
 const HINT_FILE: &str = "latest-component-updated-widevine-cdm";
+
+/// Serializes Widevine update checks across concurrent callers.
+static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Serializes readers and writers of the shared Widevine cache directory so a
+/// concurrent swap never exposes a missing or half-written `cache`.
+static CACHE_LOCK: StdMutex<()> = StdMutex::new(());
+
+/// Monotonic suffix so concurrent writers never collide on a shared staging dir.
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn lock_cache() -> MutexGuard<'static, ()> {
+    CACHE_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn unique_staging(path: &Path, tag: &str) -> PathBuf {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    sibling(path, &format!(".{tag}-{}-{seq}", std::process::id()))
+}
+
+/// Replaces `cache` with `staging` by moving any existing `cache` aside first and
+/// restoring it if the swap fails. Caller must hold [`CACHE_LOCK`].
+fn replace_cache(cache: &Path, staging: &Path) -> Result<()> {
+    let backup = if std::fs::symlink_metadata(cache).is_ok() {
+        let b = unique_staging(cache, "previous");
+        let _ = std::fs::remove_dir_all(&b);
+        std::fs::rename(cache, &b)?;
+        Some(b)
+    } else {
+        None
+    };
+    match std::fs::rename(staging, cache) {
+        Ok(()) => {
+            if let Some(b) = backup {
+                let _ = std::fs::remove_dir_all(&b);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(b) = backup {
+                let _ = std::fs::rename(&b, cache);
+            }
+            Err(e.into())
+        }
+    }
+}
+
+fn cached_cdm_version(cache: &Path) -> Option<String> {
+    let _guard = lock_cache();
+    cdm_version_of(cache)
+}
 
 // ---- the update check ----
 
@@ -706,7 +758,7 @@ pub(crate) fn install_package(
     version: &str,
     cache: &Path,
 ) -> Result<()> {
-    let staging = sibling(cache, &format!(".incoming-{}", std::process::id()));
+    let staging = unique_staging(cache, "incoming");
     let _ = std::fs::remove_dir_all(&staging);
     let result = (|| {
         unzip_within(
@@ -721,9 +773,8 @@ pub(crate) fn install_package(
             }
             bail!("no manifest.json in the package");
         }
-        let _ = std::fs::remove_dir_all(cache);
-        std::fs::rename(&staging, cache)?;
-        Ok(())
+        let _guard = lock_cache();
+        replace_cache(cache, &staging)
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
@@ -821,8 +872,49 @@ fn google() -> Fetcher {
     })
 }
 
+/// Directly fetches or updates the Widevine CDM into `cache` under [`ONE`], awaiting
+/// completion and propagating every error (never swallowing failures or detaching into
+/// a background task).
+pub(crate) async fn install_widevine_direct(
+    cache: &Path,
+    chrome: &str,
+    proxy: Option<&ParsedProxy>,
+) -> Result<Option<String>> {
+    install_widevine_direct_with(cache, chrome, proxy, google()).await
+}
+
+pub(crate) async fn install_widevine_direct_with(
+    cache: &Path,
+    chrome: &str,
+    proxy: Option<&ParsedProxy>,
+    fetch: Fetcher,
+) -> Result<Option<String>> {
+    let stamp = sibling(cache, ".checked");
+    let _one = ONE.lock().await;
+    let have = cached_cdm_version(cache);
+    let got = fetch(
+        proxy.cloned(),
+        chrome.to_string(),
+        have.clone(),
+        cache.to_path_buf(),
+        false,
+    )
+    .await?;
+    if got.is_none() && have.is_none() {
+        bail!("no Widevine CDM offered for Chrome {chrome}");
+    }
+    if let Some(ref v) = got {
+        eprintln!("[shardx] Widevine CDM {v} from Google");
+    }
+    let _ = std::fs::write(&stamp, b"");
+    Ok(got)
+}
+
 /// A first CDM is waited for (up to 45 s); a cached one is checked for a newer
 /// build in the background, every 5 hours. `cache` is `<cache_dir>/widevine-cdm`.
+/// Upstream entry point retained for compatibility; `ShardX::install_widevine`
+/// uses [`install_widevine_direct`].
+#[allow(dead_code)]
 pub(crate) async fn ensure_widevine(cache: &Path, chrome: &str, proxy: Option<&ParsedProxy>) {
     ensure_with(cache, chrome, proxy, google(), WIDEVINE_FIRST_WAIT).await
 }
@@ -835,16 +927,15 @@ pub(crate) async fn ensure_with(
     first_wait: Duration,
 ) {
     let stamp = sibling(cache, ".checked");
-    let have = cdm_version_of(cache);
+    let have = cached_cdm_version(cache);
     if have.is_some() && checked_lately(&stamp) {
         return;
     }
     let (cache, chrome, proxy) = (cache.to_path_buf(), chrome.to_string(), proxy.cloned());
     let check = async move {
         // One check at a time, however many profiles start together.
-        static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _one = ONE.lock().await;
-        let have = cdm_version_of(&cache);
+        let have = cached_cdm_version(&cache);
         if have.is_some() && checked_lately(&stamp) {
             return;
         }
@@ -898,18 +989,24 @@ pub(crate) fn harvest_widevine(cache: &Path, udd: &Path) -> Result<Option<String
     let Some((found, version, src)) = newest else {
         return Ok(None);
     };
-    if cdm_version_of(cache).is_some_and(|have| cdm_version(&have) >= found) {
+    if cached_cdm_version(cache).is_some_and(|have| cdm_version(&have) >= found) {
         return Ok(None);
     }
-    // Into a sibling first: a half-copied cache is worse than none.
-    let staging = sibling(cache, &format!(".incoming-{}", std::process::id()));
+    // Into a unique sibling first: a half-copied cache is worse than none.
+    let staging = unique_staging(cache, "incoming");
     let _ = std::fs::remove_dir_all(&staging);
     let result = copy_dir_recursive(&src, &staging).and_then(|()| {
-        let _ = std::fs::remove_dir_all(cache);
-        Ok(std::fs::rename(&staging, cache)?)
+        let _guard = lock_cache();
+        if cdm_version_of(cache).is_some_and(|have| cdm_version(&have) >= found) {
+            return Ok(false);
+        }
+        replace_cache(cache, &staging)?;
+        Ok(true)
     });
     let _ = std::fs::remove_dir_all(&staging);
-    result?;
+    if !result? {
+        return Ok(None);
+    }
     eprintln!("[shardx] Widevine CDM {version} cached from a profile");
     Ok(Some(version))
 }
@@ -918,6 +1015,7 @@ pub(crate) fn harvest_widevine(cache: &Path, udd: &Path) -> Result<Option<String
 /// Chromium's component installer reads, and writes the Linux hint. Returns
 /// the version folder, or None while nothing is cached.
 pub(crate) fn install_widevine(cache: &Path, udd: &Path) -> Result<Option<PathBuf>> {
+    let _guard = lock_cache();
     if !cache.exists() {
         return Ok(None);
     }
@@ -943,7 +1041,8 @@ pub(crate) fn install_widevine(cache: &Path, udd: &Path) -> Result<Option<PathBu
                 }
             }
         }
-        let staging = root.join(format!(".{version}.incoming"));
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staging = root.join(format!(".{version}.incoming-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&staging);
         let result = copy_dir_recursive(cache, &staging)
             .and_then(|()| Ok(std::fs::rename(&staging, &versioned)?));

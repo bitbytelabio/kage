@@ -65,27 +65,42 @@ fn edit_steps(steps: &mut Vec<Value>, i: usize, by: isize) -> bool {
 }
 
 /// Writes the edited target and value into `step`, in the keys `step_cells` read them from
-/// (numbers and booleans stay numbers and booleans).
-fn set_step_fields(step: &mut Value, target: &str, value: &str) {
+/// (numbers and booleans stay numbers and booleans; invalid values are rejected before mutating).
+fn set_step_fields(step: &mut Value, target: &str, value: &str) -> Result<(), String> {
+    let value_key = ["value", "checked", "ms", "timeout_ms"]
+        .into_iter()
+        .find(|k| !step[*k].is_null());
+    let parsed = match value_key {
+        Some(k) => match &step[k] {
+            Value::Number(_) => {
+                let n = value
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| format!("{k}: enter a non-negative whole number."))?;
+                Some((k, json!(n)))
+            }
+            Value::Bool(_) => {
+                let b = match value.trim() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(format!("{k}: enter true or false.")),
+                };
+                Some((k, json!(b)))
+            }
+            _ => Some((k, json!(value))),
+        },
+        None => None,
+    };
     if let Some(k) = ["selector", "url", "contains", "key"]
         .into_iter()
         .find(|k| step[*k].is_string())
     {
         step[k] = json!(target);
     }
-    if let Some(k) = ["value", "checked", "ms", "timeout_ms"]
-        .into_iter()
-        .find(|k| !step[*k].is_null())
-    {
-        step[k] = match &step[k] {
-            Value::Number(_) => value
-                .trim()
-                .parse::<u64>()
-                .map_or_else(|_| json!(value), |n| json!(n)),
-            Value::Bool(_) => json!(value.trim() == "true"),
-            _ => json!(value),
-        };
+    if let Some((k, v)) = parsed {
+        step[k] = v;
     }
+    Ok(())
 }
 
 pub(in crate::desktop) struct RecorderPanel {
@@ -181,6 +196,8 @@ impl RecorderPanel {
         self.recording = None;
         self.steps.clear();
         self.unsaved = false;
+        self.login = None;
+        self.step_edit = None;
         self.list_task = None;
         self.action_task = None;
         self.show_task = None;
@@ -481,7 +498,15 @@ impl RecorderPanel {
             |view: &mut Self, result: Result<Value, String>, window, cx| {
                 view.action_task = None;
                 match result {
-                    Ok(_) => view.end_recording(),
+                    Ok(_) => {
+                        view.end_recording();
+                        view.steps.clear();
+                        view.step_edit = None;
+                        view.login = None;
+                        view.unsaved = false;
+                        view.result.update(cx, |s, cx| s.set_value("", window, cx));
+                        view.rebuild_table(cx);
+                    }
                     // The daemon keeps a recording it cannot end (e.g. one that fails validation).
                     Err(e) => {
                         view.error = Some(e.clone());
@@ -494,12 +519,24 @@ impl RecorderPanel {
         cx.notify();
     }
 
+    /// Keeps `login["steps"]` and the JSON preview editor in sync with `self.steps`.
+    fn sync_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(login) = self.login.as_mut() else {
+            return;
+        };
+        login["steps"] = json!(self.steps);
+        let json = format!("{login:#}");
+        self.result
+            .update(cx, |s, cx| s.set_value(json, window, cx));
+    }
+
     /// Moves step `i` by `by` (−1 up, +1 down), or removes it (`by` 0).
-    fn move_step(&mut self, i: usize, by: isize, cx: &mut Context<Self>) {
+    fn move_step(&mut self, i: usize, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         self.step_edit = None;
         if !edit_steps(&mut self.steps, i, by) {
             return;
         }
+        self.sync_result(window, cx);
         self.rebuild_table(cx);
         cx.notify();
     }
@@ -517,17 +554,23 @@ impl RecorderPanel {
         cx.notify();
     }
 
-    fn save_step_edit(&mut self, cx: &mut Context<Self>) {
-        let Some((i, t, v)) = self.step_edit.take() else {
+    fn save_step_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((i, t, v)) = &self.step_edit else {
             return;
         };
+        let i = *i;
         let (target, value) = (
             t.read(cx).value().to_string(),
             v.read(cx).value().to_string(),
         );
-        if let Some(step) = self.steps.get_mut(i) {
-            set_step_fields(step, &target, &value);
+        if let Some(step) = self.steps.get_mut(i)
+            && let Err(e) = set_step_fields(step, &target, &value)
+        {
+            return self.fail(e, cx);
         }
+        self.error = None;
+        self.step_edit = None;
+        self.sync_result(window, cx);
         self.rebuild_table(cx);
         cx.notify();
     }
@@ -788,7 +831,9 @@ impl RecorderPanel {
                                     .child(div().flex_1().child(widgets::input(t, "Target", cx)))
                                     .child(div().w(px(160.)).child(widgets::input(v, "Value", cx)))
                                     .child(widgets::button(id("save"), "Save", cx).on_click(
-                                        cx.listener(|view, _, _, cx| view.save_step_edit(cx)),
+                                        cx.listener(|view, _, window, cx| {
+                                            view.save_step_edit(window, cx)
+                                        }),
                                     )),
                                 None => el
                                     .child(
@@ -807,22 +852,22 @@ impl RecorderPanel {
                                 widgets::button(id("up"), "↑", cx)
                                     .ghost()
                                     .disabled(i == 0)
-                                    .on_click(
-                                        cx.listener(move |view, _, _, cx| {
-                                            view.move_step(i, -1, cx)
-                                        }),
-                                    ),
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.move_step(i, -1, window, cx)
+                                    })),
                             )
                             .child(
                                 widgets::button(id("down"), "↓", cx)
                                     .ghost()
                                     .disabled(i + 1 == self.steps.len())
-                                    .on_click(
-                                        cx.listener(move |view, _, _, cx| view.move_step(i, 1, cx)),
-                                    ),
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.move_step(i, 1, window, cx)
+                                    })),
                             )
                             .child(widgets::button(id("rm"), "Delete", cx).ghost().on_click(
-                                cx.listener(move |view, _, _, cx| view.move_step(i, 0, cx)),
+                                cx.listener(move |view, _, window, cx| {
+                                    view.move_step(i, 0, window, cx)
+                                }),
                             ))
                     })),
             )
@@ -938,14 +983,32 @@ mod tests {
         assert!(edit_steps(&mut steps, 1, 0));
         assert_eq!(steps.len(), 1);
         let mut wait = json!({"action": "wait_for", "selector": "#x", "timeout_ms": 5000});
-        set_step_fields(&mut wait, "#y", "800");
+        set_step_fields(&mut wait, "#y", "800").unwrap();
         assert_eq!(
             wait,
             json!({"action": "wait_for", "selector": "#y", "timeout_ms": 800})
         );
+        // Invalid number is rejected without mutating target or corrupting the JSON type.
+        let before = wait.clone();
+        assert!(set_step_fields(&mut wait, "#z", "1s").is_err());
+        assert_eq!(wait, before);
+        assert!(set_step_fields(&mut wait, "#z", "-5").is_err());
+        assert_eq!(wait, before);
+        // A valid numeric edit afterwards still stores a JSON number.
+        set_step_fields(&mut wait, "#z", "1200").unwrap();
+        assert_eq!(wait["timeout_ms"], json!(1200));
+        assert!(wait["timeout_ms"].is_u64());
+
         let mut check = json!({"action": "check", "selector": "#r", "checked": true});
-        set_step_fields(&mut check, "#r", "false");
+        set_step_fields(&mut check, "#r", "false").unwrap();
         assert_eq!(check["checked"], false);
+        // Invalid bool is rejected without mutating target or value.
+        let before_check = check.clone();
+        assert!(set_step_fields(&mut check, "#other", "yes").is_err());
+        assert_eq!(check, before_check);
+        set_step_fields(&mut check, "#other", " true ").unwrap();
+        assert_eq!(check["selector"], "#other");
+        assert_eq!(check["checked"], true);
     }
 
     #[test]

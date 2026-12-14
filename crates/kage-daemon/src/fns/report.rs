@@ -14,7 +14,14 @@ use crate::util::proxy_err;
 fn cwes(i: &IssueRow) -> Vec<&str> {
     i.cwe
         .split(',')
-        .map(str::trim)
+        .map(|c| {
+            let c = c.trim();
+            if c.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cwe-")) {
+                &c[4..]
+            } else {
+                c
+            }
+        })
         .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()))
         .collect()
 }
@@ -182,10 +189,11 @@ fn markdown(rows: &[IssueRow]) -> String {
         if !i.exchange.is_empty() {
             out.push_str(&format!("- Exchange: `kage://ex/{}`\n", i.exchange));
         }
-        if !i.cwe.is_empty() {
+        let issue_cwes = cwes(i);
+        if !issue_cwes.is_empty() {
             out.push_str(&format!(
                 "- CWE: {}\n",
-                cwes(i)
+                issue_cwes
                     .iter()
                     .map(|c| format!("[CWE-{c}]({})", cwe_url(c)))
                     .collect::<Vec<_>>()
@@ -260,8 +268,9 @@ fn html(rows: &[IssueRow]) -> String {
                 esc(&i.exchange)
             ));
         }
-        if !i.cwe.is_empty() {
-            let links: Vec<String> = cwes(i)
+        let issue_cwes = cwes(i);
+        if !issue_cwes.is_empty() {
+            let links: Vec<String> = issue_cwes
                 .iter()
                 .map(|c| format!("<a href=\"{}\">CWE-{}</a>", esc(&cwe_url(c)), esc(c)))
                 .collect();
@@ -375,7 +384,26 @@ fn report_rows(cx: &Cx, a: &Args<'_>) -> Result<Vec<IssueRow>, CallError> {
             .cmp(&severity_rank(&x.severity))
             .then(x.id.cmp(&y.id))
     });
+    if !cx.s.reveal_always() {
+        let pairs = cx.d.mask_pairs(&cx.s);
+        if !pairs.is_empty() {
+            mask_rows(&mut rows, &pairs);
+        }
+    }
     Ok(rows)
+}
+
+/// Masks vault values across every free-text field of `rows`.
+fn mask_rows(rows: &mut [IssueRow], pairs: &[(String, String)]) {
+    for r in rows {
+        r.title = crate::daemon::mask_text(&r.title, pairs);
+        r.host = crate::daemon::mask_text(&r.host, pairs);
+        r.url = crate::daemon::mask_text_with_url(&r.url, pairs);
+        r.evidence = crate::daemon::mask_text(&r.evidence, pairs);
+        r.detail = crate::daemon::mask_text(&r.detail, pairs);
+        r.note = crate::daemon::mask_text(&r.note, pairs);
+        r.remediation = crate::daemon::mask_text(&r.remediation, pairs);
+    }
 }
 
 /// `html` printed to PDF in a fresh context of browser profile `profile` (started headless
@@ -411,9 +439,22 @@ async fn render_pdf(cx: &Cx, profile: &str, html: &str) -> Result<Vec<u8>, CallE
             "issue.report format=pdf renders in a headless browser: kage browser stop NAME and retry",
         )
     })?;
-    STANDARD
-        .decode(v["data"].as_str().unwrap_or_default())
-        .map_err(|e| CallError::runtime(format!("printToPDF: {e}")))
+    decode_pdf(&v)
+}
+
+/// Decodes CDP `Page.printToPDF`'s base64 `data`, rejecting missing or empty output.
+fn decode_pdf(v: &Value) -> Result<Vec<u8>, CallError> {
+    let encoded = v["data"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CallError::runtime("printToPDF returned no data"))?;
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|e| CallError::runtime(format!("printToPDF: {e}")))?;
+    if bytes.is_empty() {
+        return Err(CallError::runtime("printToPDF returned no data"));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -507,5 +548,160 @@ mod tests {
                 && m.contains("[CWE-20](https://cwe.mitre.org/data/definitions/20.html)"),
             "{m}"
         );
+    }
+
+    #[test]
+    fn cwes_handles_prefixed_ids_and_skips_blank_cwe_lines() {
+        let prefixed = issue(1, "high", "CWE-79, cwe-89, Cwe-20, 352");
+        assert_eq!(cwes(&prefixed), ["79", "89", "20", "352"]);
+
+        let s = sarif(std::slice::from_ref(&prefixed));
+        let rule = &s["runs"][0]["tool"]["driver"]["rules"][0];
+        assert_eq!(
+            rule["properties"]["tags"],
+            json!([
+                "security",
+                "external/cwe/cwe-79",
+                "external/cwe/cwe-89",
+                "external/cwe/cwe-20",
+                "external/cwe/cwe-352"
+            ])
+        );
+        assert_eq!(
+            rule["helpUri"],
+            "https://cwe.mitre.org/data/definitions/79.html"
+        );
+        assert_eq!(
+            plain(std::slice::from_ref(&prefixed))["issues"][0]["cwe"],
+            json!(["79", "89", "20", "352"])
+        );
+
+        let m = markdown(std::slice::from_ref(&prefixed));
+        assert!(
+            m.contains("- CWE: [CWE-79](https://cwe.mitre.org/data/definitions/79.html), [CWE-89](https://cwe.mitre.org/data/definitions/89.html)"),
+            "{m}"
+        );
+        let h = html(std::slice::from_ref(&prefixed));
+        assert!(
+            h.contains(
+                "<br>CWE: <a href=\"https://cwe.mitre.org/data/definitions/79.html\">CWE-79</a>"
+            ),
+            "{h}"
+        );
+
+        let invalid = issue(2, "low", "CWE-, CWE-abc, not-a-cwe");
+        assert!(cwes(&invalid).is_empty());
+        let m_inv = markdown(std::slice::from_ref(&invalid));
+        assert!(
+            !m_inv.contains("- CWE:"),
+            "must not render blank CWE line: {m_inv}"
+        );
+        let h_inv = html(std::slice::from_ref(&invalid));
+        assert!(
+            !h_inv.contains("<br>CWE:"),
+            "must not render blank CWE line: {h_inv}"
+        );
+    }
+
+    #[test]
+    fn decode_pdf_rejects_missing_empty_and_bad_base64() {
+        for v in [json!({}), json!({"data": null}), json!({"data": ""})] {
+            let err = decode_pdf(&v).expect_err("missing/empty data must fail");
+            assert_eq!(err.code, "runtime");
+            assert_eq!(err.message, "printToPDF returned no data");
+        }
+        let err = decode_pdf(&json!({"data": "not!base64"})).expect_err("bad base64");
+        assert_eq!(err.code, "runtime");
+        assert!(err.message.starts_with("printToPDF: "), "{}", err.message);
+
+        let ok = decode_pdf(&json!({"data": STANDARD.encode(b"%PDF-1.4\n")})).expect("valid pdf");
+        assert_eq!(ok, b"%PDF-1.4\n");
+    }
+
+    #[tokio::test]
+    async fn issue_report_out_masks_vault_secrets_across_all_formats_under_reveal_never() {
+        let td = super::super::http::test_support::TestDaemon::new("report-mask-out");
+        let secret = "sk_live_report_999";
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "token", "rep_secret", secret.as_bytes(), &json!({}))
+            .expect("secret");
+        let id = td
+            .cx
+            .d
+            .traffic
+            .issue_add(&kage_proxy::NewIssue {
+                source: "agent".into(),
+                rule: "agent".into(),
+                severity: "high".into(),
+                confidence: "certain".into(),
+                title: format!("Leak {secret}"),
+                host: format!("{secret}.test"),
+                url: format!("https://t.test/?k={secret}"),
+                exchange: String::new(),
+                evidence: format!("ev={secret}"),
+                detail: format!("det={secret}"),
+                session: td.cx.s.id.clone(),
+                dedup: "rep-mask-1".into(),
+                cwe: "200".into(),
+                remediation: format!("rotate {secret}"),
+            })
+            .expect("issue_add")
+            .expect("issue id");
+        td.cx
+            .d
+            .traffic
+            .issue_set(id, None, None, None, Some(&format!("note={secret}")))
+            .expect("issue_set note");
+
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "never".into());
+
+        for (fmt, file) in [
+            ("md", "r.md"),
+            ("json", "r.json"),
+            ("sarif", "r.sarif"),
+            ("html", "r.html"),
+        ] {
+            let res = td
+                .call(
+                    "issue.report",
+                    json!({"format": fmt, "out": file, "scope": "all"}),
+                )
+                .await
+                .expect("issue.report --out");
+            let out_path = res["out"].as_str().expect("out path");
+            let contents = std::fs::read_to_string(out_path).expect("read report file");
+            assert!(
+                !contents.contains(secret),
+                "{fmt} report file leaked vault secret:\n{contents}"
+            );
+            assert!(
+                contents.contains("‹"),
+                "{fmt} report file missing mask:\n{contents}"
+            );
+        }
+
+        // Under vault.reveal=always, plaintext appears in the written report.
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "always".into());
+        let res = td
+            .call(
+                "issue.report",
+                json!({"format": "md", "out": "r-rev.md", "scope": "all"}),
+            )
+            .await
+            .expect("issue.report revealed");
+        let contents = std::fs::read_to_string(res["out"].as_str().unwrap()).expect("read");
+        assert!(contents.contains(secret), "{contents}");
     }
 }

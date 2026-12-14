@@ -11,7 +11,7 @@ fn accepted(base, r) {
 
 fn check(ex) {
     let found = [];
-    if !["POST", "PUT", "PATCH", "DELETE"].contains(ex.m) {
+    if !["POST", "PUT", "PATCH", "DELETE"].contains(ex.method) {
         return found;
     }
     if kg_req_header(ex, "cookie") == "" || kg_req_header(ex, "authorization") != "" {
@@ -62,7 +62,7 @@ fn check(ex) {
     }
     // No token at all: a foreign Origin must be refused. Only a simple request (a POST a
     // cross-site form can send) gets there without a preflight; PUT/PATCH/DELETE cannot.
-    if ex.m != "POST" {
+    if ex.method != "POST" {
         return found;
     }
     let ct = kg_req_header(ex, "content-type").to_lower();

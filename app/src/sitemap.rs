@@ -1,6 +1,9 @@
 //! Target › Site map: hosts, directories and endpoints, and the history under the selection.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use gpui::{
     component::{
@@ -17,6 +20,7 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_scope::{HostVerdict, ScopeFile, ScopeRules};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -25,7 +29,7 @@ use super::{
         filter::Filter,
         table::{Col, HistoryPane, sender},
     },
-    live::Issue,
+    live::{Issue, Row, ScopeInfo},
     preferences::Tool,
     scan_launch::ScanTarget,
     shared::{self, Debounce, Handoff, ToolEvent},
@@ -104,18 +108,108 @@ fn under_node(kind: &str, key: &str, url: &str) -> bool {
 /// What a site map menu item does to the view.
 type NodeAction = Box<dyn Fn(&mut SiteMapView, &mut Window, &mut Context<SiteMapView>)>;
 
-/// A node's URL (`scheme://key`, `#` dropped) given the scheme its traffic uses.
+/// Splits an authority (`host`, `host:port`, `[::1]`, `[::1]:8080`, or bare IPv6 `::1`) into
+/// `(unbracketed_host, optional_port)`.
+fn split_host_port(authority: &str) -> (&str, Option<&str>) {
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+            return (host, port);
+        }
+        return (rest, None);
+    }
+    if let Some((host, port)) = authority.split_once(':') {
+        // More than one colon means a bare IPv6 literal without a port.
+        if !port.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            return (host, Some(port));
+        }
+    }
+    (authority, None)
+}
+
+/// The bare hostname (without port or IPv6 brackets) of a site map node key.
+fn key_host(key: &str) -> &str {
+    let key = key.trim_end_matches('#');
+    let authority = key.split('/').next().unwrap_or(key);
+    split_host_port(authority).0
+}
+
+/// Formats an authority for a URL, wrapping IPv6 literals in `[...]`.
+fn format_authority(authority: &str) -> String {
+    let (host, port) = split_host_port(authority);
+    let bracketed = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    match port {
+        Some(p) => format!("{bracketed}:{p}"),
+        None => bracketed,
+    }
+}
+
+/// A node's URL (`scheme://authority/path`, `#` dropped) given the scheme its traffic uses.
 fn node_url(scheme: &str, key: &str) -> String {
-    format!("{scheme}://{}", key.trim_end_matches('#'))
+    let key = key.trim_end_matches('#');
+    let (authority, path) = key.find('/').map_or((key, ""), |i| key.split_at(i));
+    format!("{scheme}://{}{path}", format_authority(authority))
 }
 
 /// The scope rule a node adds: its host for a host node, else its URL prefix.
 fn scope_rule(kind: &str, scheme: &str, key: &str) -> String {
     if kind == "host" {
-        key.split(':').next().unwrap_or(key).to_owned()
+        key_host(key).to_owned()
     } else {
         node_url(scheme, key)
     }
+}
+
+/// Issues under `selected` `(kind, key)` (or all issues when `None`), optionally filtered by
+/// `scope` when it has include rules.
+fn filter_node_issues<'a>(
+    issues: &'a [Issue],
+    rows: &[Row],
+    selected: Option<(&str, &str)>,
+    scope: Option<&ScopeRules>,
+) -> Vec<&'a Issue> {
+    let scope = scope.filter(|r| r.has_includes());
+    let need_urls = scope.is_some() || selected.is_some_and(|(kind, _)| kind != "host");
+    let urls: HashMap<&str, &str> = if need_urls {
+        rows.iter()
+            .map(|r| (r.id.as_str(), r.url.as_str()))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    issues
+        .iter()
+        .filter(|i| {
+            let matches_node = match selected {
+                None => true,
+                Some(("host", k)) => {
+                    let host = key_host(k);
+                    let issue_host = split_host_port(&i.host).0;
+                    issue_host.eq_ignore_ascii_case(host) || i.host.eq_ignore_ascii_case(k)
+                }
+                Some((kind, k)) => urls
+                    .get(i.x.as_str())
+                    .is_some_and(|url| under_node(kind, k, url)),
+            };
+            if !matches_node {
+                return false;
+            }
+            scope.is_none_or(|rules| match urls.get(i.x.as_str()) {
+                Some(url) => rules.url_in(url),
+                None => {
+                    let host = split_host_port(&i.host).0;
+                    !host.is_empty() && rules.host_verdict(host) != HostVerdict::Out
+                }
+            })
+        })
+        .collect()
 }
 
 /// The site map as a tree: hosts are roots; a directory or endpoint hangs under the longest
@@ -182,6 +276,8 @@ pub(super) struct SiteMapView {
     tree: Entity<TreeState>,
     nodes: Vec<MapNode>,
     in_scope: bool,
+    /// The project scope, for "In-scope only" filtering of history and issues.
+    scope: Option<Rc<ScopeRules>>,
     selected: Option<String>,
     /// The kind (`host`, `dir`, `endpoint`) of the selected node.
     selected_kind: String,
@@ -228,6 +324,7 @@ impl SiteMapView {
             tree,
             nodes: Vec::new(),
             in_scope: false,
+            scope: None,
             selected: None,
             selected_kind: String::new(),
             pane,
@@ -243,12 +340,41 @@ impl SiteMapView {
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
         let (key, kind) = (self.selected.clone(), self.selected_kind.clone());
+        let scope = self
+            .in_scope
+            .then(|| self.scope.clone())
+            .flatten()
+            .filter(|r| r.has_includes());
         self.pane.update(cx, |p, cx| {
             p.set_filter(
-                Filter::gate(move |r| key.as_deref().is_none_or(|k| under_node(&kind, k, &r.url))),
+                Filter::gate(move |r| {
+                    key.as_deref().is_none_or(|k| under_node(&kind, k, &r.url))
+                        && scope.as_ref().is_none_or(|s| s.url_in(&r.url))
+                }),
                 cx,
             )
         });
+    }
+
+    /// The project scope changed.
+    pub(super) fn set_scope(
+        &mut self,
+        scope: &ScopeInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scope = ScopeRules::parse(&ScopeFile {
+            include: scope.include.clone(),
+            exclude: scope.exclude.clone(),
+            ..ScopeFile::default()
+        })
+        .ok()
+        .map(Rc::new);
+        self.apply_filter(cx);
+        if self.in_scope {
+            self.reload(window, cx);
+        }
+        cx.notify();
     }
 
     /// The project's issues changed.
@@ -300,12 +426,17 @@ impl SiteMapView {
 
     /// The exchanges loaded under node `kind`/`key`, newest first (at most [`BRANCH_SCAN_MAX`]).
     fn branch_ids(&self, kind: &str, key: &str, cx: &App) -> Vec<String> {
+        let scope = self
+            .in_scope
+            .then_some(self.scope.as_deref())
+            .flatten()
+            .filter(|r| r.has_includes());
         self.traffic
             .read(cx)
             .rows
             .iter()
             .rev()
-            .filter(|r| under_node(kind, key, &r.url))
+            .filter(|r| under_node(kind, key, &r.url) && scope.is_none_or(|s| s.url_in(&r.url)))
             .take(BRANCH_SCAN_MAX)
             .map(|r| r.id.clone())
             .collect()
@@ -326,14 +457,7 @@ impl SiteMapView {
         let scheme = v.scheme(&kind, &key, cx);
         let url = node_url(scheme, &key);
         let rule = scope_rule(&kind, scheme, &key);
-        let host = key
-            .split('/')
-            .next()
-            .unwrap_or_default()
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .to_owned();
+        let host = key_host(&key).to_owned();
         let item = |label: &'static str, f: NodeAction| {
             let view = view.clone();
             PopupMenuItem::new(label).on_click(move |_, window, cx| {
@@ -429,28 +553,12 @@ impl SiteMapView {
     /// The issues under the selected node (every issue without one). Below a host, an issue
     /// matches by the URL of its exchange, when that exchange is loaded.
     fn node_issues(&self, cx: &App) -> Vec<&Issue> {
-        let (key, kind) = (self.selected.as_deref(), self.selected_kind.as_str());
-        let rows = &self.traffic.read(cx).rows;
-        let urls: HashMap<&str, &str> = match key {
-            Some(_) if kind != "host" => rows
-                .iter()
-                .map(|r| (r.id.as_str(), r.url.as_str()))
-                .collect(),
-            _ => HashMap::new(),
-        };
-        self.issues
-            .iter()
-            .filter(|i| match key {
-                None => true,
-                Some(k) if kind == "host" => {
-                    let host = k.split(':').next().unwrap_or(k);
-                    i.host.eq_ignore_ascii_case(host) || i.host.eq_ignore_ascii_case(k)
-                }
-                Some(k) => urls
-                    .get(i.x.as_str())
-                    .is_some_and(|url| under_node(kind, k, url)),
-            })
-            .collect()
+        let selected = self
+            .selected
+            .as_deref()
+            .map(|k| (self.selected_kind.as_str(), k));
+        let scope = self.in_scope.then_some(self.scope.as_deref()).flatten();
+        filter_node_issues(&self.issues, &self.traffic.read(cx).rows, selected, scope)
     }
 
     pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -499,6 +607,7 @@ impl SiteMapView {
         self.load = None;
         self.debounce.cancel();
         self.nodes.clear();
+        self.scope = None;
         self.selected = None;
         self.selected_kind.clear();
         self.issues.clear();
@@ -626,6 +735,7 @@ impl Render for SiteMapView {
                             .checked(self.in_scope)
                             .on_click(cx.listener(|view, on: &bool, window, cx| {
                                 view.in_scope = *on;
+                                view.apply_filter(cx);
                                 view.reload(window, cx);
                                 cx.notify();
                             })),
@@ -712,6 +822,105 @@ mod tests {
         assert_eq!(
             scope_rule("dir", "http", "a.test/api/"),
             "http://a.test/api/"
+        );
+        // IPv6 authorities are preserved in host rules and bracketed in URLs.
+        assert_eq!(split_host_port("::1"), ("::1", None));
+        assert_eq!(split_host_port("[::1]:8080"), ("::1", Some("8080")));
+        assert_eq!(split_host_port("2001:db8::1"), ("2001:db8::1", None));
+        assert_eq!(split_host_port("a.test:8443"), ("a.test", Some("8443")));
+        assert_eq!(key_host("::1/api/"), "::1");
+        assert_eq!(key_host("[::1]:8080/api/"), "::1");
+        assert_eq!(key_host("2001:db8::1/v1"), "2001:db8::1");
+        assert_eq!(format_authority("::1"), "[::1]");
+        assert_eq!(format_authority("[::1]:8080"), "[::1]:8080");
+        assert_eq!(format_authority("a.test:8443"), "a.test:8443");
+        assert_eq!(node_url("http", "::1"), "http://[::1]");
+        assert_eq!(node_url("http", "::1/api/"), "http://[::1]/api/");
+        assert_eq!(
+            node_url("https", "[::1]:8080/api/#"),
+            "https://[::1]:8080/api/"
+        );
+        assert_eq!(
+            node_url("https", "2001:db8::1/v1/users"),
+            "https://[2001:db8::1]/v1/users"
+        );
+        assert_eq!(scope_rule("host", "http", "::1"), "::1");
+        assert_eq!(scope_rule("host", "http", "[::1]:8080"), "::1");
+        assert_eq!(scope_rule("host", "https", "2001:db8::1"), "2001:db8::1");
+        assert_eq!(scope_rule("dir", "http", "::1/api/"), "http://[::1]/api/");
+        assert!(ScopeRules::validate(&scope_rule("host", "http", "::1")).is_ok());
+        assert!(ScopeRules::validate(&scope_rule("dir", "http", "::1/api/")).is_ok());
+    }
+
+    #[test]
+    fn node_issues_handle_ipv6_and_scope_filtering() {
+        let issue = |id: i64, host: &str, x: &str| Issue {
+            id,
+            host: host.into(),
+            x: x.into(),
+            ..Issue::default()
+        };
+        let row = |id: &str, url: &str| Row {
+            id: id.into(),
+            url: url.into(),
+            ..Row::default()
+        };
+        let issues = [
+            issue(1, "::1", "x1"),
+            issue(2, "", "x2"),
+            issue(3, "2001:db8::1", "x3"),
+            issue(4, "a.test", "x4"),
+            issue(5, "a.test", "x5"),
+            issue(6, "b.test", ""),
+        ];
+        let rows = [
+            row("x1", "http://[::1]:8080/api/users"),
+            row("x2", "http://other.test/"),
+            row("x3", "https://[2001:db8::1]/admin"),
+            row("x4", "https://a.test/api/ok"),
+            row("x5", "https://a.test/excluded/secret"),
+        ];
+
+        // IPv6 host node matches ::1 and never matches hostless issues.
+        let v6: Vec<i64> = filter_node_issues(&issues, &rows, Some(("host", "::1")), None)
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(v6, [1]);
+
+        let v6_full: Vec<i64> =
+            filter_node_issues(&issues, &rows, Some(("host", "2001:db8::1")), None)
+                .iter()
+                .map(|i| i.id)
+                .collect();
+        assert_eq!(v6_full, [3]);
+
+        // Scope filtering with include + path exclude filters both URL-backed and host-only issues.
+        let rules = ScopeRules::parse(&ScopeFile {
+            include: vec!["a.test".into(), "::1".into()],
+            exclude: vec!["https://a.test/excluded/".into()],
+            ..ScopeFile::default()
+        })
+        .expect("scope");
+
+        let scoped_all: Vec<i64> = filter_node_issues(&issues, &rows, None, Some(&rules))
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(scoped_all, [1, 4]);
+
+        let scoped_host: Vec<i64> =
+            filter_node_issues(&issues, &rows, Some(("host", "a.test")), Some(&rules))
+                .iter()
+                .map(|i| i.id)
+                .collect();
+        assert_eq!(scoped_host, [4]);
+
+        // Scope without includes hides nothing.
+        let empty = ScopeRules::parse(&ScopeFile::default()).expect("empty scope");
+        assert_eq!(
+            filter_node_issues(&issues, &rows, None, Some(&empty)).len(),
+            issues.len()
         );
     }
 

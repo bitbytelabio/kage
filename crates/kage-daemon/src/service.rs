@@ -65,17 +65,22 @@ fn kage_error(e: CallError) -> KageError {
 }
 
 /// Stores a large exec result and returns its stand-in.
-fn spill(d: &Daemon, owner_session: &str, v: &Value) -> Value {
+/// Spilled files outlive `vault.reveal=always` and are readable by ancestor sessions, so
+/// spilled JSON is always masked before hitting disk (matching the idempotency cache).
+fn spill(d: &Daemon, s: &crate::sessions::Session, v: &Value) -> Value {
     let text = serde_json::to_string_pretty(v).unwrap_or_default();
     if text.len() <= MAX_EXEC_RESULT {
         return v.clone();
     }
+    let mut stored = v.clone();
+    d.mask_value(s, &mut stored);
+    let text = serde_json::to_string_pretty(&stored).unwrap_or_default();
     let dir = d.paths.dir.join("out");
     let _ = kage_rpc::paths::create_dir_0700(&dir);
     // The owner, then its ancestors at spill time: a parent keeps access after the child
     // closes. Claimed with create_new, so two spills never share an id.
-    let mut owners = vec![owner_session.to_owned()];
-    owners.extend(d.sessions.ancestors(owner_session));
+    let mut owners = vec![s.id.clone()];
+    owners.extend(d.sessions.ancestors(&s.id));
     let mut claimed = None;
     for _ in 0..16 {
         let seq = d.out_seq.fetch_add(1, Ordering::Relaxed).rem_euclid(1000);
@@ -226,23 +231,23 @@ impl Kage for Service {
         let r = r.into_inner();
         let s = self.d.session_for(&r.session).map_err(|e| e.to_status())?;
         self.d.sessions.touch(&s);
-        let (desc, _) = self.d.registry().handler(&r.r#fn).map_err(call_status)?;
+        let call_err = |e: CallError| call_status(self.d.mask_error(&s, e));
+        let (desc, _) = self.d.registry().handler(&r.r#fn).map_err(&call_err)?;
         let args: Value = if r.args_json.trim().is_empty() {
             json!({})
         } else {
-            serde_json::from_str(&r.args_json).map_err(|e| {
-                call_status(CallError::usage(format!("arguments are not JSON: {e}")))
-            })?
+            serde_json::from_str(&r.args_json)
+                .map_err(|e| call_err(CallError::usage(format!("arguments are not JSON: {e}"))))?
         };
         if !args.is_object() {
-            return Err(call_status(CallError::usage(
+            return Err(call_err(CallError::usage(
                 "arguments must be a JSON object",
             )));
         }
         let effect = desc.effect_of(&args);
         let reveals = crate::fns::is_reveal(&r.r#fn, &args);
         if s.ro && effect != Effect::Reads {
-            return Err(call_status(CallError::new(
+            return Err(call_err(CallError::new(
                 "read_only",
                 format!("{} {} in a read-only session", r.r#fn, effect.as_str()),
                 exit::DAEMON,
@@ -250,7 +255,7 @@ impl Kage for Service {
         }
         // Secrets leave a linked (read-only) project only in an encrypted pack made there.
         if s.ro && reveals {
-            return Err(call_status(CallError::new(
+            return Err(call_err(CallError::new(
                 "read_only",
                 format!(
                     "{} reveals vault values: not in a read-only session",
@@ -260,7 +265,7 @@ impl Kage for Service {
             )));
         }
         if reveals && s.reveal_never() {
-            return Err(call_status(
+            return Err(call_err(
                 CallError::new(
                     "reveal_denied",
                     format!(
@@ -295,7 +300,7 @@ impl Kage for Service {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(slot.clone())
                 {
-                    return Err(call_status(CallError::new(
+                    return Err(call_err(CallError::new(
                         "in_progress",
                         format!(
                             "{} with this idempotency key is still running; retry later",
@@ -312,14 +317,14 @@ impl Kage for Service {
                     self.d.state.idem_get(&s.id, &r.idempotency_key, &r.r#fn)
                 {
                     if &prev != hash {
-                        return Err(call_status(CallError::usage(format!(
+                        return Err(call_err(CallError::usage(format!(
                             "idempotency key {:?} was used for {} with other arguments",
                             r.idempotency_key, r.r#fn
                         ))));
                     }
                     // Stored masked; revealing calls are never cached.
                     let v: Value = serde_json::from_str(&result).map_err(|_| {
-                        call_status(CallError::new(
+                        call_err(CallError::new(
                             "internal",
                             "idempotency cache entry is corrupt",
                             exit::DAEMON,
@@ -352,7 +357,7 @@ impl Kage for Service {
                 ),
             )
             .await
-            .map_err(call_status)?;
+            .map_err(&call_err)?;
         let text = match &idem {
             // The cache only ever holds masked output (it outlives the reveal setting).
             Some((_, hash)) => {
@@ -414,8 +419,16 @@ impl Kage for Service {
             cancel_on_drop.store(true, Ordering::Relaxed);
         });
         d.execs.fetch_add(1, Ordering::Relaxed);
+        let exec_guard = ExecGuard(Arc::clone(&d));
         tokio::task::spawn_blocking(move || {
+            let _guard = exec_guard;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let mut state = s.script.blocking_lock();
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             if r.reset || state.is_none() {
                 *state = Some(kage_script::engine::SessionState::default());
             }
@@ -445,14 +458,14 @@ impl Kage for Service {
             };
             let res = d.engine.exec(st, cx, &r.source, &opts, print);
             drop(state);
-            d.execs.fetch_sub(1, Ordering::Relaxed);
+            drop(_guard);
             d.sessions.touch(&s);
             let ev = match res {
                 Ok(v) => {
                     let v = d.mask_output(&s, v);
-                    exec_event::Ev::ResultJson(spill(&d, &s.id, &v).to_string())
+                    exec_event::Ev::ResultJson(spill(&d, &s, &v).to_string())
                 }
-                Err(e) => exec_event::Ev::Error(kage_error(e)),
+                Err(e) => exec_event::Ev::Error(kage_error(d.mask_error(&s, e))),
             };
             let _ = tx.blocking_send(Ok(ExecEvent { ev: Some(ev) }));
         });
@@ -504,10 +517,13 @@ impl Kage for Service {
         let d = Arc::clone(&self.d);
         tokio::spawn(async move {
             let wanted = |e: &BusEvent| e.wanted(&r.types, scope_all, r.exchanges, r.rows);
+            let mask_pairs = || d.watch_mask_pairs(&r.session);
             let mut last = head;
             // Replay persisted events after `since_seq` (every kept one when it is negative); 0 starts
             // live.
-            if r.since_seq != 0 && !replay_stored(&d.traffic, &mut last, &wanted, &tx).await {
+            if r.since_seq != 0
+                && !replay_stored(&d.traffic, &mut last, &wanted, &mask_pairs, &tx).await
+            {
                 return;
             }
             loop {
@@ -522,8 +538,15 @@ impl Kage for Service {
                             if e.seq > 0 {
                                 last = e.seq;
                             }
-                            if wanted(&e) && tx.send(Ok(to_rpc_event(&e))).await.is_err() {
-                                return;
+                            if wanted(&e) {
+                                let pairs = mask_pairs();
+                                if tx
+                                    .send(Ok(to_rpc_event(&e, pairs.as_deref())))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -541,7 +564,8 @@ impl Kage for Service {
                                 }
                             }
                             // Catch up from the store, however far behind.
-                            if !replay_stored(&d.traffic, &mut last, &wanted, &tx).await {
+                            if !replay_stored(&d.traffic, &mut last, &wanted, &mask_pairs, &tx).await
+                            {
                                 return;
                             }
                         }
@@ -571,11 +595,11 @@ impl Kage for Service {
             BodySide::parse(&r.part)
                 .ok_or_else(|| call_status(CallError::usage("part must be req or resp")))?
         };
-        let (offset, len) = match (r.offset, r.len, h.range) {
+        let (raw_offset, raw_len) = match (r.offset, r.len, h.range) {
             (0, 0, Some(range)) => range,
             (o, l, _) => (o, l),
         };
-        let (offset, len) = kage_proxy::clamp_range(offset, len);
+        let (offset, len) = kage_proxy::clamp_range(raw_offset, raw_len);
         let s = self.d.session_for(&r.session).map_err(|e| e.to_status())?;
         self.d.sessions.touch(&s);
         // Raw bytes cannot be masked without changing them: unless the session reveals, a body
@@ -590,32 +614,13 @@ impl Kage for Service {
                 .blob_location(&id, side)
                 .map_err(|e| call_status(crate::util::proxy_err(e)))?;
             if let Some(loc) = loc {
-                let sha = hex_to_bytes(&loc.hash);
                 let _ = tx
-                    .send(Ok(Chunk {
-                        data: Vec::new(),
-                        offset,
-                        total: loc.plaintext_size,
-                        r#ref: Some(BlobRef {
-                            path: loc.path.display().to_string(),
-                            compression: loc.compression.to_owned(),
-                            content_encoding: if r.decoded {
-                                loc.content_encoding
-                            } else {
-                                String::new()
-                            },
-                            offset,
-                            len,
-                            plaintext_size: loc.plaintext_size,
-                            sha256: sha,
-                        }),
-                    }))
+                    .send(Ok(blob_ref_chunk(loc, r.decoded, raw_offset, raw_len)))
                     .await;
                 return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
             }
         }
         tokio::task::spawn_blocking(move || {
-            use std::io::Read;
             if guard {
                 let pairs = d.mask_pairs(&s);
                 if !pairs.is_empty() {
@@ -686,6 +691,13 @@ impl Kage for Service {
                                     return;
                                 }
                                 Ok(ScanOutcome::Clean | ScanOutcome::Truncated) => {}
+                                Err(_) if has_coding && !r.decoded => {
+                                    refuse(format!(
+                                        "{part} body of {id} has malformed Content-Encoding ({}); cannot verify it holds no vault value (set vault.reveal=always to read raw)",
+                                        meta.content_encoding
+                                    ));
+                                    return;
+                                }
                                 Err(e) => {
                                     let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
                                     return;
@@ -695,52 +707,15 @@ impl Kage for Service {
                     }
                 }
             }
-            let (mut reader, meta) = match d.traffic.body_reader(&id, side, r.decoded) {
+            let (reader, meta) = match d.traffic.body_reader(&id, side, r.decoded) {
                 Ok(x) => x,
                 Err(e) => {
                     let _ = tx.blocking_send(Err(call_status(crate::util::proxy_err(e))));
                     return;
                 }
             };
-            if let Err(e) = std::io::copy(&mut reader.by_ref().take(offset), &mut std::io::sink()) {
-                let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
-                return;
-            }
-            let mut remaining = len;
-            let mut pos = offset;
             let total = if meta.decoded { 0 } else { meta.total };
-            let mut buf = vec![0u8; MAX_CHUNK];
-            while remaining > 0 {
-                let want = usize::try_from(remaining.min(MAX_CHUNK as u64)).unwrap_or(MAX_CHUNK);
-                let mut filled = 0;
-                while filled < want {
-                    match reader.read(&mut buf[filled..want]) {
-                        Ok(0) => break,
-                        Ok(n) => filled += n,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
-                    }
-                }
-                if filled == 0 {
-                    break;
-                }
-                if tx
-                    .blocking_send(Ok(Chunk {
-                        data: buf[..filled].to_vec(),
-                        offset: pos,
-                        total,
-                        r#ref: None,
-                    }))
-                    .is_err()
-                {
-                    return;
-                }
-                pos += filled as u64;
-                remaining = remaining.saturating_sub(filled as u64);
-                if filled < want {
-                    break;
-                }
-            }
+            stream_blob_reader(reader, offset, len, total, &tx);
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -780,43 +755,6 @@ enum ScanOutcome {
     Truncated,
 }
 
-/// Percent-encoded spellings of `plain` when encoding changes it (uppercase `%XX`, lowercase `%xx`,
-/// and form `+` for spaces).
-fn url_encoded_variants(plain: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let form: String = url::form_urlencoded::byte_serialize(plain.as_bytes()).collect();
-    if form != plain {
-        let form_lo = lowercase_percent(&form);
-        let pct = form.replace('+', "%20");
-        let pct_lo = lowercase_percent(&pct);
-        for v in [form, form_lo, pct, pct_lo] {
-            if v != plain && !out.contains(&v) {
-                out.push(v);
-            }
-        }
-    }
-    out
-}
-
-fn lowercase_percent(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            out.push('%');
-            out.push(char::from(b[i + 1].to_ascii_lowercase()));
-            out.push(char::from(b[i + 2].to_ascii_lowercase()));
-            i += 3;
-        } else {
-            let ch = s[i..].chars().next().unwrap_or_default();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
 /// Whether the stream contains any plaintext (or JSON/URL-encoded form) of `pairs`, read in chunks
 /// with an overlap up to `limit` bytes.
 fn holds_any_bounded(
@@ -830,7 +768,7 @@ fn holds_any_bounded(
         if let Some(esc) = crate::daemon::json_escaped(plain) {
             needles.push(esc);
         }
-        needles.extend(url_encoded_variants(plain));
+        needles.extend(crate::daemon::url_encoded_variants(plain));
     }
     let Some(max) = needles.iter().map(String::len).max() else {
         return Ok(ScanOutcome::Clean);
@@ -884,10 +822,97 @@ fn holds_any(
     ))
 }
 
+fn blob_ref_chunk(
+    loc: kage_proxy::BlobLocation,
+    decoded: bool,
+    raw_offset: u64,
+    raw_len: u64,
+) -> Chunk {
+    let sha = hex_to_bytes(&loc.hash);
+    Chunk {
+        data: Vec::new(),
+        offset: raw_offset,
+        total: loc.plaintext_size,
+        r#ref: Some(BlobRef {
+            path: loc.path.display().to_string(),
+            compression: loc.compression.to_owned(),
+            content_encoding: if decoded {
+                loc.content_encoding
+            } else {
+                String::new()
+            },
+            offset: raw_offset,
+            len: raw_len,
+            plaintext_size: loc.plaintext_size,
+            sha256: sha,
+        }),
+    }
+}
+
+fn stream_blob_reader(
+    mut reader: impl std::io::Read,
+    offset: u64,
+    len: u64,
+    total: u64,
+    tx: &mpsc::Sender<Result<Chunk, Status>>,
+) {
+    use std::io::Read as _;
+    if let Err(e) = std::io::copy(&mut reader.by_ref().take(offset), &mut std::io::sink()) {
+        let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
+        return;
+    }
+    let mut remaining = len;
+    let mut pos = offset;
+    let mut buf = vec![0u8; MAX_CHUNK];
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(MAX_CHUNK as u64)).unwrap_or(MAX_CHUNK);
+        let mut filled = 0;
+        while filled < want {
+            match reader.read(&mut buf[filled..want]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(Status::internal(format!("read body: {e}"))));
+                    return;
+                }
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        if tx
+            .blocking_send(Ok(Chunk {
+                data: buf[..filled].to_vec(),
+                offset: pos,
+                total,
+                r#ref: None,
+            }))
+            .is_err()
+        {
+            return;
+        }
+        pos += filled as u64;
+        remaining = remaining.saturating_sub(filled as u64);
+        if filled < want {
+            break;
+        }
+    }
+}
+
 fn hex_to_bytes(h: &str) -> Vec<u8> {
     (0..h.len() / 2)
         .filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok())
         .collect()
+}
+
+/// Decrements `Daemon::execs` when an `Exec` task exits (including early cancel or panic).
+struct ExecGuard(Arc<Daemon>);
+
+impl Drop for ExecGuard {
+    fn drop(&mut self) {
+        self.0.execs.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Frees an idempotency slot when its call ends, however it ends.
@@ -906,17 +931,30 @@ impl Drop for InflightGuard {
     }
 }
 
-/// A bus event as a watcher receives it.
-fn to_rpc_event(e: &BusEvent) -> Event {
+/// A bus event as a watcher receives it, with vault secrets masked when `pairs` is `Some`.
+fn to_rpc_event(e: &BusEvent, pairs: Option<&[(String, String)]>) -> Event {
+    let mut line = if e.seq > 0 {
+        format!("{} seq={}", e.line, e.seq)
+    } else {
+        e.line.clone()
+    };
+    let mut json = e.json.clone();
+    if let Some(p) = pairs
+        && !p.is_empty()
+    {
+        line = crate::daemon::mask_text_with_url(&line, p);
+        if let Ok(mut v) = serde_json::from_str::<Value>(&json) {
+            crate::daemon::mask_json_with_url(&mut v, p);
+            json = v.to_string();
+        } else {
+            json = crate::daemon::mask_text_with_url(&json, p);
+        }
+    }
     Event {
         seq: e.seq,
         kind: e.kind.clone(),
-        line: if e.seq > 0 {
-            format!("{} seq={}", e.line, e.seq)
-        } else {
-            e.line.clone()
-        },
-        json: e.json.clone(),
+        line,
+        json,
         ts: e.ts,
     }
 }
@@ -927,6 +965,7 @@ async fn replay_stored(
     traffic: &Arc<kage_proxy::Traffic>,
     last: &mut i64,
     wanted: impl Fn(&BusEvent) -> bool,
+    mask_pairs: impl Fn() -> Option<Vec<(String, String)>>,
     tx: &mpsc::Sender<Result<Event, Status>>,
 ) -> bool {
     loop {
@@ -942,8 +981,15 @@ async fn replay_stored(
         for e in batch {
             *last = e.seq;
             let be = BusEvent::from_stored(e);
-            if wanted(&be) && tx.send(Ok(to_rpc_event(&be))).await.is_err() {
-                return false;
+            if wanted(&be) {
+                let pairs = mask_pairs();
+                if tx
+                    .send(Ok(to_rpc_event(&be, pairs.as_deref())))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
             }
         }
     }
@@ -968,7 +1014,7 @@ mod tests {
         }
         let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
         let mut last = base;
-        assert!(super::replay_stored(&traffic, &mut last, |_| true, &tx).await);
+        assert!(super::replay_stored(&traffic, &mut last, |_| true, || None, &tx).await);
         assert_eq!(last, base + 1203);
         let mut seqs = Vec::new();
         while let Ok(e) = rx.try_recv() {
@@ -976,7 +1022,7 @@ mod tests {
         }
         assert_eq!(seqs, ((base + 1)..=(base + 1203)).collect::<Vec<_>>());
         let mut last = base + 1000;
-        assert!(super::replay_stored(&traffic, &mut last, |_| true, &tx).await);
+        assert!(super::replay_stored(&traffic, &mut last, |_| true, || None, &tx).await);
         let mut n = 0;
         while rx.try_recv().is_ok() {
             n += 1;
@@ -998,5 +1044,338 @@ mod tests {
         let pct_pairs = vec![("tok+a/b=1".to_owned(), "m".to_owned())];
         assert!(holds_any(&b"q=tok%2Ba%2Fb%3D1&z=0"[..], &pct_pairs, 1 << 20).expect("pct"));
         assert!(holds_any(&b"q=tok%2ba%2fb%3d1&z=0"[..], &pct_pairs, 1 << 20).expect("pct lower"));
+    }
+
+    #[test]
+    fn blob_ref_preserves_raw_unclamped_offset_and_len() {
+        let loc = kage_proxy::BlobLocation {
+            path: std::path::PathBuf::from("/tmp/b.zst"),
+            compression: "zstd",
+            content_encoding: "gzip".into(),
+            plaintext_size: 1024,
+            hash: "deadbeef".into(),
+        };
+        let chunk = super::blob_ref_chunk(loc, true, 0, 0);
+        let bref = chunk.r#ref.expect("blob ref");
+        assert_eq!(bref.offset, 0);
+        assert_eq!(
+            bref.len, 0,
+            "raw len=0 must stay 0 so client_blob 512 MiB overflow check runs"
+        );
+        assert_eq!(bref.content_encoding, "gzip");
+    }
+
+    #[tokio::test]
+    async fn stream_blob_reader_propagates_read_error_instead_of_truncating() {
+        struct FailAfter {
+            first: bool,
+        }
+        impl std::io::Read for FailAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.first {
+                    self.first = false;
+                    let msg = b"hello";
+                    buf[..msg.len()].copy_from_slice(msg);
+                    Ok(msg.len())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "corrupt zstd frame",
+                    ))
+                }
+            }
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        tokio::task::spawn_blocking(move || {
+            let r = FailAfter { first: true };
+            super::stream_blob_reader(r, 0, 1024, 1024, &tx);
+        })
+        .await
+        .expect("join");
+        let item = rx.recv().await.expect("error status item");
+        let status = item.expect_err("must propagate read error as Status::internal");
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(status.message().contains("corrupt zstd frame"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn call_and_exec_mask_vault_secrets_in_errors_under_reveal_never() {
+        use kage_rpc::v1::kage_server::Kage as _;
+        use tokio_stream::StreamExt as _;
+
+        let td = crate::fns::http::test_support::TestDaemon::new("svc-mask-errors");
+        let secret = "sk_live_err_secret_99";
+        td.cx
+            .d
+            .vault
+            .secret_set(
+                None,
+                "token",
+                "api_key",
+                secret.as_bytes(),
+                &serde_json::json!({}),
+            )
+            .expect("secret");
+        td.cx
+            .d
+            .scope
+            .edit(
+                crate::scope::RuleList::Include,
+                "in.test",
+                true,
+                &td.cx.s.id,
+            )
+            .expect("scope include");
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("scope.enforce".into(), "on".into());
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "never".into());
+
+        let svc = super::Service::new(std::sync::Arc::clone(&td.cx.d));
+        // 1) Service::call error from out-of-scope URL containing expanded placeholder secret.
+        let status = svc
+            .call(tonic::Request::new(kage_rpc::v1::CallReq {
+                session: td.cx.s.handle(),
+                r#fn: "http.send".into(),
+                args_json: serde_json::json!({
+                    "url": "https://out.test/{{secret:api_key}}"
+                })
+                .to_string(),
+                idempotency_key: String::new(),
+            }))
+            .await
+            .expect_err("out of scope must fail");
+        assert!(
+            !status.message().contains(secret),
+            "Service::call leaked secret in error: {status}"
+        );
+
+        // 2) Service::exec error (both top-level and caught via try/catch) must be masked.
+        let mut stream = svc
+            .exec(tonic::Request::new(kage_rpc::v1::ExecReq {
+                session: td.cx.s.handle(),
+                source: r#"
+                    try {
+                        http.send(#{url: "https://out.test/{{secret:api_key}}"});
+                    } catch (e) {
+                        print(e);
+                    }
+                    http.send(#{url: "https://out.test/{{secret:api_key}}"});
+                "#
+                .into(),
+                reset: true,
+                max_ops: 0,
+                timeout_secs: 10,
+            }))
+            .await
+            .expect("exec stream")
+            .into_inner();
+        let mut saw_print = false;
+        let mut saw_error = false;
+        while let Some(ev) = stream.next().await {
+            let ev = ev.expect("stream ok");
+            match ev.ev {
+                Some(kage_rpc::v1::exec_event::Ev::Print(line)) => {
+                    saw_print = true;
+                    assert!(
+                        !line.contains(secret),
+                        "try/catch print leaked secret: {line}"
+                    );
+                }
+                Some(kage_rpc::v1::exec_event::Ev::Error(e)) => {
+                    saw_error = true;
+                    assert!(
+                        !e.message.contains(secret),
+                        "exec error leaked secret: {}",
+                        e.message
+                    );
+                    assert!(
+                        !e.hint.contains(secret),
+                        "exec hint leaked secret: {}",
+                        e.hint
+                    );
+                    break;
+                }
+                Some(kage_rpc::v1::exec_event::Ev::ResultJson(_)) => break,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_print && saw_error,
+            "expected both print and error events"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_masks_replayed_and_live_events_unless_writable_reveal_always() {
+        use kage_rpc::v1::kage_server::Kage as _;
+        use tokio_stream::StreamExt as _;
+
+        let td = crate::fns::http::test_support::TestDaemon::new("svc-watch-mask");
+        let secret = "sk_live_watch+sec=1";
+        let secret_pct = "sk_live_watch%2Bsec%3D1";
+        td.cx
+            .d
+            .vault
+            .secret_set(
+                None,
+                "token",
+                "api_key",
+                secret.as_bytes(),
+                &serde_json::json!({}),
+            )
+            .expect("secret");
+        td.cx.d.events.emit(
+            "held",
+            "",
+            &format!("GET https://t.test/?k={secret_pct}"),
+            serde_json::json!({"url": format!("https://t.test/?k={secret}")}),
+        );
+
+        let svc = super::Service::new(std::sync::Arc::clone(&td.cx.d));
+        // Empty session_ref: replayed event must be masked and remain valid JSON.
+        let mut s_empty = svc
+            .watch(tonic::Request::new(kage_rpc::v1::WatchReq {
+                session: String::new(),
+                types: vec!["held".into()],
+                since_seq: -1,
+                scope: "all".into(),
+                exchanges: false,
+                rows: false,
+            }))
+            .await
+            .expect("watch")
+            .into_inner();
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), s_empty.next())
+            .await
+            .expect("timeout")
+            .expect("event")
+            .expect("ok");
+        assert!(
+            !ev.line.contains(secret) && !ev.line.contains(secret_pct),
+            "{}",
+            ev.line
+        );
+        assert!(!ev.json.contains(secret), "{}", ev.json);
+        let parsed: serde_json::Value = serde_json::from_str(&ev.json).expect("valid json");
+        assert!(parsed["url"].as_str().unwrap().contains("‹"), "{parsed}");
+
+        // Live event on vault.reveal=never session is masked.
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "never".into());
+        let mut s_never = svc
+            .watch(tonic::Request::new(kage_rpc::v1::WatchReq {
+                session: td.cx.s.handle(),
+                types: vec!["tap".into()],
+                since_seq: 0,
+                scope: "all".into(),
+                exchanges: false,
+                rows: false,
+            }))
+            .await
+            .expect("watch never")
+            .into_inner();
+        td.cx.d.events.emit(
+            "tap",
+            &td.cx.s.id,
+            &format!("tap=t1 GET https://t.test/?k={secret}"),
+            serde_json::json!({"url": format!("https://t.test/?k={secret_pct}")}),
+        );
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), s_never.next())
+            .await
+            .expect("timeout")
+            .expect("event")
+            .expect("ok");
+        assert!(!ev.line.contains(secret), "{}", ev.line);
+        assert!(!ev.json.contains(secret_pct), "{}", ev.json);
+
+        // Writable session with vault.reveal=always sees unmasked events.
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "always".into());
+        let mut s_always = svc
+            .watch(tonic::Request::new(kage_rpc::v1::WatchReq {
+                session: td.cx.s.handle(),
+                types: vec!["held".into()],
+                since_seq: -1,
+                scope: "all".into(),
+                exchanges: false,
+                rows: false,
+            }))
+            .await
+            .expect("watch always")
+            .into_inner();
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), s_always.next())
+            .await
+            .expect("timeout")
+            .expect("event")
+            .expect("ok");
+        assert!(ev.json.contains(secret), "{}", ev.json);
+    }
+
+    #[tokio::test]
+    async fn spill_always_masks_disk_file_even_under_reveal_always_while_inline_stays_unmasked() {
+        let td = crate::fns::http::test_support::TestDaemon::new("svc-spill-mask");
+        let secret = "sk_live_spill_secret_77";
+        td.cx
+            .d
+            .vault
+            .secret_set(
+                None,
+                "token",
+                "spilled_tok",
+                secret.as_bytes(),
+                &serde_json::json!({}),
+            )
+            .expect("secret");
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "always".into());
+
+        // Inline result (<= MAX_EXEC_RESULT) stays unmasked under reveal=always.
+        let small = serde_json::json!({"val": secret});
+        let inline = super::spill(&td.cx.d, &td.cx.s, &small);
+        assert_eq!(inline["val"], secret);
+
+        // Spilled result (> MAX_EXEC_RESULT) is ALWAYS masked before hitting disk.
+        let big = serde_json::json!({
+            "secret": secret,
+            "pad": "x".repeat(super::MAX_EXEC_RESULT + 1024),
+        });
+        let spilled = super::spill(&td.cx.d, &td.cx.s, &big);
+        assert_eq!(spilled["truncated"], true);
+        let preview = spilled["preview"].as_str().expect("preview");
+        assert!(
+            !preview.contains(secret),
+            "preview leaked secret: {preview}"
+        );
+        let handle = spilled["out"].as_str().expect("out handle");
+        let id = handle.strip_prefix("kage://out/").expect("out id");
+        let on_disk =
+            std::fs::read_to_string(td.cx.d.paths.dir.join("out").join(format!("{id}.json")))
+                .expect("spilled file on disk");
+        assert!(
+            !on_disk.contains(secret),
+            "spilled file on disk leaked plaintext secret"
+        );
+        assert!(on_disk.contains("‹"), "spilled file must contain mask");
     }
 }

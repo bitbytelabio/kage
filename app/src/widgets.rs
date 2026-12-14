@@ -63,26 +63,25 @@ pub(super) fn highlight_color(name: &str) -> Option<Hsla> {
 
 /// A strip of tabs; `selected` is highlighted Islands style, `small` for sub-tabs.
 pub(super) fn tabs<V: 'static>(
-    id: &'static str,
+    id: impl Into<ElementId>,
     labels: &[SharedString],
     selected: usize,
     small: bool,
     cx: &Context<V>,
     on: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     let on = Rc::new(on);
-    h_flex().flex_none().gap_1().children(
-        labels
-            .iter()
-            .enumerate()
-            .map(|(i, label)| tab_button(id, i, label, i == selected, small, cx, on.clone())),
+    h_flex().id(id.into()).flex_none().gap_1().children(
+        labels.iter().enumerate().map(|(i, label)| {
+            tab_button(("tab", i), i, label, i == selected, small, cx, on.clone())
+        }),
     )
 }
 
 type TabFn<V> = Rc<dyn Fn(&mut V, usize, &mut Window, &mut Context<V>)>;
 
 fn tab_button<V: 'static>(
-    id: &'static str,
+    id: impl Into<ElementId>,
     i: usize,
     label: &SharedString,
     active: bool,
@@ -93,7 +92,7 @@ fn tab_button<V: 'static>(
     let m = metrics(cx);
     let t = cx.theme();
     let height = if small { m.control } else { m.tab - px(6.) };
-    Button::new((id, i))
+    Button::new(id)
         .ghost()
         .small()
         .h(height)
@@ -141,7 +140,7 @@ pub(super) fn tabs_with_menu<V: 'static>(
             div()
                 .id((id, labels.len() + i))
                 .child(tab_button(
-                    id,
+                    (id, i),
                     i,
                     label,
                     i == selected,
@@ -511,7 +510,7 @@ pub(super) fn banner(text: impl Into<SharedString>, color: Hsla) -> Div {
 
 /// A dropdown button showing `options[selected]`; picking an option calls `on`.
 pub(super) fn choice<V: 'static>(
-    id: &'static str,
+    id: impl Into<ElementId>,
     options: &'static [&'static str],
     selected: usize,
     cx: &Context<V>,
@@ -523,7 +522,7 @@ pub(super) fn choice<V: 'static>(
 
 /// [`choice`] over options known at run time.
 pub(super) fn choice_list<V: 'static>(
-    id: &'static str,
+    id: impl Into<ElementId>,
     options: Vec<SharedString>,
     selected: usize,
     cx: &Context<V>,
@@ -537,7 +536,7 @@ pub(super) type OnOpen<V> = Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
 
 /// [`choice_list`] that can be `disabled` and runs `on_open` each time its menu opens.
 pub(super) fn choice_list_opts<V: 'static>(
-    id: &'static str,
+    id: impl Into<ElementId>,
     options: Vec<SharedString>,
     selected: usize,
     disabled: bool,
@@ -580,9 +579,10 @@ pub(super) fn choice_list_opts<V: 'static>(
         })
 }
 
-/// `bytes` as hex dump lines: offset, two groups of 8 hex bytes, ASCII (`.` if not printable).
+/// `bytes` as canonical `hexdump -C` lines: offset, two groups of 8 hex bytes, `|ASCII|`
+/// (`.` if not printable).
 pub(super) fn hexdump(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() / 16 * 78 + 78);
+    let mut out = String::with_capacity(bytes.len() / 16 * 80 + 80);
     for (line, chunk) in bytes.chunks(16).enumerate() {
         if line > 0 {
             out.push('\n');
@@ -598,7 +598,7 @@ pub(super) fn hexdump(bytes: &[u8]) -> String {
             }
             hex.push_str(&format!("{b:02x}"));
         }
-        out.push_str(&format!("{hex:<48}  "));
+        out.push_str(&format!("{hex:<48}  |"));
         out.extend(chunk.iter().map(|&b| {
             if b.is_ascii_graphic() || b == b' ' {
                 b as char
@@ -606,20 +606,42 @@ pub(super) fn hexdump(bytes: &[u8]) -> String {
                 '.'
             }
         }));
+        out.push('|');
     }
     out
 }
 
-/// The bytes of a [`hexdump`] (as edited): per line, the 48-column hex part after the
-/// offset; `Err` holds the first line (1-based) with a token that is not two hex digits.
+/// The bytes of a [`hexdump`] (as edited): strips an optional leading `>=4` hex-digit offset
+/// and trailing `|ASCII|` preview (or legacy double-space ASCII column), then parses every
+/// two-hex-digit token; `Err` holds the first line (1-based) with an invalid token.
 pub(super) fn parse_hexdump(text: &str) -> Result<Vec<u8>, usize> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
             continue;
         }
-        let hex: String = line.chars().skip(10).take(48).collect();
-        for token in hex.split_whitespace() {
+        let hex_prefix = trimmed.bytes().take_while(u8::is_ascii_hexdigit).count();
+        let (had_offset, mut rest) = if hex_prefix >= 4 && trimmed[hex_prefix..].starts_with("  ") {
+            (true, &trimmed[hex_prefix..])
+        } else {
+            (false, trimmed)
+        };
+        if let Some(i) = rest.find("  |").or_else(|| rest.find(" |")) {
+            rest = &rest[..i];
+        } else if had_offset {
+            let body = rest.trim_start();
+            rest = if let Some(i) = body.find("   ") {
+                &body[..i]
+            } else if let Some(first) = body.find("  ")
+                && let Some(second) = body[first + 2..].find("  ")
+            {
+                &body[..first + 2 + second]
+            } else {
+                body
+            };
+        }
+        for token in rest.split_whitespace() {
             let byte = (token.len() == 2)
                 .then(|| u8::from_str_radix(token, 16).ok())
                 .flatten()
@@ -643,9 +665,9 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(
             lines[0],
-            "00000000  30 31 32 33 34 35 36 37  38 39 61 62 63 64 65 66  0123456789abcdef"
+            "00000000  30 31 32 33 34 35 36 37  38 39 61 62 63 64 65 66  |0123456789abcdef|"
         );
-        assert_eq!(lines[1], format!("00000010  0a{}  .", " ".repeat(46)));
+        assert_eq!(lines[1], format!("00000010  0a{}  |.|", " ".repeat(46)));
         assert_eq!(hexdump(b""), "");
     }
 
@@ -656,5 +678,38 @@ mod tests {
             assert_eq!(parse_hexdump(&hexdump(&bytes)), Ok(bytes), "{n} bytes");
         }
         assert_eq!(parse_hexdump("00000000  0g"), Err(1));
+    }
+
+    #[test]
+    fn parse_hexdump_handles_edits_and_offsetless_lines() {
+        // Deleting a byte on a line whose ASCII preview looks like hex (`ab`) must not parse `ab`.
+        let edited_delete = format!("00000000  61{}  |ab|", " ".repeat(46));
+        assert_eq!(parse_hexdump(&edited_delete), Ok(vec![0x61]));
+        assert_eq!(parse_hexdump("00000000  61  |ab|"), Ok(vec![0x61]));
+        assert_eq!(parse_hexdump("00000000  |ab|"), Ok(vec![]));
+
+        // Inserting a 17th byte onto a full 16-byte line must not truncate past column 58.
+        let line17 =
+            "00000000  30 31 32 33 34 35 36 37  38 39 61 62 63 64 65 66 ff  |0123456789abcdef|";
+        let mut expected = b"0123456789abcdef".to_vec();
+        expected.push(0xff);
+        assert_eq!(parse_hexdump(line17), Ok(expected));
+
+        // Offset-less hex input is accepted verbatim.
+        assert_eq!(parse_hexdump("ff 00"), Ok(vec![0xff, 0x00]));
+        assert_eq!(
+            parse_hexdump("de ad be ef\n01 02"),
+            Ok(vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02])
+        );
+
+        // ASCII preview containing `"  |"` itself still strips at the opening preview pipe.
+        assert_eq!(parse_hexdump(&hexdump(b"  |")), Ok(b"  |".to_vec()));
+
+        // Legacy (un-piped) hexdump lines still parse cleanly.
+        let legacy16 =
+            "00000000  30 31 32 33 34 35 36 37  38 39 61 62 63 64 65 66  0123456789abcdef";
+        assert_eq!(parse_hexdump(legacy16), Ok(b"0123456789abcdef".to_vec()));
+        let legacy_short = format!("00000000  61{}  ab", " ".repeat(46));
+        assert_eq!(parse_hexdump(&legacy_short), Ok(vec![0x61]));
     }
 }

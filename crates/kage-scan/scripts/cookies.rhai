@@ -59,7 +59,16 @@ fn max_age(c) {
 fn is_deleted(c) {
     if c.value == "" { return true; }
     let m = max_age(c);
-    type_of(m) == "i64" && m <= 0
+    if type_of(m) == "i64" {
+        return m <= 0;
+    }
+    if c.attrs.contains("expires") {
+        let exp = parse_http_date(c.attrs["expires"]);
+        if type_of(exp) == "i64" {
+            return exp <= unix_time();
+        }
+    }
+    false
 }
 fn scan(ex) {
     let out = [];

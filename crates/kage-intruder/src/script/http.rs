@@ -330,7 +330,8 @@ pub(super) fn set_body(msg: &str, body: &str) -> Result<String, String> {
 /// percent-encoded, so server text never forms a `{{placeholder}}`.
 pub fn redirect(req: &str, resp: &str, endpoint: &str) -> Option<(String, String)> {
     let resp = final_message(resp);
-    let status: u16 = resp.split(' ').nth(1)?.trim().parse().ok()?;
+    let status_line = split_eol(resp.split_inclusive('\n').next()?).0;
+    let status: u16 = status_line.split(' ').nth(1)?.trim().parse().ok()?;
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
         return None;
     }
@@ -545,6 +546,51 @@ mod tests {
         assert_eq!(
             set_header("GET / HTTP/1.1\r\nHost: t", "X", "1").unwrap_err(),
             "http_set_header: no blank line ends the head"
+        );
+    }
+
+    #[test]
+    fn redirects_parse_h2_h3_and_reasonless_h1_status_lines() {
+        let req = "POST /start HTTP/1.1\r\nHost: t.test\r\nContent-Length: 4\r\n\r\nbody";
+        for (resp, want_url, want_method, want_body) in [
+            (
+                "HTTP/2 302\r\nlocation: /h2\r\n\r\n",
+                "https://t.test/h2",
+                "GET",
+                "",
+            ),
+            (
+                "HTTP/3 301\r\nlocation: /h3\r\n\r\n",
+                "https://t.test/h3",
+                "GET",
+                "",
+            ),
+            (
+                "HTTP/1.1 307\r\nLocation: /keep\r\n\r\n",
+                "https://t.test/keep",
+                "POST",
+                "body",
+            ),
+            (
+                "HTTP/2 308\nlocation: /lf\n\n",
+                "https://t.test/lf",
+                "POST",
+                "body",
+            ),
+        ] {
+            let (url, next) = redirect(req, resp, "https://t.test")
+                .unwrap_or_else(|| panic!("expected redirect for {resp:?}"));
+            assert_eq!(url, want_url);
+            assert!(next.starts_with(&format!("{want_method} ")), "{next}");
+            assert_eq!(body(&next), want_body);
+        }
+        assert!(
+            redirect(
+                req,
+                "HTTP/2 200\r\nlocation: /nope\r\n\r\n",
+                "https://t.test"
+            )
+            .is_none()
         );
     }
 }

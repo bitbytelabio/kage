@@ -322,12 +322,14 @@ mod tests {
                 .unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let replay = tokio::spawn(super::super::live::run(socket, 0, 8, tx));
-        let applied = tokio::time::timeout(Duration::from_secs(10), async {
+        let (applied, saw_replayed) = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match rx.recv().await.expect("feed update").1 {
-                    super::super::live::LiveUpdate::HistoryRemoved(_) => break true,
-                    super::super::live::LiveUpdate::Event { kind, .. } if kind == "history-rm" => {
-                        break false;
+                    super::super::live::LiveUpdate::HistoryRemoved(_) => break (true, false),
+                    super::super::live::LiveUpdate::Event { kind, replayed, .. }
+                        if kind == "history-rm" =>
+                    {
+                        break (false, replayed);
                     }
                     _ => (),
                 }
@@ -336,6 +338,7 @@ mod tests {
         .await
         .expect("the delete is replayed");
         assert!(!applied, "a replayed delete is not applied to the backlog");
+        assert!(saw_replayed, "a replayed delete is marked replayed");
         let _: serde_json::Value =
             super::super::live::call(&mut api, false, "history.rm", rm_all())
                 .await
@@ -362,15 +365,34 @@ mod tests {
             passphrase: None,
             enforce: false,
         };
-        let lines = super::super::live::startup(plan, api).await;
+        let lines = super::super::live::startup(plan, api.clone()).await;
         assert!(
             lines[0].1.starts_with("Imported x.kpack: "),
             "{:?}",
             lines[0].1
         );
+        let leftover = fs::read_dir(dir.join("imports"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "kpack"));
         assert!(
-            dir.join("imports/x.kpack").is_file(),
-            "the pack is copied in"
+            !leftover,
+            "staged .kpack copies are cleaned up after import"
+        );
+        let issues: serde_json::Value = super::super::live::call(
+            &mut api,
+            true,
+            "issue.ls",
+            serde_json::json!({"scope": "all", "limit": 50}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            issues["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i["title"] == "Fixture")),
+            "the imported issue exists: {issues}"
         );
         feed.abort();
         assert_eq!(

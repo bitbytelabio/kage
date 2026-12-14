@@ -4,7 +4,7 @@
 //! A source is the tag a client sends as the password of its `Proxy-Authorization` Basic
 //! credentials (see `Sink::request_headers`); connections without one are the source `""`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -29,6 +29,8 @@ const SEEN_PRUNE_AT: usize = 4096;
 const WANT_RESPONSE_TTL: SignedDuration = SignedDuration::from_mins(10);
 /// Cap on a decompressed response body shown to the operator.
 const MAX_DECODED_BODY: usize = 16 << 20;
+/// Bounded log of recent `(epoch, owner)` disowns used to avoid dropping holds on unrelated disowns.
+const DISOWN_LOG_CAP: usize = 256;
 
 /// Which sources to hold and for how long.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +316,10 @@ impl Edit {
                 {
                     r.header.set("Host", auth);
                 }
+                let effective_host = r.header.get("Host");
+                if !effective_host.trim().is_empty() {
+                    r.raw.host = effective_host;
+                }
                 // The app sends the body back with every edit: an unchanged one keeps the
                 // headers that describe it (a typed `Content-Length`, digests).
                 if let Some(b) = self.body
@@ -373,8 +379,46 @@ enum Park {
     Held(u64, oneshot::Receiver<Decision>),
     /// The config stopped selecting it.
     Unselected,
-    /// An owner was disowned since the filter ran (the current disown epoch).
-    Stale(u64),
+    /// At least one matching owner was disowned since the filter ran (or the log overflowed).
+    /// Carries `(current_epoch, disowned_owners)` where `None` signals log overflow.
+    Stale(u64, Option<BTreeSet<String>>),
+}
+
+enum DisownCheck {
+    Clean,
+    Disowned(BTreeSet<String>),
+    Overflow,
+}
+
+struct PreparedHold {
+    forced: Option<Hold>,
+    selected_timeout: Option<u64>,
+    epoch: u64,
+}
+
+fn merge_holds(forced: Option<Hold>, filtered: Option<Hold>) -> Option<Hold> {
+    match (forced, filtered) {
+        (Some(mut f), Some(g)) => {
+            let timeout_secs = if f.timeout_secs == 0 || g.timeout_secs == 0 {
+                0
+            } else {
+                f.timeout_secs.max(g.timeout_secs)
+            };
+            let owners = if f.owners.is_empty() || g.owners.is_empty() {
+                BTreeSet::new()
+            } else {
+                f.owners.extend(g.owners);
+                f.owners
+            };
+            Some(Hold {
+                timeout_secs,
+                owners,
+            })
+        }
+        (Some(f), None) => Some(f),
+        (None, Some(g)) => Some(g),
+        (None, None) => None,
+    }
 }
 
 /// Builds headers from `pairs` and the canonical names in first-seen order.
@@ -414,8 +458,10 @@ struct Held {
 struct State {
     cfg: InterceptConfig,
     held: BTreeMap<u64, Held>,
-    /// Counts [`Intercept::disown`] calls: a filter decision made before one is stale.
+    /// Counts [`Intercept::disown`] calls: paired with `disown_log` to check whether a hold's
+    /// actual owners were disowned while deciding.
     disowns: u64,
+    disown_log: VecDeque<(u64, String)>,
     seen: HashMap<String, Timestamp>,
     /// Flows whose response is held whatever the config says, and when that was asked.
     want_response: HashMap<[u8; 16], (Hold, Timestamp)>,
@@ -443,6 +489,52 @@ impl State {
     fn prune_seen(&mut self) {
         let cutoff = Timestamp::now() - SEEN_TTL;
         self.seen.retain(|_, t| *t >= cutoff);
+    }
+
+    fn record_seen(&mut self, tag: &str) {
+        if self.seen.len() >= SEEN_PRUNE_AT {
+            self.prune_seen();
+            if self.seen.len() >= SEEN_PRUNE_AT && !self.seen.contains_key(tag) {
+                // Evict oldest entry so adversarial unique tags cannot grow `seen` unboundedly.
+                if let Some(oldest) = self
+                    .seen
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.seen.remove(&oldest);
+                }
+            }
+        }
+        self.seen.insert(tag.to_owned(), Timestamp::now());
+    }
+
+    fn check_disowns(&self, epoch: u64, owners: &BTreeSet<String>) -> DisownCheck {
+        if owners.is_empty() {
+            return DisownCheck::Clean;
+        }
+        let delta = self.disowns.wrapping_sub(epoch);
+        if delta == 0 {
+            return DisownCheck::Clean;
+        }
+        let Ok(delta_usize) = usize::try_from(delta) else {
+            return DisownCheck::Overflow;
+        };
+        if delta_usize > self.disown_log.len() {
+            return DisownCheck::Overflow;
+        }
+        let start = self.disown_log.len() - delta_usize;
+        let mut hit = BTreeSet::new();
+        for (_, who) in self.disown_log.range(start..) {
+            if owners.contains(who) {
+                hit.insert(who.clone());
+            }
+        }
+        if hit.is_empty() {
+            DisownCheck::Clean
+        } else {
+            DisownCheck::Disowned(hit)
+        }
     }
 }
 
@@ -504,6 +596,7 @@ impl Intercept {
                 cfg: InterceptConfig::default(),
                 held: BTreeMap::new(),
                 disowns: 0,
+                disown_log: VecDeque::new(),
                 seen: HashMap::new(),
                 want_response: HashMap::new(),
             }),
@@ -731,6 +824,11 @@ impl Intercept {
     pub fn disown(&self, owner: &str) {
         let mut st = self.lock();
         st.disowns = st.disowns.wrapping_add(1);
+        let epoch = st.disowns;
+        if st.disown_log.len() >= DISOWN_LOG_CAP {
+            st.disown_log.pop_front();
+        }
+        st.disown_log.push_back((epoch, owner.to_owned()));
         // A response asked for by `owner` alone is not held once it is gone.
         st.want_response
             .retain(|_, (h, _)| !(h.owners.remove(owner) && h.owners.is_empty()));
@@ -774,23 +872,35 @@ impl Intercept {
     /// selects it.
     fn selected(&self, tag: &str, phase: InterceptPhase) -> Option<(u64, u64)> {
         let mut st = self.lock();
-        if st.seen.len() >= SEEN_PRUNE_AT {
-            st.prune_seen();
-            if st.seen.len() >= SEEN_PRUNE_AT && !st.seen.contains_key(tag) {
-                // Evict oldest entry so adversarial unique tags cannot grow `seen` unboundedly.
-                if let Some(oldest) = st
-                    .seen
-                    .iter()
-                    .min_by_key(|(_, ts)| *ts)
-                    .map(|(k, _)| k.clone())
-                {
-                    st.seen.remove(&oldest);
-                }
-            }
-        }
-        st.seen.insert(tag.to_owned(), Timestamp::now());
+        st.record_seen(tag);
         st.selects(tag, phase)
             .then_some((st.cfg.timeout_secs, st.disowns))
+    }
+
+    /// Atomically consumes any forced response hold, checks config selection, and snapshots the
+    /// disown epoch under one state lock.
+    fn prepare_hold(
+        &self,
+        tag: &str,
+        phase: InterceptPhase,
+        flow: &[u8; 16],
+    ) -> Option<PreparedHold> {
+        let mut st = self.lock();
+        st.record_seen(tag);
+        let forced = if phase == InterceptPhase::Response {
+            st.want_response.remove(flow).map(|(h, _)| h)
+        } else {
+            None
+        };
+        let selected_timeout = st.selects(tag, phase).then_some(st.cfg.timeout_secs);
+        if forced.is_none() && selected_timeout.is_none() {
+            return None;
+        }
+        Some(PreparedHold {
+            forced,
+            selected_timeout,
+            epoch: st.disowns,
+        })
     }
 
     /// How a selected item is held: the filter's decision, else `default_timeout`.
@@ -830,8 +940,10 @@ impl Intercept {
         if !forced && !st.selects(tag, phase) {
             return Park::Unselected;
         }
-        if !owners.is_empty() && st.disowns != epoch {
-            return Park::Stale(st.disowns);
+        match st.check_disowns(epoch, &owners) {
+            DisownCheck::Clean => {}
+            DisownCheck::Disowned(hit) => return Park::Stale(st.disowns, Some(hit)),
+            DisownCheck::Overflow => return Park::Stale(st.disowns, None),
         }
         st.held.insert(
             id,
@@ -856,18 +968,18 @@ impl Intercept {
     }
 
     /// Parks the item `build(id)` per `hold`, re-running `refilter` (at most
-    /// [`MAX_REFILTER`] times) when owners were disowned meanwhile; `None`: forward unchanged.
+    /// [`MAX_REFILTER`] times) when matching owners were disowned meanwhile; `None`: forward unchanged.
     #[allow(clippy::too_many_arguments)]
     fn park_filtered(
         &self,
         tag: &str,
         phase: InterceptPhase,
         flow: [u8; 16],
-        forced: bool,
+        mut forced: bool,
         mut epoch: u64,
         mut hold: Option<Hold>,
         mut build: impl FnMut(u64, u64) -> InterceptItem,
-        mut refilter: impl FnMut() -> Option<Hold>,
+        mut refilter: impl FnMut(Option<&BTreeSet<String>>) -> (bool, Option<Hold>),
     ) -> Option<(u64, oneshot::Receiver<Decision>, u64)> {
         for _ in 0..MAX_REFILTER {
             let h = hold?;
@@ -877,9 +989,9 @@ impl Intercept {
             match self.park(tag, phase, epoch, h.owners, flow, forced, item) {
                 Park::Held(id, rx) => return Some((id, rx, timeout_secs)),
                 Park::Unselected => return None,
-                Park::Stale(e) => {
+                Park::Stale(e, disowned) => {
                     epoch = e;
-                    hold = blocking(&mut refilter);
+                    (forced, hold) = blocking(|| refilter(disowned.as_ref()));
                 }
             }
         }
@@ -906,45 +1018,30 @@ impl Intercept {
         }
     }
 
-    /// The hold asked for `flow`'s response ([`Self::forward_and_hold_response`]) and the
-    /// current disown epoch; consumes the mark.
-    fn wanted_response(&self, flow: &[u8; 16]) -> Option<(Hold, u64)> {
-        let mut st = self.lock();
-        let (hold, _) = st.want_response.remove(flow)?;
-        Some((hold, st.disowns))
-    }
-
     async fn hold(&self, flow: &mut Flow, phase: InterceptPhase) -> Verdict {
         let tag = self.tag_of(flow);
-        let wanted = if phase == InterceptPhase::Response {
-            self.wanted_response(&flow.id)
-        } else {
-            None
+        let Some(prep) = self.prepare_hold(&tag, phase, &flow.id) else {
+            return Verdict::Forward;
         };
-        let forced = wanted.is_some();
-        let (default_timeout, epoch) = match &wanted {
-            Some((h, epoch)) => (h.timeout_secs, *epoch),
-            None => match self.selected(&tag, phase) {
-                Some(selected) => selected,
-                None => return Verdict::Forward,
-            },
-        };
+        let mut forced_hold = prep.forced;
+        let selected_timeout = prep.selected_timeout;
+        let epoch = prep.epoch;
         // Decoding and the filter (regexes, scripts, scope) may take a while: off the async
         // worker. Keep `Content-Encoding` intact on `flow` until `park_filtered` succeeds so any
         // `Park::Stale` refilter sees the exact received headers; the held `InterceptItem` hides
         // `Content-Encoding` when decoded so the operator edits plaintext cleanly.
         let (encoded, hold) = blocking(|| {
             let encoded = decode_for_hold(flow, phase);
-            let ctx = HoldCtx {
-                tag: &tag,
-                phase,
-                flow,
-                ws: None,
-            };
-            let hold = match wanted {
-                Some((h, _)) => Some(h),
-                None => self.filtered(&ctx, default_timeout),
-            };
+            let filter_hold = selected_timeout.and_then(|default_timeout| {
+                let ctx = HoldCtx {
+                    tag: &tag,
+                    phase,
+                    flow,
+                    ws: None,
+                };
+                self.filtered(&ctx, default_timeout)
+            });
+            let hold = merge_holds(forced_hold.clone(), filter_hold);
             (encoded, hold)
         });
         let was_decoded = encoded.is_some();
@@ -962,7 +1059,7 @@ impl Intercept {
                 &tag,
                 phase,
                 flow_id,
-                forced,
+                forced_hold.is_some(),
                 epoch,
                 hold,
                 |id, timeout_secs| {
@@ -974,18 +1071,40 @@ impl Intercept {
                     }
                     item
                 },
-                || {
-                    // A forced hold whose owner went away is forwarded.
-                    if forced {
-                        return None;
+                |disowned| {
+                    if let Some(fh) = &mut forced_hold
+                        && !fh.owners.is_empty()
+                    {
+                        match disowned {
+                            Some(hit) => {
+                                fh.owners.retain(|o| !hit.contains(o));
+                                if fh.owners.is_empty() {
+                                    forced_hold = None;
+                                }
+                            }
+                            None => {
+                                // Disown log overflowed: conservatively drop owned forced holds.
+                                forced_hold = None;
+                            }
+                        }
                     }
-                    let ctx = HoldCtx {
-                        tag: &tag,
-                        phase,
-                        flow: flow_ref,
-                        ws: None,
+                    let cur_timeout = {
+                        let st = self.lock();
+                        st.selects(&tag, phase).then_some(st.cfg.timeout_secs)
                     };
-                    self.filtered(&ctx, default_timeout)
+                    let filter_hold = cur_timeout.and_then(|default_timeout| {
+                        let ctx = HoldCtx {
+                            tag: &tag,
+                            phase,
+                            flow: flow_ref,
+                            ws: None,
+                        };
+                        self.filtered(&ctx, default_timeout)
+                    });
+                    (
+                        forced_hold.is_some(),
+                        merge_holds(forced_hold.clone(), filter_hold),
+                    )
                 },
             )
         };
@@ -1042,7 +1161,7 @@ impl Intercept {
                     (item.body, item.body_base64) = body_text(&frame_ref.content);
                     item
                 },
-                || filter(frame_ref),
+                |_| (false, filter(frame_ref)),
             )
         };
         let Some((id, rx, timeout_secs)) = parked else {
@@ -1478,5 +1597,157 @@ mod tests {
         let resp = flow.response.as_ref().expect("response");
         assert_eq!(resp.body.as_deref(), Some(&b"abcd"[..]));
         assert_eq!(stale(&resp.header), [false; 3], "response");
+    }
+
+    #[test]
+    fn edit_apply_syncs_raw_host_when_host_header_edited() {
+        let mut flow = held_flow();
+        let edit = Edit::parse(InterceptEdit {
+            headers: Some(vec![("Host".into(), "evil.test".into())]),
+            ..InterceptEdit::default()
+        })
+        .expect("edit");
+        edit.apply(&mut flow, InterceptPhase::Request);
+        assert_eq!(flow.request.header.get("Host"), "evil.test");
+        assert_eq!(flow.request.raw.host, "evil.test");
+    }
+
+    #[test]
+    fn disown_log_distinguishes_unrelated_matching_and_overflow() {
+        let ic = Intercept::new(Arc::new(Mutex::new(HashMap::new())));
+        let epoch0 = ic.lock().disowns;
+        ic.disown("other");
+        let a = BTreeSet::from(["alice".to_owned()]);
+        assert!(matches!(
+            ic.lock().check_disowns(epoch0, &a),
+            DisownCheck::Clean
+        ));
+
+        ic.disown("alice");
+        match ic.lock().check_disowns(epoch0, &a) {
+            DisownCheck::Disowned(hit) => assert_eq!(hit, a),
+            _ => panic!("expected Disowned(alice)"),
+        }
+
+        let epoch1 = ic.lock().disowns;
+        for i in 0..=DISOWN_LOG_CAP {
+            ic.disown(&format!("s-{i}"));
+        }
+        assert!(matches!(
+            ic.lock().check_disowns(epoch1, &a),
+            DisownCheck::Overflow
+        ));
+    }
+
+    #[test]
+    fn merge_holds_unions_owners_and_zero_timeout_wins() {
+        let f = Hold {
+            timeout_secs: 15,
+            owners: BTreeSet::from(["a".to_owned()]),
+        };
+        let g = Hold {
+            timeout_secs: 45,
+            owners: BTreeSet::from(["b".to_owned()]),
+        };
+        let merged = merge_holds(Some(f.clone()), Some(g)).expect("merged");
+        assert_eq!(merged.timeout_secs, 45);
+        assert_eq!(
+            merged.owners,
+            BTreeSet::from(["a".to_owned(), "b".to_owned()])
+        );
+
+        let zero = Hold {
+            timeout_secs: 0,
+            owners: BTreeSet::from(["b".to_owned()]),
+        };
+        let merged_zero = merge_holds(Some(f), Some(zero)).expect("merged zero");
+        assert_eq!(merged_zero.timeout_secs, 0);
+    }
+
+    #[tokio::test]
+    async fn forced_response_hold_survives_unrelated_disown_and_merges_other_session() {
+        let ic = Arc::new(Intercept::new(Arc::new(Mutex::new(HashMap::new()))));
+        ic.set_config(InterceptConfig {
+            sources: BTreeSet::from([String::new()]),
+            responses: true,
+            websocket: false,
+            timeout_secs: 30,
+        });
+
+        // Session B has a response filter; inside the filter callback, unrelated Session C disowns.
+        let ic_f = Arc::clone(&ic);
+        let b_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let b_alive_f = Arc::clone(&b_alive);
+        ic.set_hold_filter(Some(Arc::new(move |ctx| {
+            if ctx.phase == InterceptPhase::Request {
+                return Some(Hold {
+                    timeout_secs: 30,
+                    owners: BTreeSet::from(["session-a".to_owned()]),
+                });
+            }
+            // Simulate unrelated session C disconnecting during response filtering/decoding!
+            ic_f.disown("session-c");
+            b_alive_f.load(Ordering::Acquire).then(|| Hold {
+                timeout_secs: 60,
+                owners: BTreeSet::from(["session-b".to_owned()]),
+            })
+        })));
+
+        let mut flow = held_flow();
+        // Hold request first, then forward_and_hold_response owned by session-a.
+        let ic_req = Arc::clone(&ic);
+        let req_task = tokio::spawn(async move {
+            let v = ic_req.hold(&mut flow, InterceptPhase::Request).await;
+            (v, flow)
+        });
+        let req_id = loop {
+            if let Some(item) = ic.items().into_iter().next() {
+                break item.id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        ic.forward_and_hold_response(
+            req_id,
+            None,
+            Hold {
+                timeout_secs: 20,
+                owners: BTreeSet::from(["session-a".to_owned()]),
+            },
+        )
+        .expect("forward_and_hold_response");
+        let (v_req, mut flow) = req_task.await.expect("req task");
+        assert!(matches!(v_req, Verdict::Forward));
+
+        // Hold response: session-c disowns during filter, yet BOTH session-a and session-b must hold it.
+        let ic_resp = Arc::clone(&ic);
+        let resp_task =
+            tokio::spawn(async move { ic_resp.hold(&mut flow, InterceptPhase::Response).await });
+        let resp_item = loop {
+            if let Some(item) = ic.items().into_iter().next() {
+                break item;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        // Merged timeout is max(20, 60) = 60s and both owners are present.
+        let deadline = resp_item.deadline_at.expect("finite deadline");
+        let span = deadline.duration_since(resp_item.created_at);
+        assert_eq!(span, SignedDuration::from_secs(60));
+        assert_eq!(
+            ic.lock().held.get(&resp_item.id).expect("held").owners,
+            BTreeSet::from(["session-a".to_owned(), "session-b".to_owned()])
+        );
+
+        // Disowning session-a must keep the response held because session-b also owns it.
+        ic.disown("session-a");
+        assert_eq!(ic.held_len(), 1);
+
+        // Disowning session-b releases the last owner and forwards the response.
+        b_alive.store(false, Ordering::Release);
+        ic.disown("session-b");
+        let v_resp = tokio::time::timeout(Duration::from_secs(2), resp_task)
+            .await
+            .expect("resp released")
+            .expect("join");
+        assert!(matches!(v_resp, Verdict::Forward));
     }
 }

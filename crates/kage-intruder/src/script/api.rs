@@ -38,7 +38,7 @@ const CANCELLED: &str = "run cancelled";
 
 /// `RequestEngine` in scripts.
 #[derive(Clone)]
-pub(crate) struct EngineHandle(Arc<EngineCore>);
+pub(crate) struct EngineHandle(pub(super) Arc<EngineCore>);
 
 /// `Request` in scripts.
 #[derive(Clone)]
@@ -267,7 +267,7 @@ pub(super) fn build(
 
     register_engine(&mut engine, shared);
     register_request(&mut engine);
-    register_values(&mut engine, extra);
+    register_values(&mut engine, shared, extra);
     register_helpers(&mut engine, shared);
     engine
 }
@@ -460,7 +460,7 @@ fn payload_words(payloads: Dynamic) -> Vec<String> {
     }
 }
 
-fn queue(
+pub(super) fn queue(
     engine: &Engine,
     shared: &RunShared,
     core: &Arc<EngineCore>,
@@ -600,6 +600,9 @@ fn queue(
         } else {
             let mut began = Instant::now();
             while core.queue.main_len() >= max {
+                if shared.cancel.is_cancelled() {
+                    return Err(CANCELLED.into());
+                }
                 if core.is_finished() {
                     return Err(FINISHED.into());
                 }
@@ -616,37 +619,28 @@ fn queue(
             }
         }
     }
+    // Re-check after backpressure `pump()` (which may have cancelled or completed the engine,
+    // clearing/draining the queue so the while loop exited cleanly).
+    if shared.cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
+    if core.is_finished() {
+        return Err(FINISHED.into());
+    }
 
     // Re-lookup and re-validate gate state *after* backpressure `pump()` (which may have invoked
-    // callbacks that created or opened this gate).
+    // callbacks that created or opened this gate or queued gated jobs on sibling engines).
     let gate = match &o.gate {
         None => None,
         Some(name) => {
+            validate_gate_capacity(
+                shared,
+                core,
+                kind,
+                name,
+                shared.slots.as_ref().map(|s| s.capacity()),
+            )?;
             let mut gates = lock(&core.gates);
-            if let Some(existing) = gates.get(name)
-                && existing.is_opening()
-            {
-                return Err(format!("gate '{name}' is already open").into());
-            }
-            let unopened_total: usize = gates
-                .values()
-                .filter(|g| !g.is_opening())
-                .map(|g| g.active())
-                .sum();
-            if let Some(cap) = shared.slots.as_ref().map(|s| s.capacity())
-                && unopened_total + 1 > cap
-            {
-                return Err(format!(
-                    "You have queued more gated requests than the pool allows in flight (max_concurrent {cap}), so your run will deadlock"
-                )
-                .into());
-            }
-            if kind == EngineKind::Threaded && unopened_total + 1 > core.cfg.concurrent_connections
-            {
-                return Err(
-                    "You have queued more gated requests than concurrent_connections, so your run will deadlock".into(),
-                );
-            }
             match gates.get(name).cloned() {
                 Some(gate) => {
                     gate.add_waiter();
@@ -998,7 +992,7 @@ fn register_request(engine: &mut Engine) {
         });
 }
 
-fn register_values(engine: &mut Engine, extra: &[(String, Arc<str>)]) {
+fn register_values(engine: &mut Engine, shared: &Arc<RunShared>, extra: &[(String, Arc<str>)]) {
     engine.register_type_with_name::<TableHandle>("Table");
     engine.register_fn("add", |t: &mut TableHandle, req: ReqHandle| {
         if let Some(sink) = &t.0.sink {
@@ -1033,11 +1027,15 @@ fn register_values(engine: &mut Engine, extra: &[(String, Arc<str>)]) {
         });
     }
 
+    let cancel = shared.cancel.clone();
     engine
         .register_type_with_name::<BruteforceHandle>("Bruteforce")
         .register_fn(
             "generate",
-            |_: &mut BruteforceHandle, seed: i64, count: i64| -> Fallible<Map> {
+            move |_: &mut BruteforceHandle, seed: i64, count: i64| -> Fallible<Map> {
+                if cancel.is_cancelled() {
+                    return Err(CANCELLED.into());
+                }
                 let (Ok(seed), Ok(count)) = (u64::try_from(seed), u64::try_from(count)) else {
                     return Err("bruteforce.generate: seed and count must be >= 0".into());
                 };
@@ -1046,9 +1044,15 @@ fn register_values(engine: &mut Engine, extra: &[(String, Arc<str>)]) {
                         format!("bruteforce.generate: count is at most {MAX_GENERATE}").into(),
                     );
                 }
-                let (next, words) = bruteforce::generate(seed, count);
+                let (next, words) = bruteforce::generate_cancellable(seed, count, &cancel);
+                if cancel.is_cancelled() {
+                    return Err(CANCELLED.into());
+                }
                 let mut map = Map::new();
-                map.insert("next".into(), Dynamic::from_int(next as i64));
+                map.insert(
+                    "next".into(),
+                    Dynamic::from_int(i64::try_from(next).unwrap_or(i64::MAX)),
+                );
                 map.insert(
                     "words".into(),
                     words
@@ -1083,7 +1087,17 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
         move |ctx: NativeCallContext, e: EngineHandle, template: ImmutableString| -> Fallible<()> {
             let mut seed = 0;
             loop {
-                let (next, words) = bruteforce::generate(seed, 5000);
+                let (next, words) = bruteforce::generate_cancellable(seed, 5000, &s.cancel);
+                if s.cancel.is_cancelled() {
+                    return if e.0.is_finished() {
+                        Ok(())
+                    } else {
+                        Err(CANCELLED.into())
+                    };
+                }
+                if words.is_empty() {
+                    return Ok(());
+                }
                 seed = next;
                 for word in words {
                     if let Err(err) = queue(
@@ -1191,11 +1205,20 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
     });
 }
 
-/// `randstr(len, digits)` refusing a `len` above `max_len` (`0` = no limit).
-fn randstr(len: i64, digits: bool, max_len: usize) -> Fallible<String> {
-    let len = len.max(0) as usize;
-    if max_len > 0 && len > max_len {
-        return Err(format!("randstr: len {len} exceeds the limit of {max_len}").into());
+/// Unconditional ceiling on `randstr(len)` matching Rhai's 16 MiB `max_string_size`.
+const MAX_RANDSTR_LEN: usize = 16 << 20;
+
+/// `randstr(len, digits)` refusing a `len` above the effective limit (`max_len` capped at
+/// [`MAX_RANDSTR_LEN`], or [`MAX_RANDSTR_LEN`] when `max_len == 0`).
+pub(super) fn randstr(len: i64, digits: bool, max_len: usize) -> Fallible<String> {
+    let len = usize::try_from(len.max(0)).unwrap_or(usize::MAX);
+    let cap = if max_len > 0 {
+        max_len.min(MAX_RANDSTR_LEN)
+    } else {
+        MAX_RANDSTR_LEN
+    };
+    if len > cap {
+        return Err(format!("randstr: len {len} exceeds the limit of {cap}").into());
     }
     Ok(random_string(len, digits))
 }

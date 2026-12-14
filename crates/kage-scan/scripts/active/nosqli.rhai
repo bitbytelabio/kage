@@ -20,18 +20,62 @@ fn nosql_error(body) {
     ""
 }
 
-// `query` with the first pair named `name` replaced by `name<suffix>=<value>`.
-fn rewrite(query, name, suffix, value) {
-    let res = [];
-    let done = false;
-    for it in query.split("&") {
-        let kv = it.split("=");
-        if !done && kv.len() > 0 && url_decode(kv[0]) == name {
-            res.push(url_encode(name) + suffix + "=" + value);
-            done = true;
-        } else if it != "" {
-            res.push(it);
+// 1-based occurrence index encoded in `p.id` (`<kind>:<name>` → 1, `<kind>:<name>#<k>` → k).
+fn point_occ(p) {
+    let base = p.kind + ":" + p.name;
+    if p.id.starts_with(base + "#") {
+        let rest = p.id.sub_string(base.len() + 1);
+        if regex_is_match("^[1-9][0-9]*$", rest) {
+            return parse_int(rest);
         }
+    }
+    1
+}
+
+// Encodes a JSON point's original value for `{"$eq": <val>}` preserving its JSON token type.
+fn json_orig(p) {
+    let orig = p.value;
+    if "json_string" in p && type_of(p.json_string) == "bool" {
+        if p.json_string {
+            return json_encode(orig);
+        }
+        return orig;
+    }
+    // Fallback when `p.json_string` is absent: keep only valid RFC 8259 numbers, booleans and
+    // null unquoted (rejecting leading zeros such as "01234" or "-01", which are JSON strings).
+    if orig == "true" || orig == "false" || orig == "null"
+        || regex_is_match("^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$", orig)
+    {
+        orig
+    } else {
+        json_encode(orig)
+    }
+}
+
+// `query` with the `occ`-th (1-based) pair named `name` replaced by `name<suffix>=<value>`.
+fn rewrite(query, name, occ, suffix, value) {
+    let res = [];
+    let seen = 0;
+    for it in query.split("&") {
+        if it == "" {
+            continue;
+        }
+        let kv = it.split("=");
+        let decoded = "";
+        try {
+            decoded = url_decode(kv[0]);
+        } catch {
+            res.push(it);
+            continue;
+        }
+        if decoded == name {
+            seen += 1;
+            if seen == occ {
+                res.push(url_encode(name) + suffix + "=" + value);
+                continue;
+            }
+        }
+        res.push(it);
     }
     kg_join(res, "&")
 }
@@ -39,26 +83,27 @@ fn rewrite(query, name, suffix, value) {
 // "" when the operator probes look like injection, else a description of what they showed.
 fn operator_hit(ex, base, p, t) {
     let orig = p.value;
-    let numeric = regex_is_match("^-?[0-9]+(\\.[0-9]+)?$", orig);
     let ne = ();
     let eqr = ();
     let eqo = ();
     if p.kind == "json" && !p.id.contains(">") {
-        let o = if numeric { orig } else { json_encode(orig) };
+        let o = json_orig(p);
         ne = scan.probe(ex.id, p.id, "{\"$ne\":\"" + t + "\"}", #{raw: true});
         eqr = scan.probe(ex.id, p.id, "{\"$eq\":\"" + t + "b\"}", #{raw: true});
         eqo = scan.probe(ex.id, p.id, "{\"$eq\":" + o + "}", #{raw: true});
-    } else if p.id == "query:" + p.name {
+    } else if p.kind == "query" && !p.id.contains(">") {
         let qs = kg_query(ex);
         let path = kg_path(ex) + "?";
-        ne = scan.probe(ex.id, "", "", #{path: path + rewrite(qs, p.name, "%5B%24ne%5D", t)});
-        eqr = scan.probe(ex.id, "", "", #{path: path + rewrite(qs, p.name, "%5B%24eq%5D", t + "b")});
-        eqo = scan.probe(ex.id, "", "", #{path: path + rewrite(qs, p.name, "%5B%24eq%5D", url_encode(orig))});
+        let occ = point_occ(p);
+        ne = scan.probe(ex.id, "", "", #{path: path + rewrite(qs, p.name, occ, "%5B%24ne%5D", t)});
+        eqr = scan.probe(ex.id, "", "", #{path: path + rewrite(qs, p.name, occ, "%5B%24eq%5D", t + "b")});
+        eqo = scan.probe(ex.id, "", "", #{path: path + rewrite(qs, p.name, occ, "%5B%24eq%5D", url_encode(orig))});
     } else if p.kind == "form" && !p.id.contains(">") {
         let body = history.request(ex.id).body;
-        ne = scan.probe(ex.id, "", "", #{body: rewrite(body, p.name, "%5B%24ne%5D", t)});
-        eqr = scan.probe(ex.id, "", "", #{body: rewrite(body, p.name, "%5B%24eq%5D", t + "b")});
-        eqo = scan.probe(ex.id, "", "", #{body: rewrite(body, p.name, "%5B%24eq%5D", url_encode(orig))});
+        let occ = point_occ(p);
+        ne = scan.probe(ex.id, "", "", #{body: rewrite(body, p.name, occ, "%5B%24ne%5D", t)});
+        eqr = scan.probe(ex.id, "", "", #{body: rewrite(body, p.name, occ, "%5B%24eq%5D", t + "b")});
+        eqo = scan.probe(ex.id, "", "", #{body: rewrite(body, p.name, occ, "%5B%24eq%5D", url_encode(orig))});
     }
     if type_of(ne) != "map" {
         return ();

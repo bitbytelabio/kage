@@ -115,7 +115,7 @@ const STATE_JS: &str = r#"(() => {
   const text = (el) => (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 40);
   const links = new Set();
   for (const a of document.querySelectorAll('a[href], area[href], iframe[src], frame[src]')) {
-    try { const u = new URL(a.href || a.src, location.href); if (u.protocol.startsWith('http')) { u.hash = ''; links.add(u.href); } } catch (e) {}
+    try { const u = new URL(a.href || a.src, location.href); if (u.protocol === 'http:' || u.protocol === 'https:') { u.hash = ''; links.add(u.href); } } catch (e) {}
   }
   const sig = [];
   const actions = [];
@@ -176,8 +176,8 @@ struct Shared {
     /// Detached CDP session IDs; prevents a racing `paused()` task from leaking a permit after
     /// `Target.detachedFromTarget` already ran `forget_session`.
     detached_sessions: HashSet<String>,
-    /// A send was refused for the request budget.
-    budget_out: bool,
+    /// The first request-budget refusal message.
+    budget_error: Option<String>,
 }
 
 impl Shared {
@@ -283,9 +283,9 @@ impl CrawlPage {
         self.job.as_ref().map_or(Duration::ZERO, |j| j.paused_for())
     }
 
-    /// Whether a send was refused for the request budget.
-    pub(super) fn budget_spent(&self) -> bool {
-        lock(&self.shared).budget_out
+    /// The request-budget error if a send was refused for the session budget.
+    pub(super) fn budget_error(&self) -> Option<String> {
+        lock(&self.shared).budget_error.clone()
     }
 
     /// Navigates to `url` and settles; the final URL, main-document status and title.
@@ -339,12 +339,7 @@ impl CrawlPage {
         Ok(PageState {
             url: v["url"].as_str().unwrap_or_default().to_owned(),
             key,
-            links: v["links"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s.as_str().and_then(|s| Url::parse(s).ok()))
-                .collect(),
+            links: parse_http_links(&v["links"]),
             actions: serde_json::from_value(v["actions"].clone()).unwrap_or_default(),
         })
     }
@@ -911,7 +906,12 @@ async fn paused(
         // An event stream is long-lived (no pool slot), but it is still a send of the session:
         // budgeted, and sent as its persona.
         if allowed(&url) && kind == "EventSource" {
-            if let Err(e) = super::http::spend(&cx, 1) {
+            if let Err(e) = super::http::spend_async(&cx, 1).await {
+                if e.exit == kage_rpc::exit::BUDGET {
+                    lock(&shared)
+                        .budget_error
+                        .get_or_insert_with(|| e.message.clone());
+                }
                 return fail(e.message).await;
             }
             if let Some(key) = &persona {
@@ -929,6 +929,7 @@ async fn paused(
                 {
                     return pass(Some(headers), None).await;
                 }
+                return fail(format!("persona {key} not found")).await;
             }
         }
         return pass(None, None).await;
@@ -938,27 +939,36 @@ async fn paused(
     {
         return fail(e.message).await;
     }
-    if let Err(e) = super::http::spend(&cx, 1) {
-        if e.exit == kage_rpc::exit::BUDGET {
-            lock(&shared).budget_out = true;
-        }
-        return fail(e.message).await;
-    }
     let host = url.host_str().unwrap_or_default().to_owned();
     let pool_name = cx.job.as_ref().map_or("default", |j| j.pool.as_str());
+    let pool = match cx.d.pools.get(pool_name) {
+        Ok(pool) => pool,
+        Err(e) => return fail(e.message).await,
+    };
     // The slot is held until the request finishes (`loadingFinished|Failed`).
     // Pace before taking the pool slot so pacer waits do not hold a concurrency permit.
     let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
-    cx.d.pacer.acquire(&host, rps).await;
-    let permit = match cx.d.pools.get(pool_name) {
-        Ok(pool) => match pool.acquire(&host, cx.job.as_deref()).await {
-            Ok(permit) => permit,
-            Err(e) => return fail(e.message).await,
-        },
+    if let Err(e) = cx.d.pacer.acquire_ctl(&host, rps, cx.job.as_deref()).await {
+        return fail(e.message).await;
+    }
+    let permit = match pool.acquire(&host, cx.job.as_deref()).await {
+        Ok(permit) => permit,
         Err(e) => return fail(e.message).await,
     };
-    // Without a network id, held until the request is let go below. If the session detached
-    // while we were acquiring the permit, drop it immediately instead of leaking it.
+    // If the session detached while we were acquiring the permit, drop it without spending budget.
+    if lock(&shared).detached_sessions.contains(&sid) {
+        return;
+    }
+    if let Err(e) = super::http::spend_async(&cx, 1).await {
+        if e.exit == kage_rpc::exit::BUDGET {
+            lock(&shared)
+                .budget_error
+                .get_or_insert_with(|| e.message.clone());
+        }
+        return fail(e.message).await;
+    }
+    // Without a network id, held until the request is let go below. Re-check detached_sessions
+    // in case the session detached while spend_async was running.
     let _held = match &net_key {
         Some(k) => {
             let mut s = lock(&shared);
@@ -987,7 +997,10 @@ async fn paused(
     {
         pass(Some(headers), net_key).await;
     } else {
-        pass(None, net_key).await;
+        if let Some(k) = &net_key {
+            lock(&shared).permits.remove(k);
+        }
+        fail(format!("persona {key} not found")).await;
     }
 }
 
@@ -1023,8 +1036,8 @@ const MAX_NAVIGATION_URL: usize = 2048;
 /// Hooks DOM sinks before any page script runs; `__KG_TOK__` is the canary (a JSON string).
 /// Hits go to `window["__kg_trace_" + TOK]`: `{sink, arg (≤ 300 chars), tainted}`.
 const TRACE_INIT_JS: &str = r#"(() => { const TOK = __KG_TOK__, KEY = '__kg_trace_' + TOK; if (window[KEY]) return;
- const hits = []; Object.defineProperty(window, KEY, {value: hits});
- const rec = (sink, v) => { try { const a = String(v); if (hits.length < 200) hits.push({sink, arg: a.slice(0, 300), tainted: a.includes(TOK)}); } catch (e) {} };
+ const th = [], uh = []; Object.defineProperty(window, KEY, {get() { return th.concat(uh); }});
+ const rec = (sink, v) => { try { const a = String(v), idx = a.indexOf(TOK), t = idx >= 0, dst = t ? th : uh; if (dst.length < 200) { const start = t ? Math.max(0, idx - 120) : 0; dst.push({sink, arg: a.slice(start, start + 300), tainted: t}); } } catch (e) {} };
  const setter = (P, prop, sink) => { const d = Object.getOwnPropertyDescriptor(P, prop); if (d && d.set) Object.defineProperty(P, prop, {...d, set(v) { rec(sink, v); return d.set.call(this, v); }}); };
  setter(Element.prototype, 'innerHTML', 'innerHTML'); setter(ShadowRoot.prototype, 'innerHTML', 'innerHTML');
  setter(Element.prototype, 'outerHTML', 'outerHTML'); setter(HTMLIFrameElement.prototype, 'srcdoc', 'srcdoc');
@@ -1071,6 +1084,59 @@ pub(super) fn valid_trace_token(tok: &str) -> Result<(), CallError> {
 /// `s`, at most `n` characters.
 fn clip(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+/// Parses an array of URL strings, keeping only `http`/`https` URLs with fragments stripped.
+pub(super) fn parse_http_links(v: &Value) -> Vec<Url> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().and_then(|s| Url::parse(s).ok()))
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|mut u| {
+            u.set_fragment(None);
+            u
+        })
+        .collect()
+}
+
+/// Combines JS sink hits (`raw`) and CDP navigations (`navs`, skipping the initial load),
+/// prioritizing tainted hits, then untainted navigations, then untainted JS hits, capped at
+/// [`MAX_HITS`].
+fn merge_trace_hits(raw: &[Value], navs: &[String], tok: &str) -> Vec<Value> {
+    let mut tainted_hits = Vec::new();
+    let mut untainted_navs = Vec::new();
+    let mut untainted_js = Vec::new();
+    for h in raw.iter().take(2 * MAX_HITS) {
+        let Some(sink) = h["sink"].as_str() else {
+            continue;
+        };
+        let Some(arg) = h["arg"].as_str() else {
+            continue;
+        };
+        let sink = clip(sink, 32);
+        let arg = clip(arg, MAX_HIT_ARG);
+        let tainted = arg.contains(tok);
+        let hit = json!({"sink": sink, "arg": arg, "tainted": tainted});
+        if tainted {
+            tainted_hits.push(hit);
+        } else {
+            untainted_js.push(hit);
+        }
+    }
+    for u in navs.iter().skip(1) {
+        let tainted = u.contains(tok);
+        let hit = json!({"sink": "navigate", "arg": clip(u, MAX_HIT_ARG), "tainted": tainted});
+        if tainted {
+            tainted_hits.push(hit);
+        } else {
+            untainted_navs.push(hit);
+        }
+    }
+    tainted_hits.extend(untainted_navs);
+    tainted_hits.extend(untainted_js);
+    tainted_hits.truncate(MAX_HITS);
+    tainted_hits
 }
 
 /// Loads `url` in a fresh context of `profile` with DOM sink hooks; the page never leaves
@@ -1131,24 +1197,9 @@ async fn trace_page(
         .ok()
         .and_then(|v| v.as_str().and_then(|s| serde_json::from_str(s).ok()))
         .unwrap_or_default();
-    let mut hits: Vec<Value> = raw
-        .iter()
-        .take(MAX_HITS)
-        .filter_map(|h| {
-            let sink = clip(h["sink"].as_str()?, 32);
-            let arg = clip(h["arg"].as_str()?, MAX_HIT_ARG);
-            let tainted = arg.contains(tok);
-            Some(json!({"sink": sink, "arg": arg, "tainted": tainted}))
-        })
-        .collect();
     let mut navs = navs;
     navs.extend(page.take_navigations());
-    for u in navs.iter().skip(1) {
-        hits.push(
-            json!({"sink": "navigate", "arg": clip(u, MAX_HIT_ARG), "tainted": u.contains(tok)}),
-        );
-    }
-    hits.truncate(MAX_HITS);
+    let hits = merge_trace_hits(&raw, &navs, tok);
     let final_url = page
         .eval("location.href")
         .await
@@ -1189,5 +1240,71 @@ mod tests {
         s.inflight.insert(req_key("s2", "1"));
         s.forget_session("s1");
         assert_eq!(s.inflight, HashSet::from([req_key("s2", "1")]));
+    }
+
+    #[test]
+    fn merge_trace_hits_prioritizes_tainted_and_navs_across_double_cap() {
+        let tok = "kgTok999";
+        let mut raw: Vec<Value> = (0..MAX_HITS)
+            .map(|i| json!({"sink": "innerHTML", "arg": format!("boot-{i}")}))
+            .collect();
+        // Tainted JS hits past MAX_HITS (within 2 * MAX_HITS) must still be read and kept first.
+        raw.push(json!({"sink": "innerHTML", "arg": format!("prefix <img src=x data={tok}>")}));
+        raw.push(json!({"sink": "eval", "arg": format!("alert('{tok}')")}));
+
+        // Initial load + untainted nav + tainted nav whose token sits past char 300.
+        let long_tainted_nav = format!("https://kage-redirect.example/{}/{tok}", "a".repeat(350));
+        let navs = vec![
+            "https://target.test/start".to_owned(),
+            "https://target.test/other".to_owned(),
+            long_tainted_nav,
+        ];
+        let hits = merge_trace_hits(&raw, &navs, tok);
+        assert_eq!(hits.len(), MAX_HITS);
+        // First 3 hits must be the 3 tainted hits (2 JS + 1 navigate).
+        assert_eq!(hits[0]["tainted"], json!(true));
+        assert_eq!(hits[0]["sink"], json!("innerHTML"));
+        assert_eq!(hits[1]["tainted"], json!(true));
+        assert_eq!(hits[1]["sink"], json!("eval"));
+        assert_eq!(hits[2]["tainted"], json!(true));
+        assert_eq!(hits[2]["sink"], json!("navigate"));
+        assert!(
+            hits[2]["arg"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://kage-redirect.example/")
+        );
+        // Untainted navigate precedes untainted JS hits.
+        assert_eq!(hits[3]["tainted"], json!(false));
+        assert_eq!(hits[3]["sink"], json!("navigate"));
+        assert_eq!(hits[3]["arg"], json!("https://target.test/other"));
+        // Remaining 196 are untainted JS hits.
+        assert_eq!(hits[4]["tainted"], json!(false));
+        assert_eq!(hits[4]["sink"], json!("innerHTML"));
+    }
+
+    #[test]
+    fn trace_init_js_splits_tainted_buckets_and_centers_window() {
+        assert!(TRACE_INIT_JS.contains("const th = [], uh = []"));
+        assert!(TRACE_INIT_JS.contains("th.concat(uh)"));
+        assert!(TRACE_INIT_JS.contains("Math.max(0, idx - 120)"));
+    }
+
+    #[test]
+    fn parse_http_links_filters_non_http_schemes_and_strips_fragments() {
+        let v = json!([
+            "https://a.test/page#frag",
+            "http://a.test/other",
+            "ftp://a.test/file",
+            "javascript:alert(1)",
+            "mailto:x@y",
+            "data:text/html,hi",
+            "not a url"
+        ]);
+        let urls: Vec<String> = parse_http_links(&v)
+            .into_iter()
+            .map(|u| u.to_string())
+            .collect();
+        assert_eq!(urls, vec!["https://a.test/page", "http://a.test/other"]);
     }
 }

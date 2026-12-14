@@ -17,8 +17,9 @@ use crate::store::sqlite_pool::{
     DbError, TextBytes, TxGuard, row_bytes, row_opt_string, row_string,
 };
 use crate::store::{
-    BLOB_REF_RE, Traffic, create_dir_0700, enforce_mode_0600, enforce_mode_0700,
-    is_valid_blob_hash, opt_nonempty, sha256_hex, write_file_0600,
+    BLOB_REF_RE, MAX_INDEX_BODY, Traffic, clip_bytes, create_dir_0700, enforce_mode_0600,
+    enforce_mode_0700, head_header, is_binary_body, is_valid_blob_hash, opt_nonempty, sha256_hex,
+    write_file_0600,
 };
 
 const ARCHIVE_VERSION_V1: i32 = 1;
@@ -133,18 +134,31 @@ impl Traffic {
         self.export_matching(&format!("lower(host) IN ({placeholders})"), &args, dir)
     }
 
+    /// Writes a snapshot of every recorded exchange (`traffic.json` + `blobs/*.bin`) to `dir`.
+    pub fn export_all(&self, dir: &Path) -> Result<i64> {
+        self.flush();
+        create_dir_0700(&dir.join("blobs"))?;
+        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        self.export_matching("1=1", &[], dir)
+    }
+
     /// Writes a snapshot of exchanges by id (unknown ids are skipped) to `dir`.
     pub fn export_ids(&self, ids: &[String], dir: &Path) -> Result<i64> {
         self.flush();
         create_dir_0700(&dir.join("blobs"))?;
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = HashSet::with_capacity(ids.len());
+        let unique: Vec<&String> = ids
+            .iter()
+            .filter(|id| !id.is_empty() && seen.insert(id.as_str()))
+            .collect();
         let mut out = 0;
         // SQLite caps bound parameters: export in chunks merged into one snapshot.
         let mut all: Vec<ArchiveExchange> = Vec::new();
         let mut blobs: Vec<String> = Vec::new();
-        for chunk in ids.chunks(500) {
+        for chunk in unique.chunks(500) {
             let placeholders = vec!["?"; chunk.len()].join(",");
-            let args: Vec<&dyn ToSql> = chunk.iter().map(|h| h as &dyn ToSql).collect();
+            let args: Vec<&dyn ToSql> = chunk.iter().map(|&h| h as &dyn ToSql).collect();
             let tmp = dir.join(".chunk");
             create_dir_0700(&tmp.join("blobs"))?;
             out += self.export_matching(&format!("id IN ({placeholders})"), &args, &tmp)?;
@@ -415,17 +429,10 @@ impl Traffic {
                     params![item.id],
                     |r| r.get(0),
                 )?;
-                let req_idx = if crate::store::is_binary_body("", &item.req_body) {
-                    String::new()
-                } else {
-                    String::from_utf8_lossy(&item.req_body).into_owned()
-                };
-                let resp_idx = if crate::store::is_binary_body(&item.content_type, &item.resp_body)
-                {
-                    String::new()
-                } else {
-                    String::from_utf8_lossy(&item.resp_body).into_owned()
-                };
+                let req_ct = head_header(&item.req_head, "Content-Type");
+                let req_idx = self.archive_fts_body(&req_ct, &item.req_body, &item.req_blob)?;
+                let resp_idx =
+                    self.archive_fts_body(&item.content_type, &item.resp_body, &item.resp_blob)?;
                 let content = [
                     item.url.as_str(),
                     item.req_head.as_str(),
@@ -443,6 +450,30 @@ impl Traffic {
         }
         tx.commit()?;
         Ok(imported)
+    }
+
+    /// Text slice indexed into `ex_fts` for an archived body: reads up to `MAX_INDEX_BODY`
+    /// from the spilled blob when present, otherwise clips the inline body, skipping binary.
+    fn archive_fts_body(
+        &self,
+        content_type: &str,
+        inline: &[u8],
+        blob_hash: &str,
+    ) -> Result<String> {
+        if is_binary_body(content_type, &[]) {
+            return Ok(String::new());
+        }
+        if !blob_hash.is_empty() {
+            let (data, _) = self.blob_range(blob_hash, 0, MAX_INDEX_BODY as i64)?;
+            if is_binary_body(content_type, &data) {
+                return Ok(String::new());
+            }
+            return Ok(String::from_utf8_lossy(&data).into_owned());
+        }
+        if inline.is_empty() || is_binary_body(content_type, inline) {
+            return Ok(String::new());
+        }
+        Ok(String::from_utf8_lossy(clip_bytes(inline, MAX_INDEX_BODY)).into_owned())
     }
 }
 
@@ -518,4 +549,132 @@ fn split_legacy_http_for_archive(raw: &[u8]) -> (String, Vec<u8>, String) {
         body_bytes.to_vec(),
         blob,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::external::RawExchange;
+    use crate::{PageQuery, TrafficOptions};
+
+    #[test]
+    fn import_archive_indexes_spilled_text_blobs_and_skips_binary() {
+        let base = std::env::temp_dir().join(format!("kage-arch-fts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        let pack_dir = base.join("pack");
+
+        let tr1 = Traffic::open(&src_dir, TrafficOptions::new("")).expect("open src");
+        // Bodies > 256 KiB spill to blobs; unique needles placed well past the 8 KiB preview.
+        let mut req_body = "a".repeat(270_000);
+        req_body.push_str("NEEDLE_SPILLED_REQ_BODY_99");
+        let mut resp_body = "b".repeat(270_000);
+        resp_body.push_str("NEEDLE_SPILLED_RESP_BODY_88");
+        tr1.record_raw(RawExchange {
+            method: "POST".to_owned(),
+            url: "https://fts.test/big".to_owned(),
+            status: 200,
+            request_headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+            request_body: req_body.into_bytes(),
+            response_headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+            response_body: resp_body.into_bytes(),
+            ..RawExchange::default()
+        })
+        .expect("record text");
+
+        let mut bin_req = "c".repeat(270_000);
+        bin_req.push_str("NEEDLE_BINARY_REQ_SHOULD_NOT_INDEX");
+        tr1.record_raw(RawExchange {
+            method: "POST".to_owned(),
+            url: "https://fts.test/bin".to_owned(),
+            status: 200,
+            request_headers: vec![(
+                "Content-Type".to_owned(),
+                "application/octet-stream".to_owned(),
+            )],
+            request_body: bin_req.into_bytes(),
+            response_headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+            response_body: b"ok".to_vec(),
+            ..RawExchange::default()
+        })
+        .expect("record binary");
+
+        assert_eq!(tr1.export_all(&pack_dir).expect("export_all"), 2);
+
+        let tr2 = Traffic::open(&dst_dir, TrafficOptions::new("")).expect("open dst");
+        assert_eq!(tr2.import_archive(&pack_dir).expect("import"), 2);
+
+        let find = |needle: &str| {
+            tr2.list(
+                &PageQuery {
+                    query: needle.to_owned(),
+                    ..PageQuery::default()
+                },
+                None,
+                10,
+            )
+            .expect("list")
+            .rows
+        };
+        assert_eq!(find("NEEDLE_SPILLED_REQ_BODY_99").len(), 1);
+        assert_eq!(find("NEEDLE_SPILLED_RESP_BODY_88").len(), 1);
+        assert!(find("NEEDLE_BINARY_REQ_SHOULD_NOT_INDEX").is_empty());
+
+        tr1.close().expect("close src");
+        tr2.close().expect("close dst");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_ids_deduplicates_across_chunks_and_export_all_covers_all_hosts() {
+        let base = std::env::temp_dir().join(format!("kage-arch-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let ids_dir = base.join("ids");
+        let all_dir = base.join("all");
+
+        let tr = Traffic::open(&src_dir, TrafficOptions::new("")).expect("open");
+        let id1 = tr
+            .record_raw(RawExchange {
+                method: "GET".to_owned(),
+                url: "https://a.test/1".to_owned(),
+                status: 200,
+                ..RawExchange::default()
+            })
+            .expect("rec 1");
+        let id2 = tr
+            .record_raw(RawExchange {
+                method: "GET".to_owned(),
+                url: "https://b.test/2".to_owned(),
+                status: 200,
+                ..RawExchange::default()
+            })
+            .expect("rec 2");
+
+        // Place `id1` in both chunk 0 (index 0) and chunk 1 (index 500).
+        let mut ids = vec![id1.clone()];
+        for i in 0..499 {
+            ids.push(format!("missing-{i}"));
+        }
+        ids.push(id1.clone());
+        ids.push(id2.clone());
+
+        let count = tr.export_ids(&ids, &ids_dir).expect("export_ids");
+        assert_eq!(count, 2);
+        let snap: ArchiveSnapshot =
+            serde_json::from_slice(&fs::read(ids_dir.join("traffic.json")).expect("read"))
+                .expect("decode");
+        let exported_ids: Vec<String> = snap
+            .exchanges
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(exported_ids, vec![id1, id2]);
+
+        assert_eq!(tr.export_all(&all_dir).expect("export_all"), 2);
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

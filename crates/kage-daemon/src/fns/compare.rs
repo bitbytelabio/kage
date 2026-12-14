@@ -109,6 +109,32 @@ fn side(a: &Args<'_>, k: &str, b64: bool) -> Result<Vec<u8>, CallError> {
     Ok(bytes)
 }
 
+/// Validates and normalizes `x` and `y` according to `unit` (`line`, `word`, `byte`) and `ignore`.
+fn prepare_sides<'a>(
+    x: &'a [u8],
+    y: &'a [u8],
+    unit: &str,
+    ignore: Ignore,
+) -> Result<(Unit, Cow<'a, str>, Cow<'a, str>), CallError> {
+    let utf8_err = || {
+        CallError::usage("input is not valid UTF-8; use unit=byte for binary data")
+            .with_hint("unit: \"byte\"")
+    };
+    match unit {
+        "byte" if ignore.any() => Err(CallError::usage("ignore options do not apply to unit=byte")),
+        "byte" => Ok((Unit::Line, hex_lines(x).into(), hex_lines(y).into())),
+        u => {
+            let xs = std::str::from_utf8(x).map_err(|_| utf8_err())?;
+            let ys = std::str::from_utf8(y).map_err(|_| utf8_err())?;
+            Ok((
+                if u == "word" { Unit::Word } else { Unit::Line },
+                ignore.apply(Cow::Borrowed(xs)),
+                ignore.apply(Cow::Borrowed(ys)),
+            ))
+        }
+    }
+}
+
 pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("compare.text", Effect::Reads)
@@ -137,18 +163,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                     case: a.bool("ignore_case")?,
                     headers: a.bool("ignore_headers")?,
                 };
-                let (unit, x_text, y_text): (_, Cow<'_, str>, Cow<'_, str>) =
-                    match a.str_or("unit", "line").as_str() {
-                        "byte" if ignore.any() => {
-                            return Err(CallError::usage("ignore options do not apply to unit=byte"));
-                        }
-                        "byte" => (Unit::Line, hex_lines(&x).into(), hex_lines(&y).into()),
-                        u => (
-                            if u == "word" { Unit::Word } else { Unit::Line },
-                            ignore.apply(String::from_utf8_lossy(&x)),
-                            ignore.apply(String::from_utf8_lossy(&y)),
-                        ),
-                    };
+                let (unit, x_text, y_text) =
+                    prepare_sides(&x, &y, &a.str_or("unit", "line"), ignore)?;
                 let td = text_diff(&x_text, &y_text, unit, context, MAX_HUNKS);
                 let mut out = serde_json::to_value(&td).map_err(|e| CallError::runtime(e.to_string()))?;
                 out["a_len"] = json!(x.len());
@@ -204,5 +220,45 @@ mod tests {
         assert!(!equal(x, y, Ignore::default()));
         assert!(equal(x, y, headers));
         assert!(equal("h: 1\n\nx", "h: 2\n\nx", headers), "LF heads too");
+    }
+
+    #[test]
+    fn line_and_word_modes_reject_invalid_utf8_with_byte_hint() {
+        for mode in ["line", "word"] {
+            for (a, b) in [
+                (&b"\x80"[..], &b"\xff"[..]),
+                (&b"hello"[..], &b"\xff"[..]),
+                (&b"\x80"[..], &b"hello"[..]),
+            ] {
+                let err = prepare_sides(a, b, mode, Ignore::default())
+                    .expect_err("invalid UTF-8 must be rejected");
+                assert_eq!(err.code, "usage");
+                assert_eq!(
+                    err.message,
+                    "input is not valid UTF-8; use unit=byte for binary data"
+                );
+                assert_eq!(err.hint, "unit: \"byte\"");
+            }
+        }
+        let (unit, x, y) =
+            prepare_sides(b"\x80", b"\xff", "byte", Ignore::default()).expect("byte mode");
+        let td = text_diff(&x, &y, unit, 3, MAX_HUNKS);
+        assert!(!td.equal, "distinct binary bytes must not compare equal");
+
+        let (unit, x, y) =
+            prepare_sides(b"hello", b"hello", "line", Ignore::default()).expect("valid utf8");
+        assert!(text_diff(&x, &y, unit, 3, MAX_HUNKS).equal);
+
+        let err = prepare_sides(
+            b"\x80",
+            b"\xff",
+            "byte",
+            Ignore {
+                ws: true,
+                ..Ignore::default()
+            },
+        )
+        .expect_err("ignore options rejected for byte");
+        assert_eq!(err.code, "usage");
     }
 }

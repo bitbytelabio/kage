@@ -36,16 +36,18 @@ impl ScopeMgr {
             file: Mutex::new(file),
             traffic,
         };
-        if let Err(e) = mgr.install() {
-            warn!(err = %e, "[kaged] scope rules invalid; scope unset");
-            let _ = mgr.traffic.set_scope(None);
+        {
+            let f = mgr.file.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = mgr.install_locked(&f) {
+                warn!(err = %e, "[kaged] scope rules invalid; scope unset");
+                let _ = mgr.traffic.set_scope(None);
+            }
         }
         mgr
     }
 
-    fn install(&self) -> Result<i64, CallError> {
-        let file = self.file.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let rules = ScopeRules::parse(&file).map_err(|errs| {
+    fn parse_rules(file: &ScopeFile) -> Result<Option<ScopeRules>, CallError> {
+        let rules = ScopeRules::parse(file).map_err(|errs| {
             CallError::usage(
                 errs.iter()
                     .map(ToString::to_string)
@@ -53,7 +55,11 @@ impl ScopeMgr {
                     .join("; "),
             )
         })?;
-        let rules = (!file.include.is_empty() || !file.exclude.is_empty()).then_some(rules);
+        Ok((!file.include.is_empty() || !file.exclude.is_empty()).then_some(rules))
+    }
+
+    fn install_locked(&self, file: &ScopeFile) -> Result<i64, CallError> {
+        let rules = Self::parse_rules(file)?;
         self.traffic
             .set_scope(rules)
             .map_err(|e| CallError::runtime(e.to_string()))
@@ -85,7 +91,7 @@ impl ScopeMgr {
         if add {
             ScopeRules::validate(rule).map_err(|e| CallError::usage(e.to_string()))?;
         }
-        {
+        let epoch = {
             let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
             if f.locked {
                 return Err(CallError::new(
@@ -94,9 +100,10 @@ impl ScopeMgr {
                     4,
                 ));
             }
+            let mut next = f.clone();
             let v = match list {
-                RuleList::Include => &mut f.include,
-                RuleList::Exclude => &mut f.exclude,
+                RuleList::Include => &mut next.include,
+                RuleList::Exclude => &mut next.exclude,
             };
             if add {
                 if !v.iter().any(|r| r == rule) {
@@ -109,11 +116,15 @@ impl ScopeMgr {
                     return Err(CallError::not_found(format!("no scope rule {rule:?}")));
                 }
             }
-            let raw = toml::to_string_pretty(&*f).map_err(|e| CallError::runtime(e.to_string()))?;
+            Self::parse_rules(&next)?;
+            let raw =
+                toml::to_string_pretty(&next).map_err(|e| CallError::runtime(e.to_string()))?;
             kage_rpc::paths::write_atomic_0600(&self.path, raw.as_bytes())
                 .map_err(|e| CallError::runtime(format!("write scope.toml: {e}")))?;
-        }
-        let epoch = self.install()?;
+            let epoch = self.install_locked(&next)?;
+            *f = next;
+            epoch
+        };
         let action = match (add, list) {
             (true, RuleList::Include) => "add-include",
             (true, RuleList::Exclude) => "add-exclude",
@@ -130,7 +141,7 @@ impl ScopeMgr {
 impl ScopeMgr {
     /// Turns agent egress enforcement on or off (operator lock respected, audited).
     pub(crate) fn set_enforce(&self, on: bool, session: &str) -> Result<i64, CallError> {
-        {
+        let epoch = {
             let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
             if f.locked {
                 return Err(CallError::new(
@@ -139,12 +150,17 @@ impl ScopeMgr {
                     4,
                 ));
             }
-            f.enforce = on;
-            let raw = toml::to_string_pretty(&*f).map_err(|e| CallError::runtime(e.to_string()))?;
+            let mut next = f.clone();
+            next.enforce = on;
+            Self::parse_rules(&next)?;
+            let raw =
+                toml::to_string_pretty(&next).map_err(|e| CallError::runtime(e.to_string()))?;
             kage_rpc::paths::write_atomic_0600(&self.path, raw.as_bytes())
                 .map_err(|e| CallError::runtime(format!("write scope.toml: {e}")))?;
-        }
-        let epoch = self.epoch();
+            let epoch = self.install_locked(&next)?;
+            *f = next;
+            epoch
+        };
         self.traffic
             .append_scope_audit(
                 session,
@@ -154,5 +170,71 @@ impl ScopeMgr {
             )
             .map_err(|e| CallError::runtime(e.to_string()))?;
         Ok(epoch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_traffic(name: &str) -> (PathBuf, Arc<Traffic>) {
+        let dir = std::env::temp_dir().join(format!("kage-scope-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let traffic =
+            Traffic::open(&dir, kage_proxy::TrafficOptions::new("127.0.0.1:0")).expect("traffic");
+        (dir, traffic)
+    }
+
+    #[test]
+    fn failed_write_leaves_in_memory_state_unchanged() {
+        let (dir, traffic) = open_traffic("write-fail");
+        let missing = dir.join("no-such-subdir").join("scope.toml");
+        let mgr = ScopeMgr::load(missing, Arc::clone(&traffic));
+
+        assert!(mgr.edit(RuleList::Include, "a.example", true, "s").is_err());
+        assert!(
+            mgr.file().include.is_empty(),
+            "in-memory rules must stay clean"
+        );
+        assert!(traffic.scope().is_none(), "proxy scope must stay unset");
+
+        assert!(mgr.set_enforce(true, "s").is_err());
+        assert!(!mgr.file().enforce, "in-memory enforce must stay false");
+
+        let _ = traffic.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_edits_keep_disk_memory_and_proxy_in_sync() {
+        let (dir, traffic) = open_traffic("concurrent");
+        let path = dir.join("scope.toml");
+        let mgr = ScopeMgr::load(path.clone(), Arc::clone(&traffic));
+
+        std::thread::scope(|s| {
+            for i in 0..12 {
+                let mgr = &mgr;
+                s.spawn(move || {
+                    mgr.edit(RuleList::Include, &format!("h{i}.example"), true, "s")
+                        .expect("edit");
+                });
+            }
+        });
+
+        let disk: ScopeFile =
+            toml::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+        let mem = mgr.file();
+        assert_eq!(disk.include.len(), 12);
+        assert_eq!(disk, mem);
+        let rules = mgr.rules();
+        for i in 0..12 {
+            assert!(
+                rules.url_in(&format!("https://h{i}.example/")),
+                "installed rules missing h{i}.example"
+            );
+        }
+
+        let _ = traffic.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

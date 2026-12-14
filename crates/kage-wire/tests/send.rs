@@ -244,3 +244,136 @@ async fn send_h2_body_larger_than_default_window_does_not_deadlock() {
     assert_eq!(resp.body, want_len.to_string().as_bytes());
     assert_eq!(server.await.expect("server"), want_len);
 }
+
+struct EarlyH3Server {
+    addr: std::net::SocketAddr,
+    done: tokio::sync::oneshot::Sender<()>,
+    handle: tokio::task::JoinHandle<Result<Vec<u8>, kage_quic::quinn::ReadToEndError>>,
+}
+
+fn spawn_raw_h3_early_responder(
+    status: &'static [u8],
+    body: &'static [u8],
+    stop_sending: bool,
+) -> EarlyH3Server {
+    use kage_quic::{h3, qpack, quinn};
+
+    let mut server_cfg = kage_quic::testing::server_config(&["localhost", "127.0.0.1"]);
+    let mut transport = quinn::TransportConfig::default();
+    // Small stream window so a 256 KiB upload blocks on flow control until drained or stopped.
+    transport.stream_receive_window(quinn::VarInt::from_u32(16 * 1024));
+    transport.receive_window(quinn::VarInt::from_u32(32 * 1024));
+    server_cfg.transport_config(std::sync::Arc::new(transport));
+
+    let ep = quinn::Endpoint::server(server_cfg, std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("bind raw h3 server");
+    let addr = ep.local_addr().expect("server addr");
+    let (done, done_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let inc = ep.accept().await.expect("incoming");
+        let conn = inc.await.expect("accept conn");
+        // Send valid HTTP/3 server control stream (STREAM_CONTROL + empty SETTINGS).
+        let mut ctrl = conn.open_uni().await.expect("open control");
+        let mut ctrl_bytes = Vec::new();
+        kage_quic::varint::put(&mut ctrl_bytes, h3::frame::STREAM_CONTROL);
+        ctrl_bytes.extend_from_slice(&h3::frame::frame(h3::frame::SETTINGS, &[]));
+        ctrl.write_all(&ctrl_bytes).await.expect("write settings");
+
+        let (mut send, mut recv) = conn.accept_bi().await.expect("accept bi");
+        // Read just the start of the request without draining the large body.
+        let mut peek = [0u8; 64];
+        let _ = recv.read(&mut peek).await.expect("peek request");
+
+        if stop_sending {
+            let _ = recv.stop(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
+            // Let STOP_SENDING reach the client first so write_all fails before the reply arrives.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let resp_fields = vec![
+            (b":status".to_vec(), status.to_vec()),
+            (b"content-type".to_vec(), b"text/plain".to_vec()),
+        ];
+        let mut out = h3::frame::frame(h3::frame::HEADERS, &qpack::encode_literal(&resp_fields));
+        out.extend_from_slice(&h3::frame::frame(h3::frame::DATA, body));
+        send.write_all(&out).await.expect("write early response");
+        send.finish().expect("finish early response");
+
+        // Do not advance the request stream window until the client has finished receiving.
+        let _ = done_rx.await;
+        let read_res = if stop_sending {
+            conn.closed().await;
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::ClosedStream))
+        } else {
+            let res = recv.read_to_end(1024 * 1024).await;
+            conn.closed().await;
+            res
+        };
+        drop(ctrl);
+        drop(ep);
+        read_res
+    });
+    EarlyH3Server { addr, done, handle }
+}
+
+#[tokio::test]
+async fn send_h3_returns_early_response_on_stop_sending() {
+    let srv = spawn_raw_h3_early_responder(b"413", b"payload too large", true);
+    let ep = Endpoint::parse(&format!("https://127.0.0.1:{}", srv.addr.port())).expect("endpoint");
+    let conn = kage_wire::dial_quic(&ep, None, None, &insecure(), T)
+        .await
+        .expect("dial quic");
+    let (fields, _) = kage_wire::h1_to_h2_fields(
+        b"POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "https",
+        "127.0.0.1",
+    )
+    .expect("fields");
+    let large_body = vec![b'X'; 256 * 1024];
+    let resp = kage_wire::send_h3(conn, &fields, &large_body, T, 1 << 20)
+        .await
+        .expect("early 413 response must not be lost on STOP_SENDING");
+    let _ = srv.done.send(());
+    assert_eq!(resp.status, 413);
+    assert_eq!(resp.body, b"payload too large");
+    let _ = srv.handle.await.expect("server task");
+}
+
+#[tokio::test]
+async fn send_h3_returns_early_response_without_deadlock_and_resets_send_stream() {
+    use kage_quic::{h3, quinn};
+
+    let srv = spawn_raw_h3_early_responder(b"401", b"unauthorized", false);
+    let ep = Endpoint::parse(&format!("https://127.0.0.1:{}", srv.addr.port())).expect("endpoint");
+    let conn = kage_wire::dial_quic(&ep, None, None, &insecure(), T)
+        .await
+        .expect("dial quic");
+    let (fields, _) = kage_wire::h1_to_h2_fields(
+        b"POST /protected HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "https",
+        "127.0.0.1",
+    )
+    .expect("fields");
+    let large_body = vec![b'Y'; 256 * 1024];
+    let resp = kage_wire::send_h3(conn, &fields, &large_body, T, 1 << 20)
+        .await
+        .expect("early 401 response must not deadlock on flow control");
+    let _ = srv.done.send(());
+    assert_eq!(resp.status, 401);
+    assert_eq!(resp.body, b"unauthorized");
+
+    let recv_res = srv.handle.await.expect("server task");
+    assert!(
+        matches!(
+            recv_res,
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(c)))
+                if c == h3::frame::code(h3::frame::H3_REQUEST_CANCELLED)
+        ) || matches!(
+            recv_res,
+            Err(quinn::ReadToEndError::Read(
+                quinn::ReadError::ConnectionLost(_)
+            ))
+        ),
+        "unfinished send stream must reset or close without clean truncated-DATA FIN, got {recv_res:?}"
+    );
+}

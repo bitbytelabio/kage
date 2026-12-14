@@ -101,6 +101,14 @@ pub(crate) struct Cx {
     pub browser: Option<Arc<str>>,
 }
 
+/// In-flight 2Captcha solve reservations (total and per-session).
+#[allow(dead_code)] // Used by fns/captcha.rs in Stage 6.2.
+#[derive(Default)]
+pub(crate) struct CaptchaInFlight {
+    pub total: i64,
+    pub by_session: std::collections::HashMap<String, i64>,
+}
+
 /// Everything `kaged` owns.
 pub struct Daemon {
     pub(crate) traffic: Arc<Traffic>,
@@ -165,6 +173,12 @@ pub struct Daemon {
     pub(crate) next_listener: std::sync::atomic::AtomicU64,
     /// Serializes `[net]` read-modify-apply-save.
     pub(crate) net_lock: std::sync::Mutex<()>,
+    /// Serializes `[scan]` policy read-modify-apply-save.
+    pub(crate) scan_lock: std::sync::Mutex<()>,
+    /// Serializes backup creation and retention pruning.
+    pub(crate) backup_lock: std::sync::Mutex<()>,
+    /// Reserved in-flight 2Captcha solves counted against daily/session caps.
+    pub(crate) captcha_inflight: std::sync::Mutex<CaptchaInFlight>,
     /// Idempotency keys of calls in flight (`session\0key\0fn`).
     pub(crate) idem_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
 }
@@ -198,6 +212,33 @@ pub(crate) fn mask_json(v: &mut serde_json::Value, pairs: &[(String, String)]) {
     }
 }
 
+/// Replaces every plaintext (plain, JSON-escaped, or URL-encoded) of `pairs` in each string
+/// and object key of `v`, preserving valid JSON structure.
+pub(crate) fn mask_json_with_url(v: &mut serde_json::Value, pairs: &[(String, String)]) {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => {
+            let m = mask_text_with_url(s, pairs);
+            if m != *s {
+                *s = m;
+            }
+        }
+        Value::Array(items) => {
+            for x in items {
+                mask_json_with_url(x, pairs);
+            }
+        }
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut x) in old {
+                mask_json_with_url(&mut x, pairs);
+                map.insert(mask_text_with_url(&k, pairs), x);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 /// `s` with every plaintext replaced, or `None` when nothing matched.
 fn mask_plain(s: &str, pairs: &[(String, String)]) -> Option<String> {
     let mut out: Option<String> = None;
@@ -210,18 +251,101 @@ fn mask_plain(s: &str, pairs: &[(String, String)]) -> Option<String> {
     out
 }
 
+/// WHATWG URL query percent-encode set (`CONTROLS` plus space, `"`, `#`, `<`, `>`).
+const QUERY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'<')
+    .add(b'>');
+
+/// WHATWG URL path percent-encode set (`QUERY_ENCODE_SET` plus `?`, `` ` ``, `{`, `}`).
+const PATH_ENCODE_SET: &percent_encoding::AsciiSet =
+    &QUERY_ENCODE_SET.add(b'?').add(b'`').add(b'{').add(b'}');
+
+/// Percent-encoded spellings of `plain` when encoding changes it (uppercase `%XX`, lowercase
+/// `%xx`, form `+` for spaces, plus URL path/query percent-encoded forms), longest first.
+pub(crate) fn url_encoded_variants(plain: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |v: String| {
+        if v != plain && !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    let form: String = url::form_urlencoded::byte_serialize(plain.as_bytes()).collect();
+    if form != plain {
+        let form_lo = lowercase_percent(&form);
+        let pct = form.replace('+', "%20");
+        let pct_lo = lowercase_percent(&pct);
+        for v in [form, form_lo, pct, pct_lo] {
+            push(v);
+        }
+    }
+    for set in [PATH_ENCODE_SET, QUERY_ENCODE_SET] {
+        let enc = percent_encoding::utf8_percent_encode(plain, set).to_string();
+        if enc != plain {
+            let lo = lowercase_percent(&enc);
+            push(enc);
+            push(lo);
+        }
+    }
+    out.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    out
+}
+
+fn lowercase_percent(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            out.push('%');
+            out.push(char::from(b[i + 1].to_ascii_lowercase()));
+            out.push(char::from(b[i + 2].to_ascii_lowercase()));
+            i += 3;
+        } else {
+            let ch = s[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// `text` with every plaintext of `pairs` replaced, in its plain form and, when it differs, its
 /// JSON-escaped form (for text that embeds JSON).
 pub(crate) fn mask_text(text: &str, pairs: &[(String, String)]) -> String {
     let mut out = text.to_owned();
     for (plain, masked) in pairs {
-        if out.contains(plain.as_str()) {
-            out = out.replace(plain.as_str(), masked);
-        }
         if let Some(escaped) = json_escaped(plain)
             && out.contains(escaped.as_str())
         {
             out = out.replace(escaped.as_str(), masked);
+        }
+        if out.contains(plain.as_str()) {
+            out = out.replace(plain.as_str(), masked);
+        }
+    }
+    out
+}
+
+/// `text` with every plaintext of `pairs` replaced, in its JSON-escaped, URL-encoded, and
+/// plain forms.
+pub(crate) fn mask_text_with_url(text: &str, pairs: &[(String, String)]) -> String {
+    let mut out = text.to_owned();
+    for (plain, masked) in pairs {
+        if let Some(escaped) = json_escaped(plain)
+            && out.contains(escaped.as_str())
+        {
+            out = out.replace(escaped.as_str(), masked);
+        }
+        for encoded in url_encoded_variants(plain) {
+            if out.contains(encoded.as_str()) {
+                out = out.replace(encoded.as_str(), masked);
+            }
+        }
+        if out.contains(plain.as_str()) {
+            out = out.replace(plain.as_str(), masked);
         }
     }
     out
@@ -377,7 +501,11 @@ impl Daemon {
                 .unwrap_or_else(|e| e.into_inner())
                 .values()
                 .all(|r| !r.alive())
-            && now() - self.last_traffic.load(Ordering::Relaxed) >= self.idle_exit.as_secs() as i64
+            && idle_elapsed_reached(
+                now(),
+                self.last_traffic.load(Ordering::Relaxed),
+                self.idle_exit,
+            )
     }
 
     /// Every `(plaintext, mask)` to hide from `s`: the vault's values and the values `s` sent
@@ -420,7 +548,7 @@ impl Daemon {
     }
 
     /// The vault's mask table (cached; see [`Self::mask_pairs`]).
-    fn mask_pairs_vault(&self) -> Arc<Vec<(String, String)>> {
+    pub(crate) fn mask_pairs_vault(&self) -> Arc<Vec<(String, String)>> {
         let mut g = self.masks.lock().unwrap_or_else(|e| e.into_inner());
         let generation = self.vault.mask_generation();
         if g.0 != generation || g.1.elapsed() > Duration::from_secs(2) {
@@ -445,6 +573,42 @@ impl Daemon {
         pairs.retain(|(plain, _)| !plain.is_empty());
         pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
         pairs
+    }
+
+    /// Mask pairs for a `Watch` stream bound to `session_ref`: `None` only when `session_ref`
+    /// resolves to a live, unexpired, writable session with `vault.reveal=always`.
+    pub(crate) fn watch_mask_pairs(&self, session_ref: &str) -> Option<Vec<(String, String)>> {
+        if !session_ref.is_empty()
+            && let Some(s) = self.sessions.resolve(session_ref)
+            && s.expires_at() > now()
+        {
+            if !s.ro && s.reveal_always() {
+                return None;
+            }
+            return Some(self.mask_pairs(&s));
+        }
+        Some((*self.mask_pairs_vault()).clone())
+    }
+
+    /// Masks any vault secret (plain, JSON-escaped, or URL-encoded) in `e.message` and
+    /// `e.hint`, unless `s` reveals (`vault.reveal=always`).
+    pub(crate) fn mask_error(
+        &self,
+        s: &Session,
+        mut e: kage_script::CallError,
+    ) -> kage_script::CallError {
+        if s.reveal_always() {
+            return e;
+        }
+        let pairs = self.mask_pairs(s);
+        if pairs.is_empty() {
+            return e;
+        }
+        e.message = mask_text_with_url(&e.message, &pairs);
+        if !e.hint.is_empty() {
+            e.hint = mask_text_with_url(&e.hint, &pairs);
+        }
+        e
     }
 
     /// Masks every vault value in `v`, whatever the session's reveal setting.
@@ -506,6 +670,47 @@ pub(crate) struct Started {
     pub hint: Option<String>,
 }
 
+fn idle_elapsed_reached(now_secs: i64, last_traffic: i64, idle_exit: Duration) -> bool {
+    u64::try_from(now_secs.saturating_sub(last_traffic)).is_ok_and(|e| e >= idle_exit.as_secs())
+}
+
+/// Whether a listener address binds loopback only (`127.0.0.0/8`, `::1`, `localhost`).
+fn is_loopback_listen(addr: &str) -> bool {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return true;
+    }
+    if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+        return match sa.ip() {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    let host = addr
+        .rsplit_once(':')
+        .map_or(addr, |(h, _)| h)
+        .trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
+}
+
+/// Removes registry/socket files and signals shutdown if startup fails after binding the UDS.
+struct UnpublishGuard {
+    paths: DaemonPaths,
+    shutdown: CancellationToken,
+    armed: bool,
+}
+
+impl Drop for UnpublishGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shutdown.cancel();
+            lifecycle::unpublish(&self.paths);
+        }
+    }
+}
+
 /// Starts one listener of kind `c.kind` (see [`crate::fns::listen::KINDS`]).
 pub(crate) async fn start_one(
     tr: &Arc<Traffic>,
@@ -517,6 +722,7 @@ pub(crate) async fn start_one(
             .start_socks5(Socks5Config {
                 addr: c.listen.clone(),
                 enable_udp: c.udp,
+                allow_non_loopback: c.public,
                 ..Socks5Config::default()
             })
             .await
@@ -597,6 +803,7 @@ fn cli_listeners(l: &ListenerOptions) -> Result<Vec<crate::config::ListenerConfi
     if let Some(addr) = &l.socks5 {
         out.push(ListenerConfig {
             udp: l.socks5_udp,
+            public: !is_loopback_listen(addr),
             ..at("socks5", addr)
         });
     }
@@ -762,6 +969,9 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         .ensure_dirs()
         .map_err(|e| start_err("create registry dirs", e))?;
     let _lock = lifecycle::acquire(&paths)?;
+    // Remove any stale kaged.json left behind by a crashed daemon so clients probing readiness
+    // never mistake it for this starting instance.
+    let _ = std::fs::remove_file(&paths.record);
     // Before any hook compiles: hook budgets read the call timeout.
     if let Some(rpc) = opts.hook_rpc {
         eprintln!(
@@ -837,6 +1047,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
             cx.d.remember_derived(pairs)
         },
     ));
+    registry.on_error(Arc::new(|cx: &Cx, e| cx.d.mask_error(&cx.s, e)));
     registry.observe(crate::fns::audit::observer());
     let engine = Engine::new(registry, tokio::runtime::Handle::current());
     let shutdown = CancellationToken::new();
@@ -882,6 +1093,9 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         listeners: tokio::sync::Mutex::new(cli_started),
         next_listener: std::sync::atomic::AtomicU64::new(1),
         net_lock: std::sync::Mutex::new(()),
+        scan_lock: std::sync::Mutex::new(()),
+        backup_lock: std::sync::Mutex::new(()),
+        captcha_inflight: std::sync::Mutex::default(),
         masks: std::sync::Mutex::new((
             u64::MAX,
             // Generation `u64::MAX` forces the first load; subtracting from `now` can underflow
@@ -943,6 +1157,11 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     // The control socket: same user only.
     let _ = std::fs::remove_file(&paths.socket);
     let uds = UnixListener::bind(&paths.socket).map_err(|e| start_err("bind control socket", e))?;
+    let mut unpublish = UnpublishGuard {
+        paths: paths.clone(),
+        shutdown: d.shutdown.clone(),
+        armed: true,
+    };
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600));
@@ -952,6 +1171,20 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         Ok(s) => s.peer_cred().is_ok_and(|cred| cred.uid() == uid),
         Err(_) => true,
     });
+
+    // Validate and bind --control-tcp before publishing kaged.json or printing KAGED-READY so a
+    // startup error never leaks registry files or claims readiness.
+    let control_bound = if let Some(addr) = opts.control_tcp {
+        let token = crate::control::token(&paths.dir).map_err(|e| start_err("control token", e))?;
+        let bound =
+            crate::control::serve(Arc::clone(&d), addr, opts.control_origins.clone(), token)
+                .await
+                .map_err(|e| start_err("control listener", e))?;
+        *d.control.lock().unwrap_or_else(|e| e.into_inner()) = Some(bound);
+        Some(bound)
+    } else {
+        None
+    };
 
     let rec = Record {
         pid: std::process::id(),
@@ -971,14 +1204,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         rec.proxy_addr,
         data.display()
     );
-
-    if let Some(addr) = opts.control_tcp {
-        let token = crate::control::token(&paths.dir).map_err(|e| start_err("control token", e))?;
-        let bound =
-            crate::control::serve(Arc::clone(&d), addr, opts.control_origins.clone(), token)
-                .await
-                .map_err(|e| start_err("control listener", e))?;
-        *d.control.lock().unwrap_or_else(|e| e.into_inner()) = Some(bound);
+    if let Some(bound) = control_bound {
         eprintln!(
             "KAGED-CONTROL addr={bound} token-file={}",
             paths.dir.join("control.token").display()
@@ -1008,12 +1234,22 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         () = grace => Ok(()),
     };
 
-    // Background work ends with the daemon: jobs are cancelled, browsers closed (they hold
-    // their profile locks until they exit).
-    d.jobs.cancel_all();
+    // Background work ends with the daemon: jobs are cancelled and given time to flush cursors
+    // and final rows before browsers and the traffic store close.
+    let dones = d.jobs.cancel_all();
+    if !dones.is_empty() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            futures_util::future::join_all(dones.into_iter().map(|mut rx| async move {
+                let _ = rx.wait_for(|&v| v).await;
+            })),
+        )
+        .await;
+    }
     let _ = tokio::time::timeout(Duration::from_secs(10), crate::fns::browser::stop_all(&d)).await;
     crate::fns::persona::persist_dirty(&d);
     lifecycle::unpublish(&paths);
+    unpublish.armed = false;
     d.sessions.save();
     proxy_task.abort();
     let _ = traffic.close();
@@ -1153,11 +1389,34 @@ async fn pump(d: Arc<Daemon>) {
     }
 }
 
+/// Tracks per-task cooldowns in [`assist_loop`] so slow polls never build a burst backlog or
+/// skew sibling periodic tasks.
+struct AssistTimers {
+    backup: tokio::time::Instant,
+    oast: tokio::time::Instant,
+    fumi: tokio::time::Instant,
+    persona: tokio::time::Instant,
+    progress: tokio::time::Instant,
+}
+
+impl AssistTimers {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            backup: now,
+            oast: now,
+            fumi: now,
+            persona: now,
+            progress: now,
+        }
+    }
+}
+
 /// Background work outside traffic: OAST polling while probes are live, fumi pulls while
 /// fumi mailboxes exist, and persona jar persistence.
 async fn assist_loop(d: Arc<Daemon>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    let mut n: u64 = 0;
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut timers = AssistTimers::new(tokio::time::Instant::now());
     // Rows done per running job at the last progress event.
     let mut progress: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     // The exchange count at the last automatic backup.
@@ -1167,9 +1426,8 @@ async fn assist_loop(d: Arc<Daemon>) {
             () = d.shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
-        n += 1;
         let every = d.config.get().backup.interval_min.saturating_mul(60);
-        if every > 0 && n.is_multiple_of(every) {
+        if every > 0 && timers.backup.elapsed() >= Duration::from_secs(every) {
             let d2 = Arc::clone(&d);
             let last = backed_up;
             backed_up = tokio::task::spawn_blocking(move || {
@@ -1184,9 +1442,10 @@ async fn assist_loop(d: Arc<Daemon>) {
             .ok()
             .flatten()
             .or(backed_up);
+            timers.backup = tokio::time::Instant::now();
         }
         let poll = d.config.get().oast.poll_secs.max(1);
-        if n.is_multiple_of(poll) {
+        if timers.oast.elapsed() >= Duration::from_secs(poll) {
             let d2 = Arc::clone(&d);
             let live = tokio::task::spawn_blocking(move || d2.oast.live_probes())
                 .await
@@ -1214,8 +1473,9 @@ async fn assist_loop(d: Arc<Daemon>) {
             {
                 tracing::debug!("oast poll: {e}");
             }
+            timers.oast = tokio::time::Instant::now();
         }
-        if n.is_multiple_of(30) {
+        if timers.fumi.elapsed() >= Duration::from_secs(30) {
             let d2 = Arc::clone(&d);
             let fumi = tokio::task::spawn_blocking(move || {
                 d2.state
@@ -1231,18 +1491,21 @@ async fn assist_loop(d: Arc<Daemon>) {
             {
                 tracing::debug!("fumi pull: {e}");
             }
+            timers.fumi = tokio::time::Instant::now();
         }
-        if n.is_multiple_of(5) {
+        if timers.persona.elapsed() >= Duration::from_secs(5) {
             let d2 = Arc::clone(&d);
             let _ =
                 tokio::task::spawn_blocking(move || crate::fns::persona::persist_dirty(&d2)).await;
+            timers.persona = tokio::time::Instant::now();
         }
-        if n.is_multiple_of(5) {
+        if timers.progress.elapsed() >= Duration::from_secs(5) {
             let d2 = Arc::clone(&d);
             let last = std::mem::take(&mut progress);
             progress = tokio::task::spawn_blocking(move || job_progress(&d2, &last))
                 .await
                 .unwrap_or_default();
+            timers.progress = tokio::time::Instant::now();
         }
     }
 }
@@ -1250,6 +1513,7 @@ async fn assist_loop(d: Arc<Daemon>) {
 /// Reaps expired leases and stops an idle managed daemon.
 async fn housekeeping(d: Arc<Daemon>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             () = d.shutdown.cancelled() => return,
@@ -1344,5 +1608,208 @@ mod tests {
         assert_eq!(mask_window(body, 0, 6, &pairs), b"token=");
         assert_eq!(mask_window(body, 4, 9, &pairs), "n=‹M›".as_bytes());
         assert_eq!(mask_window(body, 19, 23, &pairs), b"&x=1");
+    }
+
+    #[test]
+    fn idle_elapsed_handles_huge_idle_exit_and_clock_skew() {
+        use std::time::Duration;
+        assert!(!super::idle_elapsed_reached(
+            1_700_000_010,
+            1_700_000_000,
+            Duration::from_secs(i64::MAX as u64 + 1)
+        ));
+        assert!(!super::idle_elapsed_reached(
+            1_700_000_010,
+            1_700_000_000,
+            Duration::from_secs(u64::MAX)
+        ));
+        assert!(!super::idle_elapsed_reached(
+            1_700_000_000,
+            1_700_000_050,
+            Duration::from_secs(1)
+        ));
+        assert!(super::idle_elapsed_reached(
+            1_700_000_600,
+            1_700_000_000,
+            Duration::from_secs(600)
+        ));
+    }
+
+    #[test]
+    fn cli_socks5_sets_public_for_non_loopback_only() {
+        for addr in [
+            "127.0.0.1:1080",
+            "127.0.0.2:1080",
+            "[::1]:1080",
+            "localhost:1080",
+            "LOCALHOST:1080",
+            "[::ffff:127.0.0.1]:1080",
+        ] {
+            let ls = super::cli_listeners(&super::ListenerOptions {
+                socks5: Some(addr.into()),
+                ..super::ListenerOptions::default()
+            })
+            .expect("cli_listeners");
+            assert_eq!(ls.len(), 1);
+            assert!(!ls[0].public, "{addr} should be loopback-only");
+        }
+        for addr in ["0.0.0.0:1080", "[::]:1080", "192.168.1.5:1080", ":1080"] {
+            let ls = super::cli_listeners(&super::ListenerOptions {
+                socks5: Some(addr.into()),
+                ..super::ListenerOptions::default()
+            })
+            .expect("cli_listeners");
+            assert_eq!(ls.len(), 1);
+            assert!(ls[0].public, "{addr} should set public=true");
+        }
+    }
+
+    #[test]
+    fn unpublish_guard_cleans_up_when_armed_and_skips_when_disarmed() {
+        let dir = std::env::temp_dir().join(format!("kage-unpub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = super::DaemonPaths::new(&dir);
+        paths.ensure_dirs().expect("dirs");
+        std::fs::write(&paths.record, b"{}").expect("record");
+        std::fs::write(&paths.socket, b"").expect("socket");
+
+        let tok = super::CancellationToken::new();
+        {
+            let mut g = super::UnpublishGuard {
+                paths: paths.clone(),
+                shutdown: tok.clone(),
+                armed: true,
+            };
+            g.armed = false;
+        }
+        assert!(!tok.is_cancelled());
+        assert!(paths.record.exists());
+        assert!(paths.socket.exists());
+
+        {
+            let _g = super::UnpublishGuard {
+                paths: paths.clone(),
+                shutdown: tok.clone(),
+                armed: true,
+            };
+        }
+        assert!(tok.is_cancelled());
+        assert!(!paths.record.exists());
+        assert!(!paths.socket.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn assist_timers_with_skip_enforce_full_cooldown_after_slow_poll() {
+        use std::time::Duration;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut timers = super::AssistTimers::new(tokio::time::Instant::now());
+        let mut poll_times = Vec::new();
+        let start = tokio::time::Instant::now();
+
+        for _ in 0..12 {
+            tick.tick().await;
+            if timers.oast.elapsed() >= Duration::from_secs(5) {
+                poll_times.push(start.elapsed());
+                // Simulate a 15-second OAST timeout.
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                timers.oast = tokio::time::Instant::now();
+            }
+        }
+        assert!(poll_times.len() >= 2, "{poll_times:?}");
+        // First poll starts at 5s and finishes at 20s; with Skip + post-task timestamp update,
+        // the second poll must not start until at least 25s (full 5s cooldown after completion).
+        assert!(
+            poll_times[1] >= poll_times[0] + Duration::from_secs(20),
+            "expected full cooldown after 15s slow poll: {poll_times:?}"
+        );
+    }
+
+    #[test]
+    fn mask_text_with_url_and_mask_json_with_url_cover_plain_escaped_and_url_forms() {
+        let pairs = vec![
+            ("tok+a/b=1".to_owned(), "‹T›".to_owned()),
+            (r#"pass12\"#.to_owned(), "‹P›".to_owned()),
+            ("a/b c".to_owned(), "‹S›".to_owned()),
+        ];
+        assert_eq!(
+            super::mask_text_with_url(
+                "plain=tok+a/b=1 pct=tok%2Ba%2Fb%3D1 lo=tok%2ba%2fb%3d1 path=a/b%20c form=a%2Fb+c",
+                &pairs
+            ),
+            "plain=‹T› pct=‹T› lo=‹T› path=‹S› form=‹S›"
+        );
+        // Trailing backslash in JSON text must not corrupt the closing quote.
+        let raw_json = json!({"pw": r#"pass12\"#}).to_string();
+        assert_eq!(super::mask_text(&raw_json, &pairs), r#"{"pw":"‹P›"}"#);
+
+        let mut v = json!({
+            "url": "https://t.test/?k=tok%2Ba%2Fb%3D1&s=a/b%20c",
+            "pw": r#"pass12\"#,
+            "nested": ["tok%2ba%2fb%3d1"],
+        });
+        super::mask_json_with_url(&mut v, &pairs);
+        assert_eq!(
+            v,
+            json!({
+                "url": "https://t.test/?k=‹T›&s=‹S›",
+                "pw": "‹P›",
+                "nested": ["‹T›"],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn mask_error_and_watch_mask_pairs_enforce_session_reveal_policy() {
+        let td = crate::fns::http::test_support::TestDaemon::new("daemon-mask-policy");
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "token", "api_key", b"sk_live_a+b/c=123", &json!({}))
+            .expect("secret");
+        let err = kage_script::CallError::runtime(
+            "failed https://out.test/?k=sk_live_a%2Bb%2Fc%3D123 raw=sk_live_a+b/c=123",
+        )
+        .with_hint("try sk_live_a+b/c=123");
+
+        // Default session: masked in both message and hint.
+        let masked = td.cx.d.mask_error(&td.cx.s, err.clone());
+        assert!(!masked.message.contains("sk_live_a"), "{}", masked.message);
+        assert!(!masked.hint.contains("sk_live_a"), "{}", masked.hint);
+        assert!(masked.message.contains("‹"), "{}", masked.message);
+
+        // watch_mask_pairs: empty, unknown, default, vault.reveal=never, and RO all return Some.
+        assert!(td.cx.d.watch_mask_pairs("").is_some());
+        assert!(td.cx.d.watch_mask_pairs("nonexistent").is_some());
+        assert!(td.cx.d.watch_mask_pairs(&td.cx.s.id).is_some());
+
+        let (ro_s, _) = td
+            .cx
+            .d
+            .sessions
+            .open(super::OpenReq {
+                name: "ro".into(),
+                ro: true,
+                ..super::OpenReq::default()
+            })
+            .expect("ro session");
+        assert!(td.cx.d.watch_mask_pairs(&ro_s.id).is_some());
+
+        // Writable session with vault.reveal=always unmasks error and returns None for watch.
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "always".into());
+        let revealed = td.cx.d.mask_error(&td.cx.s, err.clone());
+        assert!(revealed.message.contains("sk_live_a+b/c=123"));
+        assert!(td.cx.d.watch_mask_pairs(&td.cx.s.id).is_none());
+
+        // Closing the session immediately reverts watch_mask_pairs to Some(vault pairs).
+        td.cx.d.sessions.close(&td.cx.s.id);
+        assert!(td.cx.d.watch_mask_pairs(&td.cx.s.id).is_some());
     }
 }

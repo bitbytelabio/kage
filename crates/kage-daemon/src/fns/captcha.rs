@@ -68,6 +68,98 @@ fn log(d: &Daemon, session: &str, kind: &str, ok: bool, task: &str, cost: &str, 
     );
 }
 
+/// RAII reservation of one in-flight captcha solve counted against both session
+/// (`captcha.max_solves`) and project daily (`captcha.cap`) limits. Released atomically with
+/// the `captcha_log` insert on [`Self::commit`] or on drop if the solve aborts early.
+struct CaptchaSlot {
+    d: Arc<Daemon>,
+    session: String,
+    active: bool,
+}
+
+impl CaptchaSlot {
+    fn reserve(
+        d: &Arc<Daemon>,
+        session: &str,
+        session_cap: Option<i64>,
+        daily_cap: i64,
+    ) -> Result<Self, CallError> {
+        let mut inflight = d.captcha_inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(max) = session_cap {
+            let logged: i64 = d
+                .state
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM captcha_log WHERE session=? AND kind NOT LIKE 'report:%'",
+                    params![session],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let active = *inflight.by_session.get(session).unwrap_or(&0);
+            let used = logged + active;
+            if used >= max {
+                return Err(CallError::budget(format!(
+                    "this session's captcha budget is spent ({used}/{max})"
+                ))
+                .with_hint("kage session set captcha.max_solves=N"));
+            }
+        }
+        let used_today = today(d) + inflight.total;
+        if used_today >= daily_cap {
+            return Err(CallError::budget(format!(
+                "captcha cap reached ({used_today}/{daily_cap} today)"
+            ))
+            .with_hint("kage config set captcha.cap N"));
+        }
+        inflight.total += 1;
+        *inflight.by_session.entry(session.to_owned()).or_insert(0) += 1;
+        Ok(Self {
+            d: Arc::clone(d),
+            session: session.to_owned(),
+            active: true,
+        })
+    }
+
+    fn release_locked(inflight: &mut crate::daemon::CaptchaInFlight, session: &str) {
+        inflight.total = (inflight.total - 1).max(0);
+        if let Some(n) = inflight.by_session.get_mut(session) {
+            if *n <= 1 {
+                inflight.by_session.remove(session);
+            } else {
+                *n -= 1;
+            }
+        }
+    }
+
+    fn commit(mut self, kind: &str, ok: bool, task: &str, cost: &str, err: &str) -> i64 {
+        let mut inflight = self
+            .d
+            .captcha_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        log(&self.d, &self.session, kind, ok, task, cost, err);
+        if self.active {
+            Self::release_locked(&mut inflight, &self.session);
+            self.active = false;
+        }
+        today(&self.d)
+    }
+}
+
+impl Drop for CaptchaSlot {
+    fn drop(&mut self) {
+        if self.active {
+            let mut inflight = self
+                .d
+                .captcha_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Self::release_locked(&mut inflight, &self.session);
+            self.active = false;
+        }
+    }
+}
+
 /// Widgets of a recorded response or a running profile's page; `(widgets, page url)`.
 async fn widgets(cx: &Cx, a: &Args<'_>) -> Result<(Vec<Widget>, String), CallError> {
     if let Some(p) = a.str("profile") {
@@ -143,44 +235,36 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("captcha.solve", &v);
-            let d = Arc::clone(&cx.d);
-            let (key, used) = tokio::task::spawn_blocking(move || (api_key(&d), today(&d))).await.map_err(|e| CallError::runtime(e.to_string()))?;
-            let key = key.ok_or_else(|| CallError::new("captcha_unconfigured", "no 2Captcha API key", 2).with_hint("kage secret set 2captcha.api_key KEY"))?;
-            // A solve is an outbound request of the session: its request budget covers it.
-            super::http::spend_async(&cx, 1).await?;
-            let cap = i64::from(cx.d.config.get().captcha.cap);
-            if let Some(max) = cx.s.setting("captcha.max_solves").and_then(|v| v.parse::<i64>().ok()) {
-                let mine: i64 = cx
-                    .d
-                    .state
-                    .conn()
-                    .query_row("SELECT COUNT(*) FROM captcha_log WHERE session=? AND kind NOT LIKE 'report:%'", params![cx.s.id], |r| r.get(0))
-                    .unwrap_or(0);
-                if mine >= max {
-                    return Err(CallError::budget(format!("this session's captcha budget is spent ({mine}/{max})"))
-                        .with_hint("kage session set captcha.max_solves=N"));
-                }
-            }
-            if used >= cap {
-                return Err(CallError::budget(format!("captcha cap reached ({used}/{cap} today)")).with_hint("kage config set captcha.cap N"));
-            }
-            let (task, kind, url) = if let Some(img) = a.str("image") {
-                let file = {
-                    let (d, img) = (Arc::clone(&cx.d), img.clone());
-                    tokio::task::spawn_blocking(move || crate::confine::read_file_or_text(&d, &img, MAX_IMAGE, "image"))
-                        .await
-                        .map_err(|e| CallError::runtime(e.to_string()))??
+            // Validate all arguments and build the task BEFORE reserving caps or spending budget.
+            let inject = a.bool("inject")?;
+            let image_arg = a.str("image");
+            let kind_arg = a.str("kind");
+            let (task, kind, url) = if image_arg.is_some() || kind_arg.as_deref() == Some("text") {
+                let kind = kind_arg.unwrap_or_else(|| "normal".to_owned());
+                let b64 = if kind == "text" {
+                    String::new()
+                } else {
+                    let img = image_arg.unwrap_or_default();
+                    let (d, img_path) = (Arc::clone(&cx.d), img.clone());
+                    let file = tokio::task::spawn_blocking(move || {
+                        crate::confine::read_file_or_text(&d, &img_path, MAX_IMAGE, "image")
+                    })
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))??;
+                    match file {
+                        Some(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
+                        None => img,
+                    }
                 };
-                let b64 = match file {
-                    Some(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
-                    None => img,
-                };
-                let kind = a.str_or("kind", "normal");
                 let mut extra = Map::new();
                 if let Some(c) = a.str("comment") {
                     extra.insert("comment".into(), json!(c));
                 }
-                (image_task(&kind, &b64, &extra).map_err(solve_err)?, kind, String::new())
+                (
+                    image_task(&kind, &b64, &extra).map_err(solve_err)?,
+                    kind,
+                    String::new(),
+                )
             } else {
                 let (w, url) = if let Some(t) = a.str("type") {
                     let w = Widget {
@@ -195,16 +279,28 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 } else {
                     let (mut ws, url) = widgets(&cx, &a).await?;
                     if ws.is_empty() {
-                        return Err(CallError::not_found("no captcha widget found").with_hint("pass --type, --sitekey and --url"));
+                        return Err(CallError::not_found("no captcha widget found")
+                            .with_hint("pass --type, --sitekey and --url"));
                     }
                     (ws.remove(0), url)
                 };
                 let ua = match (a.str("user_agent"), a.str("profile")) {
                     (Some(u), _) => u,
                     (None, Some(p)) => {
-                        let r = cx.d.browsers.lock().unwrap_or_else(|e| e.into_inner()).get(&p).cloned();
+                        let r = cx
+                            .d
+                            .browsers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&p)
+                            .cloned();
                         match r {
-                            Some(r) => r.eval("navigator.userAgent").await.ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
+                            Some(r) => r
+                                .eval("navigator.userAgent")
+                                .await
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .unwrap_or_default(),
                             None => String::new(),
                         }
                     }
@@ -212,18 +308,44 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 };
                 (token_task(&w, &url, &ua).map_err(solve_err)?, w.kind, url)
             };
+            let key = {
+                let d = Arc::clone(&cx.d);
+                tokio::task::spawn_blocking(move || api_key(&d))
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))?
+                    .ok_or_else(|| {
+                        CallError::new("captcha_unconfigured", "no 2Captcha API key", 2)
+                            .with_hint("kage secret set 2captcha.api_key KEY")
+                    })?
+            };
+            // Pin operator infrastructure BEFORE reserving a solve slot or spending budget.
             let client = two_captcha(&cx, &key).await?;
+            let cap = i64::from(cx.d.config.get().captcha.cap);
+            let session_cap = cx
+                .s
+                .setting("captcha.max_solves")
+                .and_then(|v| v.parse::<i64>().ok());
+            let slot = {
+                let d = Arc::clone(&cx.d);
+                let sid = cx.s.id.clone();
+                tokio::task::spawn_blocking(move || {
+                    CaptchaSlot::reserve(&d, &sid, session_cap, cap)
+                })
+                .await
+                .map_err(|e| CallError::runtime(e.to_string()))??
+            };
+            // A solve is an outbound request of the session: its request budget covers it.
+            // If spend_async fails, `slot` drops and releases its in-flight reservation.
+            super::http::spend_async(&cx, 1).await?;
             let res = client.solve(task).await;
-            let d = Arc::clone(&cx.d);
-            let sid = cx.s.id.clone();
             let k2 = kind.clone();
-            let logged = res.as_ref().map(|s| (s.task_id.to_string(), s.cost.clone())).map_err(ToString::to_string);
-            let count = tokio::task::spawn_blocking(move || {
-                match &logged {
-                    Ok((t, c)) => log(&d, &sid, &k2, true, t, c, ""),
-                    Err(e) => log(&d, &sid, &k2, false, "", "", e),
-                }
-                today(&d)
+            let logged = res
+                .as_ref()
+                .map(|s| (s.task_id.to_string(), s.cost.clone()))
+                .map_err(ToString::to_string);
+            let count = tokio::task::spawn_blocking(move || match &logged {
+                Ok((t, c)) => slot.commit(&k2, true, t, c, ""),
+                Err(e) => slot.commit(&k2, false, "", "", e),
             })
             .await
             .unwrap_or(0);
@@ -231,7 +353,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             cx.d.events.emit(
                 "captcha",
                 &cx.s.id,
-                &format!("{kind} {} today={count}/{cap}", if ok { "solved" } else { "failed" }),
+                &format!(
+                    "{kind} {} today={count}/{cap}",
+                    if ok { "solved" } else { "failed" }
+                ),
                 json!({"kind": kind, "ok": ok, "today": count, "cap": cap}),
             );
             let s = res.map_err(solve_err)?;
@@ -240,10 +365,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if let Some(t) = &token {
                 out["token"] = json!(t);
             }
-            if a.bool("inject")?
+            if inject
                 && let (Some(p), Some(t)) = (a.str("profile"), token)
             {
-                let r = cx.d.browsers.lock().unwrap_or_else(|e| e.into_inner()).get(&p).cloned();
+                let r = cx
+                    .d
+                    .browsers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&p)
+                    .cloned();
                 if let Some(r) = r {
                     out["injected"] = r.eval(&inject_js(&kind, &t)).await.unwrap_or(Value::Null);
                 }
@@ -259,33 +390,38 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("map"),
         |cx: Cx, v| async move {
             let a = Args::new("captcha.report", &v);
+            let id = a
+                .i64("task_id")?
+                .filter(|&n| n > 0)
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(|| CallError::usage("task_id must be a positive integer"))?;
+            if a.get("correct").is_none()
+                || matches!(a.get("correct"), Some(Value::String(s)) if s.trim().is_empty())
+            {
+                return Err(CallError::usage("correct must be a boolean"));
+            }
+            let correct = a.bool("correct")?;
             let d = Arc::clone(&cx.d);
             let key = tokio::task::spawn_blocking(move || api_key(&d))
                 .await
-                .ok()
-                .flatten()
-                .ok_or_else(|| CallError::usage("no 2Captcha API key"))?;
-            let id = u64::try_from(a.i64_or("task_id", 0)?).unwrap_or(0);
-            let correct = a.bool("correct")?;
+                .map_err(|e| CallError::runtime(e.to_string()))?
+                .ok_or_else(|| {
+                    CallError::new("captcha_unconfigured", "no 2Captcha API key", 2)
+                        .with_hint("kage secret set 2captcha.api_key KEY")
+                })?;
+            let client = two_captcha(&cx, &key).await?;
             super::http::spend_async(&cx, 1).await?;
-            two_captcha(&cx, &key)
-                .await?
-                .report(id, correct)
-                .await
-                .map_err(solve_err)?;
-            log(
-                &cx.d,
-                &cx.s.id,
-                if correct {
-                    "report:correct"
-                } else {
-                    "report:incorrect"
-                },
-                true,
-                &id.to_string(),
-                "",
-                "",
-            );
+            client.report(id, correct).await.map_err(solve_err)?;
+            let d = Arc::clone(&cx.d);
+            let sid = cx.s.id.clone();
+            let kind = if correct {
+                "report:correct"
+            } else {
+                "report:incorrect"
+            };
+            let task = id.to_string();
+            let _ =
+                tokio::task::spawn_blocking(move || log(&d, &sid, kind, true, &task, "", "")).await;
             Ok(json!({"task_id": id, "reported": if correct { "correct" } else { "incorrect" }}))
         },
     );
@@ -297,30 +433,160 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .escalates("balance", Effect::Sends),
         |cx: Cx, v| async move {
             let a = Args::new("captcha.usage", &v);
-            let rows: Vec<Value> = {
-                let c = cx.d.state.conn();
-                let mut st = c
-                    .prepare(
-                        "SELECT session, SUM(CASE WHEN kind NOT LIKE 'report:%' AND ok=1 THEN 1 ELSE 0 END), SUM(CASE WHEN kind NOT LIKE 'report:%' AND ok=0 THEN 1 ELSE 0 END), SUM(CASE WHEN kind LIKE 'report:%' THEN 1 ELSE 0 END) FROM captcha_log GROUP BY session ORDER BY session",
-                    )
-                    .map_err(db_err)?;
-                st.query_map([], |r| Ok(json!({"session": r.get::<_, String>(0)?, "solved": r.get::<_, i64>(1)?, "failed": r.get::<_, i64>(2)?, "reports": r.get::<_, i64>(3)?})))
-                    .map_err(db_err)?
-                    .collect::<rusqlite::Result<_>>()
-                    .map_err(db_err)?
-            };
+            let want_balance = a.bool("balance")?;
+            let d = Arc::clone(&cx.d);
+            let (rows, used_today, key) = tokio::task::spawn_blocking(move || -> Result<_, CallError> {
+                let rows: Vec<Value> = {
+                    let c = d.state.conn();
+                    let mut st = c
+                        .prepare(
+                            "SELECT session, SUM(CASE WHEN kind NOT LIKE 'report:%' AND ok=1 THEN 1 ELSE 0 END), SUM(CASE WHEN kind NOT LIKE 'report:%' AND ok=0 THEN 1 ELSE 0 END), SUM(CASE WHEN kind LIKE 'report:%' THEN 1 ELSE 0 END) FROM captcha_log GROUP BY session ORDER BY session",
+                        )
+                        .map_err(db_err)?;
+                    st.query_map([], |r| Ok(json!({"session": r.get::<_, String>(0)?, "solved": r.get::<_, i64>(1)?, "failed": r.get::<_, i64>(2)?, "reports": r.get::<_, i64>(3)?})))
+                        .map_err(db_err)?
+                        .collect::<rusqlite::Result<_>>()
+                        .map_err(db_err)?
+                };
+                Ok((rows, today(&d), api_key(&d)))
+            })
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))??;
             let total = |k: &str| rows.iter().map(|r| r[k].as_i64().unwrap_or(0)).sum::<i64>();
             let mut out = json!({
                 "items": rows,
-                "meta": {"solved": total("solved"), "failed": total("failed"), "reports": total("reports"), "today": today(&cx.d), "cap": cx.d.config.get().captcha.cap, "kinds": IMAGE_KINDS},
+                "meta": {
+                    "solved": total("solved"),
+                    "failed": total("failed"),
+                    "reports": total("reports"),
+                    "today": used_today,
+                    "cap": cx.d.config.get().captcha.cap,
+                    "kinds": IMAGE_KINDS,
+                    "configured": key.is_some(),
+                },
             });
-            if a.bool("balance")?
-                && let Some(k) = api_key(&cx.d)
+            if want_balance
+                && let Some(k) = key
             {
+                let client = two_captcha(&cx, &k).await?;
                 super::http::spend_async(&cx, 1).await?;
-                out["meta"]["balance"] = json!(two_captcha(&cx, &k).await?.balance().await.map_err(solve_err)?);
+                out["meta"]["balance"] = json!(client.balance().await.map_err(solve_err)?);
             }
             Ok(out)
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::persona::tests::TestEnv;
+    use super::*;
+
+    #[tokio::test]
+    async fn captcha_slot_prevents_concurrent_cap_bypass_and_releases_on_drop_or_commit() {
+        let env = TestEnv::new("captcha-slot");
+        // Daily cap = 2, session cap = 1.
+        let s1 = CaptchaSlot::reserve(&env.d, "sess-a", Some(1), 2).expect("first");
+        // Same session hits session cap = 1 while s1 is in flight.
+        let err = CaptchaSlot::reserve(&env.d, "sess-a", Some(1), 2)
+            .err()
+            .expect("session cap");
+        assert_eq!(err.code, "budget");
+        // Another session can take slot 2 (up to daily cap = 2).
+        let s2 = CaptchaSlot::reserve(&env.d, "sess-b", Some(2), 2).expect("second");
+        // Third concurrent solve hits daily cap = 2.
+        let err = CaptchaSlot::reserve(&env.d, "sess-c", Some(2), 2)
+            .err()
+            .expect("daily cap");
+        assert_eq!(err.code, "budget");
+        // Dropping s2 releases its in-flight slot so sess-c can reserve it.
+        drop(s2);
+        let s3 = CaptchaSlot::reserve(&env.d, "sess-c", Some(2), 2).expect("after drop");
+        // Committing s1 atomically writes captcha_log and releases in-flight reservation:
+        // logged(1) + inflight(1 for s3) == daily_cap(2), so another reserve still fails.
+        assert_eq!(s1.commit("normal", true, "101", "0.001", ""), 1);
+        let err = CaptchaSlot::reserve(&env.d, "sess-d", Some(2), 2)
+            .err()
+            .expect("still capped");
+        assert_eq!(err.code, "budget");
+        drop(s3);
+    }
+
+    #[tokio::test]
+    async fn captcha_solve_text_kind_works_without_image_and_preserves_budget_on_error() {
+        let env = TestEnv::new("captcha-text");
+        // kind="text" without comment hits image_task validation, NOT token-mode error.
+        let err = env
+            .call("captcha.solve", json!({"kind": "text"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert!(err.message.contains("comment"), "{}", err.message);
+        assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+
+        // kind="text" with comment builds TextCaptchaTask without requiring `image` and reaches
+        // api_key check (`captcha_unconfigured` if no env key is set).
+        if std::env::var("KAGE_2CAPTCHA_KEY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            let err = env
+                .call(
+                    "captcha.solve",
+                    json!({"kind": "text", "comment": "What is 2+2?"}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "captcha_unconfigured");
+            assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn captcha_report_validates_args_and_egress_before_spending_budget() {
+        let env = TestEnv::new("captcha-report");
+        env.d
+            .vault
+            .secret_set(None, "tool", "2captcha.api_key", b"test-key", &json!({}))
+            .unwrap();
+        for bad in [
+            json!({"task_id": -1, "correct": true}),
+            json!({"task_id": 0, "correct": true}),
+            json!({"task_id": "", "correct": true}),
+            json!({"task_id": 123, "correct": ""}),
+        ] {
+            let err = env.call("captcha.report", bad.clone()).await.unwrap_err();
+            assert_eq!(err.code, "usage", "{bad}");
+            assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+        }
+        // Egress block prevents budget spend.
+        env.set_setting("scope.enforce", "true");
+        env.d
+            .config
+            .set("captcha.api", "http://127.0.0.1:9")
+            .unwrap();
+        let err = env
+            .call("captcha.report", json!({"task_id": 123, "correct": true}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "scope_blocked");
+        assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+    }
+
+    #[tokio::test]
+    async fn captcha_usage_reports_configured_meta() {
+        let env = TestEnv::new("captcha-usage");
+        let before = env.call("captcha.usage", json!({})).await.unwrap();
+        let expected_before = std::env::var("KAGE_2CAPTCHA_KEY")
+            .ok()
+            .is_some_and(|s| !s.is_empty());
+        assert_eq!(before["meta"]["configured"], json!(expected_before));
+        env.d
+            .vault
+            .secret_set(None, "tool", "2captcha.api_key", b"k123", &json!({}))
+            .unwrap();
+        let after = env.call("captcha.usage", json!({})).await.unwrap();
+        assert_eq!(after["meta"]["configured"], json!(true));
+    }
 }

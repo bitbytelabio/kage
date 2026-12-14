@@ -345,17 +345,84 @@ fn scan_pages(
     }
 }
 
-fn messages(d: &Daemon, box_id: &str, after: i64, limit: usize) -> Result<Vec<Value>, CallError> {
+fn advance_seen(
+    d: &Daemon,
+    seen_key: &str,
+    explicit_after: Option<i64>,
+    msg_id: i64,
+) -> Result<(), CallError> {
+    if explicit_after.is_some() {
+        return Ok(());
+    }
     let c = d.state.conn();
-    let mut stmt = c
-        .prepare("SELECT id,from_addr,to_addr,subject,codes,links,ts FROM mail_messages WHERE box=? AND id>? ORDER BY id LIMIT ?")
-        .map_err(db_err)?;
-    let rows = stmt
-        .query_map(params![box_id, after, limit as i64], |r| {
-            Ok(Stored::of(r)?.summary(box_id))
+    let prev: i64 = c
+        .query_row("SELECT v FROM kv WHERE k=?", params![seen_key], |r| {
+            r.get::<_, String>(0)
         })
-        .map_err(db_err)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+        .optional()
+        .map_err(db_err)?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let next_seen = prev.max(msg_id);
+    c.execute(
+        "INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",
+        params![seen_key, next_seen.to_string()],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn messages_page(
+    d: &Daemon,
+    box_id: &str,
+    after: i64,
+    before: Option<i64>,
+    newest: bool,
+    limit: usize,
+) -> Result<(Vec<Value>, bool), CallError> {
+    let desc = newest || before.is_some();
+    let fetch = (limit as i64).saturating_add(1);
+    let c = d.state.conn();
+    let mut items: Vec<Value> = if desc {
+        if let Some(b) = before {
+            let mut stmt = c
+                .prepare("SELECT id,from_addr,to_addr,subject,codes,links,ts FROM mail_messages WHERE box=?1 AND id>?2 AND id<?3 ORDER BY id DESC LIMIT ?4")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![box_id, after, b, fetch], |r| {
+                    Ok(Stored::of(r)?.summary(box_id))
+                })
+                .map_err(db_err)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(db_err)?
+        } else {
+            let mut stmt = c
+                .prepare("SELECT id,from_addr,to_addr,subject,codes,links,ts FROM mail_messages WHERE box=?1 AND id>?2 ORDER BY id DESC LIMIT ?3")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![box_id, after, fetch], |r| {
+                    Ok(Stored::of(r)?.summary(box_id))
+                })
+                .map_err(db_err)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(db_err)?
+        }
+    } else {
+        let mut stmt = c
+            .prepare("SELECT id,from_addr,to_addr,subject,codes,links,ts FROM mail_messages WHERE box=?1 AND id>?2 ORDER BY id ASC LIMIT ?3")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![box_id, after, fetch], |r| {
+                Ok(Stored::of(r)?.summary(box_id))
+            })
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_err)?
+    };
+    let has_more = items.len() > limit;
+    items.truncate(limit);
+    Ok((items, has_more))
+}
+
+fn messages(d: &Daemon, box_id: &str, after: i64, limit: usize) -> Result<Vec<Value>, CallError> {
+    messages_page(d, box_id, after, None, false, limit).map(|(items, _)| items)
 }
 
 pub(super) fn register(r: &mut Registry<Cx>) {
@@ -367,46 +434,82 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .enum_values("provider", &["fumi", "oast"]),
         |cx: Cx, v| async move {
             let a = Args::new("mail.new", &v);
+            let account = a.str_or("account", "");
+            let label = a.str_or("label", "");
             let d = Arc::clone(&cx.d);
-            let has_fumi = tokio::task::spawn_blocking(move || fumi_token(&d).is_some()).await.unwrap_or(false);
+            let acc_check = account.clone();
+            let has_fumi = tokio::task::spawn_blocking(move || -> Result<bool, CallError> {
+                // Validate linked account BEFORE spending budget, creating an OAST probe, or
+                // inserting into mail_boxes.
+                if !acc_check.is_empty() {
+                    d.vault
+                        .account_get(&acc_check)
+                        .map_err(super::vault::vault_err)?;
+                }
+                Ok(fumi_token(&d).is_some())
+            })
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))??;
             let provider = a.str("provider").unwrap_or_else(|| if has_fumi { "fumi".to_owned() } else { "oast".to_owned() });
+            if provider != "fumi" && provider != "oast" {
+                return Err(CallError::usage(format!("provider must be fumi or oast, got {provider:?}")));
+            }
+            if provider == "fumi" && !has_fumi {
+                return Err(CallError::new("fumi_unconfigured", "no fumi token", 2).with_hint("kage secret set fumi.token TOKEN, or --provider oast"));
+            }
             let local = format!("k-{}", rand_hex(5));
             let (address, nonce) = match provider.as_str() {
-                "fumi" => {
-                    if !has_fumi {
-                        return Err(CallError::new("fumi_unconfigured", "no fumi token", 2).with_hint("kage secret set fumi.token TOKEN, or --provider oast"));
-                    }
-                    (format!("{local}@{}", cx.d.config.get().fumi.domain), String::new())
-                }
+                "fumi" => (format!("{local}@{}", cx.d.config.get().fumi.domain), String::new()),
                 "oast" => {
                     super::http::spend_async(&cx, 1).await?;
                     let t = super::expand::token(&cx).await;
-                    let (nonce, domain) = cx.d.oast.probe(&cx, &a.str_or("label", ""), "mail", t).await?;
+                    let (nonce, domain) = cx.d.oast.probe(&cx, &label, "mail", t).await?;
                     (format!("{local}@{domain}"), nonce)
                 }
-                o => return Err(CallError::usage(format!("provider must be fumi or oast, got {o:?}"))),
+                _ => unreachable!("provider validated above"),
             };
             let id = format!("b{}", rand_hex(3));
-            let account = a.str_or("account", "");
-            cx.d.state
-                .conn()
-                .execute(
-                    "INSERT INTO mail_boxes(id,provider,address,label,account,session,nonce,created) VALUES(?,?,?,?,?,?,?,?)",
-                    params![id, provider, address, a.str_or("label", ""), account, cx.s.id, nonce, now()],
-                )
-                .map_err(db_err)?;
+            if let Err(e) = cx.d.state.conn().execute(
+                "INSERT INTO mail_boxes(id,provider,address,label,account,session,nonce,created) VALUES(?,?,?,?,?,?,?,?)",
+                params![id, provider, address, label, account, cx.s.id, nonce, now()],
+            ) {
+                if !nonce.is_empty() {
+                    let _ = cx
+                        .d
+                        .state
+                        .conn()
+                        .execute("DELETE FROM oast_probes WHERE nonce=?", params![nonce]);
+                }
+                return Err(db_err(e));
+            }
             if !account.is_empty() {
                 let vault = Arc::clone(&cx.d.vault);
                 let (acc, bx, addr) = (account.clone(), id.clone(), address.clone());
-                tokio::task::spawn_blocking(move || -> Result<(), CallError> {
+                let link_res = tokio::task::spawn_blocking(move || -> Result<(), CallError> {
                     let cur = vault.account_get(&acc).map_err(super::vault::vault_err)?;
                     vault
-                        .account_set(&acc, &kage_vault::AccountPatch { mailbox: Some(bx), email: cur.email.is_empty().then_some(addr), ..kage_vault::AccountPatch::default() })
+                        .account_set(
+                            &acc,
+                            &kage_vault::AccountPatch {
+                                mailbox: Some(bx),
+                                email: cur.email.is_empty().then_some(addr),
+                                ..kage_vault::AccountPatch::default()
+                            },
+                        )
                         .map_err(super::vault::vault_err)?;
                     Ok(())
                 })
                 .await
-                .map_err(|e| CallError::runtime(e.to_string()))??;
+                .map_err(|e| CallError::runtime(e.to_string()))
+                .and_then(|r| r);
+                if let Err(e) = link_res {
+                    let c = cx.d.state.conn();
+                    let _ = c.execute("DELETE FROM mail_boxes WHERE id=?", params![id]);
+                    if !nonce.is_empty() {
+                        let _ = c.execute("DELETE FROM oast_probes WHERE nonce=?", params![nonce]);
+                    }
+                    return Err(e);
+                }
             }
             let mut out = json!({"box": id, "h": format!("kage://mail/{id}"), "address": address, "provider": provider});
             if provider == "fumi" {
@@ -436,6 +539,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[
                 ("all", "bool", "fumi mail outside Kage mailboxes"),
                 ("after", "int", "messages with id > after"),
+                ("before", "int", "messages with id < before (newest first)"),
+                ("newest", "bool", "return newest messages first (default false)"),
                 ("limit", "int", "rows (default 50)"),
                 ("cached", "bool", "read stored messages only without polling"),
             ]),
@@ -443,12 +548,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("mail.ls", &v);
             let limit = usize::try_from(a.i64_or("limit", 50)?.clamp(1, 1000)).unwrap_or(50);
             let cached = a.bool("cached")?;
+            let after = a.i64_or("after", 0)?;
+            let before = a.i64("before")?;
+            let newest = a.bool("newest")?;
             if a.bool("all")? {
                 if !cached && !cx.s.ro {
                     super::http::spend_async(&cx, 1).await?;
                     fetch_fumi(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await?;
                 }
-                return Ok(json!({"items": messages(&cx.d, "all", a.i64_or("after", 0)?, limit)?}));
+                let (items, has_more) = messages_page(&cx.d, "all", after, before, newest, limit)?;
+                return Ok(json!({"items": items, "meta": {"has_more": has_more}}));
             }
             match a.str("box") {
                 None => Ok(json!({"items": boxes(&cx.d)?})),
@@ -459,7 +568,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         super::http::spend_async(&cx, 1).await?;
                         poll_box(&cx, &id).await?;
                     }
-                    Ok(json!({"items": messages(&cx.d, &id, a.i64_or("after", 0)?, limit)?}))
+                    let (items, has_more) = messages_page(&cx.d, &id, after, before, newest, limit)?;
+                    Ok(json!({"items": items, "meta": {"has_more": has_more}}))
                 }
             }
         },
@@ -517,7 +627,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let (from_re, subj_re) = (re("from")?, re("subject")?);
             // Each wait returns a message once per session: a resend gets the new code.
             let seen_key = format!("mail.seen:{}:{id}", cx.s.id);
-            let after = match a.i64("after")? {
+            let explicit_after = a.i64("after")?;
+            let after = match explicit_after {
                 Some(n) => n,
                 None => cx.d.state.kv_get(&seen_key).and_then(|v| v.parse().ok()).unwrap_or(0),
             };
@@ -548,7 +659,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 scan = next;
                 if let Some(m) = found {
                     if !cached && !cx.s.ro {
-                        cx.d.state.kv_set(&seen_key, &m["id"].as_i64().unwrap_or(0).to_string())?;
+                        advance_seen(&cx.d, &seen_key, explicit_after, m["id"].as_i64().unwrap_or(0))?;
                     }
                     return Ok(m);
                 }
@@ -570,32 +681,70 @@ pub(crate) fn register_imported(
 ) -> Result<Vec<Value>, CallError> {
     let mut out = Vec::new();
     for b in boxes {
-        let id = format!("b{}", rand_hex(3));
         let provider = if b.provider == "fumi" {
             "fumi"
         } else {
             "oast-import"
         };
-        if provider == "oast-import" {
-            let state = json!({"endpoint": if b.endpoint.is_empty() { &b.server } else { &b.endpoint }, "correlation_id": b.correlation_id, "secret_key": b.secret_key, "private_key": b.private_key});
-            d.vault
-                .secret_set(
-                    None,
-                    "tool",
-                    &format!("oast.session:{id}"),
-                    state.to_string().as_bytes(),
-                    &json!({"source": "import:fujin"}),
+        let label = format!("fujin:{}", b.fujin_id);
+        let addr_lower = b.address.to_ascii_lowercase();
+        let existing: Option<String> = {
+            let c = d.state.conn();
+            if !addr_lower.is_empty() && !b.fujin_id.is_empty() {
+                c.query_row(
+                    "SELECT id FROM mail_boxes WHERE provider=?1 AND (lower(address)=?2 OR label=?3) ORDER BY created ASC LIMIT 1",
+                    params![provider, addr_lower, label],
+                    |r| r.get(0),
                 )
-                .map_err(super::vault::vault_err)?;
-        }
-        let account = b.accounts.first().cloned().unwrap_or_default();
-        d.state
-            .conn()
-            .execute(
-                "INSERT INTO mail_boxes(id,provider,address,label,account,session,nonce,created) VALUES(?,?,?,?,?,?,'',?)",
-                params![id, provider, b.address, format!("fujin:{}", b.fujin_id), account, session, now()],
-            )
-            .map_err(db_err)?;
+                .optional()
+                .map_err(db_err)?
+            } else if !addr_lower.is_empty() {
+                c.query_row(
+                    "SELECT id FROM mail_boxes WHERE provider=?1 AND lower(address)=?2 ORDER BY created ASC LIMIT 1",
+                    params![provider, addr_lower],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?
+            } else if !b.fujin_id.is_empty() {
+                c.query_row(
+                    "SELECT id FROM mail_boxes WHERE provider=?1 AND label=?2 ORDER BY created ASC LIMIT 1",
+                    params![provider, label],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?
+            } else {
+                None
+            }
+        };
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let id = format!("b{}", rand_hex(3));
+                if provider == "oast-import" {
+                    let state = json!({"endpoint": if b.endpoint.is_empty() { &b.server } else { &b.endpoint }, "correlation_id": b.correlation_id, "secret_key": b.secret_key, "private_key": b.private_key});
+                    d.vault
+                        .secret_set(
+                            None,
+                            "tool",
+                            &format!("oast.session:{id}"),
+                            state.to_string().as_bytes(),
+                            &json!({"source": "import:fujin"}),
+                        )
+                        .map_err(super::vault::vault_err)?;
+                }
+                let account = b.accounts.first().cloned().unwrap_or_default();
+                d.state
+                    .conn()
+                    .execute(
+                        "INSERT INTO mail_boxes(id,provider,address,label,account,session,nonce,created) VALUES(?,?,?,?,?,?,'',?)",
+                        params![id, provider, b.address, label, account, session, now()],
+                    )
+                    .map_err(db_err)?;
+                id
+            }
+        };
         for acc in &b.accounts {
             d.vault
                 .account_set(
@@ -726,6 +875,7 @@ async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::persona::tests::TestEnv;
     use super::*;
 
     fn msgs(ids: &[i64]) -> Vec<FumiMessage> {
@@ -768,5 +918,242 @@ mod tests {
         assert_eq!(m.expect("found")["id"], 600);
         let (m, last) = scan_pages(page, 0, |_| false).expect("scan");
         assert_eq!((m, last), (None, 600));
+    }
+
+    #[tokio::test]
+    async fn mail_new_validates_account_upfront_without_leaking_budget_or_rows() {
+        let env = TestEnv::new("mail-new-validate");
+        env.d
+            .vault
+            .secret_set(None, "tool", "fumi.token", b"tok", &json!({}))
+            .unwrap();
+        for provider in ["fumi", "oast"] {
+            let err = env
+                .call(
+                    "mail.new",
+                    json!({"provider": provider, "account": "missing"}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "not_found");
+            assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+            assert_eq!(env.d.state.count("SELECT COUNT(*) FROM mail_boxes"), 0);
+            assert_eq!(env.d.state.count("SELECT COUNT(*) FROM oast_probes"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn mail_ls_supports_ascending_default_newest_and_before_pagination() {
+        let env = TestEnv::new("mail-ls-page");
+        env.d
+            .state
+            .conn()
+            .execute(
+                "INSERT INTO mail_boxes(id,provider,address,label,account,session,nonce,created) VALUES('b1','fumi','a@t','lbl','','s','',1)",
+                [],
+            )
+            .unwrap();
+        for i in 1..=5 {
+            store(
+                &env.d,
+                "b1",
+                &format!("e{i}"),
+                "from@t",
+                "a@t",
+                &format!("subj-{i}"),
+                "body",
+                &[],
+                &[],
+                "",
+                "",
+            )
+            .unwrap();
+        }
+        // Default ascending order with has_more.
+        let p1 = env
+            .call("mail.ls", json!({"box": "b1", "limit": 2, "cached": true}))
+            .await
+            .unwrap();
+        let ids: Vec<i64> = p1["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(p1["meta"]["has_more"], json!(true));
+
+        // newest=true returns descending order.
+        let n1 = env
+            .call(
+                "mail.ls",
+                json!({"box": "b1", "newest": true, "limit": 2, "cached": true}),
+            )
+            .await
+            .unwrap();
+        let ids: Vec<i64> = n1["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![5, 4]);
+        assert_eq!(n1["meta"]["has_more"], json!(true));
+
+        // before=4 paginates backwards descending.
+        let n2 = env
+            .call(
+                "mail.ls",
+                json!({"box": "b1", "before": 4, "limit": 2, "cached": true}),
+            )
+            .await
+            .unwrap();
+        let ids: Vec<i64> = n2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![3, 2]);
+        assert_eq!(n2["meta"]["has_more"], json!(true));
+
+        let n3 = env
+            .call(
+                "mail.ls",
+                json!({"box": "b1", "before": 2, "limit": 2, "cached": true}),
+            )
+            .await
+            .unwrap();
+        let ids: Vec<i64> = n3["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![1]);
+        assert_eq!(n3["meta"]["has_more"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn mail_wait_does_not_rewind_cursor_on_explicit_after() {
+        let env = TestEnv::new("mail-wait-cursor");
+        env.d
+            .state
+            .conn()
+            .execute(
+                "INSERT INTO mail_boxes(id,provider,address,label,account,session,nonce,created) VALUES('b1','fumi','a@t','lbl','','s','',1)",
+                [],
+            )
+            .unwrap();
+        for (i, subj) in [(1, "welcome"), (2, "otp-1"), (3, "otp-2")] {
+            store(
+                &env.d,
+                "b1",
+                &format!("e{i}"),
+                "from@t",
+                "a@t",
+                subj,
+                "body",
+                &[],
+                &[],
+                "",
+                "",
+            )
+            .unwrap();
+        }
+        // Seed seen cursor at 3 as if messages 1..=3 were already waited on.
+        let seen_key = format!("mail.seen:{}:b1", env.cx.s.id);
+        advance_seen(&env.d, &seen_key, None, 3).unwrap();
+        assert_eq!(env.d.state.kv_get(&seen_key).as_deref(), Some("3"));
+        // Explicit `after` must NOT modify seen_key (even when returning id 1 or id 99).
+        advance_seen(&env.d, &seen_key, Some(0), 1).unwrap();
+        advance_seen(&env.d, &seen_key, Some(0), 99).unwrap();
+        assert_eq!(env.d.state.kv_get(&seen_key).as_deref(), Some("3"));
+        // Omitted `after` advances monotonically (MAX), never rewinding below 3.
+        advance_seen(&env.d, &seen_key, None, 1).unwrap();
+        assert_eq!(env.d.state.kv_get(&seen_key).as_deref(), Some("3"));
+        advance_seen(&env.d, &seen_key, None, 5).unwrap();
+        assert_eq!(env.d.state.kv_get(&seen_key).as_deref(), Some("5"));
+        // Cached wait with explicit after=0 returns message 1 without touching seen_key.
+        let m = env
+            .call(
+                "mail.wait",
+                json!({"box": "b1", "after": 0, "subject": "welcome", "cached": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m["id"], 1);
+        assert_eq!(env.d.state.kv_get(&seen_key).as_deref(), Some("5"));
+    }
+
+    #[tokio::test]
+    async fn register_imported_deduplicates_boxes_and_links_all_accounts() {
+        let env = TestEnv::new("mail-import-dedup");
+        env.call("account.new", json!({"name": "a1"}))
+            .await
+            .unwrap();
+        env.call("account.new", json!({"name": "a2"}))
+            .await
+            .unwrap();
+        let b1 = kage_vault::import::ImportedMailbox {
+            fujin_id: "42".into(),
+            provider: "fumi".into(),
+            address: "Shared@Mail.Test".into(),
+            server: String::new(),
+            endpoint: String::new(),
+            correlation_id: String::new(),
+            secret_key: String::new(),
+            private_key: String::new(),
+            accounts: vec!["a1".into()],
+        };
+        let r1 = register_imported(&env.d, "s1", &[b1]).unwrap();
+        let b2 = kage_vault::import::ImportedMailbox {
+            fujin_id: "99".into(),
+            provider: "fumi".into(),
+            address: "shared@mail.test".into(),
+            server: String::new(),
+            endpoint: String::new(),
+            correlation_id: String::new(),
+            secret_key: String::new(),
+            private_key: String::new(),
+            accounts: vec!["a2".into()],
+        };
+        let r2 = register_imported(&env.d, "s1", &[b2]).unwrap();
+        assert_eq!(r1[0]["box"], r2[0]["box"], "must reuse existing box");
+        assert_eq!(env.d.state.count("SELECT COUNT(*) FROM mail_boxes"), 1);
+        assert_eq!(
+            env.d.vault.account_get("a1").unwrap().mailbox,
+            env.d.vault.account_get("a2").unwrap().mailbox
+        );
+
+        // Also test oast-import dedup by label (fujin:<id>) does not mint a duplicate secret.
+        let o1 = kage_vault::import::ImportedMailbox {
+            fujin_id: "77".into(),
+            provider: "interactsh".into(),
+            address: "x@oast.test".into(),
+            server: "https://oast.test".into(),
+            endpoint: "https://oast.test".into(),
+            correlation_id: "cid".into(),
+            secret_key: "sk".into(),
+            private_key: "pk".into(),
+            accounts: vec!["a1".into()],
+        };
+        let o2 = kage_vault::import::ImportedMailbox {
+            accounts: vec!["a2".into()],
+            ..o1.clone()
+        };
+        let ro1 = register_imported(&env.d, "s1", &[o1]).unwrap();
+        let ro2 = register_imported(&env.d, "s1", &[o2]).unwrap();
+        assert_eq!(ro1[0]["box"], ro2[0]["box"]);
+        assert_eq!(env.d.state.count("SELECT COUNT(*) FROM mail_boxes"), 2);
+        let oast_secrets: Vec<_> = env
+            .d
+            .vault
+            .secret_ls(None)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.label.starts_with("oast.session:"))
+            .collect();
+        assert_eq!(oast_secrets.len(), 1);
     }
 }

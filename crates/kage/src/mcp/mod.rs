@@ -26,7 +26,7 @@ mod tools;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kage_rpc::{RpcError, exit};
@@ -87,9 +87,30 @@ struct Inner {
     legacy_subs: Mutex<HashSet<String>>,
     /// Sessions opened via `session_open` by this MCP server (allowed without re-validating).
     owned_sessions: Mutex<HashSet<String>>,
+    /// Minimum `LoggingLevel` rank set via `logging/setLevel` (default `0` = Debug).
+    min_log_level: AtomicU8,
+}
+
+#[allow(deprecated)]
+pub(super) fn log_level_rank(level: rmcp::model::LoggingLevel) -> u8 {
+    use rmcp::model::LoggingLevel;
+    match level {
+        LoggingLevel::Debug => 0,
+        LoggingLevel::Info => 1,
+        LoggingLevel::Notice => 2,
+        LoggingLevel::Warning => 3,
+        LoggingLevel::Error => 4,
+        LoggingLevel::Critical => 5,
+        LoggingLevel::Alert => 6,
+        LoggingLevel::Emergency => 7,
+    }
 }
 
 impl Inner {
+    #[allow(deprecated)]
+    pub(super) fn should_log(&self, lvl: rmcp::model::LoggingLevel) -> bool {
+        log_level_rank(lvl) >= self.min_log_level.load(Ordering::Relaxed)
+    }
     fn owns_session(&self, s: &str) -> bool {
         let s = self.canonical_session(s);
         s == self.key
@@ -162,6 +183,7 @@ impl Inner {
             events_started: AtomicBool::new(false),
             legacy_subs: Mutex::new(HashSet::new()),
             owned_sessions: Mutex::new(HashSet::new()),
+            min_log_level: AtomicU8::new(0),
         }
     }
 }
@@ -197,6 +219,7 @@ impl KageMcp {
             events_started: AtomicBool::new(false),
             legacy_subs: Mutex::new(HashSet::new()),
             owned_sessions: Mutex::new(HashSet::new()),
+            min_log_level: AtomicU8::new(0),
         })))
     }
 }
@@ -220,9 +243,12 @@ impl ServerHandler for KageMcp {
     #[allow(deprecated)]
     async fn set_level(
         &self,
-        _request: rmcp::model::SetLevelRequestParams,
+        request: rmcp::model::SetLevelRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
+        self.0
+            .min_log_level
+            .store(log_level_rank(request.level), Ordering::Relaxed);
         Ok(())
     }
 

@@ -109,7 +109,126 @@ pub struct UpstreamRoute {
     pub proxy: String,
 }
 
+/// Validated, precompiled network settings ready to install atomically via
+/// [`Traffic::apply_compiled_net`] without mutating live proxy state on failure.
+pub struct CompiledNet {
+    upstream: Option<url::Url>,
+    dns_overrides: Vec<(String, String)>,
+    dns_strip_ech: bool,
+    net: NetRules,
+    upstream_tls: kage_engine::UpstreamTlsPolicy,
+    invisible: bool,
+}
+
+impl CompiledNet {
+    /// Validates and compiles a complete network settings update purely (no live state mutation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        upstream: &str,
+        dns_overrides: &[(String, String)],
+        dns_strip_ech: bool,
+        routes: &[UpstreamRoute],
+        passthrough: &[String],
+        intercept_only: &[String],
+        upstream_tls: kage_engine::UpstreamTlsPolicy,
+        invisible: bool,
+    ) -> Result<Self> {
+        let upstream = if upstream.trim().is_empty() {
+            None
+        } else {
+            Some(validate_proxy_url(upstream)?)
+        };
+        validate_dns_overrides(dns_overrides)?;
+        let routes = parse_routes(routes)?;
+        let passthrough = HostList::parse(passthrough)?;
+        let intercept_only = HostList::parse(intercept_only)?;
+        Ok(Self {
+            upstream,
+            dns_overrides: dns_overrides.to_vec(),
+            dns_strip_ech,
+            net: NetRules {
+                passthrough,
+                intercept_only,
+                routes,
+            },
+            upstream_tls,
+            invisible,
+        })
+    }
+}
+
+fn parse_routes(routes: &[UpstreamRoute]) -> Result<Vec<Route>> {
+    let mut out = Vec::with_capacity(routes.len());
+    for r in routes {
+        let hosts = HostList::parse(std::slice::from_ref(&r.hosts))?
+            .ok_or_else(|| Error::NetRule("empty host rule".to_owned()))?;
+        let proxy = if r.proxy.trim().eq_ignore_ascii_case("direct") {
+            None
+        } else {
+            Some(validate_proxy_url(&r.proxy)?)
+        };
+        out.push(Route { hosts, proxy });
+    }
+    Ok(out)
+}
+
+fn validate_dns_overrides(overrides: &[(String, String)]) -> Result<()> {
+    for (name, ip) in overrides {
+        let _ip = ip
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| Error::NetRule(format!("dns override {name}: {ip:?} is not an IP")))?;
+        let n = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        let n = n.strip_prefix("*.").unwrap_or(&n);
+        if n.is_empty() || n.contains(['*', ' ', '/']) {
+            return Err(Error::NetRule(format!(
+                "dns override name {name:?} must be host.example or *.example"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Traffic {
+    /// Purely validates and compiles a full network settings update without touching live proxy
+    /// state. Call [`Traffic::apply_compiled_net`] after persisting config to install infallibly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_net(
+        &self,
+        upstream: &str,
+        dns_overrides: &[(String, String)],
+        dns_strip_ech: bool,
+        routes: &[UpstreamRoute],
+        passthrough: &[String],
+        intercept_only: &[String],
+        upstream_tls: kage_engine::UpstreamTlsPolicy,
+        invisible: bool,
+    ) -> Result<CompiledNet> {
+        CompiledNet::prepare(
+            upstream,
+            dns_overrides,
+            dns_strip_ech,
+            routes,
+            passthrough,
+            intercept_only,
+            upstream_tls,
+            invisible,
+        )
+    }
+
+    /// Infallibly installs settings precompiled by [`Traffic::prepare_net`].
+    pub fn apply_compiled_net(&self, compiled: CompiledNet) {
+        *self.upstream.write().unwrap_or_else(|e| e.into_inner()) = compiled.upstream;
+        let dns_res = self.set_dns_rules(&compiled.dns_overrides, compiled.dns_strip_ech);
+        debug_assert!(
+            dns_res.is_ok(),
+            "pre-validated DNS overrides unexpectedly failed: {dns_res:?}"
+        );
+        *self.net.write().unwrap_or_else(|e| e.into_inner()) = compiled.net;
+        self.set_upstream_tls(compiled.upstream_tls);
+        self.set_invisible(compiled.invisible);
+    }
+
     /// Sets the hosts never MITMed (tunneled as is) and, when `intercept_only` is not empty,
     /// the only hosts that are. Applies to new tunnels.
     pub fn set_tls_passthrough(
@@ -128,17 +247,7 @@ impl Traffic {
     /// Sets per-host upstream proxies (first match wins; `direct` bypasses the global
     /// upstream).
     pub fn set_upstream_routes(&self, routes: &[UpstreamRoute]) -> Result<()> {
-        let mut out = Vec::with_capacity(routes.len());
-        for r in routes {
-            let hosts = HostList::parse(std::slice::from_ref(&r.hosts))?
-                .ok_or_else(|| Error::NetRule("empty host rule".to_owned()))?;
-            let proxy = if r.proxy.trim().eq_ignore_ascii_case("direct") {
-                None
-            } else {
-                Some(validate_proxy_url(&r.proxy)?)
-            };
-            out.push(Route { hosts, proxy });
-        }
+        let out = parse_routes(routes)?;
         self.net.write().unwrap_or_else(|e| e.into_inner()).routes = out;
         Ok(())
     }
@@ -199,7 +308,7 @@ impl Traffic {
                     t.tun
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
+                        .running()
                         .map(|s| s.bound_dial())
                 });
                 match bound {
@@ -214,12 +323,34 @@ impl Traffic {
         }
     }
 
+    /// Whether a macOS `--tun` device is currently running (so IPv4 non-loopback upstream UDP
+    /// sockets must bind to the default external interface while loopback stays unbound).
+    pub(crate) fn tun_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.tun
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .running()
+                .is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     /// Prepares a listener's upstream UDP socket: bound to the macOS `--tun` device's
     /// interface while one runs (only for targets [`binds_to_tun_if`] accepts).
     pub(crate) fn bind_upstream_udp(&self, s: &tokio::net::UdpSocket) -> std::io::Result<()> {
         #[cfg(target_os = "macos")]
         {
-            let srv = self.tun.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let srv = self
+                .tun
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .running()
+                .cloned();
             if let Some(srv) = srv {
                 return crate::listener::netstack::StackHost::bind_udp(srv.as_ref(), s);
             }
@@ -407,6 +538,93 @@ mod tests {
             tr.replay_recorded("http", "pass.test:80"),
             "plain http is always seen"
         );
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_net_is_pure_and_apply_compiled_net_installs_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-prep-net-{}-{}",
+            std::process::id(),
+            crate::store::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+
+        // Seed initial state.
+        tr.set_upstream_proxy("http://127.0.0.1:8080")
+            .expect("seed upstream");
+        let orig_up = tr.upstream_for("example.com:443").expect("seeded");
+
+        // Invalid DNS override IP rejects without mutating upstream, routes, or passthrough.
+        let err = tr.prepare_net(
+            "http://127.0.0.1:9090",
+            &[("app.test".into(), "not-an-ip".into())],
+            true,
+            &[UpstreamRoute {
+                hosts: "*.corp".into(),
+                proxy: "direct".into(),
+            }],
+            &["pass.test".into()],
+            &[],
+            kage_engine::UpstreamTlsPolicy::insecure(),
+            true,
+        );
+        assert!(err.is_err());
+        assert_eq!(tr.upstream_for("example.com:443"), Some(orig_up.clone()));
+        assert!(tr.replay_recorded("https", "pass.test:443"));
+
+        // Invalid passthrough CIDR rejects without mutating anything.
+        let err = tr.prepare_net(
+            "http://127.0.0.1:9090",
+            &[("app.test".into(), "127.0.0.1".into())],
+            true,
+            &[],
+            &["10.0.0.0/99".into()],
+            &[],
+            kage_engine::UpstreamTlsPolicy::insecure(),
+            false,
+        );
+        assert!(err.is_err());
+        assert_eq!(tr.upstream_for("example.com:443"), Some(orig_up));
+
+        // Valid prepare_net does NOT mutate live state until apply_compiled_net is called.
+        let compiled = tr
+            .prepare_net(
+                "http://127.0.0.1:9090",
+                &[("*.app.test".into(), "127.0.0.2".into())],
+                true,
+                &[UpstreamRoute {
+                    hosts: "*.direct.test".into(),
+                    proxy: "direct".into(),
+                }],
+                &["pass.test".into()],
+                &[],
+                kage_engine::UpstreamTlsPolicy::insecure(),
+                true,
+            )
+            .expect("valid prepare_net");
+        // Still old state before apply.
+        assert_eq!(
+            tr.upstream_for("example.com:443")
+                .as_ref()
+                .map(url::Url::as_str),
+            Some("http://127.0.0.1:8080/")
+        );
+        assert!(tr.replay_recorded("https", "pass.test:443"));
+
+        // Apply infallibly updates every component.
+        tr.apply_compiled_net(compiled);
+        assert_eq!(
+            tr.upstream_for("example.com:443")
+                .as_ref()
+                .map(url::Url::as_str),
+            Some("http://127.0.0.1:9090/")
+        );
+        assert_eq!(tr.upstream_for("a.direct.test:443"), None);
+        assert!(!tr.replay_recorded("https", "pass.test:443"));
+
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }

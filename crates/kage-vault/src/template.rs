@@ -10,7 +10,7 @@ use regex::Regex;
 use crate::store::{Vault, VaultError, mask};
 
 static PLACEHOLDER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{\{([a-z]+)(?::([^{}\s]*))?\}\}").expect("valid literal regex"));
+    LazyLock::new(|| Regex::new(r"\{\{([a-z]+)(?::([^{}\s]+))?\}\}").expect("valid literal regex"));
 
 /// One resolved placeholder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,11 +115,18 @@ impl Vault {
     /// `target`, `password`, `totp` (`totp+1`, `totp-1` for neighbouring windows), `hotp`
     /// (advances the counter), `recovery` (the next unused code, marked used).
     pub fn resolve(&self, kind: &str, arg: &str) -> Option<Result<Resolved, String>> {
-        let err = |e: VaultError| e.to_string();
+        self.resolve_vault(kind, arg)
+            .map(|r| r.map_err(|e| e.to_string()))
+    }
+
+    /// Like [`Self::resolve`], preserving typed [`VaultError`] failures.
+    pub fn resolve_vault(&self, kind: &str, arg: &str) -> Option<Result<Resolved, VaultError>> {
         match kind {
             "acct" => Some((|| {
-                let (name, field) = arg.rsplit_once('.').ok_or("want acct:NAME.FIELD")?;
-                let a = self.account_get(name).map_err(err)?;
+                let (name, field) = arg
+                    .rsplit_once('.')
+                    .ok_or_else(|| VaultError::Invalid("want acct:NAME.FIELD".to_owned()))?;
+                let a = self.account_get(name)?;
                 Ok(match field {
                     "user" | "username" => Resolved::plain(a.username),
                     "email" => Resolved::plain(a.email),
@@ -128,22 +135,25 @@ impl Vault {
                     "role" => Resolved::plain(a.role),
                     "tenant" => Resolved::plain(a.tenant),
                     "target" => Resolved::plain(a.target),
-                    "password" => Resolved::secret(
-                        "password",
-                        String::from_utf8_lossy(&self.password(name).map_err(err)?),
-                    ),
-                    "hotp" => Resolved::plain(self.hotp_next(name, None).map_err(err)?.0),
-                    "recovery" => {
-                        Resolved::secret("recovery_code", self.recovery_next(name).map_err(err)?)
+                    "password" => {
+                        Resolved::secret("password", String::from_utf8_lossy(&self.password(name)?))
                     }
+                    "hotp" => Resolved::plain(self.hotp_next(name, None)?.0),
+                    "recovery" => Resolved::secret("recovery_code", self.recovery_next(name)?),
                     f if f == "totp" || f.starts_with("totp+") || f.starts_with("totp-") => {
                         let window: i64 = match &f[4..] {
                             "" => 0,
-                            w => w.parse().map_err(|_| format!("bad window in {f}"))?,
+                            w => w
+                                .parse()
+                                .map_err(|_| VaultError::Invalid(format!("bad window in {f}")))?,
                         };
-                        Resolved::plain(self.otp_code(name, None, unix_now(), window).map_err(err)?)
+                        Resolved::plain(self.otp_code(name, None, unix_now(), window)?)
                     }
-                    other => return Err(format!("unknown account field {other:?}")),
+                    other => {
+                        return Err(VaultError::Invalid(format!(
+                            "unknown account field {other:?}"
+                        )));
+                    }
                 })
             })()),
             "secret" => Some((|| {
@@ -151,7 +161,7 @@ impl Vault {
                     Some((a, l)) => (Some(a), l),
                     None => (None, arg),
                 };
-                let (info, value) = self.secret_get(account, None, label).map_err(err)?;
+                let (info, value) = self.secret_get(account, None, label)?;
                 Ok(Resolved::secret(
                     &info.kind,
                     String::from_utf8_lossy(&value),
@@ -214,6 +224,59 @@ mod tests {
         assert_eq!(e.secrets.len(), 2);
         assert!(e.secrets.iter().all(|(v, m)| !m.contains(v.as_str())));
         assert!(expand("{{acct:nobody.user}}", |k, a| v.resolve(k, a)).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn resolve_vault_preserves_typed_errors() {
+        let d = std::env::temp_dir().join(format!("kage-vault-tpl-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let v = Vault::open(&d).unwrap();
+        v.account_new(&Account {
+            name: "alice".into(),
+            username: "al".into(),
+            ..Account::default()
+        })
+        .unwrap();
+        v.secret_set(
+            Some("alice"),
+            "password",
+            "password",
+            b"Pa55word!",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+
+        assert!(v.resolve_vault("oast", "").is_none());
+        assert!(matches!(
+            v.resolve_vault("acct", "missing_dot"),
+            Some(Err(VaultError::Invalid(_)))
+        ));
+        assert!(matches!(
+            v.resolve_vault("acct", "nobody.user"),
+            Some(Err(VaultError::NotFound(_)))
+        ));
+        assert!(matches!(
+            v.resolve_vault("acct", "alice.nope"),
+            Some(Err(VaultError::Invalid(_)))
+        ));
+        assert!(matches!(
+            v.resolve_vault("acct", "alice.totp+abc"),
+            Some(Err(VaultError::Invalid(_)))
+        ));
+        assert!(matches!(
+            v.resolve_vault("secret", "missing"),
+            Some(Err(VaultError::NotFound(_)))
+        ));
+
+        let key = v.seal().unwrap().unwrap();
+        drop(v);
+        std::fs::remove_file(key).unwrap();
+        let locked = Vault::open(&d).unwrap();
+        assert!(matches!(
+            locked.resolve_vault("acct", "alice.password"),
+            Some(Err(VaultError::Sealed))
+        ));
         std::fs::remove_dir_all(d).unwrap();
     }
 }

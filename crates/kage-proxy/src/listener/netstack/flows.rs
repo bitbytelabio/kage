@@ -88,11 +88,12 @@ struct TcpCleanup {
     rst_tx: mpsc::Sender<Vec<u8>>,
     src: SocketAddrV4,
     dst: SocketAddrV4,
+    id: u64,
 }
 
 impl Drop for TcpCleanup {
     fn drop(&mut self) {
-        super::finish_tcp_track(&self.table, &self.rst_tx, self.src, self.dst);
+        super::finish_tcp_track(&self.table, &self.rst_tx, self.src, self.dst, self.id);
     }
 }
 
@@ -109,12 +110,6 @@ pub(super) async fn handle_tcp(
     let (SocketAddr::V4(src4), SocketAddr::V4(dst4)) = (src, dst) else {
         return;
     };
-    let _cleanup = TcpCleanup {
-        table: Arc::clone(&tcp_table),
-        rst_tx,
-        src: src4,
-        dst: dst4,
-    };
     // netstack-smoltcp hands the stream over at the SYN: nothing is dialed until the client
     // completes the handshake (a SYN flood holds only reservations, swept after
     // `HALF_OPEN_TIMEOUT`).
@@ -122,9 +117,17 @@ pub(super) async fn handle_tcp(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(src4, dst4))
-        .map(|t| (t.established, Arc::clone(&t.ready)));
-    let Some((established, ready)) = track else {
+        .filter(|t| t.closing.is_none())
+        .map(|t| (t.id, t.established, Arc::clone(&t.ready)));
+    let Some((track_id, established, ready)) = track else {
         return;
+    };
+    let _cleanup = TcpCleanup {
+        table: Arc::clone(&tcp_table),
+        rst_tx,
+        src: src4,
+        dst: dst4,
+        id: track_id,
     };
     if !established
         && tokio::time::timeout(super::HALF_OPEN_TIMEOUT, ready.notified())
@@ -137,6 +140,7 @@ pub(super) async fn handle_tcp(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(&(src4, dst4))
+        .filter(|t| t.id == track_id && t.established && t.closing.is_none())
         .and_then(|t| t.permit.take());
     let Some(_permit) = reserved else {
         return;
@@ -378,11 +382,21 @@ pub(super) async fn serve_udp(
         let tag = owner.tag;
         let mut peer_stop = owner.stop;
         let bind_host = Arc::clone(&host);
-        let bind = move |s: &tokio::net::UdpSocket| bind_host.bind_udp(s);
+        let bind_arc: crate::listener::dns::BindUdpFn =
+            Arc::new(move |s: &tokio::net::UdpSocket| bind_host.bind_udp(s));
         let flow = async move {
             if dns {
                 if let Some(up) = dns_upstream {
-                    relay_opaque(&[up], Vec::new(), rx, reply, idle, &bind).await;
+                    crate::listener::dns::relay_udp_dns(
+                        t,
+                        rx,
+                        reply,
+                        SocketAddr::V4(src),
+                        up,
+                        idle,
+                        bind_arc,
+                    )
+                    .await;
                 }
             } else {
                 let outcome = match proxy {
@@ -409,7 +423,7 @@ pub(super) async fn serve_udp(
                 if let QuicOutcome::Opaque { buffered, rx } = outcome
                     && let Ok(addrs) = resolve().await
                 {
-                    relay_opaque(&addrs, buffered, rx, reply, idle, &bind).await;
+                    relay_opaque(&addrs, buffered, rx, reply, idle, bind_arc.as_ref()).await;
                 }
             }
         };

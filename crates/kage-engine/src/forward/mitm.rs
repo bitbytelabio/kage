@@ -170,6 +170,9 @@ async fn mitm_tunnel<C>(
 
     let ch = start.client_hello();
     let sni = ch.server_name().unwrap_or("").to_owned();
+    if !sni.is_empty() {
+        let _ = conn_ctx.client_sni.set(sni.clone());
+    }
     let client_alpn: Vec<Vec<u8>> = ch
         .alpn()
         .map(|it| it.map(|p| p.to_vec()).collect())
@@ -460,19 +463,14 @@ async fn mitm_tunnel<C>(
     }
 }
 
-/// The HTTP/3 upstream for a TCP client per the upstream-h3 policy, or `None` (policy off, an
-/// upstream proxy, no fresh `Alt-Svc` entry, recent QUIC failure, or the QUIC dial failed).
-async fn upstream_h3(
-    core: &Arc<ProxyCore>,
-    conn_ctx: &Arc<ConnContext>,
-    authority: &str,
-    sni: &str,
-    target: &UpstreamTarget,
-) -> Option<UpstreamTransport> {
-    let policy = core.upstream_h3();
-    if policy == crate::UpstreamH3::Off || target.proxy_url.is_some() || !core.allow_tunnel_h3() {
-        return None;
-    }
+/// Resolves the `Alt-Svc` cache key (by `server_name`: SNI falling back to `host`), effective
+/// TLS SNI, and UDP dial target (`host:h3_port`) for an upstream HTTP/3 upgrade.
+fn resolve_h3_target<'a>(
+    core: &ProxyCore,
+    authority: &'a str,
+    sni: &'a str,
+    policy: crate::UpstreamH3,
+) -> Option<(String, &'a str, String, u16)> {
     let (host, port) = split_host_port(authority);
     let port: u16 = port.and_then(|p| p.parse().ok()).unwrap_or(443);
     // A tunnel to an IP: the hello's name may have a route (an upstream proxy) the IP did
@@ -488,18 +486,51 @@ async fn upstream_h3(
             return None;
         }
     }
-    let key = crate::altsvc::key(host, port);
+    let server_name = if sni.is_empty() { host } else { sni };
+    let key = crate::altsvc::key(server_name, port);
     if core.alt_svc.in_backoff(&key) {
         return None;
     }
-    let h3_port = match policy {
-        crate::UpstreamH3::Force => port,
-        crate::UpstreamH3::AltSvc => core.alt_svc.h3_port(&key)?,
+    let (cache_key, h3_port) = match policy {
+        crate::UpstreamH3::Force => (key, port),
+        crate::UpstreamH3::AltSvc => {
+            if let Some(p) = core.alt_svc.h3_port(&key) {
+                (key, p)
+            } else if !sni.is_empty() && !sni.eq_ignore_ascii_case(host) {
+                // `forward_flow` learns `Alt-Svc` under the HTTP request's `Host` origin; when a
+                // client sends a different `Host` (e.g. `Host: 127.0.0.1:<port>` with SNI
+                // `localhost`), fall back to the tunnel host key only when `sni` is not backed off.
+                let host_key = crate::altsvc::key(host, port);
+                if core.alt_svc.in_backoff(&host_key) {
+                    return None;
+                }
+                (host_key.clone(), core.alt_svc.h3_port(&host_key)?)
+            } else {
+                return None;
+            }
+        }
         crate::UpstreamH3::Off => return None,
     };
     let h3_authority = crate::altsvc::key(host, h3_port);
+    Some((cache_key, server_name, h3_authority, h3_port))
+}
+
+/// The HTTP/3 upstream for a TCP client per the upstream-h3 policy, or `None` (policy off, an
+/// upstream proxy, no fresh `Alt-Svc` entry, recent QUIC failure, or the QUIC dial failed).
+async fn upstream_h3(
+    core: &Arc<ProxyCore>,
+    conn_ctx: &Arc<ConnContext>,
+    authority: &str,
+    sni: &str,
+    target: &UpstreamTarget,
+) -> Option<UpstreamTransport> {
+    let policy = core.upstream_h3();
+    if policy == crate::UpstreamH3::Off || target.proxy_url.is_some() || !core.allow_tunnel_h3() {
+        return None;
+    }
+    let (key, server_name, h3_authority, h3_port) =
+        resolve_h3_target(core, authority, sni, policy)?;
     let resolve = core.udp_resolver(h3_authority.clone());
-    let server_name = if sni.is_empty() { host } else { sni };
     let (cert_host, _) = split_host_port(&target.addr);
     let h3_cert_target = crate::altsvc::key(cert_host, h3_port);
     let dialer =
@@ -879,6 +910,7 @@ async fn serve_mitm_http(
             &connect_authority,
             true,
             disconnect_guard,
+            None,
             req,
         )
         .await;
@@ -895,17 +927,19 @@ async fn serve_mitm_http(
     .await
 }
 
-/// Answers a client's WebSocket upgrade on a server connection (MITM tunnel or reverse
-/// listener): runs the request hooks, dials the upstream `wss://` (`tls`) or `ws://` before
-/// upgrading the client, then relays messages on a new flow. A failed upstream dial is a
-/// request error and answers `502` (`407` when the upstream proxy wants credentials).
-/// `disconnect_guard` is held until the relay ends: the client is connected while it runs.
+/// Answers a client's WebSocket upgrade on a server connection (MITM tunnel, direct/invisible
+/// HTTP request, or reverse listener): runs the request hooks, dials the upstream `wss://` (`tls`)
+/// or `ws://` before upgrading the client, then relays messages on a new flow. A failed upstream
+/// dial is a request error and answers `502` (`407` when the upstream proxy wants credentials).
+/// `disconnect_guard` is held until the relay ends: the client is connected while it runs. When
+/// `stop` becomes `true` (or its sender drops), the upgraded relay terminates.
 pub(crate) async fn upgrade_websocket(
     core: Arc<ProxyCore>,
     conn_ctx: Arc<ConnContext>,
     authority: &str,
     tls: bool,
     disconnect_guard: Arc<ClientDisconnectGuard>,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
     mut req: Request<Incoming>,
 ) -> Response<HttpBody> {
     let scheme = if tls { "https" } else { "http" };
@@ -969,22 +1003,44 @@ pub(crate) async fn upgrade_websocket(
     let breakpoint = core.breakpoint_snapshot();
     tokio::spawn(async move {
         let _disconnect_guard = disconnect_guard;
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, on_upgrade).await {
-            Ok(Ok(upgraded)) => {
-                let _ = run_upgraded_wss(
-                    TokioIo::new(upgraded),
-                    server_ws,
-                    base_req,
-                    ws_url,
-                    conn_ctx,
-                    addons,
-                    breakpoint,
-                )
-                .await;
-            }
-            Ok(Err(err)) => debug!("websocket client upgrade failed: {err}"),
-            Err(_) => debug!("websocket client upgrade timed out"),
+        if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return;
         }
+        let mut stop_upgrade = stop.clone();
+        let upgraded = match tokio::select! {
+            biased;
+            () = async {
+                match stop_upgrade.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.wait_for(|&c| c).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            } => None,
+            res = tokio::time::timeout(HANDSHAKE_TIMEOUT, on_upgrade) => Some(res),
+        } {
+            Some(Ok(Ok(upgraded))) => upgraded,
+            Some(Ok(Err(err))) => {
+                debug!("websocket client upgrade failed: {err}");
+                return;
+            }
+            Some(Err(_)) => {
+                debug!("websocket client upgrade timed out");
+                return;
+            }
+            None => return,
+        };
+        let _ = run_upgraded_wss(
+            TokioIo::new(upgraded),
+            server_ws,
+            base_req,
+            ws_url,
+            conn_ctx,
+            addons,
+            breakpoint,
+            stop,
+        )
+        .await;
     });
 
     let mut builder = Response::builder()
@@ -1000,4 +1056,58 @@ pub(crate) async fn upgrade_websocket(
     builder
         .body(empty_body())
         .unwrap_or_else(|_| empty_response(StatusCode::BAD_GATEWAY))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_h3_target;
+    use crate::{Proxy, ProxyOptions, UpstreamH3};
+
+    #[test]
+    fn upstream_h3_keys_alt_svc_and_backoff_by_sni_while_dialing_tunnel_host() {
+        let proxy = Proxy::new(ProxyOptions::default()).expect("proxy");
+        let core = &proxy.core;
+        let sni_key = crate::altsvc::key("example.com", 443);
+        core.alt_svc.learn(&sni_key, r#"h3=":8443"; ma=60"#);
+
+        // IP tunnel (`93.184.216.34:443`) with SNI `example.com` finds the hostname entry and
+        // targets UDP on the tunnel IP with the advertised H3 port.
+        let resolved =
+            resolve_h3_target(core, "93.184.216.34:443", "example.com", UpstreamH3::AltSvc);
+        assert_eq!(
+            resolved,
+            Some((
+                "example.com:443".to_owned(),
+                "example.com",
+                "93.184.216.34:8443".to_owned(),
+                8443,
+            ))
+        );
+
+        // Backoff on the raw IP key does not mask the SNI entry; backoff on the SNI key does.
+        core.alt_svc
+            .mark_failed(&crate::altsvc::key("93.184.216.34", 443));
+        assert!(
+            resolve_h3_target(core, "93.184.216.34:443", "example.com", UpstreamH3::AltSvc)
+                .is_some()
+        );
+        core.alt_svc.mark_failed(&sni_key);
+        assert!(
+            resolve_h3_target(core, "93.184.216.34:443", "example.com", UpstreamH3::AltSvc)
+                .is_none()
+        );
+
+        // Empty SNI falls back to the tunnel host.
+        let ip_key = crate::altsvc::key("10.0.0.1", 443);
+        core.alt_svc.learn(&ip_key, r#"h3=":443"; ma=60"#);
+        assert_eq!(
+            resolve_h3_target(core, "10.0.0.1:443", "", UpstreamH3::AltSvc),
+            Some((
+                "10.0.0.1:443".to_owned(),
+                "10.0.0.1",
+                "10.0.0.1:443".to_owned(),
+                443,
+            ))
+        );
+    }
 }

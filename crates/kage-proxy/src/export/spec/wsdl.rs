@@ -116,6 +116,46 @@ fn tags(xml: &str) -> Vec<Tag> {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SoapVersion {
+    Soap11,
+    Soap12,
+}
+
+fn tag_ns<'a>(t: &'a Tag, ns: &'a HashMap<String, String>) -> Option<&'a str> {
+    match t.qname.split_once(':') {
+        Some((prefix, _)) => ns.get(prefix).map(String::as_str),
+        None => t.attr("xmlns").or_else(|| ns.get("").map(String::as_str)),
+    }
+}
+
+fn soap_version(uri: Option<&str>) -> Option<SoapVersion> {
+    let u = uri?;
+    if u.contains("/wsdl/soap12/") || u.ends_with("/wsdl/soap12") {
+        Some(SoapVersion::Soap12)
+    } else if u.contains("/wsdl/soap/") || u.ends_with("/wsdl/soap") {
+        Some(SoapVersion::Soap11)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Default)]
+struct BindingInfo {
+    name: String,
+    port_type: String,
+    soap: Option<SoapVersion>,
+    style: String,
+    /// Binding operation → (SOAPAction, style).
+    actions: HashMap<String, (String, String)>,
+}
+
+#[derive(Debug, Default)]
+struct PortInfo {
+    binding: String,
+    address: String,
+}
+
 #[derive(Debug, Default)]
 struct Wsdl {
     tns: String,
@@ -127,13 +167,14 @@ struct Wsdl {
     element_types: HashMap<String, String>,
     /// Message → parts as (name, element-or-type local name, is element).
     messages: HashMap<String, Vec<(String, String, bool)>>,
-    /// portType operations in order: (name, input message).
-    operations: Vec<(String, String)>,
-    /// Binding operation → (SOAPAction, style).
-    actions: HashMap<String, (String, String)>,
-    binding_style: String,
-    soap12: bool,
-    address: String,
+    /// `<portType name="...">` → operations in order: (name, input message).
+    port_types: HashMap<String, Vec<(String, String)>>,
+    /// `<portType>` names in declaration order.
+    port_type_order: Vec<String>,
+    /// `<binding>` definitions in declaration order.
+    bindings: Vec<BindingInfo>,
+    /// `<port>` definitions in declaration order.
+    ports: Vec<PortInfo>,
 }
 
 fn parse(xml: &str, max_operations: usize) -> Wsdl {
@@ -143,17 +184,23 @@ fn parse(xml: &str, max_operations: usize) -> Wsdl {
     // Open elements: local name, and the name attribute of `element`s and `complexType`s.
     let mut stack: Vec<(String, Option<String>)> = Vec::new();
     let mut cur_message = String::new();
+    let mut cur_port_type = String::new();
+    let mut cur_binding: Option<usize> = None;
+    let mut cur_port: Option<usize> = None;
     let mut cur_op = String::new();
-    // Inside the first wsdl:binding.
-    let mut in_binding = false;
-    let mut saw_binding = false;
     for t in tags(xml) {
         if !t.start {
             if let Some(pos) = stack.iter().rposition(|(l, _)| *l == t.local) {
                 stack.truncate(pos);
             }
             if t.local == "binding" && stack.last().is_some_and(|(l, _)| l == "definitions") {
-                in_binding = false;
+                cur_binding = None;
+            }
+            if t.local == "portType" && stack.last().is_some_and(|(l, _)| l == "definitions") {
+                cur_port_type.clear();
+            }
+            if t.local == "port" && stack.last().is_some_and(|(l, _)| l == "service") {
+                cur_port = None;
             }
             continue;
         }
@@ -209,36 +256,89 @@ fn parse(xml: &str, max_operations: usize) -> Wsdl {
                     is_el,
                 ));
             }
+            "portType" if parent == "definitions" => {
+                let pt = name.clone().unwrap_or_default();
+                if !w.port_types.contains_key(&pt) {
+                    w.port_type_order.push(pt.clone());
+                    w.port_types.insert(pt.clone(), Vec::new());
+                }
+                cur_port_type = pt;
+            }
             "binding" if parent == "definitions" => {
-                in_binding = !saw_binding;
-                saw_binding = true;
+                w.bindings.push(BindingInfo {
+                    name: name.clone().unwrap_or_default(),
+                    port_type: t
+                        .attr("type")
+                        .map(|v| local(v).to_owned())
+                        .unwrap_or_default(),
+                    soap: None,
+                    style: "document".to_owned(),
+                    actions: HashMap::new(),
+                });
+                cur_binding = Some(w.bindings.len() - 1);
             }
-            "binding" if in_binding && parent == "binding" => {
-                w.binding_style = t.attr("style").unwrap_or("document").to_owned();
-                let prefix = t.qname.split_once(':').map(|(p, _)| p).unwrap_or_default();
-                w.soap12 = ns.get(prefix).is_some_and(|u| u.contains("/wsdl/soap12/"));
-            }
-            "operation" if parent == "portType" || (in_binding && parent == "binding") => {
-                cur_op = name.clone().unwrap_or_default();
-            }
-            "operation" if in_binding && parent == "operation" => {
-                let action = t.attr("soapAction").unwrap_or_default().to_owned();
-                let style = t.attr("style").unwrap_or_default().to_owned();
-                w.actions.insert(cur_op.clone(), (action, style));
-            }
-            "input" if parent == "operation" && stack.iter().any(|(l, _)| l == "portType") => {
-                if let Some(m) = t.attr("message")
-                    && w.operations.len() < max_operations
+            "binding" if parent == "binding" => {
+                if let Some(idx) = cur_binding
+                    && let Some(ver) = soap_version(tag_ns(&t, &ns))
                 {
-                    w.operations.push((cur_op.clone(), local(m).to_owned()));
+                    let b = &mut w.bindings[idx];
+                    b.soap = Some(ver);
+                    b.style = t.attr("style").unwrap_or("document").to_owned();
                 }
             }
-            "address" if w.address.is_empty() && stack.iter().any(|(l, _)| l == "port") => {
-                w.address = t.attr("location").unwrap_or_default().to_owned();
+            "operation" if parent == "portType" || parent == "binding" => {
+                cur_op = name.clone().unwrap_or_default();
+            }
+            "operation" if parent == "operation" => {
+                if let Some(idx) = cur_binding
+                    && soap_version(tag_ns(&t, &ns)).is_some()
+                {
+                    let action = t.attr("soapAction").unwrap_or_default().to_owned();
+                    let style = t.attr("style").unwrap_or_default().to_owned();
+                    w.bindings[idx]
+                        .actions
+                        .insert(cur_op.clone(), (action, style));
+                }
+            }
+            "input" if parent == "operation" && stack.iter().any(|(l, _)| l == "portType") => {
+                if let Some(m) = t.attr("message") {
+                    let ops = w.port_types.entry(cur_port_type.clone()).or_default();
+                    if ops.len() < max_operations {
+                        ops.push((cur_op.clone(), local(m).to_owned()));
+                    }
+                }
+            }
+            "port" if parent == "service" => {
+                w.ports.push(PortInfo {
+                    binding: t
+                        .attr("binding")
+                        .map(|v| local(v).to_owned())
+                        .unwrap_or_default(),
+                    address: String::new(),
+                });
+                cur_port = Some(w.ports.len() - 1);
+            }
+            "address" if parent == "port" => {
+                if let Some(idx) = cur_port
+                    && soap_version(tag_ns(&t, &ns)).is_some()
+                    && w.ports[idx].address.is_empty()
+                {
+                    w.ports[idx].address = t.attr("location").unwrap_or_default().to_owned();
+                }
             }
             _ => {}
         }
-        if !t.end && stack.len() < MAX_NESTING {
+        if t.end {
+            if t.local == "binding" && parent == "definitions" {
+                cur_binding = None;
+            }
+            if t.local == "portType" && parent == "definitions" {
+                cur_port_type.clear();
+            }
+            if t.local == "port" && parent == "service" {
+                cur_port = None;
+            }
+        } else if stack.len() < MAX_NESTING {
             stack.push((
                 t.local.clone(),
                 if t.local == "element" || t.local == "complexType" {
@@ -261,34 +361,76 @@ pub(super) fn looks_like_wsdl(text: &str) -> bool {
 
 pub(super) fn operations(xml: &str, opts: &SpecImportOptions) -> Result<Vec<OpResult>, SpecError> {
     let w = parse(xml, op_budget(opts));
-    let url = if opts.base_url.trim().is_empty() {
-        w.address.clone()
+    let override_base = opts.base_url.trim();
+    let match_port = |require_http: bool| {
+        w.ports.iter().find_map(|p| {
+            let b = w
+                .bindings
+                .iter()
+                .find(|b| b.soap.is_some() && b.name == p.binding)?;
+            let ops = w.port_types.get(&b.port_type).filter(|o| !o.is_empty())?;
+            if require_http && override_base.is_empty() && !is_absolute_http(&p.address) {
+                return None;
+            }
+            Some((Some(p), Some(b), ops.as_slice()))
+        })
+    };
+    let selected = match_port(true)
+        .or_else(|| match_port(false))
+        .or_else(|| {
+            w.bindings.iter().find_map(|b| {
+                b.soap?;
+                let ops = w.port_types.get(&b.port_type).filter(|o| !o.is_empty())?;
+                Some((None, Some(b), ops.as_slice()))
+            })
+        })
+        .or_else(|| {
+            if !w.bindings.is_empty() {
+                return None;
+            }
+            w.port_type_order.iter().find_map(|pt| {
+                let ops = w.port_types.get(pt).filter(|o| !o.is_empty())?;
+                Some((None, None, ops.as_slice()))
+            })
+        });
+    let Some((port, binding, ops)) = selected else {
+        if w.port_types.values().all(Vec::is_empty) {
+            return Err(SpecError::Malformed(
+                "WSDL without portType operations".to_owned(),
+            ));
+        }
+        return Err(SpecError::Malformed("WSDL without SOAP binding".to_owned()));
+    };
+    let url = if override_base.is_empty() {
+        port.map(|p| p.address.as_str())
+            .unwrap_or_default()
+            .to_owned()
     } else {
-        opts.base_url.trim().to_owned()
+        override_base.to_owned()
     };
     if !is_absolute_http(&url) {
         return Err(SpecError::NoBaseUrl);
     }
-    if w.operations.is_empty() {
-        return Err(SpecError::Malformed(
-            "WSDL without portType operations".to_owned(),
-        ));
-    }
-    let env_ns = if w.soap12 {
+    let soap12 = binding.is_some_and(|b| b.soap == Some(SoapVersion::Soap12));
+    let binding_style = binding.map_or("document", |b| b.style.as_str());
+    let env_ns = if soap12 {
         "http://www.w3.org/2003/05/soap-envelope"
     } else {
         "http://schemas.xmlsoap.org/soap/envelope/"
     };
     let mut out = Vec::new();
-    for (op, message) in &w.operations {
+    for (op, message) in ops {
         let label = format!("soap {op}");
         let Some(parts) = w.messages.get(message) else {
             out.push(Err(op_error(label, format!("message {message} not found"))));
             continue;
         };
-        let (action, op_style) = w.actions.get(op).cloned().unwrap_or_default();
+        let (action, op_style) = binding
+            .and_then(|b| b.actions.get(op))
+            .cloned()
+            .unwrap_or_default();
         let style = if op_style.is_empty() {
-            w.binding_style.as_str()
+            binding_style
         } else {
             op_style.as_str()
         };
@@ -325,7 +467,7 @@ pub(super) fn operations(xml: &str, opts: &SpecImportOptions) -> Result<Vec<OpRe
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<soap:Envelope xmlns:soap=\"{env_ns}\" xmlns:tns=\"{}\"><soap:Body>{content}</soap:Body></soap:Envelope>",
             w.tns
         );
-        let headers = if w.soap12 {
+        let headers = if soap12 {
             vec![(
                 "Content-Type".to_owned(),
                 format!("application/soap+xml; charset=utf-8; action=\"{action}\""),
@@ -448,5 +590,80 @@ mod tests {
             "{body}"
         );
         assert!(ops[0].headers[0].1.contains("action=\"urn:users/GetUser\""));
+    }
+
+    #[test]
+    fn multi_binding_asmx_wsdl_correlates_soap_port_binding_and_port_type() {
+        let asmx = r#"<?xml version="1.0"?>
+<wsdl:definitions xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"
+    xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+    xmlns:soap12="http://schemas.xmlsoap.org/wsdl/soap12/"
+    xmlns:http="http://schemas.xmlsoap.org/wsdl/http/"
+    xmlns:tns="urn:svc" xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:svc">
+  <wsdl:types><xs:schema targetNamespace="urn:svc">
+    <xs:element name="Hello"><xs:complexType><xs:sequence><xs:element name="who" type="xs:string"/></xs:sequence></xs:complexType></xs:element>
+  </xs:schema></wsdl:types>
+  <wsdl:message name="HelloSoapIn"><wsdl:part name="parameters" element="tns:Hello"/></wsdl:message>
+  <wsdl:message name="HelloHttpIn"><wsdl:part name="who" type="xs:string"/></wsdl:message>
+  <wsdl:portType name="SvcHttpGet">
+    <wsdl:operation name="Hello"><wsdl:input message="tns:HelloHttpIn"/></wsdl:operation>
+  </wsdl:portType>
+  <wsdl:portType name="SvcHttpPost">
+    <wsdl:operation name="Hello"><wsdl:input message="tns:HelloHttpIn"/></wsdl:operation>
+  </wsdl:portType>
+  <wsdl:portType name="SvcSoap">
+    <wsdl:operation name="Hello"><wsdl:input message="tns:HelloSoapIn"/></wsdl:operation>
+  </wsdl:portType>
+  <wsdl:binding name="SvcHttpGet" type="tns:SvcHttpGet">
+    <http:binding verb="GET"/>
+    <wsdl:operation name="Hello"><http:operation location="/Hello"/></wsdl:operation>
+  </wsdl:binding>
+  <wsdl:binding name="SvcHttpPost" type="tns:SvcHttpPost">
+    <http:binding verb="POST"/>
+    <wsdl:operation name="Hello"><http:operation location="/Hello"/></wsdl:operation>
+  </wsdl:binding>
+  <wsdl:binding name="SvcSoap" type="tns:SvcSoap">
+    <soap:binding transport="http://schemas.xmlsoap.org/soap/http"/>
+    <wsdl:operation name="Hello"><soap:operation soapAction="urn:svc/Hello" style="document"/></wsdl:operation>
+  </wsdl:binding>
+  <wsdl:binding name="SvcSoap12" type="tns:SvcSoap">
+    <soap12:binding transport="http://schemas.xmlsoap.org/soap/http"/>
+    <wsdl:operation name="Hello"><soap12:operation soapAction="urn:svc/Hello12" style="document"/></wsdl:operation>
+  </wsdl:binding>
+  <wsdl:service name="Svc">
+    <wsdl:port name="SvcHttpGet" binding="tns:SvcHttpGet"><http:address location="http://wrong.test/httpget"/></wsdl:port>
+    <wsdl:port name="SvcHttpPost" binding="tns:SvcHttpPost"><http:address location="http://wrong.test/httppost"/></wsdl:port>
+    <wsdl:port name="SvcSoap" binding="tns:SvcSoap"><soap:address location="http://soap.test/svc.asmx"/></wsdl:port>
+    <wsdl:port name="SvcSoap12" binding="tns:SvcSoap12"><soap12:address location="http://soap12.test/svc.asmx"/></wsdl:port>
+  </wsdl:service>
+</wsdl:definitions>"#;
+        let ops: Vec<Op> = operations(asmx, &SpecImportOptions::default())
+            .expect("asmx soap11")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(ops.len(), 1, "emits matched SOAP portType once");
+        assert_eq!(ops[0].url, "http://soap.test/svc.asmx");
+        assert_eq!(
+            ops[0].headers[1],
+            ("SOAPAction".to_owned(), "\"urn:svc/Hello\"".to_owned())
+        );
+        let body = String::from_utf8(ops[0].body.clone()).unwrap();
+        assert!(body.contains("<tns:Hello><tns:who>?</tns:who></tns:Hello>"));
+
+        // When only HTTP + SOAP 1.2 bindings exist, skips HTTP and picks SOAP 1.2.
+        let soap12_only = asmx
+            .replace(
+                r#"<wsdl:port name="SvcSoap" binding="tns:SvcSoap"><soap:address location="http://soap.test/svc.asmx"/></wsdl:port>"#,
+                "",
+            );
+        let ops12: Vec<Op> = operations(&soap12_only, &SpecImportOptions::default())
+            .expect("asmx soap12")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(ops12.len(), 1);
+        assert_eq!(ops12[0].url, "http://soap12.test/svc.asmx");
+        assert!(ops12[0].headers[0].1.contains("action=\"urn:svc/Hello12\""));
     }
 }

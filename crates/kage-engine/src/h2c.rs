@@ -114,11 +114,23 @@ fn stream1_fields(
         (b":authority".to_vec(), authority.into_bytes()),
         (b":path".to_vec(), path.into_bytes()),
     ];
+    let has_te = headers.contains_key(http::header::TE);
+    let te_trailers = has_te
+        && headers
+            .get_all(http::header::TE)
+            .iter()
+            .all(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
+    let mut te_emitted = false;
     for (name, value) in headers {
         let name = name.as_str();
-        if DROPPED.contains(&name)
-            || (name == "te" && !value.as_bytes().eq_ignore_ascii_case(b"trailers"))
-        {
+        if DROPPED.contains(&name) {
+            continue;
+        }
+        if name == "te" {
+            if te_trailers && !te_emitted {
+                fields.push((b"te".to_vec(), b"trailers".to_vec()));
+                te_emitted = true;
+            }
             continue;
         }
         fields.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
@@ -259,12 +271,14 @@ pub(crate) type ResponseFuture =
     Pin<Box<dyn Future<Output = Result<Response<HttpBody>, Infallible>> + Send>>;
 
 /// Answers `101 Switching Protocols` and serves HTTP/2 with `service` on the upgraded
-/// connection, starting with `req` as stream 1.
+/// connection, starting with `req` as stream 1. When `stop` becomes `true` (or its sender drops),
+/// the upgraded HTTP/2 connection is aborted.
 pub(crate) fn upgrade<S>(
     req: Request<Incoming>,
     settings: Vec<u8>,
     block: Vec<u8>,
     service: S,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Response<HttpBody>
 where
     S: hyper::service::Service<
@@ -276,9 +290,15 @@ where
     S::Future: Send + 'static,
 {
     tokio::spawn(async move {
-        let upgraded =
-            match tokio::time::timeout(crate::upstream::HANDSHAKE_TIMEOUT, hyper::upgrade::on(req))
-                .await
+        if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return;
+        }
+        let serve = async move {
+            let upgraded = match tokio::time::timeout(
+                crate::upstream::HANDSHAKE_TIMEOUT,
+                hyper::upgrade::on(req),
+            )
+            .await
             {
                 Ok(Ok(u)) => u,
                 Ok(Err(err)) => {
@@ -290,13 +310,24 @@ where
                     return;
                 }
             };
-        let io = UpgradedIo::new(TokioIo::new(upgraded), settings, block);
-        if let Err(err) = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-            .max_concurrent_streams(100)
-            .serve_connection(TokioIo::new(io), service)
-            .await
-        {
-            debug!("h2c connection ended: {err}");
+            let io = UpgradedIo::new(TokioIo::new(upgraded), settings, block);
+            if let Err(err) = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .max_concurrent_streams(100)
+                .serve_connection(TokioIo::new(io), service)
+                .await
+            {
+                debug!("h2c connection ended: {err}");
+            }
+        };
+        match stop {
+            Some(mut rx) => {
+                tokio::select! {
+                    biased;
+                    _ = rx.wait_for(|&c| c) => {}
+                    () = serve => {}
+                }
+            }
+            None => serve.await,
         }
     });
     Response::builder()
@@ -367,5 +398,155 @@ mod tests {
         let mut got = Vec::new();
         let err = io.read_to_end(&mut got).await.expect_err("not HTTP/2");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn stream1_normalizes_mixed_case_te_trailers_and_drops_other_te() {
+        let te_values = |values: &[&str]| -> Vec<Vec<u8>> {
+            let mut h = http::HeaderMap::new();
+            h.insert(http::header::HOST, "a.test".parse().expect("host"));
+            for v in values {
+                h.append(http::header::TE, v.parse().expect("te"));
+            }
+            stream1_fields("GET", &"/x".parse().expect("uri"), &h)
+                .expect("fields")
+                .into_iter()
+                .filter(|(k, _)| k == b"te")
+                .map(|(_, v)| v)
+                .collect()
+        };
+        assert_eq!(te_values(&["Trailers"]), vec![b"trailers".to_vec()]);
+        assert_eq!(
+            te_values(&["trailers", "TRAILERS"]),
+            vec![b"trailers".to_vec()]
+        );
+        assert!(te_values(&["gzip"]).is_empty());
+        assert!(te_values(&["trailers", "gzip"]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn h2c_stream1_with_mixed_case_te_trailers_and_stop_closes_connection() {
+        use hyper::service::service_fn;
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let stop_rx_outer = stop_rx.clone();
+        let srv_task = tokio::spawn(async move {
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let stop_rx = stop_rx_outer.clone();
+                async move {
+                    if let Some(settings) = wants_upgrade(&req)
+                        && let Some(block) = stream1_block(&req)
+                    {
+                        let inner = service_fn(|r: Request<Incoming>| async move {
+                            let te = r
+                                .headers()
+                                .get(http::header::TE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("x-seen-te", te)
+                                    .body(crate::forward::full_body("ok"))
+                                    .expect("resp"),
+                            )
+                        });
+                        return Ok::<_, Infallible>(upgrade(
+                            req,
+                            settings,
+                            block,
+                            inner,
+                            Some(stop_rx),
+                        ));
+                    }
+                    Ok::<_, Infallible>(Response::new(empty_body()))
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(server), svc)
+                .with_upgrades()
+                .await;
+        });
+
+        client
+            .write_all(
+                b"GET /hello HTTP/1.1\r\n\
+                  Host: a.test\r\n\
+                  Connection: Upgrade, HTTP2-Settings\r\n\
+                  Upgrade: h2c\r\n\
+                  HTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\
+                  TE: Trailers\r\n\
+                  \r\n",
+            )
+            .await
+            .expect("write upgrade");
+        let mut head = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client.read(&mut tmp).await.expect("read 101");
+            assert!(n > 0, "unexpected EOF before 101");
+            head.extend_from_slice(&tmp[..n]);
+        }
+        let head_str = String::from_utf8_lossy(&head);
+        assert!(head_str.starts_with("HTTP/1.1 101"), "{head_str}");
+
+        // Send HTTP/2 client preface + empty SETTINGS frame; expect stream 1 HEADERS + DATA
+        // (not RST_STREAM PROTOCOL_ERROR).
+        let mut preface = PREFACE.to_vec();
+        preface.extend_from_slice(&frame_header(0, SETTINGS, 0, 0));
+        client.write_all(&preface).await.expect("write preface");
+
+        let mut h2_bytes = Vec::new();
+        let got_stream1_data = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let n = client.read(&mut tmp).await.expect("read h2");
+                assert!(n > 0, "h2 closed before stream 1 response");
+                h2_bytes.extend_from_slice(&tmp[..n]);
+                // Look for DATA frame (type 0x00) on stream 1 carrying "ok".
+                let mut i = 0;
+                while i + FRAME_HEADER <= h2_bytes.len() {
+                    let flen = usize::from(h2_bytes[i]) << 16
+                        | usize::from(h2_bytes[i + 1]) << 8
+                        | usize::from(h2_bytes[i + 2]);
+                    let ftype = h2_bytes[i + 3];
+                    let sid = u32::from_be_bytes([
+                        h2_bytes[i + 5],
+                        h2_bytes[i + 6],
+                        h2_bytes[i + 7],
+                        h2_bytes[i + 8],
+                    ]) & 0x7fff_ffff;
+                    if i + FRAME_HEADER + flen > h2_bytes.len() {
+                        break;
+                    }
+                    assert_ne!(ftype, 0x3, "unexpected RST_STREAM on stream {sid}");
+                    let payload = &h2_bytes[i + FRAME_HEADER..i + FRAME_HEADER + flen];
+                    if ftype == 0x0 && sid == 1 && payload == b"ok" {
+                        return true;
+                    }
+                    i += FRAME_HEADER + flen;
+                }
+            }
+        })
+        .await
+        .expect("stream 1 response in time");
+        assert!(got_stream1_data);
+
+        // Signaling stop must tear down the upgraded h2c connection promptly.
+        let _ = stop_tx.send(true);
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut buf = [0u8; 256];
+            loop {
+                match client.read(&mut buf).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .expect("h2c closed promptly after stop");
+        assert!(closed);
+        let _ = srv_task.await;
     }
 }

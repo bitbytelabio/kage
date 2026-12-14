@@ -60,7 +60,16 @@ fn encode<W: Write>(
         .map_err(|e| format!("{func}: {e}").into())
 }
 
+/// Refuses compression when the active run forbids it (input carries a vault secret).
+fn check_compress(func: &str) -> Fallible<()> {
+    if crate::engine::no_compress() {
+        return Err(format!("{func}: compressing a secret is not allowed").into());
+    }
+    Ok(())
+}
+
 fn gzip_compress(input: &[u8]) -> Fallible<Vec<u8>> {
+    check_compress("gzip_compress")?;
     let enc = GzEncoder::new(Vec::new(), Compression::default());
     encode(enc, input, GzEncoder::finish, "gzip_compress")
 }
@@ -70,6 +79,7 @@ pub(crate) fn gzip_decompress(input: &[u8]) -> Fallible<Vec<u8>> {
 }
 
 fn zlib_compress(input: &[u8]) -> Fallible<Vec<u8>> {
+    check_compress("zlib_compress")?;
     let enc = ZlibEncoder::new(Vec::new(), Compression::default());
     encode(enc, input, ZlibEncoder::finish, "zlib_compress")
 }
@@ -79,6 +89,7 @@ fn zlib_decompress(input: &[u8]) -> Fallible<Vec<u8>> {
 }
 
 fn deflate_compress(input: &[u8]) -> Fallible<Vec<u8>> {
+    check_compress("deflate_compress")?;
     let enc = DeflateEncoder::new(Vec::new(), Compression::default());
     encode(enc, input, DeflateEncoder::finish, "deflate_compress")
 }
@@ -88,6 +99,7 @@ fn deflate_decompress(input: &[u8]) -> Fallible<Vec<u8>> {
 }
 
 fn zstd_compress(input: &[u8]) -> Fallible<Vec<u8>> {
+    check_compress("zstd_compress")?;
     zstd::stream::encode_all(input, 3).map_err(|e| format!("zstd_compress: {e}").into())
 }
 

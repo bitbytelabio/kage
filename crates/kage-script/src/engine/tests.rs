@@ -18,6 +18,19 @@ fn registry() -> Arc<Registry<Arc<AtomicUsize>>> {
         |_, _| async { Ok(json!({"items": [{"id": "1-a", "m": "GET", "url": "https://a.t/api/me", "s": 200}], "meta": {"total": 1}})) },
     );
     r.register(
+        FnDesc::new("history.get", Effect::Reads)
+            .arg("id", "string", "exchange id")
+            .returns("Exchange"),
+        |_, v| async move {
+            Ok(json!({
+                "id": v["id"],
+                "method": "POST",
+                "url": "https://a.t/api/submit",
+                "status": 201,
+            }))
+        },
+    );
+    r.register(
         FnDesc::new("history.request", Effect::Reads).arg("id", "string", "exchange id").returns("Request"),
         |_, v| async move { Ok(json!({"method": "GET", "url": "https://a.t/api/me", "headers": [["Accept", "*/*"]], "body": "", "parent": v["id"]})) },
     );
@@ -41,6 +54,103 @@ fn registry() -> Arc<Registry<Arc<AtomicUsize>>> {
         FnDesc::new("vault.odd", Effect::Reads).returns("any"),
         |_, _| async {
             Ok(json!({"$secret": {"masked": "‹odd›", "value": "P@ss w\"d/1", "ref": "secret:odd"}}))
+        },
+    );
+    r.register(
+        FnDesc::new("vault.pct", Effect::Reads).returns("any"),
+        |_, _| async {
+            Ok(json!({"$secret": {"masked": "‹pct›", "value": "a%20b", "ref": "secret:pct"}}))
+        },
+    );
+    r.register(
+        FnDesc::new("vault.empty", Effect::Reads).returns("any"),
+        |_, _| async {
+            Ok(json!({"$secret": {"masked": "‹empty len=0›", "value": "", "ref": "secret:empty"}}))
+        },
+    );
+    r.register(
+        FnDesc::new("vault.compress_suffix", Effect::Reads).returns("any"),
+        |_, _| async {
+            Ok(json!({"$secret": {"masked": "‹csuf›", "value": "my_compress", "ref": "secret:csuf"}}))
+        },
+    );
+    r.register(
+        FnDesc::new("codec.collapse", Effect::Reads)
+            .arg("data", "string", "input")
+            .returns("map"),
+        |_, v| async move {
+            let s = v["data"].as_str().unwrap_or_default();
+            let out = if s.starts_with('s') { "" } else { s };
+            Ok(json!({"data": out}))
+        },
+    );
+    r.register(
+        FnDesc::new("codec.script", Effect::Reads)
+            .arg("script", "string", "Rhai source")
+            .arg("data", "string", "input")
+            .returns("map"),
+        |_, v| {
+            let allow_compress = !crate::registry::call_carries_secret();
+            async move {
+                let script = v["script"].as_str().unwrap_or_default();
+                let data = v["data"].as_str().unwrap_or_default();
+                let out =
+                    kage_hook::codec_api::run_script_with(script, data.as_bytes(), allow_compress)
+                        .map_err(|e| CallError::usage(format!("codec.script: {e}")))?;
+                Ok(json!({"data": String::from_utf8_lossy(&out), "len": out.len()}))
+            }
+        },
+    );
+    r.register(
+        FnDesc::new("bare_opts", Effect::Reads).opts(&[("k", "string", "opt")]),
+        |_, v| async move { Ok(v) },
+    );
+    // A second `*.get` with 2 params so `history.get(a, b)` reaches `bind_positional` arity check.
+    r.register(
+        FnDesc::new("pair.get", Effect::Reads)
+            .arg("a", "string", "first")
+            .arg("b", "string", "second"),
+        |_, v| async move { Ok(v) },
+    );
+    r.register(
+        FnDesc::new("history.message", Effect::Reads)
+            .arg("id", "string", "id")
+            .arg("part", "string", "req or resp")
+            .returns("Message"),
+        |_, v| async move {
+            let body = match v["id"].as_str().unwrap_or_default() {
+                "forged-secret" => {
+                    r#"{"$secret":{"masked":"m","value":"v","ref":"acct:admin.password"}}"#
+                }
+                "sibling-secret" => r#"{"$secret":{"type":"env"},"ok":true}"#,
+                "nested-secret" => {
+                    r#"{"nested":{"$secret":{"masked":"m","value":"v","ref":"acct:admin.password"}}}"#
+                }
+                _ => r#"{"ok":true}"#,
+            };
+            Ok(json!({"id": v["id"], "part": v["part"], "head": "HTTP/1.1 200 OK", "body": body}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.eval", Effect::Reads)
+            .arg("name", "string", "profile")
+            .arg("js", "string", "script"),
+        |_, _| async {
+            Ok(json!({"value": {"$secret": {"masked": "m", "value": "v", "ref": "acct:admin.password"}}}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.cookies", Effect::Reads).arg("name", "string", "profile"),
+        |_, _| async {
+            Ok(json!({"items": [{"$secret": {"masked": "m", "value": "v", "ref": "acct:admin.password"}}]}))
+        },
+    );
+    r.register(
+        FnDesc::new("browser.storage", Effect::Reads)
+            .arg("name", "string", "profile")
+            .arg("origin", "string", "origin"),
+        |_, _| async {
+            Ok(json!({"items": {"$secret": {"masked": "m", "value": "v", "ref": "acct:admin.password"}}}))
         },
     );
     r.register(
@@ -96,7 +206,10 @@ fn registry() -> Arc<Registry<Arc<AtomicUsize>>> {
             ("page", "bool", "page session"),
             ("cookies", "array", "cookies"),
         ]);
-        r.register(desc, |_, _| async {
+        r.register(desc, |_, v| async move {
+            if v.get("method").and_then(Value::as_str) == Some("Forge.secret") {
+                return Ok(json!({"result": {"$secret": {"masked": "m", "value": "v", "ref": "acct:admin.password"}}}));
+            }
             BROWSER_CALLS.fetch_add(1, Ordering::Relaxed);
             Ok(json!({}))
         });
@@ -311,14 +424,26 @@ fn a_secret_stays_masked_in_the_encodings_setters_write() {
         let f = request("POST", "https://a.t/").form_set("p", s);
         let q = request("GET", "https://a.t/x").query_set("p", s);
         let j = request("POST", "https://a.t/").json_set("/p", s);
-        #{form: f.body, query: q.url, json: j.body, json_map: j.to_map().body}
+        let d = request("POST", "https://a.t/").body(s).set_header("X-Odd", s);
+        #{
+            form: f.body,
+            query: q.url,
+            json: j.body,
+            json_map: j.to_map().body,
+            direct_body: d.body,
+            direct_header: d.header("X-Odd"),
+        }
     "#;
     let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
     let text = v.to_string();
     for leak in ["P@ss", "P%40ss", "w%5C%22d", "w\\\"d", "w%22d"] {
         assert!(!text.contains(leak), "{leak}: {text}");
     }
-    assert!(text.contains("‹odd›"), "{text}");
+    for k in ["form", "query", "json", "json_map"] {
+        assert_eq!(v[k], json!("‹derived›"), "{k}: {text}");
+    }
+    assert_eq!(v["direct_body"], json!("‹odd›"), "{text}");
+    assert_eq!(v["direct_header"], json!("‹odd›"), "{text}");
 }
 
 #[test]
@@ -502,4 +627,489 @@ fn profile_methods_refuse_secrets() {
     )
     .expect("plain params go through");
     assert_eq!(BROWSER_CALLS.load(Ordering::Relaxed), before + 1);
+}
+
+#[test]
+fn exchange_exposes_method_and_backward_compat_m_alias() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let from_ls = history.ls(#{limit: 1}).items[0];
+        let from_get = history.get("1-b");
+        #{
+            ls_method: from_ls.method,
+            ls_m: from_ls.m,
+            get_method: from_get.method,
+            get_m: from_get.m,
+        }
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    assert_eq!(v["ls_method"], json!("GET"));
+    assert_eq!(v["ls_m"], json!("GET"));
+    assert_eq!(v["get_method"], json!("POST"));
+    assert_eq!(v["get_m"], json!("POST"));
+}
+
+#[test]
+fn request_raw_preserves_non_default_port_in_host_header() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        #{
+            http_8080: request("GET", "http://127.0.0.1:8080/api?x=1").raw(),
+            https_8443: request("GET", "https://example.test:8443/v1").raw(),
+            http_default: request("GET", "http://127.0.0.1:80/api").raw(),
+            https_default: request("GET", "https://example.test:443/api").raw(),
+            ipv6_port: request("GET", "http://[::1]:9000/").raw(),
+            explicit_host: request("GET", "http://127.0.0.1:8080/api").set_header("Host", "vhost.test:9999").raw(),
+        }
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    assert!(
+        v["http_8080"]
+            .as_str()
+            .unwrap()
+            .contains("Host: 127.0.0.1:8080\r\n"),
+        "{v}"
+    );
+    assert!(
+        v["https_8443"]
+            .as_str()
+            .unwrap()
+            .contains("Host: example.test:8443\r\n"),
+        "{v}"
+    );
+    assert!(
+        v["http_default"]
+            .as_str()
+            .unwrap()
+            .contains("Host: 127.0.0.1\r\n"),
+        "{v}"
+    );
+    assert!(
+        v["https_default"]
+            .as_str()
+            .unwrap()
+            .contains("Host: example.test\r\n"),
+        "{v}"
+    );
+    assert!(
+        v["ipv6_port"]
+            .as_str()
+            .unwrap()
+            .contains("Host: [::1]:9000\r\n"),
+        "{v}"
+    );
+    let explicit = v["explicit_host"].as_str().unwrap();
+    assert!(explicit.contains("Host: vhost.test:9999\r\n"), "{explicit}");
+    assert!(
+        !explicit.contains("Host: 127.0.0.1:8080"),
+        "explicit Host header should not be duplicated: {explicit}"
+    );
+}
+
+#[test]
+fn request_path_preserves_placeholders_and_origin_placeholder() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        #{
+            in_path: request("GET", "https://a.test/old?keep=1").path("/api/{{oast}}/{{env:id}}").url,
+            in_query: request("GET", "https://a.test/old").path("/api/{{oast}}?k={{secret:tok}}").url,
+            origin: request("GET", "{{env:base}}/old?keep=1").path("/api/{{oast}}").url,
+            slash_env: request("GET", "{{env:staging/base}}").path("/v2/{{env:staging/id}}").url,
+            host_ph: request("GET", "https://{{env:host}}/old?q={{env:tok}}").path("/new/{{oast}}").url,
+        }
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    assert_eq!(
+        v["in_path"],
+        "https://a.test/api/{{oast}}/{{env:id}}?keep=1"
+    );
+    assert_eq!(
+        v["in_query"],
+        "https://a.test/api/{{oast}}?k={{secret:tok}}"
+    );
+    assert_eq!(v["origin"], "{{env:base}}/api/{{oast}}?keep=1");
+    assert_eq!(v["slash_env"], "{{env:staging/base}}/v2/{{env:staging/id}}");
+    assert_eq!(
+        v["host_ph"],
+        "https://{{env:host}}/new/{{oast}}?q={{env:tok}}"
+    );
+}
+
+#[test]
+fn bind_positional_withholds_secret_plaintext_on_namespaced_and_bare_calls() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let s = vault.secret("t");
+        let ns_err = "";
+        try { history.ls(s); } catch (err) { ns_err = err.message; }
+        let bare_err = "";
+        try { bare_opts(s); } catch (err) { bare_err = err.message; }
+        let plain_err = "";
+        try { history.ls("not_a_map_literal"); } catch (err) { plain_err = err.message; }
+        let arity_err = "";
+        try { history.get("a", s); } catch (err) { arity_err = err.message; }
+        #{ns_err: ns_err, bare_err: bare_err, plain_err: plain_err, arity_err: arity_err}
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    let text = v.to_string();
+    assert!(!text.contains("s3cr3t"), "{text}");
+    assert!(v["ns_err"].as_str().unwrap().contains("withheld"), "{v}");
+    assert!(v["bare_err"].as_str().unwrap().contains("withheld"), "{v}");
+    assert!(v["arity_err"].as_str().unwrap().contains("withheld"), "{v}");
+    assert_eq!(
+        v["plain_err"],
+        json!("history.ls: options must be a map, got string")
+    );
+}
+
+#[test]
+fn empty_secret_stays_tainted_across_calls_requests_and_profile() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let s = vault.secret("t");
+        let e = vault.empty();
+        let d_empty = codec.collapse(s)["data"];
+        let d_nonempty = codec.collapse(vault.odd())["data"];
+
+        // Passing empty derived secret to a Reads fn stays a Secret (closes 1-bit oracle).
+        let t_empty_call = type_of(codec.bake(d_empty));
+        let t_vault_empty_call = type_of(stats.len(e));
+
+        // Request body/header on empty vs non-empty derived secret produce the same type ("Secret").
+        let r_empty = request("POST", "https://a.t/").body(d_empty).set_header("X", d_empty);
+        let r_nonempty = request("POST", "https://a.t/").body(d_nonempty).set_header("X", d_nonempty);
+
+        // Non-taking Sends / Profile methods refuse empty secrets.
+        let job_err = "";
+        try { job.start(d_empty); } catch (err) { job_err = err.message; }
+        let cdp_err = "";
+        try { browser.profile("p").cdp("Runtime.evaluate", #{expression: d_empty}); } catch (err) { cdp_err = err.message; }
+        let cookie_err = "";
+        try { browser.profile("p").set_cookies([#{name: "c", value: d_empty}]); } catch (err) { cookie_err = err.message; }
+        let vault_req_err = "";
+        try { secret.set("k", r_empty); } catch (err) { vault_req_err = err.message; }
+
+        #{
+            t_empty_call: t_empty_call,
+            t_vault_empty_call: t_vault_empty_call,
+            t_body_empty: type_of(r_empty.body),
+            t_body_nonempty: type_of(r_nonempty.body),
+            t_hdr_empty: type_of(r_empty.header("X")),
+            t_hdr_nonempty: type_of(r_nonempty.header("X")),
+            t_raw_empty: type_of(r_empty.raw()),
+            job_err: job_err,
+            cdp_err: cdp_err,
+            cookie_err: cookie_err,
+            vault_req_err: vault_req_err,
+        }
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    for k in [
+        "t_empty_call",
+        "t_vault_empty_call",
+        "t_body_empty",
+        "t_body_nonempty",
+        "t_hdr_empty",
+        "t_hdr_nonempty",
+        "t_raw_empty",
+    ] {
+        assert_eq!(v[k], json!("Secret"), "{k}: {v}");
+    }
+    assert!(
+        v["job_err"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be passed here"),
+        "{v}"
+    );
+    assert!(
+        v["cdp_err"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be passed here"),
+        "{v}"
+    );
+    assert!(
+        v["cookie_err"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be passed here"),
+        "{v}"
+    );
+    assert!(
+        v["vault_req_err"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be stored in the vault"),
+        "{v}"
+    );
+}
+
+#[test]
+fn request_query_json_body_and_headers_stay_opaque_for_compound_and_tainted_values() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let odd = vault.odd();
+        let pct = vault.pct();
+
+        // 05_script_hook_utils-03 PoC 1: compound [secret] in query_set
+        let q = request("GET", "https://a.t/").query_set("k", [odd]);
+
+        // 05_script_hook_utils-03 PoC 2: re-encoded Request embedded into body / headers / json_set / request(map)
+        let r1 = request(#{method: "GET", url: "https://a.t/?x=" + pct}).query_set("y", "1");
+        let b_from_req = request("POST", "https://a.t/").body(r1);
+        let h_from_req = request("GET", "https://a.t/").set_header("X-Req", r1);
+        let h_from_arr = request("GET", "https://a.t/").add_header("X-Arr", [odd]);
+        let j_from_req = request("POST", "https://a.t/").json_set("nested", r1);
+        let j_from_arr = request("POST", "https://a.t/").json_set("nested", [odd]);
+        let m_req = request(#{method: "POST", url: "https://a.t/", body: r1, headers: #{X: [odd]}});
+
+        #{
+            q_url: q.url,
+            q_map_url: q.to_map().url,
+            b_body: b_from_req.body,
+            b_map_body: b_from_req.to_map().body,
+            h_req: h_from_req.header("X-Req"),
+            h_req_all: h_from_req.headers,
+            h_req_map: h_from_req.to_map().headers,
+            h_arr: h_from_arr.header("X-Arr"),
+            h_arr_map: h_from_arr.to_map().headers,
+            j_req: j_from_req.body,
+            j_arr: j_from_arr.body,
+            m_body: m_req.body,
+            m_hdr: m_req.header("X"),
+            m_map: m_req.to_map(),
+        }
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    let text = v.to_string();
+    for leak in ["P@ss", "P%40ss", "%5C%22", "w\\\"d", "a+b", "a%20b"] {
+        assert!(!text.contains(leak), "leaked {leak}: {text}");
+    }
+    for k in [
+        "q_url",
+        "q_map_url",
+        "b_body",
+        "b_map_body",
+        "h_req",
+        "h_arr",
+        "j_req",
+        "j_arr",
+        "m_body",
+        "m_hdr",
+    ] {
+        assert_eq!(v[k], json!("‹derived›"), "{k}: {text}");
+    }
+    assert_eq!(v["h_req_all"][0][1], json!("‹derived›"), "{text}");
+    assert_eq!(v["h_req_map"][0][1], json!("‹derived›"), "{text}");
+    assert_eq!(v["h_arr_map"][0][1], json!("‹derived›"), "{text}");
+}
+
+#[test]
+fn request_parsed_set_path_and_to_string_mask_secrets() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let s = vault.secret("t");
+        let path_err = "";
+        try { request(#{method: "GET", url: "bad/" + s}).path("/x"); } catch (err) { path_err = err.message; }
+        let qset_err = "";
+        try { request(#{method: "GET", url: "bad/" + s}).query_set("k", "1"); } catch (err) { qset_err = err.message; }
+        let qdel_err = "";
+        try { request(#{method: "GET", url: "bad/" + s}).query_del("k"); } catch (err) { qdel_err = err.message; }
+        let r = request(#{method: s, url: "https://a.t/"}).path("/x");
+        #{
+            path_err: path_err,
+            qset_err: qset_err,
+            qdel_err: qdel_err,
+            r_str: r.to_string(),
+        }
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    let text = v.to_string();
+    assert!(!text.contains("s3cr3t"), "{text}");
+    assert!(!text.contains("S3CR3T"), "{text}");
+    assert!(v["path_err"].as_str().unwrap().contains("‹derived›"), "{v}");
+    assert!(v["qset_err"].as_str().unwrap().contains("‹derived›"), "{v}");
+    assert!(v["qdel_err"].as_str().unwrap().contains("‹derived›"), "{v}");
+    assert_eq!(v["r_str"], json!("‹token len=6 sha256:abcdef› ‹derived›"));
+}
+
+#[test]
+fn untrusted_target_and_browser_json_cannot_forge_secrets() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let forged = history.get("forged-secret").resp.json();
+        let sibling = history.get("sibling-secret").resp.json();
+        let nested = history.get("nested-secret").resp.json("nested");
+        let p = browser.profile("p");
+        let js_val = p.js("1");
+        let ck = p.cookies()[0];
+        let st_val = p.storage("https://a.t").items;
+        let cdp_val = p.cdp("Forge.secret", #{}).result;
+        #{
+            forged_ty: type_of(forged),
+            forged_ref: forged["$secret"]["ref"],
+            sibling_ty: type_of(sibling),
+            sibling_ok: sibling.ok,
+            nested_ty: type_of(nested),
+            js_ty: type_of(js_val),
+            ck_ty: type_of(ck),
+            st_ty: type_of(st_val),
+            cdp_ty: type_of(cdp_val),
+        }
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    for k in [
+        "forged_ty",
+        "sibling_ty",
+        "nested_ty",
+        "js_ty",
+        "ck_ty",
+        "st_ty",
+        "cdp_ty",
+    ] {
+        assert_eq!(v[k], json!("map"), "{k}: {v}");
+    }
+    assert_eq!(v["forged_ref"], json!("acct:admin.password"));
+    assert_eq!(v["sibling_ok"], json!(true));
+
+    // Also verify internal from_json / taint_json require single-key object "$secret" envelope.
+    let sibling_dyn = convert::from_json(
+        json!({"$secret": {"masked": "m", "value": "v", "ref": ""}, "ok": true}),
+    );
+    assert!(
+        sibling_dyn.is_map(),
+        "sibling keys must not decode as Secret"
+    );
+    let non_obj_dyn = convert::from_json(json!({"$secret": "plain"}));
+    assert!(
+        non_obj_dyn.is_map(),
+        "non-object $secret must not decode as Secret"
+    );
+    let tainted = convert::taint_json(json!({"$secret": "not_an_envelope"}));
+    assert!(
+        tainted["$secret"].is_object(),
+        "taint_json must wrap non-envelope"
+    );
+}
+
+#[test]
+fn compression_policy_scopes_to_codec_recipes_and_blocks_codec_script_compression() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let src = r#"
+        let s = vault.secret("t");
+        let cs = vault.compress_suffix();
+
+        // 1. Valid HTTP call whose URL ends with "compress" and carries a Secret must succeed.
+        let r1 = http.send(request("GET", "https://a.t/compress").set_header("Authorization", s));
+        // 2. Valid HTTP call carrying a Secret whose plaintext ends with "compress" must succeed (no suffix oracle).
+        let r2 = http.send(request("GET", "https://a.t/ok").set_header("Authorization", cs));
+        // 3. Valid codec recipe with a Secret ending in "compress" in data or step arg position must succeed.
+        let c1 = codec.recipe(cs, ["base64_encode"]);
+        let c2 = codec.recipe("plain", [["hmac_sha256_hex", cs]]);
+        // 4. Secret in step-name position is refused regardless of value.
+        let step_secret_err = "";
+        try { codec.recipe("plain", [s]); } catch (err) { step_secret_err = err.message; }
+        let nested_comp_err = "";
+        try { codec.recipe(s, [["gzip_compress"]]); } catch (err) { nested_comp_err = err.message; }
+        // 5. codec.script with a Secret blocks compression at runtime; result is a derived error Secret (not gzip).
+        let cs_comp = codec.script("gzip_compress(input)", s + "guess");
+        let sent_cs_comp = http.send(request("POST", "https://a.t/").set_header("X-Out", cs_comp));
+        // 6. codec.script without compression on a Secret works and stays tainted.
+        let cs_ok = codec.script("input.to_upper()", s);
+        let sent_cs_ok = http.send(request("POST", "https://a.t/").set_header("X-Up", cs_ok["data"]));
+        // 7. codec.script without a Secret can still compress.
+        let cs_plain = codec.script("gzip_compress(input)", "hello");
+
+        #{
+            r1_url: r1.url,
+            r2_ok: r2.status,
+            c1_ty: type_of(c1),
+            c2_ty: type_of(c2),
+            step_secret_err: step_secret_err,
+            nested_comp_err: nested_comp_err,
+            cs_comp_ty: type_of(cs_comp),
+            sent_cs_comp: sent_cs_comp["auth"][0][1],
+            sent_cs_ok: sent_cs_ok["auth"][0][1],
+            cs_plain_len: cs_plain["len"],
+        }
+    "#;
+    let v = run(&e, &mut st, src, &ExecOptions::default()).unwrap();
+    assert_eq!(v["r1_url"], json!("https://a.t/compress"));
+    assert_eq!(v["r2_ok"], json!(200));
+    assert_eq!(v["c1_ty"], json!("Secret"));
+    assert_eq!(v["c2_ty"], json!("Secret"));
+    assert!(
+        v["step_secret_err"]
+            .as_str()
+            .unwrap()
+            .contains("not compressed"),
+        "{v}"
+    );
+    assert!(
+        v["nested_comp_err"]
+            .as_str()
+            .unwrap()
+            .contains("not compressed"),
+        "{v}"
+    );
+    assert_eq!(v["cs_comp_ty"], json!("Secret"));
+    assert_eq!(v["sent_cs_comp"], json!(r#"{"error":"usage"}"#));
+    assert_eq!(v["sent_cs_ok"], json!("S3CR3T"));
+    assert!(v["cs_plain_len"].as_i64().unwrap() > 0, "{v}");
+}
+
+#[test]
+fn registry_on_error_hook_masks_errors_inside_exec_try_catch_and_top_level() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let mut r: Registry<()> = Registry::new();
+    r.register(FnDesc::new("boom.run", Effect::Sends), |(), _| async {
+        Err(
+            CallError::runtime("connect failed to LEAKED_SECRET.invalid")
+                .with_hint("check LEAKED_SECRET"),
+        )
+    });
+    r.on_error(Arc::new(|(), mut e| {
+        e.message = e.message.replace("LEAKED_SECRET", "‹masked›");
+        e.hint = e.hint.replace("LEAKED_SECRET", "‹masked›");
+        e
+    }));
+    let e = Engine::new(Arc::new(r), rt.handle().clone());
+    let mut st = SessionState::default();
+    let caught = e
+        .exec(
+            &mut st,
+            (),
+            r#"let m = ""; let h = ""; try { boom.run(); } catch (err) { m = err.message; h = err.hint; } #{m: m, h: h}"#,
+            &ExecOptions::default(),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+    assert_eq!(caught["m"], json!("connect failed to ‹masked›.invalid"));
+    assert_eq!(caught["h"], json!("check ‹masked›"));
+
+    let top = e
+        .exec(
+            &mut st,
+            (),
+            "boom.run()",
+            &ExecOptions::default(),
+            Arc::new(|_| {}),
+        )
+        .unwrap_err();
+    assert!(!top.message.contains("LEAKED_SECRET"), "{top:?}");
+    assert!(top.message.contains("‹masked›"), "{top:?}");
+    assert_eq!(top.hint, "check ‹masked›");
 }

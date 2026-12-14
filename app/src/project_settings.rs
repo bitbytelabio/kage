@@ -83,6 +83,19 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `keystroke` may be bound as a global shell shortcut: requires Cmd/Ctrl/Alt or a
+/// function key (`f1`..=`f12`) so bare typing keys (even shifted) cannot hijack inputs.
+fn acceptable_shortcut(keystroke: &Keystroke) -> bool {
+    let m = &keystroke.modifiers;
+    let has_mod = m.platform || m.control || m.alt;
+    let is_fn_key = keystroke
+        .key
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=12).contains(&n));
+    has_mod || is_fn_key
+}
+
 /// Settings state of the Project and Shortcuts pages.
 pub(super) struct ProjectForms {
     links: BTreeMap<String, PathBuf>,
@@ -109,23 +122,25 @@ pub(super) struct ProjectForms {
 impl ProjectForms {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let owner = cx.weak_entity();
-        let intercept = cx.intercept_keystrokes(move |e, _, cx| {
+        let intercept = cx.intercept_keystrokes(move |e, window, cx| {
             let Some(app) = owner.upgrade() else {
                 return;
             };
-            let (recording, visible) = {
+            let (recording, visible, search_focused) = {
                 let app = app.read(cx);
                 (
                     app.settings.project.recording.is_some(),
                     app.overlay == Some(Overlay::Settings)
                         && app.shown_page(cx) == Some(Page::Shortcuts),
+                    app.settings.search.focus_handle(cx).is_focused(window),
                 )
             };
             if !recording {
                 return;
             }
-            // Recording only while Settings › Shortcuts shows: anywhere else the key is the user's.
-            if !visible {
+            // Recording only while Settings › Shortcuts shows and search is unfocused: anywhere
+            // else the key is the user's.
+            if !visible || search_focused {
                 app.update(cx, |app, cx| {
                     app.settings.project.recording = None;
                     cx.notify();
@@ -226,7 +241,7 @@ impl Desktop {
                 match paths
                     .into_iter()
                     .next()
-                    .map(|p| project::resolve_project(&p))
+                    .map(|p| project::open_existing_or_data(&p))
                 {
                     Some(Ok(p)) => {
                         f.link_path = Some(p);
@@ -249,14 +264,23 @@ impl Desktop {
             return;
         }
         let name = f.link_name.read(cx).value().trim().to_owned();
-        let links = match (&f.link_path, valid_link_name(&name)) {
-            (_, false) => Err("Link names use letters, digits, - _ . (≤ 64).".to_owned()),
-            (None, _) => Err("Choose the linked project's folder.".to_owned()),
-            (Some(p), true) if *p == data => Err("A project cannot link to itself.".to_owned()),
-            (Some(p), true) => {
-                let mut links = f.links.clone();
-                links.insert(name, p.clone());
-                Ok(links)
+        let current = data.canonicalize().unwrap_or_else(|_| data.clone());
+        let links = if !valid_link_name(&name) {
+            Err("Link names use letters, digits, - _ . (≤ 64).".to_owned())
+        } else {
+            match &f.link_path {
+                None => Err("Choose the linked project's folder.".to_owned()),
+                Some(p) => match project::open_existing_or_data(p) {
+                    Err(e) => Err(e.to_string()),
+                    Ok(resolved) if resolved == current => {
+                        Err("A project cannot link to itself.".to_owned())
+                    }
+                    Ok(resolved) => {
+                        let mut links = f.links.clone();
+                        links.insert(name, resolved);
+                        Ok(links)
+                    }
+                },
             }
         };
         match links {
@@ -412,9 +436,14 @@ impl Desktop {
                         app.connect(data, false, window, cx);
                     }
                     Err(e) => {
+                        app.connection.events.push(
+                            Level::Error,
+                            "desktop",
+                            format!("Save temporary project: {e}"),
+                        );
                         app.settings.project.save_error = Some(e);
                         if let Some(temp) = app.temporary.clone() {
-                            app.connect(temp, true, window, cx);
+                            app.connect_inner(temp, true, false, window, cx);
                         }
                     }
                 }
@@ -556,6 +585,9 @@ impl Desktop {
         ) {
             return true;
         }
+        if !acceptable_shortcut(keystroke) {
+            return true;
+        }
         let keys = keystroke.unparse(OperatingSystem::Mac);
         if !actions::valid_keys(&keys) {
             return true;
@@ -567,11 +599,13 @@ impl Desktop {
     }
 
     fn reset_shortcut(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        self.settings.project.recording = None;
         self.store.prefs.keymap.remove(name);
         self.rebind(cx);
     }
 
     fn unbind_shortcut(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        self.settings.project.recording = None;
         self.store
             .prefs
             .keymap
@@ -671,5 +705,18 @@ mod tests {
         assert_eq!(fs::read(dir.join("dst/_kaged/state.db")).unwrap(), b"x");
         assert_eq!(fs::read(dir.join("dst/kage.toml")).unwrap(), b"y");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shortcut_recording_rejects_bare_typing_keys() {
+        let parse = |s| Keystroke::parse_with_os(s, OperatingSystem::Mac).unwrap();
+        assert!(!acceptable_shortcut(&parse("a")));
+        assert!(!acceptable_shortcut(&parse("shift-a")));
+        assert!(!acceptable_shortcut(&parse("space")));
+        assert!(acceptable_shortcut(&parse("cmd-k")));
+        assert!(acceptable_shortcut(&parse("ctrl-shift-p")));
+        assert!(acceptable_shortcut(&parse("alt-1")));
+        assert!(acceptable_shortcut(&parse("f5")));
+        assert!(acceptable_shortcut(&parse("f12")));
     }
 }

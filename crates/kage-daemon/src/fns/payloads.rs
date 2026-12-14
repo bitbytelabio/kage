@@ -160,7 +160,11 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
                         {
                             return Err(bad("bad date"));
                         }
-                        days_from_civil(y, m, d).ok_or_else(|| bad("bad date"))
+                        let days = days_from_civil(y, m, d).ok_or_else(|| bad("bad date"))?;
+                        if civil_from_days(days) != Some((y, m, d)) {
+                            return Err(bad("bad date"));
+                        }
+                        Ok(days)
                     }
                     _ => Err(bad("dates are YYYY-MM-DD")),
                 }
@@ -213,14 +217,20 @@ fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, CallError> {
             Ok(vec![String::new(); n])
         }
         "file" => {
-            let raw = String::from_utf8(read(rest)?)
-                .map_err(|_| CallError::usage("payload file: not UTF-8"))?;
-            Ok(raw
-                .lines()
-                .map(|l| l.trim_end_matches('\r').to_owned())
-                .filter(|l| !l.is_empty())
-                .take(MAX_SET)
-                .collect())
+            let bytes = read(rest)?;
+            let raw = String::from_utf8_lossy(&bytes);
+            let mut out = Vec::new();
+            for line in raw.lines() {
+                let line = line.trim_end_matches('\r');
+                if line.is_empty() {
+                    continue;
+                }
+                if out.len() >= MAX_SET {
+                    return Err(bad("more than 1000000 payloads"));
+                }
+                out.push(line.to_owned());
+            }
+            Ok(out)
         }
         "list" => {
             let mut out = Vec::new();
@@ -488,6 +498,12 @@ pub(super) fn combos(
     let mut out = Vec::new();
     match attack {
         "sniper" => {
+            if sets.len() != 1 {
+                return Err(CallError::usage(format!(
+                    "{attack}: takes 1 payload set, got {}",
+                    sets.len()
+                )));
+            }
             'all: for pos in 0..n {
                 for p in first {
                     if out.len() >= max {
@@ -499,7 +515,15 @@ pub(super) fn combos(
                 }
             }
         }
-        "battering_ram" | "ram" => out.extend(first.iter().take(max).map(|p| vec![p.clone(); n])),
+        "battering_ram" | "ram" => {
+            if sets.len() != 1 {
+                return Err(CallError::usage(format!(
+                    "{attack}: takes 1 payload set, got {}",
+                    sets.len()
+                )));
+            }
+            out.extend(first.iter().take(max).map(|p| vec![p.clone(); n]));
+        }
         "pitchfork" | "cluster_bomb" | "cluster" => {
             if sets.len() != n {
                 return Err(CallError::usage(format!(
@@ -698,6 +722,56 @@ mod tests {
                 .len(),
             4
         );
-        assert!(combos("pitchfork", &orig, &[a], 10).is_err());
+        assert!(combos("pitchfork", &orig, std::slice::from_ref(&a), 10).is_err());
+        for atk in ["sniper", "battering_ram", "ram"] {
+            let err = combos(atk, &orig, &[a.clone(), vec!["x".to_owned()]], 10)
+                .expect_err("extra sets must be rejected");
+            assert_eq!(err.code, "usage", "{atk}");
+        }
+        assert_eq!(
+            s(combos("ram", &orig, std::slice::from_ref(&a), 100).unwrap()),
+            ["1/1", "2/2"]
+        );
+    }
+
+    #[test]
+    fn date_rejects_nonexistent_calendar_dates() {
+        for bad in [
+            "date:2024-02-31..2024-03-01",
+            "date:2023-02-29..2023-03-01",
+            "date:1900-02-29..1900-03-01",
+            "date:2024-04-31..2024-05-01",
+            "date:2024-01-01..2024-02-30",
+        ] {
+            let err = set_of(&json!(bad)).expect_err(bad);
+            assert_eq!(err.code, "usage", "{bad}");
+            assert!(err.message.contains("bad date"), "{bad}: {}", err.message);
+        }
+        assert_eq!(
+            set_of(&json!("date:2024-02-29..2024-02-29")).unwrap(),
+            ["2024-02-29"]
+        );
+        assert_eq!(
+            set_of(&json!("date:2000-02-29..2000-02-29")).unwrap(),
+            ["2000-02-29"]
+        );
+    }
+
+    #[test]
+    fn file_generator_tolerates_non_utf8_and_errors_past_max_set() {
+        let non_utf8 = b"admin\r\n\n\xff\xfe\n\r\npass\r\r\n".to_vec();
+        let got = super::set_of(&json!("file:rockyou.txt"), &|_| Ok(non_utf8.clone()))
+            .expect("lossy decode");
+        assert_eq!(got, ["admin", "\u{FFFD}\u{FFFD}", "pass"]);
+
+        let too_many = "a\n".repeat(MAX_SET + 1).into_bytes();
+        let err = super::set_of(&json!("file:huge.txt"), &|_| Ok(too_many.clone()))
+            .expect_err("over MAX_SET must error instead of truncating");
+        assert_eq!(err.code, "usage");
+        assert!(
+            err.message.contains("more than 1000000 payloads"),
+            "{}",
+            err.message
+        );
     }
 }

@@ -194,9 +194,13 @@ fn is_set_spec(text: &str) -> bool {
 
 /// Types a CLI string by the parameter type.
 fn coerce(name: &str, ty: &str, raw: &str) -> Result<Value, RpcError> {
+    coerce_with(name, ty, raw, crate::client::remote().is_some())
+}
+
+fn coerce_with(name: &str, ty: &str, raw: &str, is_remote: bool) -> Result<Value, RpcError> {
     let ty = ty.to_ascii_lowercase();
     if let Some(path) = raw.strip_prefix("@b64:") {
-        if ty != "string" {
+        if !matches!(ty.as_str(), "string" | "file_or_text") {
             return Err(usage(format!("@b64: gives base64 text; {name} takes {ty}")));
         }
         return Ok(Value::String(read_b64(path)?));
@@ -216,14 +220,21 @@ fn coerce(name: &str, ty: &str, raw: &str) -> Result<Value, RpcError> {
             _ => return Err(usage(format!("--{name} wants true or false, got {raw:?}"))),
         },
         // A remote kaged reads its own files: the path goes as written.
-        "path" if crate::client::remote().is_some() => Value::String(raw.to_owned()),
-        // A local file goes to a remote kaged as its contents.
-        "file_or_text" if crate::client::remote().is_some() => {
+        "path" if is_remote => Value::String(raw.to_owned()),
+        // A local file goes to a remote kaged as its contents (binary images as base64).
+        "file_or_text" if is_remote => {
             let p = std::path::Path::new(raw);
             if p.is_file() {
-                Value::String(
-                    std::fs::read_to_string(p).map_err(|e| usage(format!("read {raw}: {e}")))?,
-                )
+                if matches!(name, "qr" | "image") {
+                    use base64::Engine as _;
+                    let bytes = std::fs::read(p).map_err(|e| usage(format!("read {raw}: {e}")))?;
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(bytes))
+                } else {
+                    Value::String(
+                        std::fs::read_to_string(p)
+                            .map_err(|e| usage(format!("read {raw}: {e}")))?,
+                    )
+                }
             } else {
                 Value::String(raw.to_owned())
             }
@@ -250,8 +261,10 @@ fn coerce(name: &str, ty: &str, raw: &str) -> Result<Value, RpcError> {
         }
         "array" => {
             let text = read_at(raw)?;
-            if text.trim_start().starts_with('[') {
-                serde_json::from_str(&text).map_err(|e| usage(format!("--{name}: {e}")))?
+            if text.trim_start().starts_with('[')
+                && let Ok(v @ Value::Array(_)) = serde_json::from_str::<Value>(&text)
+            {
+                v
             } else if raw.starts_with('@') {
                 Value::from(
                     text.lines()
@@ -309,6 +322,49 @@ fn coerce(name: &str, ty: &str, raw: &str) -> Result<Value, RpcError> {
     })
 }
 
+/// For a `--FLAG` (after stripping `--`), returns `(takes_value, takes_bool_word)`:
+/// whether the option always consumes the next token, or consumes it when it is a bool word.
+fn option_takes_value(d: &FnDesc, raw_flag: &str) -> (bool, bool) {
+    if raw_flag.contains('=') {
+        return (false, false);
+    }
+    let name = raw_flag.replace('-', "_");
+    if let Some(base) = name.strip_prefix("no_")
+        && d.type_of(base) == Some("bool")
+    {
+        return (false, false);
+    }
+    match d.type_of(&name) {
+        Some("bool") => (false, true),
+        Some(_) => (true, false),
+        None => (false, false),
+    }
+}
+
+/// Whether `args` asks for help (`-h` or `--help`) as a flag token before `--` and outside
+/// option values.
+fn wants_help(d: &FnDesc, args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if w == "--" {
+            return false;
+        }
+        if w == "--help" || w == "-h" {
+            return true;
+        }
+        if let Some(flag) = w.strip_prefix("--").filter(|f| !f.is_empty()) {
+            let (takes_val, takes_bool) = option_takes_value(d, flag);
+            if takes_val || (takes_bool && args.get(i + 1).is_some_and(|n| is_bool_word(n))) {
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Binds CLI words (after the verb) to a call's argument object.
 pub(crate) fn bind(d: &FnDesc, words: &[String]) -> Result<Value, RpcError> {
     let ty_of = |k: &str| -> Option<&'static str> {
@@ -326,10 +382,16 @@ pub(crate) fn bind(d: &FnDesc, words: &[String]) -> Result<Value, RpcError> {
     };
     let mut out = Map::new();
     let mut positional = d.params.iter().filter(|p| !p.flatten);
+    let mut end_of_opts = false;
     let mut i = 0;
     while i < words.len() {
         let w = &words[i];
-        if let Some(flag) = w.strip_prefix("--").filter(|f| !f.is_empty()) {
+        if !end_of_opts && w == "--" {
+            end_of_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_of_opts && let Some(flag) = w.strip_prefix("--").filter(|f| !f.is_empty()) {
             let (name, inline) = match flag.split_once('=') {
                 Some((n, v)) => (n.replace('-', "_"), Some(v.to_owned())),
                 None => (flag.replace('-', "_"), None),
@@ -442,7 +504,9 @@ pub(crate) fn print(fmt: Fmt, v: &Value) -> u8 {
 /// Resolves `words` (`[group, sub…, args…]`) to a function and its bound arguments; `Ok(None)`
 /// means help was printed.
 pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value)>, RpcError> {
-    let group = words[0].as_str();
+    let Some(group) = words.first().map(String::as_str) else {
+        return Err(usage("missing verb").with_hint("kage --help"));
+    };
     // Top-level verbs: `kage send [ID] …` = http.send (positional = --from), `kage diff A B`.
     if let Some(func) = match group {
         "send" => Some("http.send"),
@@ -451,7 +515,7 @@ pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value
     } {
         let d = find(func).ok_or_else(|| usage(format!("{func} is not registered")))?;
         let rest = &words[1..];
-        if rest.iter().any(|a| a == "--help" || a == "-h") {
+        if wants_help(d, rest) {
             output::text(&fn_help(d, group));
             return Ok(None);
         }
@@ -461,21 +525,21 @@ pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value
             let mut i = 0;
             while i < rest.len() {
                 let w = &rest[i];
-                if let Some(flag) = w.strip_prefix("--") {
-                    let name = flag
-                        .split_once('=')
-                        .map_or(flag, |(n, _)| n)
-                        .replace('-', "_");
-                    let ty = d.type_of(&name);
-                    let takes_value = !flag.contains('=') && ty.is_some_and(|t| t != "bool");
-                    let bool_value = !flag.contains('=')
-                        && ty == Some("bool")
-                        && rest.get(i + 1).is_some_and(|n| is_bool_word(n));
-                    i += if takes_value || bool_value { 2 } else { 1 };
+                if w == "--" {
+                    if i + 1 < rest.len() {
+                        let id = rest.remove(i + 1);
+                        rest.splice(0..0, ["--from".to_owned(), id]);
+                    }
+                    break;
+                }
+                if let Some(flag) = w.strip_prefix("--").filter(|f| !f.is_empty()) {
+                    let (takes_val, takes_bool) = option_takes_value(d, flag);
+                    let bool_value = takes_bool && rest.get(i + 1).is_some_and(|n| is_bool_word(n));
+                    i += if takes_val || bool_value { 2 } else { 1 };
                     continue;
                 }
                 let id = rest.remove(i);
-                rest.extend(["--from".to_owned(), id]);
+                rest.splice(0..0, ["--from".to_owned(), id]);
                 break;
             }
             return Ok(Some((d, bind(d, &rest)?)));
@@ -511,7 +575,7 @@ pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value
         );
         if let Some(d) = find(&name) {
             let args = &rest[n..];
-            if args.iter().any(|a| a == "--help" || a == "-h") {
+            if wants_help(d, args) {
                 output::text(&fn_help(
                     d,
                     &format!(
@@ -584,35 +648,51 @@ enum Slot<'a> {
 
 /// Splits global flags out of an external verb's words.
 pub(crate) fn globals(words: Vec<String>) -> Result<(Vec<String>, Globals), RpcError> {
-    // A function with its own `data`, `session` or `text` option keeps those flags
-    // (`kage codec decode --data X`); only the others are global.
+    // A function with its own option (e.g. `kage codec decode --data X`, `kage send --body --json`)
+    // keeps those flags and their values; `--` ends option scanning so everything after stays verbatim.
     let desc = lookup(&words);
-    let global = |name: &str| !desc.is_some_and(|d| d.declares(name));
+    let is_share = words.len() >= 2 && words[0] == "account" && words[1] == "share";
     let mut g = Globals::default();
     let mut out = Vec::with_capacity(words.len());
-    let mut it = words.into_iter();
+    let mut it = words.into_iter().peekable();
     while let Some(w) = it.next() {
-        let own = |flag: &str| {
-            w.strip_prefix("--")
-                .map(|f| f.split_once('=').map_or(f, |(n, _)| n).replace('-', "_"))
-                .is_some_and(|f| f == flag)
-                && !global(flag)
-        };
-        if own("data")
-            || own("session")
-            || own("text")
-            || own("remote")
-            || own("token_file")
-            || own("project")
-        {
-            let flag = w.trim_start_matches('-').replace('-', "_");
-            let is_bool = desc.and_then(|d| d.type_of(&flag)) == Some("bool");
-            let has_value = w.contains('=') || is_bool;
+        if w == "--" {
             out.push(w);
-            if !has_value && let Some(v) = it.next() {
-                out.push(v);
+            out.extend(it);
+            break;
+        }
+        if let Some(flag) = w.strip_prefix("--").filter(|f| !f.is_empty()) {
+            let (raw_name, inline) = match flag.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (flag, None),
+            };
+            let norm = raw_name.replace('-', "_");
+            if let Some(d) = desc {
+                let (takes_val, takes_bool) = option_takes_value(d, flag);
+                let declared = takes_val
+                    || takes_bool
+                    || d.declares(&norm)
+                    || norm
+                        .strip_prefix("no_")
+                        .is_some_and(|base| d.type_of(base) == Some("bool"));
+                if declared {
+                    out.push(w);
+                    if (takes_val || (takes_bool && it.peek().is_some_and(|v| is_bool_word(v))))
+                        && let Some(v) = it.next()
+                    {
+                        out.push(v);
+                    }
+                    continue;
+                }
             }
-            continue;
+            if is_share && matches!(raw_name, "to" | "passphrase") {
+                let takes_next = inline.is_none();
+                out.push(w);
+                if takes_next && let Some(v) = it.next() {
+                    out.push(v);
+                }
+                continue;
+            }
         }
         match w.as_str() {
             "--json" => g.json = true,
@@ -656,13 +736,33 @@ pub(crate) fn globals(words: Vec<String>) -> Result<(Vec<String>, Globals), RpcE
 
 /// `kage account share NAME --to LINK [--include-secrets --passphrase P]`: a one-account pack
 /// from this project imported into the linked one (never a shared store).
-async fn share(fmt: Fmt, data: &Path, key: String, words: &[String]) -> Result<u8, RpcError> {
+async fn share(
+    fmt: Fmt,
+    data_flag: Option<&Path>,
+    key: String,
+    words: &[String],
+) -> Result<u8, RpcError> {
     let mut name = None;
     let (mut to, mut secrets, mut pass) = (None, false, None);
+    let mut end_of_opts = false;
     let mut it = words.iter();
     while let Some(w) = it.next() {
+        if end_of_opts {
+            if name.is_none() {
+                name = Some(w.to_owned());
+                continue;
+            }
+            return Err(usage(format!("unexpected {w:?}")));
+        }
         match w.as_str() {
-            "--to" => to = it.next().cloned(),
+            "--" => end_of_opts = true,
+            "--to" => {
+                to = Some(
+                    it.next()
+                        .ok_or_else(|| usage("--to needs a value"))?
+                        .clone(),
+                );
+            }
             "--include-secrets" => secrets = true,
             "--passphrase" => {
                 pass = Some(
@@ -680,14 +780,24 @@ async fn share(fmt: Fmt, data: &Path, key: String, words: &[String]) -> Result<u
                 );
                 return Ok(exit::OK);
             }
-            other if name.is_none() && !other.starts_with("--") => name = Some(other.to_owned()),
-            other => return Err(usage(format!("unexpected {other:?}"))),
+            other => {
+                if let Some(v) = other.strip_prefix("--to=") {
+                    to = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--passphrase=") {
+                    pass = Some(read_at(v)?.trim_end_matches('\n').to_owned());
+                } else if name.is_none() && !other.starts_with("--") {
+                    name = Some(other.to_owned());
+                } else {
+                    return Err(usage(format!("unexpected {other:?}")));
+                }
+            }
         }
     }
     let name = name.ok_or_else(|| usage("kage account share NAME --to LINK"))?;
     let to = to.ok_or_else(|| usage("--to LINK (kage link ls)"))?;
-    let target = crate::links::resolve(data, &to)?;
-    let mut c = connect(data, key.clone(), true).await?;
+    let data = crate::data_dir(data_flag)?;
+    let target = crate::links::resolve(&data, &to)?;
+    let mut c = connect(&data, key.clone(), true).await?;
     // Inline: each daemon only touches files inside its own project.
     let mut args =
         serde_json::json!({"inline": true, "accounts": [name], "include_secrets": secrets});
@@ -711,17 +821,18 @@ async fn share(fmt: Fmt, data: &Path, key: String, words: &[String]) -> Result<u
 /// Runs `kage <group> <verb> …`.
 pub(crate) async fn run(
     fmt: Fmt,
-    data: &Path,
+    data_flag: Option<&Path>,
     key: String,
     words: Vec<String>,
 ) -> Result<u8, RpcError> {
     if words.len() >= 2 && words[0] == "account" && words[1] == "share" {
-        return share(fmt, data, key, &words[2..]).await;
+        return share(fmt, data_flag, key, &words[2..]).await;
     }
     let Some((d, args)) = resolve(&words)? else {
         return Ok(exit::OK);
     };
-    let mut c = connect(data, key, true).await?;
+    let data = crate::data_dir(data_flag)?;
+    let mut c = connect(&data, key, true).await?;
     let v = c.call(&d.name, args).await?;
     Ok(print(fmt, &v))
 }
@@ -911,9 +1022,213 @@ mod tests {
         std::fs::write(&file, [0x00, 0xff]).unwrap();
         let raw = format!("@b64:{}", file.display());
         assert_eq!(coerce("data", "string", &raw).unwrap(), "AP8=");
+        // `@b64:` is allowed on `file_or_text` both locally and remotely.
+        assert_eq!(
+            coerce_with("qr", "file_or_text", &raw, false).unwrap(),
+            "AP8="
+        );
+        assert_eq!(
+            coerce_with("image", "file_or_text", &raw, true).unwrap(),
+            "AP8="
+        );
+        assert_eq!(
+            coerce_with("key", "file_or_text", &raw, false).unwrap(),
+            "AP8="
+        );
         let e = coerce("ids", "array", &raw).unwrap_err();
         assert_eq!(e.exit, exit::USAGE);
         assert_eq!(e.message, "@b64: gives base64 text; ids takes array");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_file_or_text_encodes_binary_images_and_keeps_text_keys() {
+        let dir = std::env::temp_dir().join(format!("kage-remote-fot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("qr.png");
+        let png_bytes = [0x89, 0x50, 0x4e, 0x47, 0x00, 0xff];
+        std::fs::write(&img, png_bytes).unwrap();
+        let key_file = dir.join("secret.key");
+        std::fs::write(&key_file, "deadbeef01234567").unwrap();
+
+        let img_str = img.display().to_string();
+        assert_eq!(
+            coerce_with("qr", "file_or_text", &img_str, true).unwrap(),
+            "iVBORwD/"
+        );
+        assert_eq!(
+            coerce_with("image", "file_or_text", &img_str, true).unwrap(),
+            "iVBORwD/"
+        );
+        // Non-image `file_or_text` (e.g. `vault.import --key`) sends UTF-8 text verbatim.
+        assert_eq!(
+            coerce_with("key", "file_or_text", &key_file.display().to_string(), true).unwrap(),
+            "deadbeef01234567"
+        );
+        // Inline base64 (not a local file) passes straight through.
+        assert_eq!(
+            coerce_with("qr", "file_or_text", "iVBORwD/", true).unwrap(),
+            "iVBORwD/"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn globals_and_resolve_preserve_flag_shaped_values_and_double_dash() {
+        // Value-taking options keep flag-shaped payloads instead of letting `globals` steal them.
+        let (out, g) = globals(w("send --url http://127.0.0.1:80/ --body --json")).unwrap();
+        assert!(!g.json);
+        assert_eq!(out, w("send --url http://127.0.0.1:80/ --body --json"));
+        let (_, v) = resolve(&out).unwrap().unwrap();
+        assert_eq!(v["body"], "--json");
+
+        // A second trailing `--json` outside the option value is still global.
+        let (out, g) = globals(w("send --url http://127.0.0.1:80/ --body --json --json")).unwrap();
+        assert!(g.json);
+        let (_, v) = resolve(&out).unwrap().unwrap();
+        assert_eq!(v["body"], "--json");
+
+        // `--data` as the value of `--body` is not stolen (and does not swallow `--method`).
+        let (out, g) = globals(w(
+            "send --url http://127.0.0.1:80/ --body --data --method POST",
+        ))
+        .unwrap();
+        assert!(g.data.is_none());
+        let (_, v) = resolve(&out).unwrap().unwrap();
+        assert_eq!(v["body"], "--data");
+        assert_eq!(v["method"], "POST");
+
+        // Bool options still let a following global flag be extracted.
+        let (out, g) = globals(w("send --hooks --json X1")).unwrap();
+        assert!(g.json);
+        assert_eq!(out, w("send --hooks X1"));
+        let (out, g) = globals(w("send --no-hooks --json X1")).unwrap();
+        assert!(g.json);
+        let (_, v) = resolve(&out).unwrap().unwrap();
+        assert_eq!(
+            (v["from"].as_str(), v["hooks"].as_bool()),
+            (Some("X1"), Some(false))
+        );
+
+        // `--no-hooks true` binds `hooks=false` and `from="true"` (negated bool takes no value).
+        let (_, v) = resolve(&w("send --no-hooks true")).unwrap().unwrap();
+        assert_eq!(
+            (v["from"].as_str(), v["hooks"].as_bool()),
+            (Some("true"), Some(false))
+        );
+
+        // `-h` and `--help` as option values do not trigger help.
+        let (_, v) = resolve(&w("send --url http://127.0.0.1:80/ --body -h"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["body"], "-h");
+        let (_, v) = resolve(&w("send --url http://127.0.0.1:80/ --body --help"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["body"], "--help");
+        assert!(
+            resolve(&w("send --url http://127.0.0.1:80/ --help"))
+                .unwrap()
+                .is_none()
+        );
+
+        // `--` stops global scanning, help detection, and option parsing.
+        let (out, g) = globals(w("codec decode -- --json")).unwrap();
+        assert!(!g.json);
+        assert_eq!(out, w("codec decode -- --json"));
+        let (_, v) = resolve(&out).unwrap().unwrap();
+        assert_eq!(v["data"], "--json");
+
+        let (_, v) = resolve(&w("codec decode -- --payload")).unwrap().unwrap();
+        assert_eq!(v["data"], "--payload");
+        let (_, v) = resolve(&w("codec decode -- -h")).unwrap().unwrap();
+        assert_eq!(v["data"], "-h");
+        let (_, v) = resolve(&w("codec decode -- --")).unwrap().unwrap();
+        assert_eq!(v["data"], "--");
+
+        // `send` handles `--` by splicing `--from <id>` before `--`.
+        let (_, v) = resolve(&w("send -- --ex-id")).unwrap().unwrap();
+        assert_eq!(v["from"], "--ex-id");
+        let (_, v) = resolve(&w("send --persona alice -- --ex-id"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (v["from"].as_str(), v["persona"].as_str()),
+            (Some("--ex-id"), Some("alice"))
+        );
+
+        // `account share` keeps `--to`/`--passphrase` values even when flag-shaped.
+        let (out, g) = globals(w(
+            "account share alice --to --json --passphrase --data --text",
+        ))
+        .unwrap();
+        assert!(!g.json && g.text && g.data.is_none());
+        assert_eq!(
+            out,
+            w("account share alice --to --json --passphrase --data")
+        );
+    }
+
+    #[test]
+    fn resolve_empty_words_returns_usage_error() {
+        let (out, g) = globals(w("--json")).unwrap();
+        assert!(g.json && out.is_empty());
+        let err = resolve(&out).unwrap_err();
+        assert_eq!(err.exit, exit::USAGE);
+        assert_eq!(err.message, "missing verb");
+        assert_eq!(err.hint, "kage --help");
+    }
+
+    #[test]
+    fn array_coercion_accepts_bracket_regexes_payloads_and_wordlists() {
+        let (_, v) = resolve(
+            &[
+                "job",
+                "start",
+                "intruder",
+                "--from",
+                "1-1",
+                "--marker",
+                "A",
+                "--payloads",
+                "[{{7*7}}]",
+                "--grep",
+                "[0-9]{3}",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(v["grep"], serde_json::json!(["[0-9]{3}"]));
+        assert_eq!(v["payloads"], serde_json::json!(["[{{7*7}}]"]));
+
+        // Valid JSON arrays still parse as JSON arrays.
+        let (_, v) =
+            resolve(&["job", "start", "intruder", "--payloads", r#"["a","b"]"#].map(str::to_owned))
+                .unwrap()
+                .unwrap();
+        assert_eq!(v["payloads"], serde_json::json!(["a", "b"]));
+
+        // `@file` wordlists whose first line starts with `[` fall back to line splitting.
+        let dir = std::env::temp_dir().join(format!("kage-wordlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wl = dir.join("list.txt");
+        std::fs::write(&wl, "[admin]\nuser\n[guest]\n").unwrap();
+        let (_, v) = resolve(&[
+            "job".to_owned(),
+            "start".to_owned(),
+            "intruder".to_owned(),
+            "--payloads".to_owned(),
+            format!("@{}", wl.display()),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            v["payloads"],
+            serde_json::json!(["[admin]", "user", "[guest]"])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

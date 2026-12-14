@@ -132,6 +132,42 @@ fn shape_head(head: &str, mode: HeadersMode, reveal: bool) -> String {
     if reveal { head } else { redact_head(&head) }
 }
 
+/// Lossily decodes `bytes` up to `max` rendered UTF-8 bytes, returning `(rendered, raw_consumed)`.
+/// Always consumes at least 1 raw byte when `bytes` is non-empty so pagination with tiny `max < 4`
+/// cannot stall on a multi-byte character or U+FFFD replacement.
+fn clip_lossy_utf8(bytes: &[u8], max: usize) -> (String, usize) {
+    let mut rendered = String::with_capacity(bytes.len().min(max));
+    let mut raw_consumed = 0usize;
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        if rendered.len() + valid.len() <= max {
+            rendered.push_str(valid);
+            raw_consumed += valid.len();
+        } else {
+            let mut end = max - rendered.len();
+            while end > 0 && !valid.is_char_boundary(end) {
+                end -= 1;
+            }
+            rendered.push_str(&valid[..end]);
+            raw_consumed += end;
+            break;
+        }
+        let invalid = chunk.invalid();
+        if !invalid.is_empty() {
+            const REPL_LEN: usize = char::REPLACEMENT_CHARACTER.len_utf8();
+            if rendered.len() + REPL_LEN > max {
+                break;
+            }
+            rendered.push(char::REPLACEMENT_CHARACTER);
+            raw_consumed += invalid.len();
+        }
+    }
+    if raw_consumed == 0 && !bytes.is_empty() {
+        raw_consumed = 1;
+    }
+    (rendered, raw_consumed)
+}
+
 /// Renders `v`: a `#` summary line, then one untrusted fence per side present. Every line is
 /// wrapped at [`WRAP_WIDTH`] bytes.
 pub fn render_exchange(v: &ExchangeView, o: &ViewOptions) -> String {
@@ -146,33 +182,33 @@ pub fn render_exchange(v: &ExchangeView, o: &ViewOptions) -> String {
             body.push_str(bin);
             body.push('\n');
         } else if !pv.body.is_empty() {
-            let whole = pv.body_offset == 0 && pv.body.len() as u64 >= pv.body_total;
-            let text = String::from_utf8_lossy(&pv.body);
-            let text = if whole && o.grep.is_none() {
-                pretty_json(&text).unwrap_or_else(|| text.into_owned())
-            } else {
-                text.into_owned()
-            };
             if o.grep.is_some() {
-                body = text;
+                body = String::from_utf8_lossy(&pv.body).into_owned();
             } else {
-                let (c, cut) = clip(text.as_bytes(), max);
-                body.push_str(&String::from_utf8_lossy(c));
-                let shown_end = pv.body_offset + c.len() as u64;
-                if cut || shown_end < pv.body_total {
-                    let next = if whole {
-                        // Pretty-printing changed offsets: page the stored bytes instead.
-                        c.len() as u64
-                    } else {
-                        shown_end
-                    };
-                    notes.push(format!(
-                        "{} clipped {}/{}B; next: --part {} --range {next}:",
-                        part.as_str(),
-                        c.len(),
-                        pv.body_total,
-                        part.as_str()
-                    ));
+                let whole = pv.body_offset == 0 && pv.body.len() as u64 >= pv.body_total;
+                let pretty = if whole {
+                    std::str::from_utf8(&pv.body)
+                        .ok()
+                        .and_then(pretty_json)
+                        .filter(|p| p.len() <= max)
+                } else {
+                    None
+                };
+                if let Some(p) = pretty {
+                    body = p;
+                } else {
+                    let (rendered, raw_consumed) = clip_lossy_utf8(&pv.body, max);
+                    body = rendered;
+                    let shown_end = pv.body_offset + raw_consumed as u64;
+                    if shown_end < pv.body_total {
+                        notes.push(format!(
+                            "{} clipped {}/{}B; next: --part {} --range {shown_end}:",
+                            part.as_str(),
+                            raw_consumed,
+                            pv.body_total,
+                            part.as_str()
+                        ));
+                    }
                 }
             }
         }
@@ -308,5 +344,110 @@ mod tests {
         let body = br#"{"a":1,"b":[1,2]}"#;
         let out = render_exchange(&view(body, body.len() as u64), &ViewOptions::default());
         assert!(out.contains("\"a\": 1"));
+    }
+
+    #[test]
+    fn compact_json_expanding_past_max_falls_back_to_raw_without_past_eof_range() {
+        // Compact JSON (~1400B) fits in max=2048 raw, but pretty-printed exceeds 2048B.
+        let mut compact = String::from("[");
+        for i in 0..150 {
+            if i > 0 {
+                compact.push(',');
+            }
+            compact.push_str(&format!("{{\"k\":{i}}}"));
+        }
+        compact.push(']');
+        assert!(compact.len() < 2048, "raw len {}", compact.len());
+        assert!(pretty_json(&compact).unwrap().len() > 2048);
+        let out = render_exchange(
+            &view(compact.as_bytes(), compact.len() as u64),
+            &ViewOptions::default(),
+        );
+        assert!(!out.contains("clipped"), "{out}");
+        assert!(!out.contains("--range"), "{out}");
+
+        // Larger compact JSON (> max) pages strictly by raw bytes.
+        let mut big = String::from("[");
+        for i in 0..500 {
+            if i > 0 {
+                big.push(',');
+            }
+            big.push_str(&format!("{{\"k\":{i}}}"));
+        }
+        big.push(']');
+        assert!(big.len() > 2048);
+        let out = render_exchange(
+            &view(big.as_bytes(), big.len() as u64),
+            &ViewOptions::default(),
+        );
+        assert!(
+            out.contains(&format!(
+                "resp clipped 2048/{}B; next: --part resp --range 2048:",
+                big.len()
+            )),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn non_utf8_clipping_reports_raw_byte_offsets() {
+        // 20 invalid bytes expand to 60 UTF-8 bytes of U+FFFD; max=30 fits 10 raw bytes.
+        let raw = vec![0xff; 20];
+        let o = ViewOptions {
+            max: 30,
+            ..ViewOptions::default()
+        };
+        let out = render_exchange(&view(&raw, raw.len() as u64), &o);
+        assert!(
+            out.contains("resp clipped 10/20B; next: --part resp --range 10:"),
+            "{out}"
+        );
+
+        // Second page at offset 10 finishes the remaining 10 raw bytes with no clipped note.
+        let mut page2 = view(&raw[10..], raw.len() as u64);
+        page2.resp.as_mut().unwrap().body_offset = 10;
+        let out2 = render_exchange(&page2, &o);
+        assert!(!out2.contains("clipped"), "{out2}");
+
+        // Mixed ASCII + invalid bytes with non-zero body_offset.
+        let mixed = b"hi\xff\xfeok";
+        let mut pv = view(mixed, 200);
+        pv.resp.as_mut().unwrap().body_offset = 100;
+        let out3 = render_exchange(
+            &pv,
+            &ViewOptions {
+                max: 6,
+                ..ViewOptions::default()
+            },
+        );
+        // "hi" (2B) + 1 invalid byte -> U+FFFD (3B) = 5 rendered bytes <= 6, 3 raw bytes consumed.
+        assert!(
+            out3.contains("resp clipped 3/200B; next: --part resp --range 103:"),
+            "{out3}"
+        );
+    }
+
+    #[test]
+    fn tiny_max_under_four_bytes_still_advances_raw_offset() {
+        let o = ViewOptions {
+            max: 2,
+            ..ViewOptions::default()
+        };
+        let emoji = "😀abc".as_bytes();
+        let out = render_exchange(&view(emoji, emoji.len() as u64), &o);
+        assert!(
+            out.contains(&format!(
+                "resp clipped 1/{}B; next: --part resp --range 1:",
+                emoji.len()
+            )),
+            "{out}"
+        );
+
+        let bad = b"\xffabc";
+        let out = render_exchange(&view(bad, bad.len() as u64), &o);
+        assert!(
+            out.contains("resp clipped 1/4B; next: --part resp --range 1:"),
+            "{out}"
+        );
     }
 }

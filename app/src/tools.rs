@@ -145,12 +145,14 @@ impl ToolEntity {
                 // `ToolEvent` is not `Clone`: the Identity panels' events reach `Desktop`
                 // directly.
                 let identity = v.read(cx);
-                let (personas, recorder, accounts, secrets, mail, authz) = (
+                let (personas, recorder, accounts, secrets, passkeys, mail, captcha, authz) = (
                     identity.personas.clone(),
                     identity.recorder.clone(),
                     identity.accounts.clone(),
                     identity.secrets.clone(),
+                    identity.passkeys.clone(),
                     identity.mail.clone(),
+                    identity.captcha.clone(),
                     identity.authz.clone(),
                 );
                 vec![
@@ -159,7 +161,9 @@ impl ToolEntity {
                     listen(&recorder, window, cx),
                     listen(&accounts, window, cx),
                     listen(&secrets, window, cx),
+                    listen(&passkeys, window, cx),
                     listen(&mail, window, cx),
+                    listen(&captcha, window, cx),
                     listen(&authz, window, cx),
                 ]
             }
@@ -191,6 +195,7 @@ impl ToolEntity {
             Self::Discover(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             Self::Scripts(v) => v.update(cx, |v, cx| v.ready(window, cx)),
             Self::Decoder(v) => v.update(cx, |v, cx| v.ready(window, cx)),
+            Self::Logger(v) => v.update(cx, |v, cx| v.ready(cx)),
             _ => (),
         }
     }
@@ -247,10 +252,12 @@ impl ToolEntity {
         }
     }
 
-    /// The project scope changed (Proxy's in-scope history filter).
-    pub(super) fn scope(&self, scope: &ScopeInfo, cx: &mut App) {
-        if let Self::Proxy(v) = self {
-            v.update(cx, |v, cx| v.set_scope(scope, cx));
+    /// The project scope changed (Proxy's and Site Map's in-scope filters).
+    pub(super) fn scope(&self, scope: &ScopeInfo, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Proxy(v) => v.update(cx, |v, cx| v.set_scope(scope, cx)),
+            Self::SiteMap(v) => v.update(cx, |v, cx| v.set_scope(scope, window, cx)),
+            _ => (),
         }
     }
 
@@ -441,6 +448,7 @@ impl Views {
         for e in self.entities() {
             e.ready(window, cx);
         }
+        self.issue_defs.update(cx, |v, cx| v.ready(window, cx));
     }
 
     /// Forgets the previous project's data.
@@ -540,9 +548,9 @@ impl Views {
     }
 
     /// The project scope changed.
-    pub(super) fn scope(&self, scope: &ScopeInfo, cx: &mut App) {
+    pub(super) fn scope(&self, scope: &ScopeInfo, window: &mut Window, cx: &mut App) {
         for e in self.entities() {
-            e.scope(scope, cx);
+            e.scope(scope, window, cx);
         }
     }
 

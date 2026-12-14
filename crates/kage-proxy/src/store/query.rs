@@ -146,7 +146,10 @@ impl Traffic {
                 let Ok((_, resp)) = self.get(&cand) else {
                     continue;
                 };
-                if resp.contains(line.as_str()) || self.decoded_response_contains(&cand, line) {
+                if resp.contains(line.as_str())
+                    || self.decoded_response_contains(&cand, line)
+                    || self.spilled_response_contains(&cand, line)
+                {
                     return Ok(Some(cand));
                 }
             }
@@ -159,6 +162,39 @@ impl Traffic {
             return false;
         };
         String::from_utf8_lossy(&dec).contains(line)
+    }
+
+    fn spilled_response_contains(&self, id: &str, line: &str) -> bool {
+        let Ok((resp_head, resp_blob)) = self.db.query_row(
+            "SELECT resp_head,resp_blob FROM exchange_bodies WHERE id=?",
+            params![id],
+            |r| Ok((row_string(r, 0)?, row_opt_string(r, 1)?)),
+        ) else {
+            return false;
+        };
+        let Some(blob_hash) = resp_blob.filter(|h| !h.is_empty()) else {
+            return false;
+        };
+        let (_, _, headers) = parse_stored_response_head(&resp_head);
+        let ct = find_header_value(&headers, "Content-Type");
+        if is_binary_body(&ct, &[]) {
+            return false;
+        }
+        let Ok((reader, _)) = self.open_blob(&blob_hash) else {
+            return false;
+        };
+        let mut buf = Vec::new();
+        if reader
+            .take(MAX_INDEX_BODY as u64)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return false;
+        }
+        if is_binary_body(&ct, &buf) {
+            return false;
+        }
+        String::from_utf8_lossy(&buf).contains(line)
     }
 
     pub fn decoded_response(&self, id: &str) -> Option<(String, Vec<u8>)> {
@@ -938,5 +974,49 @@ impl SiteMapBuilder {
                 node
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_containing_matches_past_8k_in_uncompressed_spilled_blob() {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-resp-containing-{}-{}",
+            std::process::id(),
+            crate::store::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+
+        let mut body = vec![b'a'; 100 * 1024];
+        body.extend_from_slice(b"NEEDLE_PAST_8K_03_11");
+        body.extend(std::iter::repeat_n(b'b', 200 * 1024));
+        let id = tr
+            .record_raw(crate::RawExchange {
+                method: "GET".into(),
+                url: "https://a.test/spilled".into(),
+                status: 200,
+                response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                response_body: body,
+                ..crate::RawExchange::default()
+            })
+            .expect("record");
+
+        let now = crate::store::unix_now();
+        let hit = tr
+            .response_containing(&["NEEDLE_PAST_8K_03_11".into()], now - 60, now + 60)
+            .expect("search");
+        assert_eq!(hit.as_deref(), Some(id.as_str()));
+
+        let miss = tr
+            .response_containing(&["ABSENT_NEEDLE_03_11".into()], now - 60, now + 60)
+            .expect("search miss");
+        assert_eq!(miss, None);
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

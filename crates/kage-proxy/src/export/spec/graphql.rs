@@ -70,16 +70,51 @@ struct Schema {
     mutation: String,
 }
 
-/// Whether `text` looks like GraphQL SDL.
+/// Whether `text` looks like GraphQL SDL (and not OpenAPI/Swagger YAML).
 pub(super) fn looks_like_sdl(text: &str) -> bool {
-    text.lines().any(|l| {
-        let l = l.trim_start();
-        (l.starts_with("type ")
-            || l.starts_with("schema ")
-            || l.starts_with("schema{")
-            || l.starts_with("extend type "))
-            && l.contains('{')
+    let is_yaml_spec_key = |s: &str| {
+        s.starts_with("openapi:")
+            || s.starts_with("swagger:")
+            || s.starts_with("\"openapi\":")
+            || s.starts_with("\"swagger\":")
+            || s.starts_with("'openapi':")
+            || s.starts_with("'swagger':")
+    };
+    if text.lines().any(|line| {
+        let raw = line.trim_start_matches('\u{feff}');
+        let trimmed = raw.trim_start();
+        is_yaml_spec_key(raw)
+            || (is_yaml_spec_key(trimmed)
+                && trimmed
+                    .split_once(':')
+                    .map(|(_, v)| v.trim().trim_matches(['"', '\'']))
+                    .is_some_and(|v| v.starts_with("3.") || v.starts_with("2.")))
+    }) {
+        return false;
+    }
+    text.lines().any(|line| {
+        let l = line.trim_start_matches('\u{feff}').trim_start();
+        is_sdl_decl(l)
     })
+}
+
+fn is_sdl_decl(l: &str) -> bool {
+    let l = l
+        .strip_prefix("extend")
+        .filter(|r| r.starts_with(char::is_whitespace))
+        .map_or(l, str::trim_start);
+    if let Some(rest) = l.strip_prefix("schema") {
+        return rest.is_empty()
+            || rest.starts_with(|c: char| c.is_whitespace() || c == '{' || c == '@');
+    }
+    ["type", "interface", "input", "enum", "union"]
+        .iter()
+        .any(|kw| {
+            l.strip_prefix(kw)
+                .filter(|r| r.starts_with(char::is_whitespace))
+                .map(str::trim_start)
+                .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+        })
 }
 
 /// Whether `doc` is an introspection result.
@@ -339,25 +374,50 @@ fn lex(text: &str) -> Result<Vec<Tok>, String> {
             // token so the parser consumes it as the value.
             let value = out.last() == Some(&Tok::Punct('='));
             if b[i..].starts_with(&['"', '"', '"']) {
+                // GraphQL §2.9.4: only `\"""` is an escape sequence inside block strings.
                 i += 3;
-                while i < b.len() && !b[i..].starts_with(&['"', '"', '"']) {
-                    i += if b[i] == '\\' { 2 } else { 1 };
+                let mut closed = false;
+                while i < b.len() {
+                    if b[i..].starts_with(&['\\', '"', '"', '"']) {
+                        i += 4;
+                    } else if b[i..].starts_with(&['"', '"', '"']) {
+                        i += 3;
+                        closed = true;
+                        break;
+                    } else {
+                        i += 1;
+                    }
                 }
-                i += 3;
+                if !closed {
+                    return Err("unterminated block string".to_owned());
+                }
             } else {
                 i += 1;
-                while i < b.len() && b[i] != '"' {
+                let mut closed = false;
+                while i < b.len() {
+                    if b[i] == '"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
                     i += if b[i] == '\\' { 2 } else { 1 };
                 }
-                i += 1;
+                if !closed {
+                    return Err("unterminated string".to_owned());
+                }
             }
             if value {
                 out.push(Tok::Str);
             }
         } else if c.is_alphanumeric() || c == '_' || c == '-' || c == '.' {
             let start = i;
+            let is_num = c.is_ascii_digit() || c == '-';
             while i < b.len()
-                && (b[i].is_alphanumeric() || b[i] == '_' || b[i] == '-' || b[i] == '.')
+                && (b[i].is_alphanumeric()
+                    || b[i] == '_'
+                    || b[i] == '-'
+                    || b[i] == '.'
+                    || (is_num && b[i] == '+' && i > start && matches!(b[i - 1], 'e' | 'E')))
             {
                 i += 1;
             }
@@ -530,10 +590,14 @@ fn parse_sdl(text: &str) -> Result<Schema, String> {
         let Tok::Name(kw) = t else {
             return Err(format!("unexpected {t:?} at token {}", p.i - 1));
         };
-        let kw = if kw == "extend" { p.name()? } else { kw };
+        let is_extend = kw == "extend";
+        let kw = if is_extend { p.name()? } else { kw };
         match kw.as_str() {
             "schema" => {
                 p.skip_directives()?;
+                if is_extend && !p.is('{') {
+                    continue;
+                }
                 p.expect('{')?;
                 while !p.eat('}') {
                     let op = p.name()?;
@@ -791,5 +855,48 @@ mod tests {
             Err(SpecError::NoBaseUrl)
         );
         assert!(operations_from_sdl("type Query { a( }", &opts()).is_err());
+    }
+
+    #[test]
+    fn handles_federation_extend_schema_block_strings_plus_exp_and_multiline_headers() {
+        let sdl = r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@key"])
+
+            """Escaped triple quote \""" and literal backslash \ and double \\""" still inside"""
+            type Query
+            {
+              calc(x: Float = 1e+5, y: Float = -2.5E+10): String
+              openapi: String
+            }
+        "#;
+        assert!(looks_like_sdl(sdl));
+        let b = bodies(operations_from_sdl(sdl, &opts()).expect("parses"));
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert_eq!(
+            b[0]["query"],
+            "query Calc($x: Float, $y: Float) { calc(x: $x, y: $y) }"
+        );
+
+        // Unterminated block string (including trailing `\"""` which is an escape per §2.9.4).
+        let err = lex(r#""""C:\""" type Query { a: Int }"#).expect_err("unterminated");
+        assert_eq!(err, "unterminated block string");
+
+        // OpenAPI/Swagger YAML must not be mistaken for SDL even if descriptions mention `type X`.
+        let openapi_yaml = "openapi: 3.0.3\ninfo:\n  description: |\n    type User\npaths: {}\n";
+        assert!(!looks_like_sdl(openapi_yaml));
+        let swagger_yaml = "swagger: \"2.0\"\ninfo:\n  description: |\n    enum Role\n";
+        assert!(!looks_like_sdl(swagger_yaml));
+
+        // Multi-line SDL headers without `{` on the same line are detected.
+        for header in [
+            "interface Node\n{\n  id: ID!\n}",
+            "input Filter\n{\n  q: String\n}",
+            "enum Role\n{\n  ADMIN\n}",
+            "union Res =\n  A | B",
+            "schema\n{\n  query: Root\n}",
+            "extend schema @link(url: \"https://example.test\")",
+        ] {
+            assert!(looks_like_sdl(header), "should detect SDL: {header}");
+        }
     }
 }

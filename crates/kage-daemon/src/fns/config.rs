@@ -26,19 +26,51 @@ fn show(d: &Daemon) -> Value {
 /// Validates an edit against what it touches (the proxy for `net.*`, the scan policy for
 /// `scan.*`), saves it, then applies it.
 fn change(d: &Daemon, layer: Layer, key: &str, edit: Edit) -> Result<(), CallError> {
-    // `net.*` edits run one at a time with the other `[net]` editors.
+    // `net.*` and `scan.*` edits run one at a time with their respective editors.
     let _net = key
         .starts_with("net.")
         .then(|| d.net_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    let _scan = key
+        .starts_with("scan.")
+        .then(|| d.scan_lock.lock().unwrap_or_else(|e| e.into_inner()));
     let prev = d.config.raw();
     let next = d.config.preview(layer, key, &edit)?;
-    if key.starts_with("net.") {
-        super::net::apply_net(d, &next.net, Some(&prev.net))?;
+    if key == "net.client_certs" {
+        super::net::validate_config_client_certs(&next.net, &prev.net)?;
+        if layer == Layer::Global
+            && let Edit::Json(raw) = &edit
+        {
+            let parsed: Option<Vec<crate::config::ClientCertConfig>> = match raw {
+                Value::String(s) => serde_json::from_str(s).ok(),
+                other => serde_json::from_value(other.clone()).ok(),
+            };
+            if let Some(client_certs) = parsed {
+                let global_net = crate::config::NetConfig {
+                    client_certs,
+                    ..crate::config::NetConfig::default()
+                };
+                super::net::validate_config_client_certs(
+                    &global_net,
+                    &crate::config::NetConfig::default(),
+                )?;
+            }
+        }
     }
+    let prepared_net = if key.starts_with("net.") {
+        Some(super::net::prepare_net(d, &next.net, Some(&prev.net))?)
+    } else {
+        None
+    };
     if key.starts_with("scan.") {
         super::issues::ScanPolicy::build(&next.scan)?;
     }
-    d.config.commit(layer, key, &edit)?;
+    let saved = d.config.commit(layer, key, &edit)?;
+    if let Some(prepared) = prepared_net {
+        super::net::commit_net(d, prepared);
+    }
+    if key == "net.client_certs" {
+        super::net::cleanup_orphaned_imported(d, &prev.net, &saved.net);
+    }
     if key.starts_with("scan.") {
         super::issues::reload_policy(d)?;
     }
@@ -108,4 +140,142 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .await
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn config_set_net_does_not_mutate_live_proxy_when_validation_or_commit_fails() {
+        let td = super::super::http::test_support::TestDaemon::new("config-net-atomic");
+        // Validation error on net.passthrough leaves live state unchanged.
+        let err = change(
+            &td.cx.d,
+            Layer::Project,
+            "net.passthrough",
+            Edit::Json(json!(["a.*.bad.test"])),
+        )
+        .expect_err("invalid rule");
+        assert_eq!(err.code, "usage");
+
+        // Make project config path a directory so commit fails after prepare_net succeeds;
+        // live proxy upstream must remain unset!
+        let cfg_path = td.data.join("kage.toml");
+        let _ = std::fs::remove_file(&cfg_path);
+        std::fs::create_dir_all(&cfg_path).expect("make dir at kage.toml");
+        assert!(
+            change(
+                &td.cx.d,
+                Layer::Project,
+                "net.upstream",
+                Edit::Set("http://127.0.0.1:8080".into()),
+            )
+            .is_err(),
+            "commit must fail when kage.toml is a directory"
+        );
+        assert!(
+            td.cx.d.traffic.upstream_for("a.test:443").is_none(),
+            "live proxy must not mutate when config.commit fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_set_net_client_certs_blocks_imported_rebinding_plaintext_pin_and_cleans_orphans()
+     {
+        let td = super::super::http::test_support::TestDaemon::new("config-client-certs-guard");
+        let ck = rcgen::generate_simple_self_signed(vec!["prod.test".to_owned()]).expect("cert");
+        let pem = format!("{}\n{}", ck.cert.pem(), ck.signing_key.serialize_pem());
+        let imported_rel = "_kaged/certs/prod-12345678.pem";
+        let imported_abs = td.data.join(imported_rel);
+        std::fs::create_dir_all(imported_abs.parent().unwrap()).expect("mkdir certs");
+        std::fs::write(&imported_abs, pem.as_bytes()).expect("write imported pem");
+
+        // 1) Reject newly referencing `_kaged/certs/*` via config.set net.client_certs.
+        let err = change(
+            &td.cx.d,
+            Layer::Project,
+            "net.client_certs",
+            Edit::Json(json!([{"host": "other.test", "cert": imported_rel}])),
+        )
+        .expect_err("must reject new _kaged/certs/* cert");
+        assert_eq!(err.code, "usage");
+        assert!(err.message.contains("internal files"), "{}", err.message);
+
+        // 2) Reject `_kaged/certs/*` in `key` field as well.
+        std::fs::write(td.root.join("plain.pem"), pem.as_bytes()).expect("plain pem");
+        let err = change(
+            &td.cx.d,
+            Layer::Project,
+            "net.client_certs",
+            Edit::Json(json!([{"host": "other.test", "cert": "plain.pem", "key": imported_rel}])),
+        )
+        .expect_err("must reject _kaged/certs/* key");
+        assert_eq!(err.code, "usage");
+        assert!(err.message.contains("internal files"), "{}", err.message);
+
+        // 3) Reject plaintext PKCS#11 PIN.
+        let err = change(
+            &td.cx.d,
+            Layer::Project,
+            "net.client_certs",
+            Edit::Json(json!([{
+                "host": "hsm.test",
+                "pkcs11": {"module": "/nonexistent.so", "key": "k1", "pin": "1234"}
+            }])),
+        )
+        .expect_err("must reject plaintext pkcs11.pin");
+        assert_eq!(err.code, "usage");
+        assert!(err.message.contains("{{secret:NAME}}"), "{}", err.message);
+
+        // 4) Seed an existing imported cert for prod.test; rebinding it to evil.test is rejected,
+        //    preserving (prod.test, imported_rel) alongside a new normal cert succeeds, and
+        //    removing it via config.set deletes the orphaned `_kaged/certs/` PEM.
+        td.cx
+            .d
+            .config
+            .update(|c| {
+                c.net.client_certs.push(crate::config::ClientCertConfig {
+                    host: "prod.test".into(),
+                    cert: imported_rel.into(),
+                    key: String::new(),
+                    pkcs11: None,
+                });
+                Ok(())
+            })
+            .expect("seed existing imported cert");
+
+        let err = change(
+            &td.cx.d,
+            Layer::Project,
+            "net.client_certs",
+            Edit::Json(json!([{"host": "evil.test", "cert": imported_rel}])),
+        )
+        .expect_err("rebinding existing imported cert to another host must fail");
+        assert!(err.message.contains("internal files"), "{}", err.message);
+
+        change(
+            &td.cx.d,
+            Layer::Project,
+            "net.client_certs",
+            Edit::Json(json!([
+                {"host": "prod.test", "cert": imported_rel},
+                {"host": "other.test", "cert": "plain.pem"}
+            ])),
+        )
+        .expect("keeping existing (host, cert) while adding a normal cert succeeds");
+        assert!(imported_abs.exists());
+
+        change(
+            &td.cx.d,
+            Layer::Project,
+            "net.client_certs",
+            Edit::Json(json!([{"host": "other.test", "cert": "plain.pem"}])),
+        )
+        .expect("removing imported rule via config.set succeeds");
+        assert!(
+            !imported_abs.exists(),
+            "orphaned _kaged/certs/ PEM must be cleaned up"
+        );
+    }
 }

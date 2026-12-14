@@ -148,14 +148,33 @@ pub async fn install(
             }}),
         )
         .await?;
-    let id = r["authenticatorId"].as_str().unwrap_or_default().to_owned();
+    let id = r["authenticatorId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            crate::Error::Page(
+                "WebAuthn.addVirtualAuthenticator returned no authenticatorId".into(),
+            )
+        })?
+        .to_owned();
     for c in creds {
-        run.call(
-            Some(session),
-            "WebAuthn.addCredential",
-            json!({"authenticatorId": id, "credential": c.to_cdp()}),
-        )
-        .await?;
+        if let Err(e) = run
+            .call(
+                Some(session),
+                "WebAuthn.addCredential",
+                json!({"authenticatorId": id, "credential": c.to_cdp()}),
+            )
+            .await
+        {
+            let _ = run
+                .call(
+                    Some(session),
+                    "WebAuthn.removeVirtualAuthenticator",
+                    json!({"authenticatorId": id}),
+                )
+                .await;
+            return Err(e);
+        }
     }
     run.authenticators
         .lock()
@@ -261,5 +280,180 @@ mod tests {
             })
         );
         assert_eq!(sync_of(&ev("Page.loadEventFired", json!({}))), None);
+    }
+
+    #[cfg(unix)]
+    async fn pipe_running<F>(mut handle: F) -> Running
+    where
+        F: FnMut(&Value) -> Value + Send + 'static,
+    {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        use tokio::net::unix::pipe;
+        use tokio::sync::Mutex;
+
+        let (to_r, to_w) = std::io::pipe().expect("pipe");
+        let (from_r, from_w) = std::io::pipe().expect("pipe");
+        let cdp = crate::CdpClient::from_pipe(to_w.into(), from_r.into()).expect("cdp");
+        let mut rx =
+            tokio::io::BufReader::new(pipe::Receiver::from_owned_fd(to_r.into()).expect("rx"));
+        let mut tx = pipe::Sender::from_owned_fd(from_w.into()).expect("tx");
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match rx.read_until(0, &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if buf.last() == Some(&0) {
+                            buf.pop();
+                        }
+                        let req: Value = serde_json::from_slice(&buf).expect("req json");
+                        let reply = handle(&req);
+                        if tx.write_all(reply.to_string().as_bytes()).await.is_err()
+                            || tx.write_all(&[0]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Running {
+            _forwarder: None,
+            pid: 0,
+            headless: true,
+            ca_by_spki: false,
+            session: Mutex::new(None),
+            cdp: Arc::new(cdp),
+            page: Mutex::new(None),
+            sessions: Mutex::new(HashMap::new()),
+            authenticators: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_rejects_empty_authenticator_id() {
+        use std::sync::{Arc, Mutex};
+
+        for bad_reply in [json!({}), json!({"authenticatorId": ""})] {
+            let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+            let log = Arc::clone(&calls);
+            let reply = bad_reply.clone();
+            let run = pipe_running(move |req| {
+                let method = req["method"].as_str().unwrap_or_default().to_owned();
+                log.lock().unwrap().push(method.clone());
+                let res = match method.as_str() {
+                    "WebAuthn.addVirtualAuthenticator" => reply.clone(),
+                    _ => json!({}),
+                };
+                json!({"id": req["id"], "result": res})
+            })
+            .await;
+
+            let cred = VirtualCredential {
+                credential_id: vec![1, 2, 3],
+                rp_id: "example.com".into(),
+                private_key_pkcs8: vec![9; 8],
+                ..VirtualCredential::default()
+            };
+            let err = install(&run, "S1", &[cred], true).await.unwrap_err();
+            assert!(matches!(err, crate::Error::Page(_)), "{err:?}");
+            assert!(run.authenticator("S1").await.is_none());
+            assert!(
+                !calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m == "WebAuthn.addCredential"),
+                "must not add credentials without an authenticatorId"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_removes_authenticator_when_add_credential_fails() {
+        use std::sync::{Arc, Mutex};
+
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let log = Arc::clone(&calls);
+        let mut add_count = 0usize;
+        let run = pipe_running(move |req| {
+            let method = req["method"].as_str().unwrap_or_default().to_owned();
+            log.lock()
+                .unwrap()
+                .push((method.clone(), req["params"].clone()));
+            match method.as_str() {
+                "WebAuthn.addVirtualAuthenticator" => {
+                    json!({"id": req["id"], "result": {"authenticatorId": "auth-42"}})
+                }
+                "WebAuthn.addCredential" => {
+                    add_count += 1;
+                    if add_count == 2 {
+                        json!({"id": req["id"], "error": {"code": -32000, "message": "duplicate credential"}})
+                    } else {
+                        json!({"id": req["id"], "result": {}})
+                    }
+                }
+                _ => json!({"id": req["id"], "result": {}}),
+            }
+        })
+        .await;
+
+        let creds = vec![
+            VirtualCredential {
+                credential_id: vec![1],
+                rp_id: "example.com".into(),
+                private_key_pkcs8: vec![7; 8],
+                ..VirtualCredential::default()
+            },
+            VirtualCredential {
+                credential_id: vec![2],
+                rp_id: "example.com".into(),
+                private_key_pkcs8: vec![8; 8],
+                ..VirtualCredential::default()
+            },
+        ];
+        let err = install(&run, "S1", &creds, true).await.unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Cdp { code: -32000, .. }),
+            "{err:?}"
+        );
+        assert!(
+            run.authenticator("S1").await.is_none(),
+            "failed install must not register authenticator"
+        );
+        let recorded = calls.lock().unwrap();
+        assert!(
+            recorded.iter().any(|(m, p)| {
+                m == "WebAuthn.removeVirtualAuthenticator" && p["authenticatorId"] == "auth-42"
+            }),
+            "expected cleanup removeVirtualAuthenticator call, got {recorded:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_records_authenticator_on_success() {
+        let run = pipe_running(|req| {
+            let res = match req["method"].as_str().unwrap_or_default() {
+                "WebAuthn.addVirtualAuthenticator" => json!({"authenticatorId": "auth-ok"}),
+                _ => json!({}),
+            };
+            json!({"id": req["id"], "result": res})
+        })
+        .await;
+        let cred = VirtualCredential {
+            credential_id: vec![1, 2],
+            rp_id: "example.com".into(),
+            private_key_pkcs8: vec![5; 8],
+            ..VirtualCredential::default()
+        };
+        let id = install(&run, "S1", &[cred], false).await.unwrap();
+        assert_eq!(id, "auth-ok");
+        assert_eq!(run.authenticator("S1").await.as_deref(), Some("auth-ok"));
     }
 }

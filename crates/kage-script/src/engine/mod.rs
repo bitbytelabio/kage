@@ -29,24 +29,65 @@ use crate::registry::{CallError, Effect, FnDesc, Registry, suggest};
 use convert::{Mode, from_json, taint_json, to_json, wrap_ret};
 use types::{Caller, rhai_err};
 
-/// Whether any of `args` carries a vault [`Secret`] (directly, in a request, array or map).
+/// Whether any of `args` carries a vault [`Secret`] (directly, in a request, array or map),
+/// including empty secrets and tainted requests.
 fn carries_secret(args: &[&mut Dynamic]) -> bool {
-    let mut found = Vec::new();
-    args.iter().any(|a| {
-        types::collect_secrets(a, &mut found);
-        !found.is_empty()
-    })
+    args.iter().any(|a| types::holds_secret(a))
 }
 
-/// Whether `v` names a compression step anywhere: `*_compress`, or `*_decompress` (which
-/// `unbake` runs as its inverse, a compression).
-fn compresses(v: &Value) -> bool {
-    match v {
-        Value::String(s) => s.ends_with("compress"),
-        Value::Array(a) => a.iter().any(compresses),
-        Value::Object(m) => m.values().any(compresses),
+/// The `recipe` argument of a codec recipe call, without unwrapping `Secret` plaintexts.
+fn recipe_arg(desc: &FnDesc, args: &[&mut Dynamic]) -> Option<Dynamic> {
+    for (p, a) in desc.params.iter().zip(args.iter()) {
+        if !p.flatten && p.name == "recipe" {
+            return Some((*a).clone());
+        }
+        if p.flatten
+            && let Some(m) = a.read_lock::<rhai::Map>()
+            && let Some(r) = m.get("recipe")
+        {
+            return Some(r.clone());
+        }
+    }
+    None
+}
+
+/// Whether `v` (a recipe step name) either holds a `Secret` (which could name a compression op)
+/// or names a `*_compress` / `*_decompress` helper (which `unbake` runs as its inverse).
+fn step_name_compresses(v: &Dynamic) -> bool {
+    if types::holds_secret(v) {
+        return true;
+    }
+    match to_json(v, Mode::Output) {
+        Value::String(s) => s.ends_with("_compress") || s.ends_with("_decompress"),
         _ => false,
     }
+}
+
+/// Whether a codec recipe call (`codec.bake`, `codec.unbake`, `codec.recipe`, …) names a
+/// compression step (or places a `Secret` in step-name position) in its `recipe` argument.
+/// Never inspects unwrapped `Secret` plaintexts or non-codec calls.
+fn recipe_compresses(desc: &FnDesc, args: &[&mut Dynamic]) -> bool {
+    if !desc.name.starts_with("codec.") || desc.name == "codec.script" {
+        return false;
+    }
+    let Some(recipe) = recipe_arg(desc, args) else {
+        return false;
+    };
+    if recipe.read_lock::<types::Secret>().is_some()
+        || recipe.read_lock::<types::Request>().is_some()
+    {
+        return true;
+    }
+    let Some(steps) = recipe.read_lock::<rhai::Array>() else {
+        return false;
+    };
+    steps.iter().any(|step| {
+        if let Some(arr) = step.read_lock::<rhai::Array>() {
+            arr.first().is_some_and(step_name_compresses)
+        } else {
+            step_name_compresses(step)
+        }
+    })
 }
 
 /// Whether any of `args` carries a derived secret (no vault reference: a transform or a
@@ -57,7 +98,7 @@ fn carries_derived(args: &[&mut Dynamic]) -> bool {
             return s.reference.is_empty();
         }
         if let Some(r) = v.read_lock::<types::Request>() {
-            return !r.secrets.is_empty();
+            return r.is_tainted();
         }
         if let Some(a) = v.read_lock::<rhai::Array>() {
             return a.iter().any(walk);
@@ -109,6 +150,7 @@ fn withheld(name: &str, e: CallError) -> CallError {
 /// is refused: it would store or run the plaintext where the script reads it back.
 fn secret_policy(
     desc: &FnDesc,
+    raw_args: &[&mut Dynamic],
     args: &Value,
     carries: bool,
     derived: bool,
@@ -117,7 +159,7 @@ fn secret_policy(
         return Ok(false);
     }
     let effect = desc.effect_of(args);
-    if compresses(args) {
+    if recipe_compresses(desc, raw_args) {
         return Err(rhai_err(CallError::usage(format!(
             "{}: a secret is not compressed: the compressed length of secret + guess spells the secret out",
             desc.name
@@ -371,11 +413,18 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
                         }
                         return Err(rhai_err(e));
                     };
-                    let values = args[1..].iter().map(|a| to_json(a, Mode::Arg)).collect();
-                    let obj = desc.bind_positional(values).map_err(rhai_err)?;
                     let carries = carries_secret(&args[1..]);
-                    let tainted =
-                        secret_policy(desc, &obj, carries, carries && carries_derived(&args[1..]))?;
+                    let values = args[1..].iter().map(|a| to_json(a, Mode::Arg)).collect();
+                    let obj = desc
+                        .bind_positional(values)
+                        .map_err(|e| rhai_err(if carries { withheld(&full, e) } else { e }))?;
+                    let tainted = secret_policy(
+                        desc,
+                        &args[1..],
+                        &obj,
+                        carries,
+                        carries && carries_derived(&args[1..]),
+                    )?;
                     if carries && desc.takes_secrets {
                         c(
                             REMEMBER_SECRETS,
@@ -383,7 +432,7 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
                         )
                         .map_err(rhai_err)?;
                     }
-                    let out = match c(&full, obj) {
+                    let out = match crate::registry::with_secret_call(carries, || c(&full, obj)) {
                         Ok(out) => out,
                         // A computation on a secret never fails visibly: whether it fails
                         // depends on the secret. Its failure is a derived Secret too (a budget
@@ -411,11 +460,13 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
                     let desc = reg
                         .get(&fname)
                         .ok_or_else(|| rhai_err(CallError::not_found(fname.clone())))?;
-                    let values = args.iter().map(|a| to_json(a, Mode::Arg)).collect();
-                    let obj = desc.bind_positional(values).map_err(rhai_err)?;
                     let carries = carries_secret(args);
+                    let values = args.iter().map(|a| to_json(a, Mode::Arg)).collect();
+                    let obj = desc
+                        .bind_positional(values)
+                        .map_err(|e| rhai_err(if carries { withheld(&fname, e) } else { e }))?;
                     let tainted =
-                        secret_policy(desc, &obj, carries, carries && carries_derived(args))?;
+                        secret_policy(desc, args, &obj, carries, carries && carries_derived(args))?;
                     if carries && desc.takes_secrets {
                         c(
                             REMEMBER_SECRETS,
@@ -423,7 +474,7 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
                         )
                         .map_err(rhai_err)?;
                     }
-                    let out = match c(&fname, obj) {
+                    let out = match crate::registry::with_secret_call(carries, || c(&fname, obj)) {
                         Ok(out) => out,
                         // A computation on a secret never fails visibly: whether it fails
                         // depends on the secret. Its failure is a derived Secret too (a budget
@@ -455,16 +506,19 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
         print: PrintFn,
     ) -> Result<Value, CallError> {
         let tripped = Arc::new(Mutex::new(None));
-        let caller = self.caller(cx, Arc::clone(&tripped));
+        let caller = self.caller(cx.clone(), Arc::clone(&tripped));
         let engine = self.build(&caller, opts, Arc::clone(&tripped), print);
         let ast = engine.compile_with_scope(&state.scope, src).map_err(|e| {
-            CallError::new("script_compile", format!("compile: {e}"), 6)
-                .with_hint("fix the syntax; `kage ref <topic>` shows signatures")
+            self.registry.map_error(
+                &cx,
+                CallError::new("script_compile", format!("compile: {e}"), 6)
+                    .with_hint("fix the syntax; `kage ref <topic>` shows signatures"),
+            )
         })?;
         let run = state.lib.merge(&ast);
         let res = engine.eval_ast_with_scope::<Dynamic>(&mut state.scope, &run);
         if let Some(t) = tripped.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            return Err(match t {
+            let err = match t {
                 Tripped::Deadline(d) => CallError::budget(format!(
                     "exec deadline of {}s reached",
                     d.as_secs()
@@ -474,14 +528,15 @@ impl<C: Clone + Send + Sync + 'static> Engine<C> {
                 ),
                 Tripped::Cancelled => CallError::new("cancelled", "exec cancelled", 8),
                 Tripped::Budget(e) => e,
-            });
+            };
+            return Err(self.registry.map_error(&cx, err));
         }
         match res {
             Ok(v) => {
                 state.lib.combine(ast.clone_functions_only());
                 Ok(to_json(&v, Mode::Output))
             }
-            Err(e) => Err(self.script_error(*e, &engine)),
+            Err(e) => Err(self.registry.map_error(&cx, self.script_error(*e, &engine))),
         }
     }
 

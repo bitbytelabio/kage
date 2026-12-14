@@ -1,5 +1,7 @@
 //! Collaborator: out-of-band probe domains and the interactions they receive.
 
+use std::collections::HashSet;
+
 use gpui::{
     component::{
         ActiveTheme, Disableable,
@@ -56,8 +58,14 @@ struct Probe {
     probe: String,
     domain: String,
     label: String,
+    purpose: String,
     t: i64,
     hits: i64,
+}
+
+/// Collaborator only displays OAST probes (empty purpose for older daemons before `purpose`).
+fn is_collaborator_probe(p: &Probe) -> bool {
+    p.purpose.is_empty() || p.purpose == "probe"
 }
 
 #[derive(Deserialize)]
@@ -88,6 +96,37 @@ fn client_labels(probes: &[Probe]) -> Vec<String> {
     out
 }
 
+/// Keeps the selected Client label across a probe refresh, or falls back to 0 ("All").
+fn remap_client(old: &[Probe], new: &[Probe], client: usize) -> usize {
+    client_labels(old)
+        .get(client)
+        .filter(|_| client > 0)
+        .and_then(|name| client_labels(new).iter().position(|l| l == name))
+        .unwrap_or(0)
+}
+
+/// Whether `h` passes the protocol, cleared-set, probe, client, and search filters.
+fn hit_visible(
+    h: &Hit,
+    kinds: &[bool; 6],
+    cleared: &HashSet<i64>,
+    probe_filter: Option<&str>,
+    client: Option<&str>,
+    label: &str,
+    needle: &str,
+) -> bool {
+    let kind = KINDS
+        .iter()
+        .position(|k| h.protocol.to_ascii_uppercase().starts_with(k));
+    kind.is_none_or(|k| kinds[k])
+        && !cleared.contains(&h.id)
+        && probe_filter.is_none_or(|p| h.probe == p)
+        && client.is_none_or(|c| label == c)
+        && (contains_ci(&h.raw, needle)
+            || contains_ci(&h.from, needle)
+            || contains_ci(&h.probe, needle))
+}
+
 /// The domain to copy: whole, or only the subdomain label without the server location.
 fn payload_text(domain: &str, with_location: bool) -> &str {
     if with_location {
@@ -108,8 +147,8 @@ pub(super) struct CollaboratorView {
     probe_filter: Option<String>,
     /// New payloads' label ("desktop" when empty).
     label: Entity<InputState>,
-    /// Clear: hits up to this id are hidden (view only).
-    cleared: i64,
+    /// Clear: hit ids hidden by the Clear button (view only).
+    cleared: HashSet<i64>,
     probes_task: Option<Task<()>>,
     save_task: Option<Task<()>>,
     detail: Entity<EditorState>,
@@ -209,7 +248,7 @@ impl CollaboratorView {
             probe_table,
             probe_filter: None,
             label: field("desktop", window, cx),
-            cleared: 0,
+            cleared: HashSet::new(),
             probes_task: None,
             save_task: None,
             count,
@@ -238,7 +277,8 @@ impl CollaboratorView {
         self.hits.clear();
         self.probes.clear();
         self.probe_filter = None;
-        self.cleared = 0;
+        self.cleared.clear();
+        self.client = 0;
         self.probes_task = None;
         self.save_task = None;
         self.selected = None;
@@ -325,12 +365,15 @@ impl CollaboratorView {
             cx,
             false,
             "oast.ls",
-            json!({"limit": 200}),
+            json!({"limit": 200, "purpose": "probe"}),
             |view: &mut Self, result: Result<Probes, String>, _, cx| {
                 view.probes_task = None;
                 match result {
                     Ok(p) => {
-                        view.probes = p.items;
+                        let next: Vec<Probe> =
+                            p.items.into_iter().filter(is_collaborator_probe).collect();
+                        view.client = remap_client(&view.probes, &next, view.client);
+                        view.probes = next;
                         view.update_probes(cx);
                         // Labels join from the probes.
                         view.update_table(cx);
@@ -527,18 +570,16 @@ impl CollaboratorView {
             .iter()
             .enumerate()
             .filter(|(_, h)| {
-                let kind = KINDS
-                    .iter()
-                    .position(|k| h.protocol.to_ascii_uppercase().starts_with(k));
-                kind.is_none_or(|k| self.kinds[k])
-                    && h.id > self.cleared
-                    && self.probe_filter.as_ref().is_none_or(|p| &h.probe == p)
-                    && client
-                        .as_ref()
-                        .is_none_or(|c| &self.label_of(&h.probe) == c)
-                    && (contains_ci(&h.raw, &needle)
-                        || contains_ci(&h.from, &needle)
-                        || contains_ci(&h.probe, &needle))
+                let label = self.label_of(&h.probe);
+                hit_visible(
+                    h,
+                    &self.kinds,
+                    &self.cleared,
+                    self.probe_filter.as_deref(),
+                    client.as_deref(),
+                    &label,
+                    &needle,
+                )
             })
             .map(|(i, _)| i)
             .collect();
@@ -568,7 +609,10 @@ impl CollaboratorView {
             t.delegate_mut().set_rows(rows);
             match selected.and_then(|key| t.delegate().index_of(key)) {
                 Some(row) => t.set_selected_row(row, cx),
-                None => cx.notify(),
+                None => {
+                    t.clear_selection(cx);
+                    cx.notify();
+                }
             }
         });
         cx.notify();
@@ -784,15 +828,21 @@ impl Render for CollaboratorView {
                             .ghost()
                             .disabled(self.shown.is_empty())
                             .tooltip("Hide the interactions shown now (view only: they come back when the project reopens)")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.cleared = view
-                                    .shown
-                                    .iter()
-                                    .filter_map(|&i| view.hits.get(i))
-                                    .map(|h| h.id)
-                                    .max()
-                                    .unwrap_or(view.cleared)
-                                    .max(view.cleared);
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                for &i in &view.shown {
+                                    if let Some(h) = view.hits.get(i) {
+                                        view.cleared.insert(h.id);
+                                    }
+                                }
+                                if view
+                                    .selected
+                                    .and_then(|k| view.hits.get(k))
+                                    .is_some_and(|h| view.cleared.contains(&h.id))
+                                {
+                                    view.selected = None;
+                                    view.get_task = None;
+                                    view.show_detail(window, cx);
+                                }
                                 view.update_table(cx);
                             })),
                     )
@@ -866,5 +916,44 @@ mod tests {
             client_labels(&[probe("a"), probe(""), probe("b"), probe("a")]),
             ["All", "a", "b"]
         );
+    }
+
+    #[test]
+    fn filters_mail_probes_remaps_client_and_clears_only_shown_ids() {
+        use super::{HashSet, hit_visible, is_collaborator_probe, remap_client};
+
+        let make_probe = |label: &str, purpose: &str| Probe {
+            label: label.into(),
+            purpose: purpose.into(),
+            ..Probe::default()
+        };
+        assert!(is_collaborator_probe(&make_probe("a", "probe")));
+        assert!(is_collaborator_probe(&make_probe("a", "")));
+        assert!(!is_collaborator_probe(&make_probe("mail", "mail")));
+
+        let old = [make_probe("alpha", "probe"), make_probe("beta", "probe")];
+        let reordered = [make_probe("beta", "probe"), make_probe("gamma", "probe")];
+        assert_eq!(remap_client(&old, &reordered, 0), 0);
+        assert_eq!(remap_client(&old, &reordered, 2), 1);
+        assert_eq!(remap_client(&old, &reordered, 1), 0);
+        assert_eq!(remap_client(&old, &[], 2), 0);
+        assert_eq!(remap_client(&old, &reordered, 99), 0);
+
+        let hit = |id: i64, protocol: &str| Hit {
+            id,
+            probe: "kage://oast/p1".into(),
+            protocol: protocol.into(),
+            ..Hit::default()
+        };
+        let hits = [hit(1, "http"), hit(2, "dns"), hit(3, "http"), hit(5, "dns")];
+        // Suppose user filtered to DNS only (kinds[1] = true) and clicked Clear: only ids 2 and 5 are cleared.
+        let cleared: HashSet<i64> = [2, 5].into_iter().collect();
+        let all_kinds = [true; 6];
+        let remaining: Vec<i64> = hits
+            .iter()
+            .filter(|h| hit_visible(h, &all_kinds, &cleared, None, None, "alpha", ""))
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(remaining, [1, 3]);
     }
 }

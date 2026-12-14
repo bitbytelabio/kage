@@ -325,10 +325,29 @@ fn sample(doc: &Value, schema: &Value, depth: usize, budget: &mut usize) -> Valu
     }
     if let Some(all) = schema.get("allOf").and_then(Value::as_array) {
         let mut merged = Map::new();
+        let mut saw_object = false;
+        let mut non_object = None;
         for part in all {
-            if let Value::Object(m) = sample(doc, part, depth + 1, budget) {
-                merged.extend(m);
+            match sample(doc, part, depth + 1, budget) {
+                Value::Object(m) => {
+                    saw_object = true;
+                    merged.extend(m);
+                }
+                other => {
+                    if matches!(non_object, None | Some(Value::Null)) {
+                        non_object = Some(other);
+                    }
+                }
             }
+        }
+        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            saw_object = true;
+            for (name, prop) in props {
+                merged.insert(name.clone(), sample(doc, prop, depth + 1, budget));
+            }
+        }
+        if !saw_object && let Some(val) = non_object {
+            return val;
         }
         return Value::Object(merged);
     }
@@ -454,5 +473,52 @@ fn swagger_body(
             urlencode_pairs(form),
             "application/x-www-form-urlencoded".to_owned(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn all_of_preserves_non_object_samples_and_merges_sibling_properties() {
+        let doc = json!({
+            "openapi": "3.0.3",
+            "components": {
+                "schemas": {
+                    "RoleEnum": {"type": "string", "enum": ["admin", "user"]},
+                    "Tags": {"type": "array", "items": {"type": "string"}},
+                    "Base": {
+                        "type": "object",
+                        "properties": {"id": {"type": "integer"}}
+                    }
+                }
+            }
+        });
+        let enum_wrap = json!({
+            "allOf": [{"$ref": "#/components/schemas/RoleEnum"}],
+            "description": "wrapped enum"
+        });
+        let mut budget = MAX_SAMPLE_NODES;
+        assert_eq!(sample(&doc, &enum_wrap, 0, &mut budget), json!("admin"));
+
+        let arr_wrap = json!({
+            "allOf": [{"$ref": "#/components/schemas/Tags"}]
+        });
+        let mut budget = MAX_SAMPLE_NODES;
+        assert_eq!(sample(&doc, &arr_wrap, 0, &mut budget), json!(["string"]));
+
+        let inherited = json!({
+            "allOf": [{"$ref": "#/components/schemas/Base"}],
+            "properties": {
+                "active": {"type": "boolean"}
+            }
+        });
+        let mut budget = MAX_SAMPLE_NODES;
+        assert_eq!(
+            sample(&doc, &inherited, 0, &mut budget),
+            json!({"id": 1, "active": true})
+        );
     }
 }

@@ -165,8 +165,11 @@ pub fn has_mutation(doc: &str) -> bool {
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
-    let mut at_def_start = true;
+    // True at top level when the next bare identifier is a name/type/location operand
+    // (e.g. after `query`, `fragment`, `on`, `scalar`, `union`, `implements`, `=`, `|`, `&`, `@`).
+    let mut expect_name = false;
     while i < b.len() {
+        let top_level = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
         match b[i] {
             b'#' => {
                 while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
@@ -175,6 +178,9 @@ pub fn has_mutation(doc: &str) -> bool {
             }
             b'"' if b[i..].starts_with(b"\"\"\"") => {
                 // GraphQL §2.9.4: inside a block string, only `\"""` is an escape sequence.
+                if top_level {
+                    expect_name = false;
+                }
                 i += 3;
                 while i < b.len() {
                     if b[i..].starts_with(b"\\\"\"\"") {
@@ -189,6 +195,9 @@ pub fn has_mutation(doc: &str) -> bool {
                 continue;
             }
             b'"' => {
+                if top_level {
+                    expect_name = false;
+                }
                 i += 1;
                 while i < b.len() && b[i] != b'"' {
                     i += if b[i] == b'\\' { 2 } else { 1 };
@@ -196,46 +205,59 @@ pub fn has_mutation(doc: &str) -> bool {
             }
             b'{' => {
                 brace_depth += 1;
-                at_def_start = false;
+                expect_name = false;
             }
             b'}' => {
                 brace_depth = brace_depth.saturating_sub(1);
                 if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
-                    at_def_start = true;
+                    expect_name = false;
                 }
             }
-            b'(' => paren_depth += 1,
+            b'(' => {
+                if top_level {
+                    expect_name = false;
+                }
+                paren_depth += 1;
+            }
             b')' => paren_depth = paren_depth.saturating_sub(1),
-            b'[' => bracket_depth += 1,
+            b'[' => {
+                if top_level {
+                    expect_name = false;
+                }
+                bracket_depth += 1;
+            }
             b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'@' | b'$' | b'=' | b'|' | b'&' => {
+                if top_level {
+                    expect_name = true;
+                }
+            }
             c if c == b'_' || c.is_ascii_alphabetic() => {
                 let start = i;
                 while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
                     i += 1;
                 }
                 let word = &b[start..i];
-                let top_level = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
-                let prefixed = start > 0 && matches!(b[start - 1], b'$' | b'@');
-                if top_level && !prefixed && at_def_start {
-                    if word == b"mutation" {
+                if top_level {
+                    if expect_name {
+                        expect_name = false;
+                    } else if word == b"mutation" {
                         return true;
-                    }
-                    if matches!(
+                    } else if matches!(
                         word,
                         b"query"
                             | b"subscription"
                             | b"fragment"
+                            | b"on"
                             | b"type"
                             | b"input"
                             | b"interface"
                             | b"union"
                             | b"enum"
                             | b"scalar"
-                            | b"schema"
-                            | b"directive"
-                            | b"extend"
+                            | b"implements"
                     ) {
-                        at_def_start = false;
+                        expect_name = true;
                     }
                 }
                 continue;
@@ -400,6 +422,36 @@ mod tests {
             has_mutation("query { a(s: \"\"\"\\\\\"\"\" ) } \"\"\") } mutation { deleteAll }"),
             "GraphQL §2.9.4 block string only escapes \\\"\"\""
         );
+        // Brace-less SDL definitions before a mutation must still detect the mutation.
+        assert!(has_mutation(
+            "scalar DateTime mutation { deleteUser(id: 1) }"
+        ));
+        assert!(has_mutation(
+            "scalar DateTime @specifiedBy(url: \"https://example.com\") mutation { deleteAll }"
+        ));
+        assert!(has_mutation("union U = A | B mutation { deleteAll }"));
+        assert!(has_mutation("union U = | A | B mutation { deleteAll }"));
+        assert!(has_mutation(
+            "directive @d(x: Int) repeatable on FIELD | OBJECT mutation { deleteAll }"
+        ));
+        assert!(has_mutation(
+            "extend scalar DateTime @dir mutation { deleteAll }"
+        ));
+        assert!(has_mutation(
+            "extend type Query implements Node & Auditable @dir mutation { deleteAll }"
+        ));
+        assert!(has_mutation("extend schema @dir mutation { deleteAll }"));
+        // Names/operands literally called `mutation` must stay false.
+        assert!(!has_mutation("scalar mutation"));
+        assert!(!has_mutation("extend scalar mutation @dir"));
+        assert!(!has_mutation("union mutation = A | B"));
+        assert!(!has_mutation("union U = A | mutation"));
+        assert!(!has_mutation("union U = mutation | B"));
+        assert!(!has_mutation("type T implements A & mutation { a: Int }"));
+        assert!(!has_mutation("directive @mutation on FIELD"));
+        assert!(!has_mutation("fragment F on mutation { a }"));
+        assert!(!has_mutation("subscription mutation { a }"));
+        assert!(!has_mutation("query @mutation { a }"));
     }
 
     #[test]

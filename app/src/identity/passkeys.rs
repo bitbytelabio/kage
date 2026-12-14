@@ -340,10 +340,15 @@ impl PasskeysPanel {
         self.items.clear();
         self.selected = None;
         self.form = None;
+        self.inputs.clear();
+        self.switches.clear();
+        self.import_key = None;
         self.confirm = None;
         self.error = None;
         self.list_task = None;
         self.action_task = None;
+        self.file_task = None;
+        self.debounce.cancel();
         fill(&self.account, "", window, cx);
         self.output.update(cx, |e, cx| e.set_value("", window, cx));
         self.rebuild(cx);
@@ -537,9 +542,18 @@ impl PasskeysPanel {
             window,
             cx,
             |view: &mut Self, result, window, cx| {
-                let parsed = result.and_then(|bytes| {
-                    serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("Not JSON: {e}"))
-                });
+                view.file_task = None;
+                let bytes = match result {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => return,
+                    Err(e) => {
+                        view.error = Some(e);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let parsed =
+                    serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("Not JSON: {e}"));
                 match parsed.and_then(|v| import_fields(&v)) {
                     Ok((fields, key)) => {
                         for (key, value) in fields {

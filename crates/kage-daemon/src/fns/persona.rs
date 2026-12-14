@@ -12,6 +12,7 @@ use kage_session::{
     SessionCookie,
 };
 use kage_view::redact_value;
+use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
 
 use super::http::{Draft, SendOpts, send_draft};
@@ -35,31 +36,54 @@ fn open_resolve() -> Resolve {
     })
 }
 
+/// Captures the first typed [`CallError`] returned by a refresh macro gate/browser so
+/// callers like `persona.refresh` preserve exit codes (e.g. `exit::BUDGET`).
+pub(crate) type GateErr = Arc<std::sync::Mutex<Option<CallError>>>;
+
 /// The gate login macro steps of `cx`'s sends pass, like any send: the full-URL scope check
-/// when the session's egress is enforced (dialed through the egress gate), the request budget,
-/// the host's back-off and pace, and a pool slot when one is free. A refresh runs inside a send
-/// that already holds a slot of the same pool, so waiting for another could never end.
+/// when the session's egress is enforced (dialed through the egress gate), the host's back-off
+/// and cancellable pace, the request budget, and a pool slot when one is free. A refresh runs
+/// inside a send that already holds a slot of the same pool, so waiting for another could never
+/// end.
 pub(crate) fn macro_gate(cx: &Cx) -> MacroGate {
+    macro_gate_with_err(cx, None)
+}
+
+fn macro_gate_with_err(cx: &Cx, err: Option<GateErr>) -> MacroGate {
     let cx = cx.clone();
     Arc::new(move |url: &url::Url, _method: &str| {
         let cx = cx.clone();
         let url = url.clone();
+        let err = err.clone();
         Box::pin(async move {
-            crate::egress::check_url(&cx, url.as_str()).map_err(|e| e.message)?;
-            super::http::spend(&cx, 1).map_err(|e| e.message)?;
+            let capture = |e: CallError| -> String {
+                let msg = e.message.clone();
+                if let Some(slot) = &err {
+                    let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                }
+                msg
+            };
+            crate::egress::check_url(&cx, url.as_str()).map_err(&capture)?;
             let host = url.host_str().unwrap_or_default().to_owned();
             let pool =
                 cx.d.pools
                     .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))
-                    .map_err(|e| e.message)?;
+                    .map_err(&capture)?;
             pool.backoff(&host, cx.job.as_deref())
                 .await
-                .map_err(|e| e.message)?;
-            // Paced first: the pacer wait holds no slot.
+                .map_err(&capture)?;
+            // Paced first: the pacer wait holds no slot and cancels promptly with the job.
             let rps = cx.d.config.get().pacer.rps.unwrap_or(10.0);
             if !host.is_empty() && rps > 0.0 {
-                cx.d.pacer.acquire(&host, rps).await;
+                cx.d.pacer
+                    .acquire_ctl(&host, rps, cx.job.as_deref())
+                    .await
+                    .map_err(&capture)?;
             }
+            super::http::spend_async(&cx, 1).await.map_err(&capture)?;
             let permit = pool.try_slot();
             let resolve = match crate::egress::EgressGate::for_session(&cx) {
                 Some(g) => kage_intruder::gated_resolve(g),
@@ -93,13 +117,23 @@ struct Stored {
     refresh: Option<RefreshMacro>,
     refresh_on: Vec<u16>,
     generation: u64,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 fn all_keys(d: &Daemon) -> Vec<String> {
-    d.state
-        .kv_get("persona.keys")
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let c = d.state.conn();
+    let Ok(mut stmt) = c.prepare("SELECT k FROM kv WHERE substr(k, 1, 8) = 'persona:' ORDER BY k")
+    else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|k| k.strip_prefix("persona:").map(str::to_owned))
+        .collect()
 }
 
 /// Loads the stored personas into the proxy's registry.
@@ -108,6 +142,8 @@ pub(crate) fn restore(d: &Arc<Daemon>) {
         if let Some(raw) = d.state.kv_get(&format!("persona:{key}"))
             && let Ok(s) = serde_json::from_str::<Stored>(&raw)
         {
+            let pkey = s.key.clone();
+            let tags = s.tags;
             d.traffic.sessions().upsert(Persona {
                 key: s.key,
                 state: s.state,
@@ -115,8 +151,23 @@ pub(crate) fn restore(d: &Arc<Daemon>) {
                 refresh_on_status: s.refresh_on,
                 generation: s.generation,
             });
+            for tag in tags {
+                d.traffic.sessions().bind_tag(&tag, &pkey);
+            }
         }
     }
+}
+
+fn stored_conn(c: &rusqlite::Connection, key: &str) -> Option<Stored> {
+    c.query_row(
+        "SELECT v FROM kv WHERE k=?",
+        rusqlite::params![format!("persona:{key}")],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .and_then(|r| serde_json::from_str(&r).ok())
 }
 
 fn save(
@@ -125,56 +176,61 @@ fn save(
     refresh: Option<RefreshMacro>,
     refresh_on: Vec<u16>,
 ) -> Result<(), CallError> {
+    let c = d.state.conn();
     let (state, generation) = d
         .traffic
         .sessions()
         .snapshot(key)
         .ok_or_else(|| CallError::not_found(format!("persona {key}")))?;
+    let tags = d.traffic.sessions().tags_for(key);
     let s = Stored {
         key: key.to_owned(),
         state,
         refresh,
         refresh_on,
         generation,
+        tags,
     };
-    d.state.kv_set(
-        &format!("persona:{key}"),
-        &serde_json::to_string(&s).unwrap_or_default(),
-    )?;
-    let mut keys = all_keys(d);
-    if !keys.iter().any(|k| k == key) {
-        keys.push(key.to_owned());
-        keys.sort();
-        d.state.kv_set(
-            "persona.keys",
-            &serde_json::to_string(&keys).unwrap_or_default(),
-        )?;
-    }
+    c.execute(
+        "INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",
+        rusqlite::params![
+            format!("persona:{key}"),
+            serde_json::to_string(&s).unwrap_or_default()
+        ],
+    )
+    .map_err(crate::state::db_err)?;
     Ok(())
 }
 
 /// The persisted record of persona `key`.
 fn stored(d: &Daemon, key: &str) -> Option<Stored> {
-    d.state
-        .kv_get(&format!("persona:{key}"))
-        .and_then(|r| serde_json::from_str(&r).ok())
+    stored_conn(&d.state.conn(), key)
 }
 
 /// Persists personas whose jar learned something (called periodically).
 pub(crate) fn persist_dirty(d: &Daemon) {
-    for (key, state, generation) in d.traffic.sessions().take_dirty() {
-        let prev = stored(d, &key);
+    for (key, _, _) in d.traffic.sessions().take_dirty() {
+        let c = d.state.conn();
+        let Some((state, generation)) = d.traffic.sessions().snapshot(&key) else {
+            continue;
+        };
+        let prev = stored_conn(&c, &key);
         let (refresh, refresh_on) = prev.map(|p| (p.refresh, p.refresh_on)).unwrap_or_default();
+        let tags = d.traffic.sessions().tags_for(&key);
         let s = Stored {
             key: key.clone(),
             state,
             refresh,
             refresh_on,
             generation,
+            tags,
         };
-        let _ = d.state.kv_set(
-            &format!("persona:{key}"),
-            &serde_json::to_string(&s).unwrap_or_default(),
+        let _ = c.execute(
+            "INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)",
+            rusqlite::params![
+                format!("persona:{key}"),
+                serde_json::to_string(&s).unwrap_or_default()
+            ],
         );
     }
 }
@@ -192,6 +248,8 @@ fn summary(d: &Daemon, key: &str, reveal: bool) -> Value {
     };
     let mac = d.traffic.sessions().refresh_macro(key);
     let mut out = summary_json(key, generation, &state, mac.as_ref(), &show);
+    let tags = d.traffic.sessions().tags_for(key);
+    out["tag"] = json!(tags.into_iter().next());
     // As set (empty: the defaults), so an edit sends it back unchanged.
     out["refresh_on"] = json!(stored(d, key).map(|s| s.refresh_on).unwrap_or_default());
     if reveal {
@@ -285,22 +343,179 @@ fn headers_arg(a: &Args<'_>) -> Vec<(String, String)> {
     }
 }
 
-fn cookies_arg(a: &Args<'_>) -> Vec<SessionCookie> {
-    let domain = a.str_or("domain", "");
+fn normalize_domain(raw: &str) -> String {
+    raw.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+fn parse_cookie_expires(v: Option<&Value>, idx: usize) -> Result<Option<i64>, CallError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                Ok((i > 0).then_some(i))
+            } else if let Some(u) = n.as_u64() {
+                Ok((u > 0).then(|| i64::try_from(u).unwrap_or(i64::MAX)))
+            } else if let Some(f) = n.as_f64() {
+                if !f.is_finite() {
+                    return Err(CallError::usage(format!(
+                        "cookies[{idx}].expires: expected finite number"
+                    )));
+                }
+                if f > 0.0 {
+                    if f >= i64::MAX as f64 {
+                        Ok(Some(i64::MAX))
+                    } else {
+                        Ok(Some(f as i64))
+                    }
+                } else {
+                    Ok(None)
+                }
+            } else {
+                Err(CallError::usage(format!(
+                    "cookies[{idx}].expires: expected number"
+                )))
+            }
+        }
+        Some(_) => Err(CallError::usage(format!(
+            "cookies[{idx}].expires: expected number"
+        ))),
+    }
+}
+
+fn cookies_arg(a: &Args<'_>) -> Result<Vec<SessionCookie>, CallError> {
+    let fallback_domain = a.str_or("domain", "");
     match a.get("cookies") {
-        Some(Value::String(s)) => s
-            .split(';')
-            .filter_map(|p| p.split_once('='))
-            .map(|(n, v)| SessionCookie {
-                name: n.trim().to_owned(),
-                value: v.trim().to_owned(),
-                domain: domain.clone(),
-                path: "/".to_owned(),
-                ..SessionCookie::default()
-            })
-            .collect(),
-        Some(v @ Value::Array(_)) => serde_json::from_value(v.clone()).unwrap_or_default(),
-        _ => Vec::new(),
+        None => Ok(Vec::new()),
+        Some(Value::String(s)) => {
+            let mut pairs = Vec::new();
+            for part in s.split(';') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                let Some((n, v)) = part.split_once('=') else {
+                    return Err(CallError::usage(format!(
+                        "cookies: malformed cookie {part:?} (expected name=value)"
+                    )));
+                };
+                let name = n.trim();
+                if name.is_empty() {
+                    return Err(CallError::usage(format!(
+                        "cookies: empty cookie name in {part:?}"
+                    )));
+                }
+                pairs.push((name.to_owned(), v.trim().to_owned()));
+            }
+            if pairs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let domain = normalize_domain(&fallback_domain);
+            if domain.is_empty() {
+                return Err(CallError::usage(
+                    "cookies: non-empty `domain` is required for string cookies",
+                )
+                .with_hint("pass domain: \"example.com\""));
+            }
+            Ok(pairs
+                .into_iter()
+                .map(|(name, value)| SessionCookie {
+                    name,
+                    value,
+                    domain: domain.clone(),
+                    host_only: false,
+                    path: "/".to_owned(),
+                    ..SessionCookie::default()
+                })
+                .collect())
+        }
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    return Err(CallError::usage(format!(
+                        "cookies[{i}]: expected cookie object"
+                    )));
+                };
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| CallError::usage(format!("cookies[{i}]: missing `name`")))?
+                    .to_owned();
+                let value = match obj.get("value") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(_) => {
+                        return Err(CallError::usage(format!(
+                            "cookies[{i}].value: expected string"
+                        )));
+                    }
+                };
+                let raw_domain = match obj.get("domain") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(_) => {
+                        return Err(CallError::usage(format!(
+                            "cookies[{i}].domain: expected string"
+                        )));
+                    }
+                };
+                let effective_raw = if raw_domain.trim().is_empty() {
+                    fallback_domain.as_str()
+                } else {
+                    raw_domain
+                };
+                let domain = normalize_domain(effective_raw);
+                if domain.is_empty() {
+                    return Err(CallError::usage(format!(
+                        "cookies[{i}]: missing non-empty `domain`"
+                    )));
+                }
+                let host_only = match obj.get("host_only") {
+                    None | Some(Value::Null) => !effective_raw.trim().starts_with('.'),
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(CallError::usage(format!(
+                            "cookies[{i}].host_only: expected bool"
+                        )));
+                    }
+                };
+                let path = match obj.get("path") {
+                    None | Some(Value::Null) => "/".to_owned(),
+                    Some(Value::String(s)) if s.is_empty() => "/".to_owned(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(_) => {
+                        return Err(CallError::usage(format!(
+                            "cookies[{i}].path: expected string"
+                        )));
+                    }
+                };
+                let secure = match obj.get("secure") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(CallError::usage(format!(
+                            "cookies[{i}].secure: expected bool"
+                        )));
+                    }
+                };
+                let expires = parse_cookie_expires(obj.get("expires"), i)?;
+                out.push(SessionCookie {
+                    name,
+                    value,
+                    domain,
+                    host_only,
+                    path,
+                    secure,
+                    expires,
+                });
+            }
+            Ok(out)
+        }
+        Some(_) => Err(CallError::usage(
+            "cookies: expected \"a=b; c=d\" string or array of cookie objects",
+        )),
     }
 }
 
@@ -421,18 +636,34 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("persona.set", &v);
             let key = a.req_str("key")?;
             let refresh = macro_arg(&a)?;
+            let cookies = cookies_arg(&a)?;
             let refresh_on: Vec<u16> = a.strings("refresh_on").iter().filter_map(|s| s.parse().ok()).collect();
-            cx.d.traffic.sessions().upsert(Persona {
+            let sessions = cx.d.traffic.sessions();
+            sessions.upsert(Persona {
                 key: key.clone(),
-                state: PersonaState { headers: headers_arg(&a), cookies: cookies_arg(&a) },
+                state: PersonaState { headers: headers_arg(&a), cookies },
                 refresh: refresh.clone(),
                 refresh_on_status: refresh_on.clone(),
                 generation: 0,
             });
-            if let Some(tag) = a.str("tag") {
-                cx.d.traffic.sessions().bind_tag(&tag, &key);
-            }
+            sessions.unbind_key(&key);
+            let stolen_from = if let Some(tag) = a.str("tag") {
+                let prev = sessions.key_for_tag(&tag).filter(|owner| owner != &key);
+                sessions.bind_tag(&tag, &key);
+                prev
+            } else {
+                None
+            };
             save(&cx.d, &key, refresh, refresh_on)?;
+            if let Some(owner) = stolen_from
+                && sessions.snapshot(&owner).is_some()
+            {
+                let prev = stored(&cx.d, &owner);
+                let (prev_refresh, prev_refresh_on) = prev
+                    .map(|p| (p.refresh, p.refresh_on))
+                    .unwrap_or_else(|| (sessions.refresh_macro(&owner), Vec::new()));
+                let _ = save(&cx.d, &owner, prev_refresh, prev_refresh_on);
+            }
             Ok(summary(&cx.d, &key, false))
         },
     );
@@ -456,16 +687,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[("reveal", "bool", "show values")])
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
-            let a = Args::new("persona.show", &v);
-            let key = a.req_str("key")?;
-            if cx.d.traffic.sessions().snapshot(&key).is_none() {
-                return Err(CallError::not_found(format!("persona {key}")));
-            }
-            let reveal = a.bool("reveal")?;
-            if reveal && !cx.exec {
-                super::vault::audit_reveal(&cx, &format!("persona:{key}"));
-            }
-            Ok(summary(&cx.d, &key, reveal || cx.s.reveal_always()))
+            super::blocking(cx, move |cx| {
+                let a = Args::new("persona.show", &v);
+                let key = a.req_str("key")?;
+                if cx.d.traffic.sessions().snapshot(&key).is_none() {
+                    return Err(CallError::not_found(format!("persona {key}")));
+                }
+                let show = a.bool("reveal")? || cx.s.reveal_always();
+                if show {
+                    super::vault::audit_reveal(&cx, &format!("persona:{key}"));
+                }
+                Ok(summary(&cx.d, &key, show))
+            })
+            .await
         },
     );
     r.register(
@@ -478,16 +712,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("persona.rm", &v);
             let key = a.req_str("key")?;
+            let c = cx.d.state.conn();
             cx.d.traffic.sessions().remove(&key);
-            let _ = cx.d.state.conn().execute(
+            c.execute(
                 "DELETE FROM kv WHERE k=?",
                 rusqlite::params![format!("persona:{key}")],
-            );
-            let keys: Vec<String> = all_keys(&cx.d).into_iter().filter(|k| *k != key).collect();
-            cx.d.state.kv_set(
-                "persona.keys",
-                &serde_json::to_string(&keys).unwrap_or_default(),
-            )?;
+            )
+            .map_err(crate::state::db_err)?;
             Ok(json!({"removed": key}))
         },
     );
@@ -500,19 +731,28 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             let a = Args::new("persona.refresh", &v);
             let key = a.req_str("key")?;
-            super::http::spend_async(&cx, 1).await?;
+            let gate_err: GateErr = Arc::new(std::sync::Mutex::new(None));
             let generation =
                 cx.d.traffic
                     .refresh_persona(
                         &key,
-                        Some(macro_gate(&cx)),
+                        Some(macro_gate_with_err(&cx, Some(Arc::clone(&gate_err)))),
                         Some(macro_expand(&cx)),
-                        Some(super::browser_login::macro_browser(&cx)),
+                        Some(super::browser_login::macro_browser_with_err(
+                            &cx,
+                            Some(Arc::clone(&gate_err)),
+                        )),
                         None,
                         Some(tokio::time::Instant::now() + Duration::from_secs(120)),
                     )
                     .await
-                    .map_err(|e| CallError::runtime(format!("refresh: {e}")))?;
+                    .map_err(|e| {
+                        gate_err
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take()
+                            .unwrap_or_else(|| CallError::runtime(format!("refresh: {e}")))
+                    })?;
             persist_dirty(&cx.d);
             Ok(json!({"key": key, "generation": generation}))
         },
@@ -538,116 +778,157 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let extract = extract_arg(&a)?;
             let from = super::history::ex_id(&a, "from")?;
             let from_id = from.id.clone();
-            if cx.d.traffic.sessions().snapshot(&key).is_none() {
-                cx.d.traffic.sessions().upsert(Persona { key: key.clone(), ..Persona::default() });
-            }
-            let cx2 = cx.clone();
-            let v2 = v.clone();
-            let d = tokio::task::spawn_blocking(move || -> Result<Draft, CallError> {
-                let a = Args::new("persona.login", &v2);
-                let parts = cx2.d.traffic.exchange_parts(&from.id).map_err(crate::util::proxy_err)?;
-                // Only the caller's own overrides (`body`, `set_header`) may expand vault values;
-                // recorded fields stay unexpanded so target-written `{{secret:…}}` cannot leak.
-                let mut placeholders: Vec<String> = Vec::new();
-                let mut mine = |t: String| -> Result<String, CallError> {
-                    let e = super::expand::expand_kinds(
-                        &cx2,
-                        &t,
-                        &super::expand::Probes::default(),
-                        super::expand::Kinds::VaultOnly,
-                    )?;
-                    cx2.s.remember_secrets(&e.secrets);
-                    for p in kage_vault::template::placeholders(&e.text) {
-                        if !placeholders.iter().any(|x| x == p) {
-                            placeholders.push(p.to_owned());
-                        }
-                    }
-                    Ok(e.text)
-                };
-                let body = match a.str("body") {
-                    Some(b) => mine(b)?.into_bytes(),
-                    None => cx2.d.traffic.read_body(&from.id, kage_proxy::BodySide::Req, false, 0, 0).map_err(crate::util::proxy_err)?.data,
-                };
-                let mut headers: Vec<(String, String)> = parts
-                    .req_head
-                    .lines()
-                    .skip(1)
-                    .filter_map(|l| l.split_once(':'))
-                    .filter(|(k, _)| !["host", "cookie", "proxy-connection", "content-length", "transfer-encoding"].contains(&k.trim().to_ascii_lowercase().as_str()))
-                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-                    .collect();
-                for l in a.strings("set_header") {
-                    if let Some((k, val)) = l.split_once(':') {
-                        let k = k.trim();
-                        let val = mine(val.trim().to_owned())?;
-                        headers.retain(|(x, _)| !x.eq_ignore_ascii_case(k));
-                        headers.push((k.to_owned(), val));
-                    }
-                }
-                Ok(Draft {
-                    method: parts.meta.method,
-                    url: parts.meta.url,
-                    headers,
-                    body,
-                    parent: from.id,
-                    raw: None,
-                    recorded: true,
-                    placeholders,
+            let body_override = a.text("body");
+            let set_headers: Vec<(String, String)> = a
+                .strings("set_header")
+                .iter()
+                .filter_map(|l| {
+                    l.split_once(':')
+                        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
                 })
-            })
-            .await
-            .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))??;
-            let url = url::Url::parse(&d.url).map_err(|e| CallError::usage(format!("login url: {e}")))?;
+                .collect();
+            // Validate account and load recorded exchange upfront before creating OAST probes,
+            // touching sessions, or sending.
+            let (parts, recorded_body) = {
+                let d = Arc::clone(&cx.d);
+                let acct = account.clone();
+                let fid = from_id.clone();
+                let need_body = body_override.is_none();
+                tokio::task::spawn_blocking(move || -> Result<_, CallError> {
+                    d.vault
+                        .account_get(&acct)
+                        .map_err(super::vault::vault_err)?;
+                    let parts = d.traffic.exchange_parts(&fid).map_err(crate::util::proxy_err)?;
+                    let body = if need_body {
+                        d.traffic
+                            .read_body(&fid, kage_proxy::BodySide::Req, false, 0, 0)
+                            .map_err(crate::util::proxy_err)?
+                            .data
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((parts, body))
+                })
+                .await
+                .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))??
+            };
+            let url = url::Url::parse(&parts.meta.url)
+                .map_err(|e| CallError::usage(format!("login url: {e}")))?;
+            // Calculate OAST probes on unexpanded caller edits only (never on expanded secrets
+            // or recorded exchange bytes).
+            let mut edit_texts: Vec<&str> = Vec::new();
+            if let Some(b) = &body_override {
+                edit_texts.push(b.as_str());
+            }
+            for (_, val) in &set_headers {
+                edit_texts.push(val.as_str());
+            }
+            let probes = super::expand::oast_probes(&cx, &edit_texts).await?;
+            let d = {
+                let cx2 = cx.clone();
+                let body_ov = body_override.clone();
+                let set_hdrs = set_headers.clone();
+                let url_for_cookies = url.clone();
+                let key_for_cookies = key.clone();
+                let fid = from_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    build_login_draft(
+                        &cx2,
+                        &parts.meta.method,
+                        &parts.meta.url,
+                        &parts.req_head,
+                        recorded_body,
+                        &fid,
+                        body_ov.as_deref(),
+                        &set_hdrs,
+                        &probes,
+                        &url_for_cookies,
+                        &key_for_cookies,
+                    )
+                })
+                .await
+                .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))??
+            };
+            // Send with persona: None, refresh: false so stale persona headers never overwrite
+            // login credentials and 401 never recurses into an old refresh macro.
             let (res, _, _) = send_draft(
                 &cx,
                 d,
-                SendOpts { persona: Some(key.clone()), mode: ReplayMode::Proxy, http: None, hooks: false, origin: kage_proxy::origin::MACRO.to_owned(), timeout: Duration::from_secs(60), rps: None, after_persona: None, raw_verbatim: false, refresh: true, profile: None },
+                SendOpts {
+                    persona: None,
+                    mode: ReplayMode::Proxy,
+                    http: None,
+                    hooks: false,
+                    origin: kage_proxy::origin::MACRO.to_owned(),
+                    timeout: Duration::from_secs(60),
+                    rps: None,
+                    after_persona: None,
+                    raw_verbatim: false,
+                    refresh: false,
+                    profile: None,
+                },
             )
             .await?;
-            let headers: Vec<(String, String)> = res.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect();
+            let headers: Vec<(String, String)> = res
+                .headers
+                .iter()
+                .map(|h| (h.name.clone(), h.value.clone()))
+                .collect();
+            let set_cookies: Vec<&str> = headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, v)| v.as_str())
+                .collect();
             let sessions = cx.d.traffic.sessions();
-            let mut extracted = 0;
-            if !extract.is_empty() {
-                extracted = sessions
-                    .update_state(&key, |state| kage_session::extract(&headers, &res.body, &extract, &url, state))
-                    .ok_or_else(|| CallError::not_found(format!("persona {key}")))?
-                    .map_err(CallError::runtime)?;
-            }
+            let (mut state, generation) = sessions.snapshot(&key).unwrap_or_default();
+            state.learn_set_cookies(&url, &set_cookies);
+            let extracted = if extract.is_empty() {
+                0
+            } else {
+                kage_session::extract(&headers, &res.body, &extract, &url, &mut state)
+                    .map_err(CallError::runtime)?
+            };
             // The macro keeps the templates (expanded at each refresh), not this send's secrets,
             // and the persona's earlier refresh settings.
             let prev = stored(&cx.d, &key);
             let prev_mac = prev.as_ref().and_then(|p| p.refresh.as_ref());
-            let set_headers: Vec<(String, String)> = a
-                .strings("set_header")
-                .iter()
-                .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
-                .collect();
             let refresh = RefreshMacro {
                 exchange_id: from_id.clone(),
                 extract: extract.clone(),
-                steps: vec![MacroStep { exchange_id: from_id, body: a.str("body"), set_headers, ..MacroStep::default() }],
+                steps: vec![MacroStep {
+                    exchange_id: from_id,
+                    body: body_override,
+                    set_headers,
+                    ..MacroStep::default()
+                }],
                 logged_in: prev_mac.and_then(|m| m.logged_in.clone()),
                 logged_out: prev_mac.and_then(|m| m.logged_out.clone()),
                 browser: None,
             };
             let refresh_on = prev.map(|p| p.refresh_on).unwrap_or_default();
-            let (current, generation) = sessions.snapshot(&key).unwrap_or_default();
+            // Link the account FIRST so a vault error leaves no partial persona state.
+            let vault = Arc::clone(&cx.d.vault);
+            let (acct, k2) = (account.clone(), key.clone());
+            tokio::task::spawn_blocking(move || {
+                vault.account_set(
+                    &acct,
+                    &kage_vault::AccountPatch {
+                        persona: Some(k2),
+                        ..kage_vault::AccountPatch::default()
+                    },
+                )
+            })
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))?
+            .map_err(super::vault::vault_err)?;
             sessions.upsert(Persona {
                 key: key.clone(),
-                state: current,
+                state,
                 refresh: Some(refresh.clone()),
                 refresh_on_status: refresh_on.clone(),
                 generation,
             });
             save(&cx.d, &key, Some(refresh), refresh_on)?;
-            let vault = Arc::clone(&cx.d.vault);
-            let (acct, k2) = (account.clone(), key.clone());
-            tokio::task::spawn_blocking(move || {
-                vault.account_set(&acct, &kage_vault::AccountPatch { persona: Some(k2), ..kage_vault::AccountPatch::default() })
-            })
-            .await
-            .map_err(|e| CallError::runtime(e.to_string()))?
-            .map_err(super::vault::vault_err)?;
             let mut out = summary(&cx.d, &key, false);
             out["status"] = json!(res.status);
             out["exchange"] = json!(res.exchange_id);
@@ -683,4 +964,691 @@ pub(crate) fn set_browser_login(
         generation,
     });
     save(d, key, Some(refresh), refresh_on)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_login_draft(
+    cx: &Cx,
+    method: &str,
+    url_str: &str,
+    req_head: &str,
+    recorded_body: Vec<u8>,
+    from_id: &str,
+    body_override: Option<&str>,
+    set_headers: &[(String, String)],
+    probes: &super::expand::Probes,
+    url: &url::Url,
+    persona_key: &str,
+) -> Result<Draft, CallError> {
+    // Single-pass expansion of caller edits with Kinds::All; Draft is marked recorded with empty
+    // placeholders so send_draft never rescans expanded secrets or target-written bytes.
+    let expand_mine = |t: &str| -> Result<String, CallError> {
+        let e = super::expand::expand_kinds(cx, t, probes, super::expand::Kinds::All)?;
+        cx.s.remember_secrets(&e.secrets);
+        Ok(e.text)
+    };
+    let has_body_override = body_override.is_some();
+    let body = match body_override {
+        Some(b) => expand_mine(b)?.into_bytes(),
+        None => recorded_body,
+    };
+    let mut headers: Vec<(String, String)> = req_head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| {
+            let lower = k.trim().to_ascii_lowercase();
+            !matches!(
+                lower.as_str(),
+                "host" | "cookie" | "proxy-connection" | "content-length" | "transfer-encoding"
+            ) && !(has_body_override && lower == "content-encoding")
+        })
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect();
+    let caller_sets_cookie = set_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("cookie"));
+    if !caller_sets_cookie
+        && let Some((existing, _)) = cx.d.traffic.sessions().snapshot(persona_key)
+        && !existing.cookies.is_empty()
+    {
+        let jar_only = PersonaState {
+            headers: Vec::new(),
+            cookies: existing.cookies,
+        };
+        jar_only.apply(url, &mut headers);
+    }
+    for (k, val) in set_headers {
+        let val = expand_mine(val)?;
+        headers.retain(|(x, _)| !x.eq_ignore_ascii_case(k));
+        headers.push((k.clone(), val));
+    }
+    Ok(Draft {
+        method: method.to_owned(),
+        url: url_str.to_owned(),
+        headers,
+        body,
+        parent: from_id.to_owned(),
+        raw: None,
+        recorded: true,
+        placeholders: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
+
+    use super::*;
+
+    /// In-process test daemon backed by a temporary directory (no network sockets required).
+    pub(crate) struct TestEnv {
+        pub dir: PathBuf,
+        pub d: Arc<Daemon>,
+        pub cx: Cx,
+    }
+
+    impl TestEnv {
+        pub(crate) fn new(name: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("kage-stage62d-{}-{name}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let paths = kage_rpc::paths::DaemonPaths::new(&dir);
+            std::fs::create_dir_all(&paths.dir).expect("mkdir _kaged");
+            let config = Arc::new(crate::config::ConfigFile::load(dir.join("kage.toml"), None));
+            let topts = kage_proxy::TrafficOptions::new("127.0.0.1:0".to_owned());
+            let traffic = kage_proxy::Traffic::open(&dir, topts).expect("open traffic");
+            let scope = crate::scope::ScopeMgr::load(dir.join("scope.toml"), Arc::clone(&traffic));
+            let events = crate::events::EventBus::new(Arc::clone(&traffic));
+            let sessions = crate::sessions::Sessions::load(
+                paths.dir.join("sessions.json"),
+                Duration::from_secs(3600),
+            );
+            let registry = Arc::new(crate::fns::build());
+            let vault = Arc::new(kage_vault::Vault::open(&dir.join("_vault")).expect("open vault"));
+            let state = Arc::new(
+                crate::state::StateDb::open(&paths.dir.join("state.sqlite")).expect("open state"),
+            );
+            let oast =
+                crate::oast::Oast::new(Arc::clone(&state), Arc::clone(&config), Arc::clone(&vault));
+            let (passive, _) = crate::fns::issues::Passive::load(&dir, &config.get().scan);
+            let engine =
+                kage_script::engine::Engine::new(registry, tokio::runtime::Handle::current());
+            let d = Arc::new(Daemon {
+                traffic,
+                paths,
+                managed: true,
+                started_at: crate::util::now(),
+                sessions,
+                events,
+                scope,
+                engine,
+                last_traffic: AtomicI64::new(crate::util::now()),
+                execs: AtomicUsize::new(0),
+                shutdown: kage_proxy::CancellationToken::new(),
+                idle_exit: Duration::from_secs(3600),
+                out_seq: AtomicI64::new(0),
+                protocol: kage_rpc::PROTOCOL,
+                vault,
+                state,
+                config,
+                oast,
+                icpt: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                rewrite_errors: Arc::default(),
+                rewrite_reload: std::sync::Mutex::new(()),
+                taps: crate::fns::tap::Taps::default(),
+                ws_owned: std::sync::Mutex::default(),
+                jobs: crate::jobs::Jobs::default(),
+                pacer: crate::pacer::Pacer::default(),
+                pools: crate::pools::Pools::default(),
+                passive,
+                browser: tokio::sync::OnceCell::new(),
+                browsers: std::sync::Mutex::new(std::collections::HashMap::new()),
+                browser_start: tokio::sync::Mutex::new(()),
+                recordings: crate::fns::browser_login::recordings(),
+                control: std::sync::Mutex::new(None),
+                idem_inflight: std::sync::Mutex::default(),
+                pkcs11_modules: Vec::new(),
+                cli_upstream: None,
+                listeners: tokio::sync::Mutex::new(Vec::new()),
+                next_listener: AtomicU64::new(1),
+                net_lock: std::sync::Mutex::new(()),
+                scan_lock: std::sync::Mutex::new(()),
+                backup_lock: std::sync::Mutex::new(()),
+                captcha_inflight: std::sync::Mutex::default(),
+                masks: std::sync::Mutex::new((
+                    u64::MAX,
+                    std::time::Instant::now(),
+                    Arc::new(Vec::new()),
+                )),
+            });
+            d.pools.sync(&d.config.get().pools);
+            let (s, _) = d
+                .sessions
+                .open(crate::sessions::OpenReq {
+                    key: "test".into(),
+                    name: "test".into(),
+                    ..crate::sessions::OpenReq::default()
+                })
+                .expect("open session");
+            crate::fns::http::budget_record(&d, &s).expect("budget record");
+            let cx = Cx {
+                d: Arc::clone(&d),
+                s,
+                exec: false,
+                persona: None,
+                job: None,
+                rps: None,
+                scan_threshold: None,
+                browser: None,
+            };
+            Self { dir, d, cx }
+        }
+
+        pub(crate) fn set_setting(&self, k: &str, v: &str) {
+            self.cx
+                .s
+                .settings
+                .lock()
+                .unwrap()
+                .insert(k.to_owned(), v.to_owned());
+        }
+
+        pub(crate) async fn call(&self, name: &str, args: Value) -> Result<Value, CallError> {
+            self.d.registry().call(self.cx.clone(), name, args).await
+        }
+
+        pub(crate) async fn call_exec(&self, name: &str, args: Value) -> Result<Value, CallError> {
+            let mut cx = self.cx.clone();
+            cx.exec = true;
+            self.d.registry().call(cx, name, args).await
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn persona_tags_persist_unbind_steal_and_appear_in_summary() {
+        let env = TestEnv::new("persona-tags");
+        let res = env
+            .call(
+                "persona.set",
+                json!({"key": "alice", "tag": "profile-alice"}),
+            )
+            .await
+            .expect("set alice");
+        assert_eq!(res["tag"], "profile-alice");
+        assert_eq!(
+            env.d
+                .traffic
+                .sessions()
+                .key_for_tag("profile-alice")
+                .as_deref(),
+            Some("alice")
+        );
+
+        // Simulate restart: wipe in-memory sessions and restore from SQLite kv.
+        env.d.traffic.sessions().remove("alice");
+        assert!(env.d.traffic.sessions().snapshot("alice").is_none());
+        restore(&env.d);
+        assert_eq!(
+            env.d
+                .traffic
+                .sessions()
+                .key_for_tag("profile-alice")
+                .as_deref(),
+            Some("alice")
+        );
+        let shown = env
+            .call("persona.show", json!({"key": "alice"}))
+            .await
+            .expect("show alice");
+        assert_eq!(shown["tag"], "profile-alice");
+
+        // Stealing a tag from alice onto bob re-saves alice without the stolen tag.
+        let bob = env
+            .call("persona.set", json!({"key": "bob", "tag": "profile-alice"}))
+            .await
+            .expect("set bob");
+        assert_eq!(bob["tag"], "profile-alice");
+        assert!(
+            stored(&env.d, "alice")
+                .expect("alice stored")
+                .tags
+                .is_empty()
+        );
+        assert_eq!(
+            stored(&env.d, "bob").expect("bob stored").tags,
+            vec!["profile-alice".to_owned()]
+        );
+
+        // Simulate restart after steal: tag must belong to bob only.
+        env.d.traffic.sessions().remove("alice");
+        env.d.traffic.sessions().remove("bob");
+        restore(&env.d);
+        assert_eq!(
+            env.d
+                .traffic
+                .sessions()
+                .key_for_tag("profile-alice")
+                .as_deref(),
+            Some("bob")
+        );
+        assert_eq!(summary(&env.d, "alice", false)["tag"], Value::Null);
+        assert_eq!(summary(&env.d, "bob", false)["tag"], "profile-alice");
+
+        // Editing bob without a tag unbinds its previous tag.
+        let bob2 = env
+            .call("persona.set", json!({"key": "bob"}))
+            .await
+            .expect("unset bob tag");
+        assert_eq!(bob2["tag"], Value::Null);
+        assert!(
+            env.d
+                .traffic
+                .sessions()
+                .key_for_tag("profile-alice")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn persona_keys_index_removed_and_persist_dirty_skips_removed() {
+        let env = TestEnv::new("persona-keys");
+        env.call("persona.set", json!({"key": "beta"}))
+            .await
+            .expect("beta");
+        env.call("persona.set", json!({"key": "alpha"}))
+            .await
+            .expect("alpha");
+        assert!(
+            env.d.state.kv_get("persona.keys").is_none(),
+            "legacy persona.keys index must not be written"
+        );
+        // Unrelated kv entries must not appear in persona.ls.
+        env.d
+            .state
+            .kv_set("persona.keys", "[\"ghost\"]")
+            .expect("kv");
+        env.d.state.kv_set("other:k", "1").expect("kv");
+        assert_eq!(
+            all_keys(&env.d),
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+
+        // Mark alpha dirty, remove it, then run persist_dirty: must not resurrect alpha.
+        let url = url::Url::parse("https://example.com/").unwrap();
+        env.d
+            .traffic
+            .sessions()
+            .learn_response("alpha", &url, &["sid=123; Path=/"]);
+        env.call("persona.rm", json!({"key": "alpha"}))
+            .await
+            .expect("rm alpha");
+        persist_dirty(&env.d);
+        assert!(env.d.state.kv_get("persona:alpha").is_none());
+        assert_eq!(all_keys(&env.d), vec!["beta".to_owned()]);
+    }
+
+    #[test]
+    fn cookies_arg_normalizes_domains_accepts_cdp_floats_and_rejects_malformed() {
+        let v = json!({"cookies": "sid=1; theme=dark", "domain": " .Example.COM "});
+        let cs = cookies_arg(&Args::new("persona.set", &v)).expect("string cookies");
+        assert_eq!(cs.len(), 2);
+        assert_eq!(cs[0].domain, "example.com");
+        assert!(!cs[0].host_only);
+        assert_eq!(cs[0].path, "/");
+
+        // Empty string cookies without domain succeed as empty jar.
+        let empty = json!({"cookies": ""});
+        assert!(
+            cookies_arg(&Args::new("persona.set", &empty))
+                .expect("empty")
+                .is_empty()
+        );
+
+        // Non-empty string cookies without domain or with dot-only domain fail.
+        for dom in [Value::Null, json!(""), json!("...")] {
+            let bad = json!({"cookies": "sid=1", "domain": dom});
+            assert_eq!(
+                cookies_arg(&Args::new("persona.set", &bad))
+                    .unwrap_err()
+                    .code,
+                "usage"
+            );
+        }
+
+        // Array cookies: CDP float expires, session -1 expires, leading dot vs host-only, explicit bool.
+        let arr = json!({
+            "cookies": [
+                {"name": "a", "value": "1", "domain": ".Sub.Example.COM", "expires": 1_735_689_600.75},
+                {"name": "b", "value": "2", "domain": "Host.Example.COM", "expires": -1},
+                {"name": "c", "value": "3", "domain": "Example.COM", "host_only": false, "path": "/api", "secure": true, "expires": 1_700_000_000}
+            ]
+        });
+        let cs = cookies_arg(&Args::new("persona.set", &arr)).expect("array cookies");
+        assert_eq!(cs.len(), 3);
+        assert_eq!(cs[0].domain, "sub.example.com");
+        assert!(!cs[0].host_only);
+        assert_eq!(cs[0].path, "/");
+        assert_eq!(cs[0].expires, Some(1_735_689_600));
+        assert_eq!(cs[1].domain, "host.example.com");
+        assert!(cs[1].host_only);
+        assert_eq!(cs[1].expires, None);
+        assert_eq!(cs[2].domain, "example.com");
+        assert!(!cs[2].host_only);
+        assert_eq!(cs[2].path, "/api");
+        assert!(cs[2].secure);
+        assert_eq!(cs[2].expires, Some(1_700_000_000));
+
+        // Malformed array items return usage errors rather than silently dropping the jar.
+        for bad in [
+            json!({"cookies": ["not-an-object"]}),
+            json!({"cookies": [{"value": "1", "domain": "a.com"}]}),
+            json!({"cookies": [{"name": "a", "value": "1", "domain": "."}]}),
+            json!({"cookies": [{"name": "a", "value": "1", "domain": "a.com", "expires": "soon"}]}),
+        ] {
+            assert_eq!(
+                cookies_arg(&Args::new("persona.set", &bad))
+                    .unwrap_err()
+                    .code,
+                "usage",
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn persona_refresh_does_not_burn_budget_on_missing_and_preserves_budget_exit() {
+        let env = TestEnv::new("persona-refresh-budget");
+        // Missing persona does not bill budget.
+        let err = env
+            .call("persona.refresh", json!({"key": "nobody"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "runtime");
+        assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+
+        // Persona without macro does not bill budget.
+        env.call("persona.set", json!({"key": "nomac"}))
+            .await
+            .expect("set nomac");
+        let _ = env
+            .call("persona.refresh", json!({"key": "nomac"}))
+            .await
+            .unwrap_err();
+        assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+
+        // macro_gate cancels in pacer BEFORE spending budget.
+        let ctl = Arc::new(crate::jobs::JobCtl::for_test(42));
+        let mut job_cx = env.cx.clone();
+        job_cx.job = Some(Arc::clone(&ctl));
+        env.d.config.set("pacer.rps", "0.05").expect("set rps");
+        // Drain the single burst token for slow.example.
+        env.d
+            .pacer
+            .acquire_ctl("slow.example", 0.05, None)
+            .await
+            .unwrap();
+        ctl.cancel.cancel();
+        let gate_err: GateErr = Arc::new(std::sync::Mutex::new(None));
+        let gate = macro_gate_with_err(&job_cx, Some(Arc::clone(&gate_err)));
+        let url = url::Url::parse("https://slow.example/login").unwrap();
+        assert!(gate(&url, "POST").await.is_err());
+        let captured = gate_err.lock().unwrap().take().expect("captured");
+        assert_eq!(captured.code, "cancelled");
+        assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+
+        // Budget exhaustion in macro_gate captures exit::BUDGET (7).
+        env.d.config.set("pacer.rps", "1000").expect("fast rps");
+        env.set_setting("budget.requests", "0");
+        crate::fns::http::budget_record(&env.d, &env.cx.s).expect("record cap 0");
+        let gate_err: GateErr = Arc::new(std::sync::Mutex::new(None));
+        let gate = macro_gate_with_err(&env.cx, Some(Arc::clone(&gate_err)));
+        let url = url::Url::parse("https://ok.example/login").unwrap();
+        assert!(gate(&url, "POST").await.is_err());
+        let captured = gate_err.lock().unwrap().take().expect("captured budget");
+        assert_eq!(captured.code, "budget");
+        assert_eq!(captured.exit, kage_rpc::exit::BUDGET);
+    }
+
+    #[tokio::test]
+    async fn persona_login_validates_account_upfront_and_builds_clean_single_pass_draft() {
+        let env = TestEnv::new("persona-login");
+        // Missing account fails upfront without creating a ghost persona.
+        let err = env
+            .call(
+                "persona.login",
+                json!({"account": "missing", "from": "ex_nonexistent"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+        assert!(env.d.traffic.sessions().snapshot("missing").is_none());
+        assert!(env.d.state.kv_get("persona:missing").is_none());
+
+        // Set up account with a password containing placeholder syntax (`{{secret:other}}`)
+        // plus an existing persona with stale Authorization header and a sendable jar cookie.
+        env.d
+            .vault
+            .account_new(&kage_vault::Account {
+                name: "alice".into(),
+                username: "alice".into(),
+                ..kage_vault::Account::default()
+            })
+            .expect("acct");
+        env.d
+            .vault
+            .secret_set(
+                Some("alice"),
+                "password",
+                "password",
+                b"pw-{{secret:other}}-{{oast}}",
+                &json!({}),
+            )
+            .expect("pw");
+        env.d
+            .vault
+            .secret_set(None, "token", "other", b"LEAKED", &json!({}))
+            .expect("other");
+        env.d.traffic.sessions().upsert(Persona {
+            key: "alice".into(),
+            state: PersonaState {
+                headers: vec![("Authorization".into(), "Bearer STALE".into())],
+                cookies: vec![
+                    SessionCookie {
+                        name: "csrf".into(),
+                        value: "tok1".into(),
+                        domain: "example.com".into(),
+                        path: "/".into(),
+                        ..SessionCookie::default()
+                    },
+                    SessionCookie {
+                        name: "other".into(),
+                        value: "nope".into(),
+                        domain: "other.com".into(),
+                        path: "/".into(),
+                        ..SessionCookie::default()
+                    },
+                ],
+            },
+            ..Persona::default()
+        });
+
+        let url = url::Url::parse("https://example.com/login").unwrap();
+        let req_head = "POST /login HTTP/1.1\r\nHost: example.com\r\nContent-Encoding: gzip\r\nContent-Length: 99\r\nAuthorization: Basic recorded\r\nCookie: rec=old\r\n\r\n";
+
+        // 1) Empty body override (`body: ""`) clears recorded body and strips Content-Encoding,
+        // keeps caller Authorization (not stale Bearer STALE), and attaches only sendable jar cookies.
+        let d1 = build_login_draft(
+            &env.cx,
+            "POST",
+            url.as_str(),
+            req_head,
+            b"recorded-gz".to_vec(),
+            "ex_1",
+            Some(""),
+            &[("Authorization".into(), "Basic fresh".into())],
+            &super::super::expand::Probes::default(),
+            &url,
+            "alice",
+        )
+        .expect("draft empty body");
+        assert!(d1.body.is_empty(), "body: \"\" must clear recorded body");
+        assert!(d1.recorded && d1.placeholders.is_empty());
+        assert!(
+            !d1.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        );
+        assert!(
+            d1.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Basic fresh")
+        );
+        assert!(
+            d1.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v == "csrf=tok1")
+        );
+
+        // 2) Password containing `{{secret:other}}` and `{{oast}}` is expanded in a single pass
+        // without double-expansion, and explicit caller Cookie header overrides jar cookies.
+        let d2 = build_login_draft(
+            &env.cx,
+            "POST",
+            url.as_str(),
+            req_head,
+            b"recorded".to_vec(),
+            "ex_1",
+            Some(r#"{"p":"{{acct:alice.password}}"}"#),
+            &[("Cookie".into(), "explicit=yes".into())],
+            &super::super::expand::Probes::default(),
+            &url,
+            "alice",
+        )
+        .expect("draft single pass");
+        assert_eq!(
+            String::from_utf8(d2.body).unwrap(),
+            r#"{"p":"pw-{{secret:other}}-{{oast}}"}"#
+        );
+        assert!(d2.recorded && d2.placeholders.is_empty());
+        assert!(
+            d2.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v == "explicit=yes")
+        );
+
+        // 3) No body override keeps recorded body (including target-written `{{secret:other}}`)
+        // unexpanded and preserves Content-Encoding.
+        let d3 = build_login_draft(
+            &env.cx,
+            "POST",
+            url.as_str(),
+            req_head,
+            b"{{secret:other}}".to_vec(),
+            "ex_1",
+            None,
+            &[],
+            &super::super::expand::Probes::default(),
+            &url,
+            "alice",
+        )
+        .expect("draft recorded body");
+        assert_eq!(d3.body, b"{{secret:other}}");
+        assert!(
+            d3.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "gzip")
+        );
+        assert!(
+            d3.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Basic recorded")
+        );
+    }
+
+    #[tokio::test]
+    async fn persona_show_audits_reveals_in_exec_and_under_reveal_always() {
+        let env = TestEnv::new("persona-show-audit");
+        env.call(
+            "persona.set",
+            json!({
+                "key": "alice",
+                "headers": [["Authorization", "Bearer top_secret_alice_tok"]],
+                "cookies": "sid=cookie_secret_alice",
+                "domain": "example.com"
+            }),
+        )
+        .await
+        .expect("persona.set");
+
+        let reveal_count = || {
+            env.d
+                .vault
+                .audit_ls(50)
+                .expect("audit_ls")
+                .into_iter()
+                .filter(|r| r.action == "reveal" && r.object == "persona:alice")
+                .count()
+        };
+
+        // Non-revealing show: redacted, 0 audit rows.
+        let redacted = env
+            .call("persona.show", json!({"key": "alice"}))
+            .await
+            .expect("redacted show");
+        assert!(!redacted.to_string().contains("top_secret_alice_tok"));
+        assert_eq!(reveal_count(), 0);
+
+        // Exec call with reveal=true: returns plaintext AND records vault_audit + vault-reveal event.
+        let base_seq = env.d.traffic.last_event_seq().expect("seq");
+        let mut exec_cx = env.cx.clone();
+        exec_cx.exec = true;
+        let exec_rev = env
+            .d
+            .registry()
+            .call(
+                exec_cx.clone(),
+                "persona.show",
+                json!({"key": "alice", "reveal": true}),
+            )
+            .await
+            .expect("exec persona.show reveal");
+        assert!(exec_rev.to_string().contains("top_secret_alice_tok"));
+        assert_eq!(reveal_count(), 1, "exec reveal must be audited");
+        let events = env.d.traffic.events_after(base_seq, 20).expect("events");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "vault-reveal" && e.json.contains("persona:alice")),
+            "expected vault-reveal event: {events:?}"
+        );
+
+        // vault.reveal=always without explicit reveal=true: audited for both direct and exec calls.
+        env.set_setting("vault.reveal", "always");
+        let direct_always = env
+            .call("persona.show", json!({"key": "alice"}))
+            .await
+            .expect("direct always");
+        assert!(direct_always.to_string().contains("top_secret_alice_tok"));
+        assert_eq!(reveal_count(), 2, "direct reveal_always must be audited");
+
+        let exec_always = env
+            .d
+            .registry()
+            .call(exec_cx, "persona.show", json!({"key": "alice"}))
+            .await
+            .expect("exec always");
+        assert!(exec_always.to_string().contains("top_secret_alice_tok"));
+        assert_eq!(reveal_count(), 3, "exec reveal_always must be audited");
+    }
 }

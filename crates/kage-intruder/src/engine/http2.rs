@@ -59,7 +59,7 @@ pub(crate) struct ConnState {
     pub(crate) max_frame: usize,
     conn_window: i64,
     streams: HashMap<u32, StreamState>,
-    goaway: bool,
+    pub(crate) goaway: bool,
     pub(crate) closed: bool,
     /// Streams that completed with a response.
     completed: usize,
@@ -106,6 +106,10 @@ impl H2Conn {
         if core.cfg.endpoint.scheme == Scheme::Https && alpn.as_deref() != Some(b"h2") {
             return Err("server did not negotiate h2 (ALPN)".to_owned());
         }
+        Self::from_io(core, io).await
+    }
+
+    pub(crate) async fn from_io(core: &Arc<EngineCore>, io: BoxIo) -> Result<H2Conn, String> {
         let conn_id = (core.connections.fetch_add(1, Ordering::Relaxed) + 1).to_string();
         let (rd, mut wr) = tokio::io::split(io);
         let mut hello = frame::PREFACE.to_vec();
@@ -144,13 +148,45 @@ impl H2Conn {
     }
 }
 
+/// Marks the connection closed before releasing `ConnShared::writer` if a write is cancelled or
+/// fails mid-frame, so no subsequent task can append bytes after a partial HTTP/2 frame.
+struct CloseOnCancel<'a> {
+    state: &'a Mutex<ConnState>,
+    armed: bool,
+}
+
+impl Drop for CloseOnCancel<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            lock(self.state).closed = true;
+        }
+    }
+}
+
 impl ConnShared {
     pub(crate) async fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        let timeout = self.core.cfg.timeout;
+        self.write_timeout(bytes, self.core.cfg.timeout).await
+    }
+
+    async fn write_timeout(&self, bytes: &[u8], timeout: Duration) -> io::Result<()> {
         let fut = async {
             let mut w = self.writer.lock().await;
-            w.write_all(bytes).await?;
-            w.flush().await
+            if lock(&self.state).closed {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            let mut guard = CloseOnCancel {
+                state: &self.state,
+                armed: true,
+            };
+            let res = async {
+                w.write_all(bytes).await?;
+                w.flush().await
+            }
+            .await;
+            if res.is_ok() {
+                guard.armed = false;
+            }
+            res
         };
         tokio::time::timeout(timeout, fut)
             .await
@@ -301,6 +337,11 @@ impl ConnShared {
                         // Reset or timed out: nothing left to send.
                         return Ok(());
                     };
+                    if s.ended.is_some() {
+                        // Peer already sent a complete response (END_STREAM): stop uploading so
+                        // `mark_sent` can deliver it immediately without blocking on flow control.
+                        return Ok(());
+                    }
                     let avail = conn_window
                         .min(s.window)
                         .min(max_frame as i64)
@@ -408,11 +449,12 @@ async fn reader_loop(shared: Arc<ConnShared>, mut rd: ReadHalf<BoxIo>) {
             _ = tick.tick() => {
                 for id in shared.check_timeouts() {
                     shared.fail_stream(id, "timeout".to_owned(), true);
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(100),
-                        shared.write(&frame::rst_stream(id, CANCEL)),
-                    )
-                    .await;
+                    if let Err(e) = shared
+                        .write_timeout(&frame::rst_stream(id, CANCEL), Duration::from_millis(100))
+                        .await
+                    {
+                        break 'conn format!("write RST_STREAM: {e}");
+                    }
                 }
             }
         }
@@ -531,11 +573,13 @@ async fn handle(
             };
             if too_large {
                 shared.fail_stream(f.stream, "Response too large - 10mb max".to_owned(), false);
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(100),
-                    shared.write(&frame::rst_stream(f.stream, CANCEL)),
-                )
-                .await;
+                shared
+                    .write_timeout(
+                        &frame::rst_stream(f.stream, CANCEL),
+                        Duration::from_millis(100),
+                    )
+                    .await
+                    .map_err(|e| format!("write RST_STREAM: {e}"))?;
             } else if f.has(frame::END_STREAM) {
                 end_stream(shared, f.stream);
             }
@@ -635,6 +679,7 @@ fn finish_block(
 }
 
 fn end_stream(shared: &ConnShared, id: u32) {
+    let mut wake = false;
     let done = {
         let mut st = lock(&shared.state);
         match st.streams.get_mut(&id) {
@@ -643,6 +688,7 @@ fn end_stream(shared: &ConnShared, id: u32) {
                 if s.sent.is_some() {
                     st.streams.remove(&id)
                 } else {
+                    wake = true;
                     None
                 }
             }
@@ -651,6 +697,8 @@ fn end_stream(shared: &ConnShared, id: u32) {
     };
     if let Some(s) = done {
         shared.finish(s);
+    } else if wake {
+        shared.changed.notify_waiters();
     }
 }
 
@@ -1056,5 +1104,160 @@ mod tests {
                 "{rows:?}"
             );
         }
+    }
+
+    fn test_h2_core(
+        timeout_secs: i64,
+    ) -> (
+        Arc<super::super::EngineCore>,
+        std::sync::mpsc::Receiver<super::super::Event>,
+    ) {
+        let mut opts = rhai::Map::new();
+        opts.insert("endpoint".into(), "http://127.0.0.1:80".into());
+        opts.insert("engine".into(), "http2".into());
+        opts.insert("timeout".into(), timeout_secs.into());
+        let cfg = super::super::EngineConfig::from_map(&opts, 0).expect("config");
+        let (events, rx) = std::sync::mpsc::channel();
+        let core = Arc::new(
+            super::super::EngineCore::new(
+                cfg,
+                events,
+                tokio::runtime::Handle::current(),
+                crate::log::Log(None),
+                None,
+                None,
+                super::super::RunHooks::default(),
+            )
+            .expect("engine"),
+        );
+        (core, rx)
+    }
+
+    #[tokio::test]
+    async fn early_end_stream_wakes_send_body_and_delivers_response() {
+        let (client, mut server) = tokio::io::duplex(256 * 1024);
+        let srv = tokio::spawn(async move {
+            let mut preface = [0u8; 24];
+            server.read_exact(&mut preface).await.unwrap();
+            server.write_all(&frame::settings(&[])).await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = vec![0u8; 32 * 1024];
+            let mut replied = false;
+            loop {
+                let n = match server.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                while let Some(f) = frame::parse(&mut buf) {
+                    if f.kind == frame::HEADERS && f.stream == 1 && !replied {
+                        // Answer 413 + END_STREAM immediately without WINDOW_UPDATE or RST_STREAM.
+                        let block = hpack::encode(&[(b":status", b"413")]);
+                        server
+                            .write_all(&frame::headers(1, &block, true, 16_384))
+                            .await
+                            .unwrap();
+                        replied = true;
+                    }
+                }
+            }
+        });
+
+        let (core, rx) = test_h2_core(5);
+        let conn = super::H2Conn::from_io(&core, Box::new(client))
+            .await
+            .expect("from_io");
+
+        // Body exceeds default 65,535-byte flow-control window.
+        let body = "x".repeat(100_000);
+        let raw = format!(
+            "POST /upload HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut job = plain_job();
+        job.bytes = Arc::from(raw.into_bytes());
+
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            conn.shared.send_request(1, job),
+        )
+        .await
+        .expect("send_request must wake immediately on early END_STREAM")
+        .expect("send_request ok");
+        assert!(sent);
+
+        let ev = rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("completion event");
+        match ev {
+            super::super::Event::Completed { record, .. } => {
+                let rec = super::lock(&record);
+                assert_eq!(rec.error, None);
+                assert_eq!(rec.status(), 413);
+            }
+            _ => panic!("expected Completed"),
+        }
+        drop(conn);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rst_stream_write_timeout_tears_down_connection() {
+        // Tiny 64-byte duplex: after the 58-byte preface/settings/window_update is read, filling
+        // the 64-byte buffer causes the 13-byte RST_STREAM write to block past its 100ms timeout.
+        let (client, mut server) = tokio::io::duplex(64);
+        let srv = tokio::spawn(async move {
+            let mut init = [0u8; 58];
+            server.read_exact(&mut init).await.unwrap();
+            // Stop reading so the client->server buffer stays full and blocks RST_STREAM.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let (core, _rx) = test_h2_core(1);
+        let conn = super::H2Conn::from_io(&core, Box::new(client))
+            .await
+            .expect("from_io");
+
+        // Fill the 64-byte client->server duplex buffer completely (3*17 + 13 = 64 bytes).
+        let mut filler = Vec::new();
+        for _ in 0..3 {
+            filler.extend(frame::ping(*b"01234567", false));
+        }
+        filler.extend(frame::window_update(0, 1));
+        assert_eq!(filler.len(), 64);
+        conn.shared.write(&filler).await.expect("fill buffer");
+
+        // Register stream 1 (already past timeout) and stream 3 (still healthy).
+        assert!(
+            conn.shared
+                .register(1, plain_job(), 0, super::FinalFrame::Streamed)
+        );
+        assert!(
+            conn.shared
+                .register(3, plain_job(), 0, super::FinalFrame::Streamed)
+        );
+        super::lock(&conn.shared.state)
+            .streams
+            .get_mut(&1)
+            .unwrap()
+            .opened_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
+
+        // Wait for reader_loop's 1s tick + 100ms RST_STREAM timeout to tear down the connection.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            conn.shared.wait_until(|st| st.closed),
+        )
+        .await
+        .expect("connection must tear down when RST_STREAM write times out");
+
+        assert!(super::lock(&conn.shared.state).closed);
+        assert!(super::lock(&conn.shared.state).streams.is_empty());
+        // Any subsequent write must fail immediately rather than appending after a partial frame.
+        let err = conn.shared.write(&frame::settings_ack()).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        // Healthy stream 3 was cleanly requeued by fail_all.
+        assert!(core.queue.try_next().is_some());
+        drop(conn);
+        srv.abort();
     }
 }

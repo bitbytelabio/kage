@@ -116,6 +116,23 @@ struct Point {
     in_body: bool,
 }
 
+impl Point {
+    /// For JSON leaves (root or nested), whether the original JSON token was a string literal
+    /// (`true`) or a non-string scalar such as number/bool/null (`false`); `None` for non-JSON points.
+    fn json_string(&self) -> Option<bool> {
+        match self.nest.last() {
+            Some(n) => match n.leaf {
+                Leaf::Json { string } => Some(string),
+                Leaf::Xml(_) => None,
+            },
+            None => match self.enc {
+                RootEnc::Json { string } => Some(string),
+                _ => None,
+            },
+        }
+    }
+}
+
 /// A JSON scalar of a document: RFC 6901 pointer and byte span (with the quotes of a string).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct JsonLeaf {
@@ -159,7 +176,7 @@ fn points(msg: &str) -> Vec<Point> {
                 let after = t_start + scheme.len();
                 path_start = bytes[after..t_end]
                     .iter()
-                    .position(|&b| b == b'/')
+                    .position(|&b| matches!(b, b'/' | b'?' | b'#'))
                     .map_or(t_end, |i| after + i);
             }
         }
@@ -178,8 +195,10 @@ fn points(msg: &str) -> Vec<Point> {
     }
     // Headers.
     let mut content_type = String::new();
+    let mut content_type_raw = String::new();
     let mut seen_headers: Vec<String> = Vec::new();
     let mut cookies = Vec::new();
+    let mut cookie_counts: Vec<(String, usize)> = Vec::new();
     let mut pos = (line_end + 1).min(head_len);
     while pos < head_len {
         let end = bytes[pos..head_len]
@@ -192,10 +211,11 @@ fn points(msg: &str) -> Vec<Point> {
             let (v_start, v_end) = trim_span(&bytes, pos + colon + 1, pos + text.len());
             let lower = name.to_ascii_lowercase();
             if lower == "content-type" && content_type.is_empty() {
-                content_type = latin1_decode(&bytes[v_start..v_end]).to_ascii_lowercase();
+                content_type_raw = latin1_decode(&bytes[v_start..v_end]);
+                content_type = content_type_raw.to_ascii_lowercase();
             }
             if lower == "cookie" {
-                cookie_points(&bytes, v_start, v_end, &mut cookies);
+                cookie_points(&bytes, v_start, v_end, &mut cookie_counts, &mut cookies);
             } else if (HEADER_NAMES.contains(&lower.as_str()) || lower.starts_with("x-"))
                 && !seen_headers.contains(&lower)
             {
@@ -220,7 +240,7 @@ fn points(msg: &str) -> Vec<Point> {
     if content_type.contains("application/x-www-form-urlencoded") {
         pair_points(&bytes, body_start, bytes.len(), "form", &mut out);
     } else if content_type.starts_with("multipart/form-data") {
-        if let Some(boundary) = boundary_of(&content_type, &bytes, head_len) {
+        if let Some(boundary) = boundary_of(&content_type_raw) {
             multipart_points(&bytes, body_start, &boundary, &mut out);
         }
     } else if let Ok(text) = std::str::from_utf8(body) {
@@ -412,8 +432,13 @@ fn bump(counts: &mut Vec<(String, usize)>, name: &str) -> usize {
     }
 }
 
-fn cookie_points(b: &[u8], start: usize, end: usize, out: &mut Vec<Point>) {
-    let mut counts: Vec<(String, usize)> = Vec::new();
+fn cookie_points(
+    b: &[u8],
+    start: usize,
+    end: usize,
+    counts: &mut Vec<(String, usize)>,
+    out: &mut Vec<Point>,
+) {
     let mut item_start = start;
     for i in start..=end {
         if i < end && b[i] != b';' {
@@ -422,7 +447,7 @@ fn cookie_points(b: &[u8], start: usize, end: usize, out: &mut Vec<Point>) {
         let (s, e) = trim_span(b, item_start, i);
         if let Some(eq) = b[s..e].iter().position(|&c| c == b'=') {
             let name = latin1_decode(&b[s..s + eq]).trim().to_owned();
-            let k = bump(&mut counts, &name);
+            let k = bump(counts, &name);
             let (v_start, v_end) = trim_span(b, s + eq + 1, e);
             push_with_children(
                 out,
@@ -430,7 +455,7 @@ fn cookie_points(b: &[u8], start: usize, end: usize, out: &mut Vec<Point>) {
                     numbered(format!("cookie:{name}"), k),
                     "cookie",
                     name,
-                    latin1_decode(&b[v_start..v_end]),
+                    text_of(&b[v_start..v_end]),
                     (v_start, v_end),
                     RootEnc::Cookie,
                     false,
@@ -441,25 +466,77 @@ fn cookie_points(b: &[u8], start: usize, end: usize, out: &mut Vec<Point>) {
     }
 }
 
-/// The multipart boundary from the Content-Type header (original case kept).
-fn boundary_of(content_type_lower: &str, b: &[u8], head_len: usize) -> Option<String> {
-    let at = content_type_lower.find("boundary=")?;
-    // Re-read the header with its case: boundaries are case-sensitive.
-    let head = latin1_decode(&b[..head_len]);
-    let line = head.lines().find(|l| {
-        l.to_ascii_lowercase()
-            .trim_start()
-            .starts_with("content-type:")
-    })?;
-    let value = line.split_once(':')?.1.trim();
-    let raw = value.get(at + "boundary=".len()..)?;
-    let raw = raw.split(';').next()?.trim().trim_matches('"');
-    (!raw.is_empty()).then(|| raw.to_owned())
+/// The multipart boundary from the Content-Type header value (original case kept).
+fn boundary_of(content_type: &str) -> Option<String> {
+    let mut rest = content_type.split_once(';')?.1;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(after) = rest.strip_prefix(';') {
+            rest = after;
+            continue;
+        }
+        let mut name_end = rest.len();
+        let mut has_eq = false;
+        for (i, c) in rest.char_indices() {
+            if c == '=' {
+                name_end = i;
+                has_eq = true;
+                break;
+            }
+            if c == ';' {
+                name_end = i;
+                break;
+            }
+        }
+        let name = rest[..name_end].trim_end_matches([' ', '\t']);
+        if !has_eq {
+            rest = rest.get(name_end + 1..).unwrap_or("");
+            continue;
+        }
+        let val_rest = rest[name_end + 1..].trim_start_matches([' ', '\t']);
+        let (value, valid) = if let Some(after_quote) = val_rest.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = after_quote.char_indices();
+            let mut closed = false;
+            let mut after_val = "";
+            while let Some((i, c)) = chars.next() {
+                if c == '\\' {
+                    if let Some((_, escaped)) = chars.next() {
+                        out.push(escaped);
+                    }
+                } else if c == '"' {
+                    closed = true;
+                    let tail = &after_quote[i + 1..];
+                    after_val = tail.split_once(';').map_or("", |(_, r)| r);
+                    break;
+                } else {
+                    out.push(c);
+                }
+            }
+            rest = after_val;
+            (out, closed)
+        } else {
+            let (raw, next) = match val_rest.split_once(';') {
+                Some((v, r)) => (v, r),
+                None => (val_rest, ""),
+            };
+            rest = next;
+            (raw.trim_end_matches([' ', '\t']).to_owned(), true)
+        };
+        if valid && name.eq_ignore_ascii_case("boundary") && !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
 }
 
 fn multipart_points(b: &[u8], body_start: usize, boundary: &str, out: &mut Vec<Point>) {
     let delim = format!("--{boundary}");
     let delim = delim.as_bytes();
+    let mut counts: Vec<(String, usize)> = Vec::new();
     let mut pos = body_start;
     let Some(first) = find(&b[pos..], delim) else {
         return;
@@ -504,25 +581,30 @@ fn multipart_points(b: &[u8], body_start: usize, boundary: &str, out: &mut Vec<P
                         let text_at = headers.find(disp).unwrap_or_default() + off;
                         let f_start = part_start + headers[..text_at].chars().count();
                         let f_end = f_start + value.chars().count();
+                        let field_name = format!("{name}.filename");
+                        let k = bump(&mut counts, &field_name);
                         out.push(root_point(
-                            format!("multipart:{name}.filename"),
+                            numbered(format!("multipart:{field_name}"), k),
                             "multipart",
-                            format!("{name}.filename"),
+                            field_name,
                             text_of(&b[f_start..f_end]),
                             (f_start, f_end),
                             RootEnc::MultipartFilename,
                             true,
                         ));
                     }
-                    None => out.push(root_point(
-                        format!("multipart:{name}"),
-                        "multipart",
-                        name,
-                        text_of(&b[c_start..c_end]),
-                        (c_start, c_end),
-                        RootEnc::MultipartValue,
-                        true,
-                    )),
+                    None => {
+                        let k = bump(&mut counts, &name);
+                        out.push(root_point(
+                            numbered(format!("multipart:{name}"), k),
+                            "multipart",
+                            name,
+                            text_of(&b[c_start..c_end]),
+                            (c_start, c_end),
+                            RootEnc::MultipartValue,
+                            true,
+                        ));
+                    }
                 }
             }
         }
@@ -685,7 +767,7 @@ fn b64_engine(url: bool, padded: bool) -> GeneralPurpose {
 /// `(url_safe, padded, text)` when `value` is base64 of UTF-8 text.
 fn b64_text(value: &str) -> Option<(bool, bool, String)> {
     let url = value.contains(['-', '_']);
-    let padded = value.ends_with('=');
+    let padded = value.ends_with('=') || (!url && value.len().is_multiple_of(4));
     let raw = b64_engine(url, padded).decode(value).ok()?;
     let text = String::from_utf8(raw).ok()?;
     Some((url, padded, text))
@@ -1249,17 +1331,24 @@ pub struct InsertionPoint {
     pub name: String,
     /// The decoded current value.
     pub value: String,
+    /// For JSON leaves (root or nested), `Some(true)` when the original token was a JSON string
+    /// and `Some(false)` for numbers/booleans/null; `None` for non-JSON points.
+    pub json_string: Option<bool>,
 }
 
 /// The insertion points of a raw HTTP/1 request (Latin-1 text), in order.
 pub fn insertion_points(msg: &str) -> Vec<InsertionPoint> {
     points(msg)
         .into_iter()
-        .map(|p| InsertionPoint {
-            id: p.id,
-            kind: p.kind,
-            name: p.name,
-            value: p.value,
+        .map(|p| {
+            let json_string = p.json_string();
+            InsertionPoint {
+                id: p.id,
+                kind: p.kind,
+                name: p.name,
+                value: p.value,
+                json_string,
+            }
         })
         .collect()
 }
@@ -1277,11 +1366,15 @@ pub(super) fn register(engine: &mut Engine) {
             points(msg)
                 .into_iter()
                 .map(|p| {
+                    let json_string = p.json_string();
                     let mut m = Map::new();
                     m.insert("id".into(), p.id.into());
                     m.insert("kind".into(), p.kind.into());
                     m.insert("name".into(), p.name.into());
                     m.insert("value".into(), p.value.into());
+                    if let Some(s) = json_string {
+                        m.insert("json_string".into(), s.into());
+                    }
                     Dynamic::from_map(m)
                 })
                 .collect()
@@ -1604,5 +1697,219 @@ mod tests {
     fn unknown_point_errors() {
         let err = insert(&req(), "query:nope", "x", false).expect_err("unknown id");
         assert!(err.contains("unknown insertion point"), "{err}");
+    }
+
+    #[test]
+    fn utf8_cookie_nested_json_preserves_spans() {
+        let raw =
+            b"GET / HTTP/1.1\r\nHost: t\r\nCookie: data={\"n\":\"\xC3\xA9\",\"id\":1}\r\n\r\n";
+        let msg = latin1_decode(raw);
+        let ps = insertion_points(&msg);
+        let root = ps.iter().find(|p| p.id == "cookie:data").expect("cookie");
+        assert_eq!(root.value, "{\"n\":\"\u{e9}\",\"id\":1}");
+
+        let out = insert_payload(&msg, "cookie:data>json:/id", "2", false).expect("insert id");
+        assert_eq!(
+            wire_bytes(&out),
+            b"GET / HTTP/1.1\r\nHost: t\r\nCookie: data={\"n\":\"\xC3\xA9\",\"id\":\"2\"}\r\n\r\n"
+        );
+
+        let out = insert_payload(&msg, "cookie:data>json:/n", "x", false).expect("insert n");
+        assert_eq!(
+            wire_bytes(&out),
+            b"GET / HTTP/1.1\r\nHost: t\r\nCookie: data={\"n\":\"x\",\"id\":1}\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn b64_standard_3n_length_keeps_padding() {
+        // `{"id":12}` is 9 bytes -> standard base64 `eyJpZCI6MTJ9` (12 chars, no `=`).
+        let orig = base64::engine::general_purpose::STANDARD.encode(r#"{"id":12}"#);
+        assert_eq!(orig, "eyJpZCI6MTJ9");
+        let msg = format!("GET /?data={orig} HTTP/1.1\r\nHost: t\r\n\r\n");
+        let out = insert_payload(&msg, "query:data>b64>json:/id", "12", false).expect("insert");
+        let value = out
+            .split("data=")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .expect("data value");
+        let decoded_param = form_decode(value.as_bytes());
+        // `{"id":"12"}` is 11 bytes -> padded standard base64 must end with `=`.
+        assert_eq!(decoded_param, "eyJpZCI6IjEyIn0=");
+        let json = base64::engine::general_purpose::STANDARD
+            .decode(&decoded_param)
+            .expect("strict padded standard base64");
+        assert_eq!(json, br#"{"id":"12"}"#);
+
+        // Unpadded standard base64 whose length is not a multiple of 4 stays unpadded.
+        let unpadded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(r#"{"id":1}"#);
+        assert_eq!(unpadded.len() % 4, 3);
+        let msg = format!("GET /?data={unpadded} HTTP/1.1\r\nHost: t\r\n\r\n");
+        let out = insert_payload(&msg, "query:data>b64>json:/id", "12", false).expect("insert");
+        let val = out
+            .split("data=")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .expect("data value");
+        assert!(!form_decode(val.as_bytes()).ends_with('='));
+
+        // Unpadded URL-safe base64 (contains `-` or `_`) of multiple-of-4 length stays unpadded.
+        let url_orig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"a":">???"}"#);
+        assert!(url_orig.contains(['-', '_']) && url_orig.len().is_multiple_of(4));
+        let msg = format!("GET /?data={url_orig} HTTP/1.1\r\nHost: t\r\n\r\n");
+        let out = insert_payload(&msg, "query:data>b64url>json:/a", "x", false).expect("insert");
+        let val = out
+            .split("data=")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .expect("data value");
+        assert!(!form_decode(val.as_bytes()).ends_with('='));
+    }
+
+    #[test]
+    fn absolute_uri_without_slash_before_query_or_fragment() {
+        let msg1 = "GET http://example.com?id=1 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        assert_eq!(ids(msg1), ["query:id"]);
+        assert_eq!(insertion_points(msg1)[0].value, "1");
+
+        let msg2 = "GET http://example.com?next=/12345 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        assert_eq!(ids(msg2), ["query:next"]);
+        assert_eq!(insertion_points(msg2)[0].value, "/12345");
+
+        let msg3 = "GET http://example.com#frag/12345 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        assert!(ids(msg3).is_empty(), "{:?}", ids(msg3));
+    }
+
+    #[test]
+    fn multipart_boundary_quoted_semicolon_escaped_quote_and_prefix_param() {
+        // Quoted boundary containing `;`.
+        let body = "--a;b\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nval\r\n--a;b--\r\n";
+        let msg = format!(
+            "POST /u HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=\"a;b\"\r\n\r\n{body}"
+        );
+        assert_eq!(ids(&msg), ["multipart:k"]);
+        assert_eq!(insertion_points(&msg)[0].value, "val");
+
+        // Substring prefix parameter `x-boundary=` must be ignored; real `boundary=` keeps case.
+        let body = "--GoodCase\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nok\r\n--GoodCase--\r\n";
+        let msg = format!(
+            "POST /u HTTP/1.1\r\nContent-Type: multipart/form-data; x-boundary=bad; boundary=GoodCase\r\n\r\n{body}"
+        );
+        assert_eq!(ids(&msg), ["multipart:k"]);
+
+        // Quoted earlier parameter containing `; boundary=fake`, followed by quoted boundary with `\"`.
+        let body =
+            "--a\"b;c\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nyes\r\n--a\"b;c--\r\n";
+        let msg = format!(
+            "POST /u HTTP/1.1\r\nContent-Type: multipart/form-data; foo=\"x; boundary=fake\"; BOUNDARY=\"a\\\"b;c\"\r\n\r\n{body}"
+        );
+        assert_eq!(ids(&msg), ["multipart:k"]);
+
+        // Vertical whitespace / non-ASCII before `boundary=` does not corrupt offsets.
+        let body = "--XB\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n--XB--\r\n";
+        let raw = format!(
+            "POST /u HTTP/1.1\r\nContent-Type: multipart/form-data; \x0bfoo=1; boundary=XB\r\n\r\n{body}"
+        );
+        assert_eq!(ids(&raw), ["multipart:k"]);
+    }
+
+    #[test]
+    fn duplicate_multi_header_cookies_and_multipart_fields_are_numbered() {
+        let msg =
+            "GET / HTTP/1.1\r\nHost: t\r\nCookie: a=1\r\nCookie: a=2; b=3\r\nCookie: a=4\r\n\r\n";
+        assert_eq!(
+            ids(msg),
+            ["cookie:a", "cookie:a#2", "cookie:b", "cookie:a#3"]
+        );
+        let out = insert_payload(msg, "cookie:a#2", "99", false).expect("mutate second cookie");
+        assert!(
+            out.contains("Cookie: a=1\r\nCookie: a=99; b=3\r\nCookie: a=4\r\n"),
+            "{out}"
+        );
+
+        let body = concat!(
+            "--XB\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\none\r\n",
+            "--XB\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\ntwo\r\n",
+            "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n1\r\n",
+            "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"b.txt\"\r\n\r\n2\r\n",
+            "--XB--\r\n",
+        );
+        let msg = format!(
+            "POST /u HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=XB\r\n\r\n{body}"
+        );
+        assert_eq!(
+            ids(&msg),
+            [
+                "multipart:tag",
+                "multipart:tag#2",
+                "multipart:f.filename",
+                "multipart:f.filename#2",
+            ]
+        );
+        let out = insert_payload(&msg, "multipart:tag#2", "TWO", false).expect("tag#2");
+        assert!(
+            out.contains("one\r\n--XB") && out.contains("TWO\r\n--XB"),
+            "{out}"
+        );
+        let out = insert_payload(&msg, "multipart:f.filename#2", "c.txt", false).expect("file#2");
+        assert!(
+            out.contains("filename=\"a.txt\"") && out.contains("filename=\"c.txt\""),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn json_string_metadata_exposed_for_root_and_nested_leaves() {
+        let body = r#"{"zip":"01234","age":3,"ok":true,"nil":null,"xml":"<a><b>1</b></a>"}"#;
+        let q: String = form_urlencoded::byte_serialize(br#"{"s":"42","n":42}"#).collect();
+        let msg = format!(
+            "POST /u/123?q={q} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let ps = insertion_points(&msg);
+        let kind_of = |id: &str| ps.iter().find(|p| p.id == id).expect(id).json_string;
+        assert_eq!(kind_of("path:2"), None);
+        assert_eq!(kind_of("query:q"), None);
+        assert_eq!(kind_of("query:q>json:/s"), Some(true));
+        assert_eq!(kind_of("query:q>json:/n"), Some(false));
+        assert_eq!(kind_of("json:/zip"), Some(true));
+        assert_eq!(kind_of("json:/age"), Some(false));
+        assert_eq!(kind_of("json:/ok"), Some(false));
+        assert_eq!(kind_of("json:/nil"), Some(false));
+        assert_eq!(kind_of("json:/xml"), Some(true));
+        assert_eq!(kind_of("json:/xml>xml:/a/b"), None);
+
+        // Rhai `http_insertion_points` emits `json_string` only on JSON leaves.
+        let mut engine = Engine::new();
+        register(&mut engine);
+        let arr: Array = engine
+            .eval_with_scope(
+                &mut rhai::Scope::new(),
+                &format!("http_insertion_points({:?})", msg),
+            )
+            .expect("eval");
+        let mut saw_zip = false;
+        let mut saw_age = false;
+        let mut saw_path = false;
+        for item in arr {
+            let map = item.cast::<Map>();
+            let id = map.get("id").unwrap().clone().into_string().unwrap();
+            match id.as_str() {
+                "json:/zip" => {
+                    assert!(map.get("json_string").unwrap().as_bool().unwrap());
+                    saw_zip = true;
+                }
+                "json:/age" => {
+                    assert!(!map.get("json_string").unwrap().as_bool().unwrap());
+                    saw_age = true;
+                }
+                "path:2" => {
+                    assert!(!map.contains_key("json_string"));
+                    saw_path = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_zip && saw_age && saw_path);
     }
 }

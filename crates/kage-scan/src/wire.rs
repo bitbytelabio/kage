@@ -65,7 +65,12 @@ struct Meta<S> {
 }
 
 /// Appends the request frame for `i` to `out`.
-pub fn encode_request(id: u64, i: &ScanInput<'_>, out: &mut Vec<u8>) {
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidData`] without modifying `out` if any field exceeds
+/// [`MAX_FRAME`].
+pub fn encode_request(id: u64, i: &ScanInput<'_>, out: &mut Vec<u8>) -> io::Result<()> {
     let meta = serde_json::to_vec(&Meta {
         id,
         url: i.url,
@@ -75,23 +80,26 @@ pub fn encode_request(id: u64, i: &ScanInput<'_>, out: &mut Vec<u8>) {
         content_type: i.content_type,
     })
     .expect("string and integer fields always serialize");
-    for field in [
+    let fields = [
         meta.as_slice(),
         i.req_head.as_bytes(),
         i.req_body,
         i.resp_head.as_bytes(),
         i.resp_body,
-    ] {
+    ];
+    for field in fields {
+        check_len(field.len())?;
+    }
+    for field in fields {
         put_field(field, out);
     }
+    Ok(())
 }
 
 fn put_field(field: &[u8], out: &mut Vec<u8>) {
-    // Callers cap bodies far below `u32::MAX`; a longer field is cut, which the reader then
-    // rejects as over `MAX_FRAME` or reads as a shorter body.
-    let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
+    let len = u32::try_from(field.len()).expect("caller checked len <= MAX_FRAME");
     out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&field[..len as usize]);
+    out.extend_from_slice(field);
 }
 
 fn invalid(reason: impl Into<String>) -> io::Error {
@@ -163,9 +171,13 @@ pub fn read_request<R: Read>(r: &mut R) -> io::Result<Option<(u64, OwnedScanInpu
 pub fn write_response<W: Write>(w: &mut W, resp: &ScanResponse) -> io::Result<()> {
     let payload = serde_json::to_vec(resp).map_err(|e| invalid(e.to_string()))?;
     check_len(payload.len())?;
+    write_payload(w, &payload)
+}
+
+fn write_payload<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
     let len = u32::try_from(payload.len()).map_err(|_| invalid("response too large"))?;
     w.write_all(&len.to_le_bytes())?;
-    w.write_all(&payload)?;
+    w.write_all(payload)?;
     w.flush()
 }
 
@@ -180,7 +192,28 @@ pub fn serve<R: Read, W: Write>(scanner: &Scanner, r: R, w: W) -> io::Result<()>
     let mut w = BufWriter::new(w);
     while let Some((id, input)) = read_request(&mut r)? {
         let outcome = scanner.scan(&input.as_input());
-        write_response(&mut w, &ScanResponse { id, outcome })?;
+        let resp = ScanResponse { id, outcome };
+        let payload = serde_json::to_vec(&resp).map_err(|e| invalid(e.to_string()))?;
+        if payload.len() <= MAX_FRAME {
+            write_payload(&mut w, &payload)?;
+        } else {
+            let fallback = ScanResponse {
+                id,
+                outcome: ScanOutcome {
+                    issues: Vec::new(),
+                    errors: vec![crate::ScriptError {
+                        script: "wire".to_owned(),
+                        message: format!(
+                            "scan response of {} bytes exceeds {MAX_FRAME} ({} issues, {} errors dropped)",
+                            payload.len(),
+                            resp.outcome.issues.len(),
+                            resp.outcome.errors.len(),
+                        ),
+                    }],
+                },
+            };
+            write_response(&mut w, &fallback)?;
+        }
     }
     Ok(())
 }

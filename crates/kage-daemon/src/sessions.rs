@@ -160,12 +160,6 @@ impl Session {
         m.truncate(256);
     }
 
-    /// `text` with every remembered secret replaced by its mask.
-    pub(crate) fn mask(&self, text: &str) -> String {
-        let m = self.masked.lock().unwrap_or_else(|e| e.into_inner());
-        crate::daemon::mask_text(text, &m)
-    }
-
     /// Whether vault values print unmasked (`vault.reveal=always`); never in a read-only
     /// session.
     pub(crate) fn reveal_always(&self) -> bool {
@@ -325,6 +319,7 @@ impl Sessions {
     /// Opens a session; with `reuse`, returns the live session `key` names instead.
     pub(crate) fn open(&self, req: OpenReq) -> Result<(Arc<Session>, bool), String> {
         let k = req.key.trim();
+        let scope = req.scope.trim();
         // One lock from the lookups to the insert: two opens of one key never both create it.
         let mut map = self.lock();
         // `<handle>#ro` (a linked project's read-only view of a session): a read-only child of
@@ -333,6 +328,26 @@ impl Sessions {
             .strip_suffix("#ro")
             .filter(|base| base.starts_with("kage://") && req.ro && req.parent.trim().is_empty())
             .and_then(|base| resolve_in(&map, base));
+        // Reusing `<handle>#ro` when `base` is already read-only returns `base` directly instead
+        // of nesting another read-only child underneath it.
+        if let Some(base) = &ro_view
+            && req.reuse
+            && base.ro
+            && req.name.is_empty()
+        {
+            let wanted = if scope.is_empty() {
+                None
+            } else {
+                Some(
+                    kage_proxy::ScopeFilter::parse(scope)
+                        .ok_or_else(|| format!("invalid scope view {:?} (in|all)", req.scope))?,
+                )
+            };
+            if wanted.is_none_or(|w| w == base.scope_view()) {
+                self.touch(base);
+                return Ok((Arc::clone(base), false));
+            }
+        }
         let is_ro_view = ro_view.is_some();
         let parent = if let Some(base) = ro_view {
             Some(base)
@@ -364,7 +379,31 @@ impl Sessions {
                     p.handle()
                 ));
             }
+            let mut changed = false;
+            if !scope.is_empty() {
+                let parsed = kage_proxy::ScopeFilter::parse(scope)
+                    .ok_or_else(|| format!("invalid scope view {:?} (in|all)", req.scope))?;
+                if s.ro && s.scope_view() != parsed {
+                    return Err(format!(
+                        "session {} is read-only: cannot change its scope view from {} to {}",
+                        s.handle(),
+                        s.scope_view().as_str(),
+                        parsed.as_str()
+                    ));
+                }
+                if !s.ro {
+                    let mut settings = s.settings.lock().unwrap_or_else(|e| e.into_inner());
+                    if settings.get("scope").map(String::as_str) != Some(parsed.as_str()) {
+                        settings.insert("scope".to_owned(), parsed.as_str().to_owned());
+                        changed = true;
+                    }
+                }
+            }
             self.touch(&s);
+            drop(map);
+            if changed {
+                self.save();
+            }
             return Ok((s, false));
         }
         // A handle names a session kage opened with its own parent, read-only flag and
@@ -378,11 +417,10 @@ impl Sessions {
             .as_ref()
             .map(|p| p.settings.lock().unwrap_or_else(|e| e.into_inner()).clone())
             .unwrap_or_default();
-        if !req.scope.is_empty() {
-            if kage_proxy::ScopeFilter::parse(&req.scope).is_none() {
-                return Err(format!("invalid scope view {:?} (in|all)", req.scope));
-            }
-            settings.insert("scope".to_owned(), req.scope.clone());
+        if !scope.is_empty() {
+            let parsed = kage_proxy::ScopeFilter::parse(scope)
+                .ok_or_else(|| format!("invalid scope view {:?} (in|all)", req.scope))?;
+            settings.insert("scope".to_owned(), parsed.as_str().to_owned());
         }
         // A read-only session never inherits a reveal setting.
         if ro {
@@ -418,7 +456,7 @@ impl Sessions {
             parent: parent.map(|p| p.id.clone()).unwrap_or_default(),
             ro,
             created_at: now,
-            expires_at: AtomicI64::new(now + self.ttl.as_secs() as i64),
+            expires_at: AtomicI64::new(self.lease_expiry(now)),
             settings: Mutex::new(settings),
             script: tokio::sync::Mutex::new(None),
             masked: Mutex::new(Vec::new()),
@@ -429,10 +467,14 @@ impl Sessions {
         Ok((s, true))
     }
 
+    fn lease_expiry(&self, at: i64) -> i64 {
+        at.saturating_add(i64::try_from(self.ttl.as_secs()).unwrap_or(i64::MAX))
+    }
+
     /// Renews `s`'s lease.
     pub(crate) fn touch(&self, s: &Session) {
         s.expires_at
-            .store(now() + self.ttl.as_secs() as i64, Ordering::Relaxed);
+            .store(self.lease_expiry(now()), Ordering::Relaxed);
     }
 
     /// Renews the lease of the session whose traffic tag is `tag` (proxied traffic).
@@ -727,5 +769,124 @@ mod tests {
             .map(drop)
             .expect_err("reused");
         assert!(err.contains("not a child of"), "{err}");
+    }
+
+    #[test]
+    fn reuse_applies_scope_on_writable_and_refuses_change_on_ro() {
+        let f = tmp();
+        let ss = Sessions::load(f.clone(), Duration::from_secs(60));
+        let (s, created) = ss.open(keyed("imp", true)).unwrap();
+        assert!(created);
+        assert_eq!(s.scope_view(), kage_proxy::ScopeFilter::In);
+
+        // Invalid scope is rejected on reuse.
+        assert!(
+            ss.open(OpenReq {
+                key: "imp".into(),
+                scope: "bogus".into(),
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .is_err()
+        );
+
+        // Updating scope on reuse persists cleanly (and does not deadlock on save).
+        let (s2, created) = ss
+            .open(OpenReq {
+                key: "imp".into(),
+                scope: "all".into(),
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(s2.id, s.id);
+        assert_eq!(s2.scope_view(), kage_proxy::ScopeFilter::All);
+        let reloaded = Sessions::load(f, Duration::from_secs(60));
+        assert_eq!(
+            reloaded.resolve("imp").unwrap().scope_view(),
+            kage_proxy::ScopeFilter::All
+        );
+
+        // Read-only session rejects scope change, allows matching scope.
+        let (ro, _) = ss
+            .open(OpenReq {
+                key: "ro-k".into(),
+                ro: true,
+                ..OpenReq::default()
+            })
+            .unwrap();
+        assert!(
+            ss.open(OpenReq {
+                key: "ro-k".into(),
+                ro: true,
+                scope: "all".into(),
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .is_err()
+        );
+        let (ro2, created) = ss
+            .open(OpenReq {
+                key: "ro-k".into(),
+                ro: true,
+                scope: "in".into(),
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(ro2.id, ro.id);
+    }
+
+    #[test]
+    fn ro_view_on_ro_session_reuses_without_nesting_child() {
+        let ss = Sessions::load(tmp(), Duration::from_secs(60));
+        let (base, _) = ss
+            .open(OpenReq {
+                ro: true,
+                ..OpenReq::default()
+            })
+            .unwrap();
+        assert_eq!(ss.live().len(), 1);
+        let ro_key = format!("{}#ro", base.handle());
+
+        let (reused, created) = ss
+            .open(OpenReq {
+                key: ro_key.clone(),
+                ro: true,
+                reuse: true,
+                ..OpenReq::default()
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(reused.id, base.id);
+        assert_eq!(ss.live().len(), 1, "no nested #ro child should be created");
+
+        // Matching explicit scope also reuses directly.
+        let (reused2, created2) = ss
+            .open(OpenReq {
+                key: ro_key,
+                ro: true,
+                reuse: true,
+                scope: "in".into(),
+                ..OpenReq::default()
+            })
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(reused2.id, base.id);
+        assert_eq!(ss.live().len(), 1);
+    }
+
+    #[test]
+    fn extreme_ttl_saturates_without_overflow() {
+        for secs in [i64::MAX as u64, u64::MAX] {
+            let ss = Sessions::load(tmp(), Duration::from_secs(secs));
+            let (s, _) = ss.open(keyed("huge", true)).unwrap();
+            assert_eq!(s.expires_at(), i64::MAX);
+            ss.touch(&s);
+            assert_eq!(s.expires_at(), i64::MAX);
+            assert_eq!(ss.live().len(), 1);
+        }
     }
 }

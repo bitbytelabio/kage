@@ -155,9 +155,18 @@ pub(super) fn shortcuts(prefs: &Preferences) -> Vec<Shortcut> {
     out
 }
 
-/// A keystroke as macOS menus show it, modifiers in ⌃⌥⇧⌘ order: `cmd-alt-1` → `⌥⌘1`.
+/// A keystroke chord as macOS menus show it, modifiers in ⌃⌥⇧⌘ order:
+/// `cmd-alt-1` → `⌥⌘1`, `cmd-k cmd-s` → `⌘K ⌘S`.
 pub(super) fn hint(keys: &str) -> String {
-    let parts: Vec<&str> = keys.split('-').collect();
+    keys.split_whitespace()
+        .map(hint_stroke)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn hint_stroke(stroke: &str) -> String {
+    let parts: Vec<&str> = stroke.split('-').collect();
     let (key, mods) = match parts.split_last() {
         // `cmd--`: the minus key.
         Some((k, rest)) if k.is_empty() && !rest.is_empty() => ("-", &rest[..rest.len() - 1]),
@@ -172,12 +181,26 @@ pub(super) fn hint(keys: &str) -> String {
         ("shift", "⇧"),
         ("cmd", "⌘"),
     ] {
-        if mods.contains(&name) {
+        if mods.iter().any(|m| m.eq_ignore_ascii_case(name)) {
             out.push_str(sign);
         }
     }
     out.push_str(&key.to_uppercase());
     out
+}
+
+/// Whether the fallback `cmd-shift-d` → Dashboard binding should be registered: skipped when
+/// Dashboard is explicitly customised/unbound in `prefs.keymap`, or when any resolved shortcut
+/// already binds `⌘⇧D` (regardless of modifier order or case).
+fn bind_dashboard_fallback(prefs: &Preferences) -> bool {
+    if prefs.keymap.contains_key(GoDashboard.name()) {
+        return false;
+    }
+    let fallback = hint("cmd-shift-d");
+    !shortcuts(prefs)
+        .iter()
+        .filter_map(|s| s.keys(&prefs.keymap))
+        .any(|k| hint(&k) == fallback)
 }
 
 /// The palette hint of each bound shortcut, by action name.
@@ -204,8 +227,10 @@ pub(super) fn bind_keys(cx: &mut App, prefs: &Preferences) {
         })
         .collect();
     cx.bind_keys(custom);
+    if bind_dashboard_fallback(prefs) {
+        cx.bind_keys([KeyBinding::new("cmd-shift-d", GoDashboard, shell)]);
+    }
     cx.bind_keys([
-        KeyBinding::new("cmd-shift-d", GoDashboard, shell),
         KeyBinding::new("cmd-r", SendToRepeater, Some("KageHistory")),
         KeyBinding::new("cmd-i", SendToIntruder, Some("KageHistory")),
         KeyBinding::new("cmd-a", SelectAllRows, Some("KageHistoryTable")),
@@ -452,8 +477,9 @@ impl Desktop {
             Overlay::Report => self.report.update(cx, |r, cx| r.open(window, cx)),
             Overlay::Search => {
                 let issues = self.issues.clone();
+                let scope = self.scope.clone();
                 self.global_search
-                    .update(cx, |s, cx| s.open(issues, window, cx));
+                    .update(cx, |s, cx| s.open(issues, scope.as_ref(), window, cx));
             }
             Overlay::Health if self.daemon_task.is_none() => {
                 self.health_notice = None;
@@ -468,7 +494,7 @@ impl Desktop {
     pub(super) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.project.recording = None;
         if self.overlay.take() == Some(Overlay::Launcher) {
-            self.launcher.close();
+            self.launcher.close(window, cx);
             if self.connection.project.is_none() {
                 cx.quit();
                 return;
@@ -570,7 +596,7 @@ impl Desktop {
             .set_open(self.drawer == Some(Drawer::Events));
         match self.drawer {
             Some(Drawer::Events) => self.filter.focus_handle(cx).focus(window, cx),
-            Some(Drawer::Issues) => self.issue_filter.focus_handle(cx).focus(window, cx),
+            Some(Drawer::Issues) => self.issue_filter[1].focus_handle(cx).focus(window, cx),
             None => self.root.focus(window, cx),
         }
         cx.notify();
@@ -1065,7 +1091,15 @@ impl Desktop {
                             }
                         }
                     }
-                    Err(e) => app.health_notice = Some(e),
+                    Err(e) => {
+                        app.connection
+                            .events
+                            .push(Level::Error, "connection", e.clone());
+                        if app.overlay != Some(Overlay::Health) {
+                            app.show(Overlay::Health, window, cx);
+                        }
+                        app.health_notice = Some(e);
+                    }
                 }
                 cx.notify();
             });
@@ -1171,9 +1205,36 @@ mod tests {
         assert_eq!(hint("alt-cmd-y"), "⌥⌘Y", "recorded and default order agree");
         assert_eq!(hint("cmd-shift-f"), "⇧⌘F");
         assert_eq!(hint("cmd-,"), "⌘,");
+        assert_eq!(hint("cmd-k cmd-s"), "⌘K ⌘S", "chords format every stroke");
+        assert_eq!(
+            hint("CMD-SHIFT-D"),
+            "⇧⌘D",
+            "modifier matching is case-insensitive"
+        );
         assert!(!valid_keys("cmd-nonsense-key-x"));
         for tool in Tool::ALL {
             assert_eq!(go_action(tool).name(), format!("kage::Go{}", tool.label()));
         }
+
+        // Fallback `cmd-shift-d -> GoDashboard` respects unbinds and custom ⌘⇧D bindings.
+        let mut p = Preferences::default();
+        assert!(bind_dashboard_fallback(&p));
+        p.keymap.insert(GoDashboard.name().into(), String::new());
+        assert!(
+            !bind_dashboard_fallback(&p),
+            "explicit unbind drops fallback"
+        );
+        let mut p = Preferences::default();
+        p.keymap.insert(Palette.name().into(), "CMD-SHIFT-D".into());
+        assert!(
+            !bind_dashboard_fallback(&p),
+            "custom cmd-shift-d on another action drops fallback"
+        );
+        let mut p = Preferences::default();
+        p.keymap.insert(Palette.name().into(), "shift-cmd-d".into());
+        assert!(
+            !bind_dashboard_fallback(&p),
+            "recorded shift-cmd-d modifier order drops fallback"
+        );
     }
 }

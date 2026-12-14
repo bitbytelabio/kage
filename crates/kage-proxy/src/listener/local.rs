@@ -59,6 +59,24 @@ pub(crate) struct LocalServer {
     udp: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+struct FinishGuard {
+    srv: Arc<LocalServer>,
+    t: Weak<Traffic>,
+    id: u64,
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        if let Some(tr) = self.t.upgrade() {
+            tr.local
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id);
+        }
+        self.srv.close();
+    }
+}
+
 impl LocalServer {
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
@@ -76,49 +94,52 @@ impl LocalServer {
     }
 
     async fn drain_and_close(self: &Arc<Self>, t: &Weak<Traffic>, id: u64) {
-        if self.draining.swap(true, Ordering::AcqRel) {
-            let notified = self.done.notified();
-            tokio::pin!(notified);
-            // Registered before the check: `close` wakes only waiters already registered.
-            notified.as_mut().enable();
-            if !self.closed.load(Ordering::Acquire) {
-                notified.await;
-            }
-            return;
+        if !self.draining.swap(true, Ordering::AcqRel) {
+            let srv = Arc::clone(self);
+            let t = t.clone();
+            // Spawn the drain loop detached so cancelling the caller (e.g. a dropped
+            // `net.local_close` RPC) cannot skip cleanup and deadlock `relay` or retries.
+            tokio::spawn(async move {
+                let _guard = FinishGuard {
+                    srv: Arc::clone(&srv),
+                    t,
+                    id,
+                };
+                let _ = std::fs::remove_file(&srv.cfg.socket);
+                let mut stop = srv.stop_tx.subscribe();
+                let deadline = tokio::time::Instant::now() + LOCAL_EXIT_DRAIN;
+                // Brief grace so packets already queued in the Unix socket spawn their flow task,
+                // then wait up to `LOCAL_EXIT_DRAIN` until active flows finish recording.
+                let min_grace = tokio::time::Instant::now() + Duration::from_millis(50);
+                loop {
+                    if *stop.borrow() {
+                        break;
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    if now >= min_grace
+                        && srv.sem.available_permits() >= DEFAULT_SOCKS5_MAX_CONCURRENT
+                        && srv.udp.load(Ordering::Acquire) == 0
+                    {
+                        break;
+                    }
+                    let step = (deadline - now).min(Duration::from_millis(25));
+                    tokio::select! {
+                        () = wait_stop(&mut stop) => break,
+                        () = tokio::time::sleep(step) => {}
+                    }
+                }
+            });
         }
-        let _ = std::fs::remove_file(&self.cfg.socket);
-        let mut stop = self.stop_tx.subscribe();
-        let deadline = tokio::time::Instant::now() + LOCAL_EXIT_DRAIN;
-        // Brief grace so packets already queued in the Unix socket spawn their flow task, then
-        // wait up to `LOCAL_EXIT_DRAIN` until active flows finish recording.
-        let min_grace = tokio::time::Instant::now() + Duration::from_millis(50);
-        loop {
-            if *stop.borrow() {
-                break;
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            if now >= min_grace
-                && self.sem.available_permits() >= DEFAULT_SOCKS5_MAX_CONCURRENT
-                && self.udp.load(Ordering::Acquire) == 0
-            {
-                break;
-            }
-            let step = (deadline - now).min(Duration::from_millis(25));
-            tokio::select! {
-                () = wait_stop(&mut stop) => break,
-                () = tokio::time::sleep(step) => {}
-            }
+        let notified = self.done.notified();
+        tokio::pin!(notified);
+        // Registered before the check: `close` wakes only waiters already registered.
+        notified.as_mut().enable();
+        if !self.closed.load(Ordering::Acquire) {
+            notified.await;
         }
-        if let Some(tr) = t.upgrade() {
-            tr.local
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-        }
-        self.close();
     }
 }
 
@@ -311,3 +332,64 @@ async fn relay(
 
 /// The `Traffic` slot of running captures, by id.
 pub(crate) type LocalServers = Mutex<HashMap<u64, Arc<LocalServer>>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TrafficOptions;
+
+    #[tokio::test]
+    async fn cancelling_winning_drain_and_close_still_completes_for_waiters() {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-local-drain-{}-{}",
+            std::process::id(),
+            crate::store::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        let (stop_tx, _) = watch::channel(false);
+        let id = 42u64;
+        let srv = Arc::new(LocalServer {
+            t: Arc::downgrade(&tr),
+            pacer: Arc::clone(&tr.pacer),
+            sem: Arc::new(Semaphore::new(DEFAULT_SOCKS5_MAX_CONCURRENT)),
+            stop_tx,
+            cfg: LocalConfig {
+                socket: dir.join("unused.sock"),
+                tag: "t".into(),
+                dns_upstream: "127.0.0.1:53".parse().expect("sa"),
+            },
+            tasks: Mutex::new(Vec::new()),
+            draining: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            done: Notify::new(),
+            udp: Arc::default(),
+        });
+        tr.local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::clone(&srv));
+
+        // Start winning drain_and_close and immediately cancel it while inside min_grace.
+        let srv1 = Arc::clone(&srv);
+        let weak = Arc::downgrade(&tr);
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(10), srv1.drain_and_close(&weak, id)).await;
+        assert!(cancelled.is_err(), "winner cancelled during drain grace");
+
+        // A second waiter (like `relay` or a retried `net.local_close`) must complete without deadlocking.
+        tokio::time::timeout(Duration::from_secs(2), srv.drain_and_close(&weak, id))
+            .await
+            .expect("second waiter must not deadlock");
+        assert!(srv.closed.load(Ordering::Acquire));
+        assert!(
+            !tr.local
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&id)
+        );
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

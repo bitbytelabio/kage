@@ -1,7 +1,7 @@
 //! The live Dashboard feed: jobs, issues and scope from `Call`, events from `Watch`.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -221,6 +221,8 @@ pub(super) enum LiveUpdate {
         kind: String,
         line: String,
         ts: i64,
+        /// `true` for historical events replayed from before the initial backlog.
+        replayed: bool,
     },
     Lost(String),
 }
@@ -345,6 +347,8 @@ async fn fetch(api: &mut Api, dirty: &Dirty) -> Result<Vec<LiveUpdate>, String> 
 /// forgotten first, so the newest rows (where `until_known` stops) stay known.
 struct Known {
     ids: HashSet<Arc<str>>,
+    /// Lower-case hostname for each remembered id, so `Removal::Hosts` can evict them.
+    hosts: HashMap<Arc<str>, Arc<str>>,
     order: VecDeque<Arc<str>>,
     cap: usize,
 }
@@ -353,25 +357,75 @@ impl Known {
     fn new(cap: usize) -> Self {
         Self {
             ids: HashSet::new(),
+            hosts: HashMap::new(),
             order: VecDeque::new(),
             cap,
         }
     }
 
     /// Remembers `id`; false when it was known.
+    #[cfg(test)]
     fn insert(&mut self, id: &str) -> bool {
+        self.insert_host(id, "")
+    }
+
+    /// Remembers `id` with its lower-case `host`; false when it was already known.
+    fn insert_host(&mut self, id: &str, host: &str) -> bool {
         if self.ids.contains(id) {
             return false;
         }
         let id: Arc<str> = id.into();
         self.ids.insert(id.clone());
+        if !host.is_empty() {
+            self.hosts
+                .insert(id.clone(), host.to_ascii_lowercase().into());
+        }
         self.order.push_back(id);
         if self.order.len() > self.cap
             && let Some(oldest) = self.order.pop_front()
         {
             self.ids.remove(&oldest);
+            self.hosts.remove(&oldest);
         }
         true
+    }
+
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.hosts.clear();
+        self.order.clear();
+    }
+
+    fn remove_ids(&mut self, ids: &[String]) {
+        let mut changed = false;
+        for id in ids {
+            if self.ids.remove(id.as_str()) {
+                self.hosts.remove(id.as_str());
+                changed = true;
+            }
+        }
+        if changed {
+            self.order.retain(|id| self.ids.contains(id));
+        }
+    }
+
+    fn remove_hosts(&mut self, hosts: &[String]) {
+        if hosts.is_empty() {
+            return;
+        }
+        let targets: HashSet<String> = hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
+        let mut changed = false;
+        self.hosts.retain(|id, host| {
+            let drop = targets.contains(host.as_ref());
+            if drop {
+                self.ids.remove(id);
+                changed = true;
+            }
+            !drop
+        });
+        if changed {
+            self.order.retain(|id| self.ids.contains(id));
+        }
     }
 }
 
@@ -380,7 +434,8 @@ fn fresh(items: Vec<Row>, known: &mut Known) -> (Vec<Row>, bool) {
     let mut overlap = false;
     let mut new = Vec::with_capacity(items.len());
     for row in items {
-        if known.insert(&row.id) {
+        let host = super::traffic::hostname(&row.url);
+        if known.insert_host(&row.id, &host) {
             new.push(row);
         } else {
             overlap = true;
@@ -508,7 +563,9 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
                     }
                     reread = pushed.overflow;
                 } else {
-                    if dirty.mark(&event.kind) && deadline.is_none() {
+                    // A replayed event is already in the backlog (seq 0: live, not persisted).
+                    let after_backlog = event.seq == 0 || event.seq > backlog_seq;
+                    if after_backlog && dirty.mark(&event.kind) && deadline.is_none() {
                         deadline = Some(Instant::now() + Duration::from_millis(300));
                     }
                     let line = event
@@ -516,19 +573,35 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
                         .strip_prefix("KAGE-EVENT ")
                         .unwrap_or(&event.line)
                         .to_owned();
-                    // A replayed event is already in the backlog (seq 0: live, not persisted).
-                    let after_backlog = event.seq == 0 || event.seq > backlog_seq;
-                    if after_backlog
+                    if after_backlog && event.kind == "history-import" {
+                        known = Known::new(KNOWN_CAP);
+                        let (rows, older, total) =
+                            history(&mut api, &mut known, 500, 10, false).await?;
+                        last_total = total;
+                        if !send(LiveUpdate::Backlog { rows, older, total }).await {
+                            return Ok(());
+                        }
+                    } else if after_backlog
                         && let Some(u) = history_update(&event.kind, &event.json)
-                        && !send(u).await
                     {
-                        return Ok(());
+                        if let LiveUpdate::HistoryRemoved(removal) = &u {
+                            match removal {
+                                Removal::All => known.clear(),
+                                Removal::Ids(ids) => known.remove_ids(ids),
+                                Removal::Hosts(hosts) => known.remove_hosts(hosts),
+                            }
+                            last_total = u64::MAX;
+                        }
+                        if !send(u).await {
+                            return Ok(());
+                        }
                     }
                     let update = LiveUpdate::Event {
                         seq: event.seq,
                         kind: event.kind,
                         line,
                         ts: event.ts,
+                        replayed: !after_backlog,
                     };
                     if !send(update).await {
                         return Ok(());
@@ -897,6 +970,40 @@ mod tests {
         // b and c went next, in the order they came; the newest stay.
         assert!(!known.insert("d") && !known.insert("a") && !known.insert("e"));
         assert_eq!(known.order, ["d", "a", "e"].map(Arc::<str>::from));
+    }
+
+    #[test]
+    fn known_evicts_deleted_ids_hosts_and_clear() {
+        let mut known = Known::new(10);
+        assert!(known.insert_host("har-1", "a.test"));
+        assert!(known.insert_host("har-2", "A.TEST"));
+        assert!(known.insert_host("har-3", "b.test"));
+        assert!(!known.insert_host("har-1", "a.test"));
+
+        known.remove_ids(&["har-1".into()]);
+        assert!(
+            known.insert_host("har-1", "a.test"),
+            "removed id can be re-imported"
+        );
+        assert!(!known.insert_host("har-2", "a.test"));
+
+        known.remove_hosts(&["a.test".into()]);
+        assert!(
+            known.insert_host("har-1", "a.test"),
+            "host removal evicted har-1"
+        );
+        assert!(
+            known.insert_host("har-2", "a.test"),
+            "host removal evicted har-2"
+        );
+        assert!(!known.insert_host("har-3", "b.test"), "other host stayed");
+
+        known.clear();
+        assert!(
+            known.insert_host("har-3", "b.test"),
+            "clear evicted everything"
+        );
+        assert_eq!(known.ids.len(), known.order.len());
     }
 
     #[test]

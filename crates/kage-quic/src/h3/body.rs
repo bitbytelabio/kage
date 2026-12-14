@@ -34,6 +34,7 @@ impl RecvBody {
     /// Reads the rest of a request/response stream in a task. `keep` stays alive until the
     /// stream ends (the client connection handle, so it is not closed mid-body).
     pub(crate) fn spawn(
+        conn: quinn::Connection,
         mut reader: StreamReader,
         decoder: Arc<Decoder>,
         stream_id: u64,
@@ -46,9 +47,18 @@ impl RecvBody {
                 biased;
                 () = tx.closed() => {
                     let _ = reader.recv.stop(frame::code(frame::H3_REQUEST_CANCELLED));
+                    decoder.cancel_stream(stream_id);
                 }
                 res = pump(&mut reader, &decoder, stream_id, &tx) => {
                     if let Err(e) = res {
+                        if let Some((code, reason)) = e.connection_error() {
+                            conn.close(frame::code(code), reason.as_bytes());
+                        } else if matches!(e, H3Error::FieldSectionTooLarge) {
+                            let _ = reader.recv.stop(frame::code(frame::H3_REQUEST_CANCELLED));
+                        } else if let H3Error::Protocol { code, .. } = e {
+                            let _ = reader.recv.stop(frame::code(code));
+                            decoder.cancel_stream(stream_id);
+                        }
                         let _ = tx.send(Err(e)).await;
                     }
                 }
@@ -73,6 +83,7 @@ async fn pump(
                     left -= chunk.len() as u64;
                     if tx.send(Ok(Frame::data(chunk))).await.is_err() {
                         let _ = reader.recv.stop(frame::code(frame::H3_REQUEST_CANCELLED));
+                        decoder.cancel_stream(stream_id);
                         return Ok(());
                     }
                 }

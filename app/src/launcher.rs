@@ -233,10 +233,11 @@ impl Launcher {
         self.selected = Some(path);
     }
 
-    pub(super) fn close(&mut self) {
+    pub(super) fn close(&mut self, window: &mut Window, cx: &mut App) {
         self.resolution = None;
         self.discovery = None;
         self.starting = false;
+        fill(&self.pack_passphrase, "", window, cx);
     }
 
     fn live_selected(&self) -> Option<u32> {
@@ -271,7 +272,7 @@ impl Desktop {
         list.enforce = startup.is_some_and(|s| s.enforce_scope);
         list.remember = startup.is_some();
         list.rows.clear();
-        for input in [&list.path, &list.pack] {
+        for input in [&list.path, &list.pack, &list.pack_passphrase] {
             fill(input, "", window, cx);
         }
         list.next_focus.focus(window, cx);
@@ -395,7 +396,7 @@ impl Desktop {
                 app.launcher.starting = false;
                 match result {
                     Ok(data) => {
-                        app.pending = Some(StartupPlan {
+                        app.pending = (import.is_some() || enforce).then(|| StartupPlan {
                             data: data.clone(),
                             import,
                             passphrase,
@@ -811,8 +812,11 @@ impl Desktop {
                             .text_base()
                             .label("Import traffic, issues and scope rules from a .kpack file"),
                     )
-                    .on_change(cx.listener(|app, index: &usize, _, cx| {
+                    .on_change(cx.listener(|app, index: &usize, window, cx| {
                         app.launcher.import = *index == 1;
+                        if !app.launcher.import {
+                            fill(&app.launcher.pack_passphrase, "", window, cx);
+                        }
                         app.launcher.error = None;
                         cx.notify();
                     })),

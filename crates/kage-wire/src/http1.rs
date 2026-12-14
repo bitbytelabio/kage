@@ -10,13 +10,24 @@ use crate::bytes::find;
 /// Largest response (head plus body) an engine accepts.
 pub const MAX_RESPONSE: usize = 10 * 1024 * 1024;
 
+/// Earliest of `\r\n\r\n` and `\n\n`, returning `(head_end, separator_len)`.
+fn find_head_end(buf: &[u8]) -> Option<(usize, usize)> {
+    match (find(buf, b"\r\n\r\n"), find(buf, b"\n\n")) {
+        (Some(a), Some(b)) if a <= b => Some((a, 4)),
+        (Some(a), None) => Some((a, 4)),
+        (_, Some(b)) => Some((b, 2)),
+        (None, None) => None,
+    }
+}
+
 /// Splits a raw HTTP/1 message into its start line, its headers (name, trimmed value) and the
 /// offset of its body. A response's interim `1xx` heads (except `101`) are skipped. `None` when
 /// the message has no blank line ending its head.
 #[allow(clippy::type_complexity)]
 pub fn split_message(msg: &[u8]) -> Option<(&[u8], Vec<(&[u8], &[u8])>, usize)> {
     let head_start = skip_interim(msg);
-    let head_end = head_start + find(&msg[head_start..], b"\r\n\r\n")?;
+    let (rel_end, sep) = find_head_end(&msg[head_start..])?;
+    let head_end = head_start + rel_end;
     let head = &msg[head_start..head_end];
     let mut lines = head
         .split(|&b| b == b'\n')
@@ -28,7 +39,7 @@ pub fn split_message(msg: &[u8]) -> Option<(&[u8], Vec<(&[u8], &[u8])>, usize)> 
             Some((line[..colon].trim_ascii(), line[colon + 1..].trim_ascii()))
         })
         .collect();
-    Some((start, headers, head_end + 4))
+    Some((start, headers, head_end + sep))
 }
 
 /// Offset of the final head of a response: past every leading interim `HTTP/1.x 1xx` head
@@ -40,8 +51,8 @@ pub fn skip_interim(msg: &[u8]) -> usize {
         if !(100..200).contains(&status) || status == 101 {
             break;
         }
-        match find(&msg[at..], b"\r\n\r\n") {
-            Some(end) => at += end + 4,
+        match find_head_end(&msg[at..]) {
+            Some((end, sep)) => at += end + sep,
             None => break,
         }
     }
@@ -50,7 +61,7 @@ pub fn skip_interim(msg: &[u8]) -> usize {
 
 /// All values of header `name` (case-insensitive) in `head`, which may lack its blank line.
 pub fn headers_all<'a>(head: &'a [u8], name: &str) -> Vec<&'a [u8]> {
-    let head_end = find(head, b"\r\n\r\n").unwrap_or(head.len());
+    let head_end = find_head_end(head).map_or(head.len(), |(end, _)| end);
     head[..head_end]
         .split(|&b| b == b'\n')
         .skip(1)
@@ -90,6 +101,8 @@ pub struct RawResponse {
     pub head: Vec<u8>,
     /// The body with transfer and content encodings removed.
     pub body: Vec<u8>,
+    /// `body` was cut while decoding (hit `MAX_RESPONSE` or compressed stream cut short).
+    pub truncated: bool,
     /// A `Content-Encoding` was removed from `body` (a corrupt or unsupported one is kept).
     pub decoded: bool,
     pub close_after: bool,
@@ -162,20 +175,27 @@ impl ResponseReader {
     }
 
     /// Reads up to the end of the next line starting at `from`; returns the offset after `\n`.
+    /// Fails with [`ReadError::TooLarge`] when the line (including `\n`) exceeds `max_len`.
     async fn line_end(
         &mut self,
         from: usize,
+        max_len: usize,
         timeout: Duration,
         on_chunk: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<usize, ReadError> {
+        let mut scan = from;
         loop {
-            if let Some(i) = self.buf[from.min(self.buf.len())..]
-                .iter()
-                .position(|&b| b == b'\n')
-            {
-                return Ok(from + i + 1);
+            if scan < self.buf.len() {
+                if let Some(i) = self.buf[scan..].iter().position(|&b| b == b'\n') {
+                    let line_len = (scan - from) + i + 1;
+                    if line_len > max_len {
+                        return Err(ReadError::TooLarge);
+                    }
+                    return Ok(scan + i + 1);
+                }
+                scan = self.buf.len();
             }
-            if self.buf.len() > MAX_RESPONSE {
+            if self.buf.len().saturating_sub(from) > max_len {
                 return Err(ReadError::TooLarge);
             }
             if self.fill(timeout, on_chunk).await? == 0 {
@@ -303,11 +323,12 @@ pub async fn read_response(
     };
     let body_end_at = Instant::now();
 
-    let (body, _, decoded) = decode_body_checked(&head, body, MAX_RESPONSE);
+    let (body, truncated, decoded) = decode_body_checked(&head, body, MAX_RESPONSE);
     continue_block.extend_from_slice(&head);
     Ok(RawResponse {
         head: continue_block,
         body,
+        truncated,
         decoded,
         close_after,
         header_end_at,
@@ -321,9 +342,15 @@ async fn read_chunked(
     timeout: Duration,
     on_chunk: &mut (dyn FnMut(&[u8]) + Send),
 ) -> Result<Vec<u8>, ReadError> {
+    if head_len > MAX_RESPONSE {
+        return Err(ReadError::TooLarge);
+    }
+    let mut wire_bytes = head_len;
     let mut body = Vec::new();
     loop {
-        let end = reader.line_end(0, timeout, on_chunk).await?;
+        let remaining = MAX_RESPONSE.saturating_sub(wire_bytes);
+        let end = reader.line_end(0, remaining, timeout, on_chunk).await?;
+        wire_bytes = wire_bytes.saturating_add(end);
         let line = &reader.buf[..end];
         let size_text = line
             .split(|&b| b == b';')
@@ -338,13 +365,16 @@ async fn read_chunked(
         if size == 0 {
             break;
         }
-        if size.saturating_add(head_len + body.len()) > MAX_RESPONSE {
+        if size.saturating_add(wire_bytes) > MAX_RESPONSE {
             return Err(ReadError::TooLarge);
         }
         reader.ensure(size, timeout, on_chunk).await?;
+        wire_bytes = wire_bytes.saturating_add(size);
         body.extend_from_slice(&reader.buf[..size]);
         reader.buf.drain(..size);
-        let crlf_end = reader.line_end(0, timeout, on_chunk).await?;
+        let remaining = MAX_RESPONSE.saturating_sub(wire_bytes);
+        let crlf_end = reader.line_end(0, remaining, timeout, on_chunk).await?;
+        wire_bytes = wire_bytes.saturating_add(crlf_end);
         if !reader.buf[..crlf_end].trim_ascii().is_empty() {
             return Err(ReadError::Protocol(
                 "expected CRLF after chunk data".to_owned(),
@@ -354,7 +384,9 @@ async fn read_chunked(
     }
     // Trailers, up to the blank line.
     loop {
-        let end = reader.line_end(0, timeout, on_chunk).await?;
+        let remaining = MAX_RESPONSE.saturating_sub(wire_bytes);
+        let end = reader.line_end(0, remaining, timeout, on_chunk).await?;
+        wire_bytes = wire_bytes.saturating_add(end);
         let blank = reader.buf[..end].trim_ascii().is_empty();
         reader.buf.drain(..end);
         if blank {
@@ -531,6 +563,8 @@ mod tests {
         let mut r = reader_for(data, false).await;
         let resp = read(&mut r, false).await.unwrap();
         assert_eq!(resp.body, b"hello world");
+        assert!(resp.decoded);
+        assert!(!resp.truncated);
         assert!(find(&resp.head, b"Content-Encoding: gzip").is_some());
     }
 
@@ -594,5 +628,131 @@ mod tests {
             b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\r\n"
         ));
         assert!(wants_close(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"));
+    }
+
+    #[tokio::test]
+    async fn line_end_enforces_max_len_with_pipelined_and_unterminated() {
+        // Exact limit fits even when pipelined next-response bytes follow '\n'.
+        let mut r = reader_for(b"abc\nNEXT_PIPELINED_BYTES".to_vec(), false).await;
+        assert_eq!(r.line_end(0, 4, T, &mut |_| {}).await.unwrap(), 4);
+
+        // One byte over max_len fails with TooLarge.
+        let mut r = reader_for(b"abc\n".to_vec(), false).await;
+        assert_matches!(
+            r.line_end(0, 3, T, &mut |_| {}).await,
+            Err(ReadError::TooLarge)
+        );
+
+        // Unterminated line exceeding max_len fails without waiting for '\n'.
+        let mut r = reader_for(b"abcdef".to_vec(), false).await;
+        assert_matches!(
+            r.line_end(0, 3, T, &mut |_| {}).await,
+            Err(ReadError::TooLarge)
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_rejects_unbounded_trailers() {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+            if server.write_all(head).await.is_err() {
+                return;
+            }
+            let trailer = format!("X-Trailer: {}\r\n", "a".repeat(1000)).into_bytes();
+            let batch = trailer.repeat(16);
+            while server.write_all(&batch).await.is_ok() {}
+        });
+        let mut r = ResponseReader::new(Box::new(client), 16 * 1024);
+        assert_matches!(read(&mut r, false).await, Err(ReadError::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn chunked_rejects_unbounded_extensions() {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if server.write_all(head).await.is_err() {
+                return;
+            }
+            let chunk = format!("1;ext={}\r\nx\r\n", "a".repeat(1000)).into_bytes();
+            let batch = chunk.repeat(16);
+            while server.write_all(&batch).await.is_ok() {}
+        });
+        let mut r = ResponseReader::new(Box::new(client), 16 * 1024);
+        assert_matches!(read(&mut r, false).await, Err(ReadError::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn chunked_rejects_unterminated_extension_line() {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;";
+            if server.write_all(head).await.is_err() {
+                return;
+            }
+            let fill = vec![b'a'; 16 * 1024];
+            while server.write_all(&fill).await.is_ok() {}
+        });
+        let mut r = ResponseReader::new(Box::new(client), 16 * 1024);
+        assert_matches!(read(&mut r, false).await, Err(ReadError::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn truncated_gzip_sets_raw_response_truncated() {
+        let text: Vec<u8> = (0..)
+            .flat_map(|i: u32| format!("line {i} of a long text body {}\n", i * 7919).into_bytes())
+            .take(256 << 10)
+            .collect();
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&text).unwrap();
+        let mut gz = enc.finish().unwrap();
+        gz.truncate(4096);
+        let mut data = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz.len()
+        )
+        .into_bytes();
+        data.extend_from_slice(&gz);
+        let mut r = reader_for(data, false).await;
+        let resp = read(&mut r, false).await.unwrap();
+        assert!(resp.decoded);
+        assert!(resp.truncated);
+        assert!(!resp.body.is_empty());
+        assert!(text.starts_with(&resp.body));
+    }
+
+    #[tokio::test]
+    async fn lf_only_split_skip_interim_and_headers_all() {
+        let msg = b"GET / HTTP/1.1\nHost: t\nX-A: 1\n\nbody";
+        let (start, headers, body_at) = split_message(msg).expect("lf-only message");
+        assert_eq!(start, b"GET / HTTP/1.1");
+        assert_eq!(
+            headers,
+            [(&b"Host"[..], &b"t"[..]), (&b"X-A"[..], &b"1"[..])]
+        );
+        assert_eq!(&msg[body_at..], b"body");
+
+        // Earliest of \r\n\r\n and \n\n ends the head even if the body contains the other.
+        let mixed = b"POST / HTTP/1.1\nHost: t\n\nfoo\r\n\r\nbar";
+        let (_, _, body_at) = split_message(mixed).expect("earliest lf-only head");
+        assert_eq!(&mixed[body_at..], b"foo\r\n\r\nbar");
+
+        // LF-only interim 1xx head is skipped.
+        let interim = b"HTTP/1.1 100 Continue\n\nHTTP/1.1 200 OK\nX-A: 1\n\nok";
+        let off = skip_interim(interim);
+        assert_eq!(&interim[off..off + 15], b"HTTP/1.1 200 OK");
+        let (start, headers, body_at) = split_message(interim).expect("lf-only after interim");
+        assert_eq!(start, b"HTTP/1.1 200 OK");
+        assert_eq!(headers, [(&b"X-A"[..], &b"1"[..])]);
+        assert_eq!(&interim[body_at..], b"ok");
+
+        // headers_all stops at \n\n and does not read fake headers from the body.
+        let with_body = b"HTTP/1.1 200 OK\nX-A: 1\n\nX-A: from-body";
+        assert_eq!(headers_all(with_body, "x-a"), vec![&b"1"[..]]);
+
+        // Wire read_response still requires \r\n\r\n.
+        let mut r = reader_for(b"HTTP/1.1 200 OK\nContent-Length: 2\n\nok".to_vec(), true).await;
+        assert_matches!(read(&mut r, false).await, Err(ReadError::Io(_)));
     }
 }

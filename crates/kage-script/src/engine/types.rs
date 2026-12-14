@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rhai::{Array, Dynamic, Engine, EvalAltResult, INT, ImmutableString, Map as RMap, Position};
 use serde_json::{Map, Value, json};
 
-use super::convert::{Mode, from_json, to_json};
+use super::convert::{Mode, from_json, from_json_plain, is_secret_envelope, to_json};
 use crate::registry::CallError;
 
 /// Calls a registry function by dotted name with an argument object.
@@ -66,10 +66,13 @@ pub struct Request {
     /// With `recorded`: the placeholders the target wrote. An edit carrying one along (a
     /// header read, appended to and set again) never makes it the script's own.
     pub foreign: Vec<String>,
-    /// The URL / body was re-encoded (parsed and serialized again) while holding a secret: a
-    /// secret inside it may now be in a form masking cannot match, so it reads back opaque.
+    /// Whether any [`Secret`] (even an empty one) was put into the request.
+    pub has_secret: bool,
+    /// The URL / body / headers were re-encoded or built from a compound/opaque secret value:
+    /// a secret inside them may now be in a form masking cannot match, so they read back opaque.
     pub opaque_url: bool,
     pub opaque_body: bool,
+    pub opaque_headers: bool,
 }
 
 /// A `{{kind}}` / `{{kind:arg}}` placeholder (as kage-vault's template reads them).
@@ -140,13 +143,24 @@ impl Exchange {
 }
 
 impl Request {
+    /// Whether this request carries any secret (even an empty one) or any opaque field.
+    pub(crate) fn is_tainted(&self) -> bool {
+        self.has_secret
+            || !self.secrets.is_empty()
+            || self.opaque_url
+            || self.opaque_body
+            || self.opaque_headers
+    }
+
     pub(crate) fn from_json(m: &Map<String, Value>) -> Self {
         // A field the daemon hands over as a Secret (it holds a vault value): sent as
         // recorded, read back masked.
         let mut held: Vec<(String, String)> = Vec::new();
+        let mut has_secret = false;
         let mut text = |v: Option<&Value>| -> String {
             match v {
-                Some(Value::Object(o)) if o.contains_key("$secret") => {
+                Some(Value::Object(o)) if is_secret_envelope(o) => {
+                    has_secret = true;
                     let s = o.get("$secret").and_then(Value::as_object);
                     let get = |k: &str| {
                         s.and_then(|s| s.get(k))
@@ -155,7 +169,9 @@ impl Request {
                             .to_owned()
                     };
                     let (value, masked) = (get("value"), get("masked"));
-                    held.push((value.clone(), masked));
+                    if !value.is_empty() {
+                        held.push((value.clone(), masked));
+                    }
                     value
                 }
                 Some(Value::String(s)) => s.clone(),
@@ -211,8 +227,10 @@ impl Request {
                 })
                 .unwrap_or_default(),
             foreign: Vec::new(),
+            has_secret,
             opaque_url: false,
             opaque_body: false,
+            opaque_headers: false,
         };
         if r.recorded {
             let fields = std::iter::once(r.url.as_str())
@@ -279,6 +297,7 @@ impl Request {
     /// Remembers the secrets inside `v` (longest first, so a secret containing another
     /// masks whole), each also as the setters write it: form/query-encoded and JSON-escaped.
     fn taint(&mut self, v: &Dynamic) {
+        self.has_secret |= holds_secret(v);
         let mut found = Vec::new();
         collect_secrets(v, &mut found);
         for (plain, mask) in found {
@@ -304,6 +323,14 @@ impl Request {
         }
         if self.opaque_body {
             v["body"] = json!(opaque(&self.body));
+        }
+        if self.opaque_headers {
+            v["headers"] = json!(
+                self.headers
+                    .iter()
+                    .map(|(k, val)| json!([self.masked(k), opaque(val)]))
+                    .collect::<Vec<_>>()
+            );
         }
         v
     }
@@ -367,26 +394,118 @@ impl Request {
             .unwrap_or_default()
     }
 
+    fn masked_url(&self) -> String {
+        if self.opaque_url {
+            opaque(&self.url)
+        } else {
+            self.masked(&self.url)
+        }
+    }
+
     fn parsed(&self) -> RResult<url::Url> {
-        url::Url::parse(&self.url).map_err(|e| usage(format!("request url {:?}: {e}", self.url)))
+        url::Url::parse(&self.url)
+            .map_err(|e| usage(format!("request url {:?}: {e}", self.masked_url())))
     }
 
     fn set_path(&mut self, p: &str) -> RResult<()> {
-        self.opaque_url |= !self.secrets.is_empty();
-        let mut u = self.parsed()?;
-        match p.split_once('?') {
+        const DUMMY_ORIGIN: &str = "http://kage-ph-origin.invalid";
+        fn placeholder_len(s: &str) -> Option<usize> {
+            let rest = s.strip_prefix("{{")?;
+            let mut len = 0;
+            for (i, c) in rest.char_indices() {
+                if c == '}' {
+                    return (rest[i..].starts_with("}}") && len > 0).then_some(2 + i + 2);
+                }
+                if c == '{' || c.is_whitespace() {
+                    return None;
+                }
+                len += c.len_utf8();
+            }
+            None
+        }
+        self.opaque_url |= self.is_tainted();
+        let trimmed = self.url.trim();
+        let mut next_idx = 0usize;
+        let mut make_sentinel = |lower_only: bool| -> String {
+            loop {
+                let s = if lower_only {
+                    format!("kgph{next_idx}end")
+                } else {
+                    format!("__KGPH{next_idx}__")
+                };
+                next_idx += 1;
+                if !trimmed.contains(&s) && !p.contains(&s) {
+                    return s;
+                }
+            }
+        };
+        let mut swaps: Vec<(String, String)> = Vec::new();
+        let mut swap_placeholders = |input: &str, lower_only: bool| -> String {
+            if !input.contains("{{") {
+                return input.to_owned();
+            }
+            let mut out = String::with_capacity(input.len());
+            let mut i = 0;
+            while i < input.len() {
+                if input[i..].starts_with("{{")
+                    && let Some(len) = placeholder_len(&input[i..])
+                {
+                    let ph = &input[i..i + len];
+                    let sentinel = make_sentinel(lower_only);
+                    out.push_str(&sentinel);
+                    swaps.push((sentinel, ph.to_owned()));
+                    i += len;
+                    continue;
+                }
+                let ch = input[i..].chars().next().expect("non-empty slice");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            out
+        };
+        let (origin_ph, url_rest) = if trimmed.starts_with("{{")
+            && let Some(len) = placeholder_len(trimmed)
+            && {
+                let after = &trimmed[len..];
+                after.is_empty()
+                    || after.starts_with('/')
+                    || after.starts_with('?')
+                    || after.starts_with('#')
+                    || (after.starts_with(':') && !after.starts_with("://"))
+            } {
+            (Some(&trimmed[..len]), &trimmed[len..])
+        } else {
+            (None, trimmed)
+        };
+        let url_swapped = match origin_ph {
+            Some(_) => format!("{DUMMY_ORIGIN}{}", swap_placeholders(url_rest, false)),
+            None => swap_placeholders(url_rest, true),
+        };
+        let path_swapped = swap_placeholders(p, false);
+        let mut u = url::Url::parse(&url_swapped)
+            .map_err(|e| usage(format!("request url {:?}: {e}", self.masked_url())))?;
+        match path_swapped.split_once('?') {
             Some((path, q)) => {
                 u.set_path(path);
                 u.set_query(Some(q));
             }
-            None => u.set_path(p),
+            None => u.set_path(&path_swapped),
         }
-        self.url = u.to_string();
+        let mut out = u.to_string();
+        if let Some(orig) = origin_ph
+            && let Some(rest) = out.strip_prefix(DUMMY_ORIGIN)
+        {
+            out = format!("{orig}{rest}");
+        }
+        for (sentinel, ph) in swaps {
+            out = out.replace(&sentinel, &ph);
+        }
+        self.url = out;
         Ok(())
     }
 
     fn query_edit(&mut self, k: &str, v: Option<&str>) -> RResult<()> {
-        self.opaque_url |= !self.secrets.is_empty();
+        self.opaque_url |= self.is_tainted();
         let mut u = self.parsed()?;
         let mut pairs: Vec<(String, String)> = u
             .query_pairs()
@@ -417,7 +536,7 @@ impl Request {
 
     fn form_set(&mut self, k: &str, v: &str) -> RResult<()> {
         self.text_body("form_set")?;
-        self.opaque_body |= !self.secrets.is_empty();
+        self.opaque_body |= self.is_tainted();
         let mut pairs: Vec<(String, String)> = form_urlencoded::parse(self.body.as_bytes())
             .map(|(a, b)| (a.into_owned(), b.into_owned()))
             .filter(|(a, _)| a != k)
@@ -434,7 +553,7 @@ impl Request {
 
     fn json_set(&mut self, path: &str, v: Value) -> RResult<()> {
         self.text_body("json_set")?;
-        self.opaque_body |= !self.secrets.is_empty();
+        self.opaque_body |= self.is_tainted();
         let mut doc: Value = if self.body.trim().is_empty() {
             Value::Object(Map::new())
         } else {
@@ -491,7 +610,12 @@ impl Request {
                     t.push('?');
                     t.push_str(q);
                 }
-                (t, u.host_str().unwrap_or_default().to_owned())
+                let host = match (u.host_str(), u.port()) {
+                    (Some(h), Some(p)) => format!("{h}:{p}"),
+                    (Some(h), None) => h.to_owned(),
+                    _ => String::new(),
+                };
+                (t, host)
             }
             Err(_) => (self.url.clone(), String::new()),
         };
@@ -541,11 +665,39 @@ fn opaque(_text: &str) -> String {
     "‹derived›".to_owned()
 }
 
-/// Whether `v` holds a [`Secret`] anywhere (arrays, maps and requests included).
-fn holds_secret(v: &Dynamic) -> bool {
-    let mut found = Vec::new();
-    collect_secrets(v, &mut found);
-    !found.is_empty()
+/// Whether `v` holds a [`Secret`] anywhere (arrays, maps and requests included),
+/// including empty secrets and tainted requests.
+pub(crate) fn holds_secret(v: &Dynamic) -> bool {
+    if v.read_lock::<Secret>().is_some() {
+        return true;
+    }
+    if let Some(r) = v.read_lock::<Request>() {
+        return r.is_tainted();
+    }
+    if let Some(a) = v.read_lock::<Array>() {
+        return a.iter().any(holds_secret);
+    }
+    if let Some(m) = v.read_lock::<RMap>() {
+        return m.values().any(holds_secret);
+    }
+    false
+}
+
+/// Whether writing `v` into a request field requires marking that field opaque: tainted
+/// `Request`s may carry re-encoded secrets, compound `Array`/`Map` values serialize through
+/// JSON, and empty or derived `Secret`s cannot be masked reliably without leaking emptiness
+/// or structure.
+fn needs_opaque(v: &Dynamic) -> bool {
+    if let Some(s) = v.read_lock::<Secret>() {
+        return s.value.is_empty() || s.reference.is_empty();
+    }
+    if let Some(r) = v.read_lock::<Request>() {
+        return r.is_tainted();
+    }
+    if v.read_lock::<Array>().is_some() || v.read_lock::<RMap>().is_some() {
+        return holds_secret(v);
+    }
+    false
 }
 
 pub(crate) fn collect_secrets(v: &Dynamic, out: &mut Vec<(String, String)>) {
@@ -657,12 +809,16 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     let c = Arc::clone(caller);
     engine.register_fn("js", move |p: &mut Profile, js: &str| -> RResult<Dynamic> {
         let v = c("browser.eval", json!({"name": p.0, "js": js})).map_err(rhai_err)?;
-        Ok(from_json(v.get("value").cloned().unwrap_or(Value::Null)))
+        Ok(from_json_plain(
+            v.get("value").cloned().unwrap_or(Value::Null),
+        ))
     });
     let c = Arc::clone(caller);
     engine.register_fn("cookies", move |p: &mut Profile| -> RResult<Dynamic> {
         let v = c("browser.cookies", json!({"name": p.0})).map_err(rhai_err)?;
-        Ok(from_json(v.get("items").cloned().unwrap_or(Value::Null)))
+        Ok(from_json_plain(
+            v.get("items").cloned().unwrap_or(Value::Null),
+        ))
     });
     let c = Arc::clone(caller);
     // Profile methods call the registry directly, past the engine's secret policy: a Secret
@@ -680,11 +836,9 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     });
     let c = Arc::clone(caller);
     engine.register_fn("storage", move |p: &mut Profile, origin: &str| {
-        call(
-            &c,
-            "browser.storage",
-            json!({"name": p.0, "origin": origin}),
-        )
+        c("browser.storage", json!({"name": p.0, "origin": origin}))
+            .map(from_json_plain)
+            .map_err(rhai_err)
     });
     let c = Arc::clone(caller);
     engine.register_fn("screenshot", move |p: &mut Profile| {
@@ -697,11 +851,12 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
             return Err(super::secret_refused("browser.cdp"));
         }
         let params = to_json(&params, Mode::Arg);
-        call(
-            &c,
+        c(
             "browser.cdp",
             json!({"name": p.0, "method": method, "params": params, "page": true}),
         )
+        .map(from_json_plain)
+        .map_err(rhai_err)
     });
 
     engine.register_type_with_name::<Namespace>("Namespace");
@@ -713,6 +868,7 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     engine.register_get("id", |e: &mut Exchange| e.id());
     engine.register_get("url", |e: &mut Exchange| s_of(&e.0, &["url"]));
     engine.register_get("method", |e: &mut Exchange| s_of(&e.0, &["method", "m"]));
+    engine.register_get("m", |e: &mut Exchange| s_of(&e.0, &["method", "m"]));
     engine.register_get("status", |e: &mut Exchange| i_of(&e.0, &["status", "s"]));
     engine.register_get("len", |e: &mut Exchange| i_of(&e.0, &["len", "resp_len"]));
     engine.register_get("tag", |e: &mut Exchange| s_of(&e.0, &["tag"]));
@@ -828,12 +984,12 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     engine.register_fn("json", |m: &mut Message| -> RResult<Dynamic> {
         let v: Value = serde_json::from_str(&s_of(&m.0, &["body"]))
             .map_err(|e| usage(format!("json: body is not JSON: {e}")))?;
-        Ok(from_json(v))
+        Ok(from_json_plain(v))
     });
     engine.register_fn("json", |m: &mut Message, path: &str| -> RResult<Dynamic> {
         let v: Value = serde_json::from_str(&s_of(&m.0, &["body"]))
             .map_err(|e| usage(format!("json: body is not JSON: {e}")))?;
-        Ok(from_json(json_path(&v, path)))
+        Ok(from_json_plain(json_path(&v, path)))
     });
     engine.register_fn("to_map", |m: &mut Message| {
         from_json(Value::Object(m.0.clone()))
@@ -849,6 +1005,34 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     });
     engine.register_fn("request", |m: RMap| {
         let mut r = Request::from_json(&super::convert::map_to_json(&m, Mode::Arg));
+        if m.get("url").is_some_and(needs_opaque) {
+            r.opaque_url = true;
+        }
+        if m.get("body").is_some_and(needs_opaque) {
+            r.opaque_body = true;
+        }
+        if let Some(h) = m.get("headers") {
+            let hdr_opaque = if let Some(a) = h.read_lock::<Array>() {
+                a.iter().any(|item| {
+                    if let Some(kv) = item.read_lock::<Array>()
+                        && kv.len() == 2
+                    {
+                        needs_opaque(&kv[0]) || needs_opaque(&kv[1])
+                    } else if let Some(o) = item.read_lock::<RMap>() {
+                        o.values().any(needs_opaque)
+                    } else {
+                        holds_secret(item)
+                    }
+                })
+            } else if let Some(o) = h.read_lock::<RMap>() {
+                o.values().any(needs_opaque)
+            } else {
+                holds_secret(h)
+            };
+            if hdr_opaque {
+                r.opaque_headers = true;
+            }
+        }
         r.taint(&Dynamic::from_map(m));
         r
     });
@@ -864,13 +1048,21 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
         Dynamic::from_array(
             r.headers
                 .iter()
-                .map(|(k, v)| Dynamic::from_array(vec![r.masked(k).into(), r.masked(v).into()]))
+                .map(|(k, v)| {
+                    Dynamic::from_array(vec![r.masked(k).into(), r.read_field(v, r.opaque_headers)])
+                })
                 .collect::<Array>(),
         )
     });
-    engine.register_fn("header", |r: &mut Request, n: &str| r.masked(&r.header(n)));
+    engine.register_fn("header", |r: &mut Request, n: &str| {
+        let val = r.header(n);
+        r.read_field(&val, r.opaque_headers)
+    });
     engine.register_fn("set_header", |r: &mut Request, n: &str, v: Dynamic| {
         r.taint(&v);
+        if needs_opaque(&v) {
+            r.opaque_headers = true;
+        }
         let t = value_text(&v);
         r.own(&t);
         r.set_header(n, &t);
@@ -878,6 +1070,9 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     });
     engine.register_fn("add_header", |r: &mut Request, n: &str, v: Dynamic| {
         r.taint(&v);
+        if needs_opaque(&v) {
+            r.opaque_headers = true;
+        }
         let t = value_text(&v);
         r.own(&t);
         r.headers.push((n.to_owned(), t));
@@ -904,10 +1099,10 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     engine.register_fn(
         "query_set",
         |r: &mut Request, k: &str, v: Dynamic| -> RResult<Request> {
+            r.taint(&v);
             let t = value_text(&v);
             r.own(&t);
             r.query_edit(k, Some(&t))?;
-            r.taint(&v);
             Ok(r.clone())
         },
     );
@@ -932,15 +1127,19 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     engine.register_fn(
         "json_set",
         |r: &mut Request, path: &str, v: Dynamic| -> RResult<Request> {
+            r.text_body("json_set")?;
+            r.taint(&v);
             let j = to_json(&v, Mode::Arg);
             r.own(&j.to_string());
             r.json_set(path, j)?;
-            r.taint(&v);
             Ok(r.clone())
         },
     );
     engine.register_fn("body", |r: &mut Request, b: Dynamic| {
         r.taint(&b);
+        if needs_opaque(&b) {
+            r.opaque_body = true;
+        }
         r.body = value_text(&b);
         r.body_base64 = false;
         let t = r.body.clone();
@@ -953,10 +1152,11 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
         // Raw text loses which placeholders are the target's: one it wrote would be filled in.
         if let Some(p) = r.foreign_placeholder(&raw) {
             return Err(usage(format!(
-                "raw: the recorded request holds {p}, written by the target; send the Request itself (its placeholders stay as written)"
+                "raw: the recorded request holds {}, written by the target; send the Request itself (its placeholders stay as written)",
+                r.masked(&p)
             )));
         }
-        if r.secrets.is_empty() {
+        if !r.is_tainted() {
             return Ok(raw.into());
         }
         Ok(Dynamic::from(Secret {
@@ -969,7 +1169,7 @@ pub(crate) fn register(engine: &mut Engine, caller: &Caller) {
     engine.register_fn("to_map", |r: &mut Request| from_json(r.to_json_masked()));
     engine.register_fn("to_string", |r: &mut Request| {
         if r.opaque_url {
-            return format!("{} {}", r.method, opaque(&r.url));
+            return format!("{} {}", r.masked(&r.method), opaque(&r.url));
         }
         r.masked(&format!("{} {}", r.method, r.url))
     });

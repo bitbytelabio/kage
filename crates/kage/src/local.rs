@@ -179,38 +179,48 @@ fn netns(a: &NetnsArgs) -> Result<u8, Failure> {
         None::<&str>,
     )
     .map_err(|e| Failure::runtime("make / private", e))?;
-    // A fresh name, created exclusively: nobody can plant the file (or a symlink) first.
-    let resolv = std::env::temp_dir().join(format!("kage-resolv-{}.conf", uuid::Uuid::new_v4()));
-    {
-        use std::io::Write as _;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&resolv)
-            .and_then(|mut f| f.write_all(format!("nameserver {}\n", a.gateway).as_bytes()))
-            .map_err(|e| Failure::runtime("write resolv.conf", e))?;
-    }
-    let bound = mount(
-        Some(&resolv),
-        "/etc/resolv.conf",
-        None::<&str>,
-        MsFlags::MS_BIND,
-        None::<&str>,
-    );
+    // Build the runtime and install our SIGINT catcher BEFORE creating temp files so Ctrl-C
+    // keeps the TUN relay alive until the child exits and never skips cleanup. POSIX `execve`
+    // resets a caught signal handler back to `SIG_DFL` in the child automatically.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| Failure::runtime("runtime", e))?;
-    let res = bound
-        .map_err(|e| Failure::runtime("bind resolv.conf", e))
-        .and_then(|()| rt.block_on(serve(a)));
-    let _ = std::fs::remove_file(&resolv);
-    res
+    rt.block_on(async {
+        use std::io::Write as _;
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut sigint =
+            signal(SignalKind::interrupt()).map_err(|e| Failure::runtime("SIGINT handler", e))?;
+        // A fresh name, created exclusively: nobody can plant the file (or a symlink) first.
+        let resolv =
+            std::env::temp_dir().join(format!("kage-resolv-{}.conf", uuid::Uuid::new_v4()));
+        let wrote = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&resolv)
+            .and_then(|mut f| f.write_all(format!("nameserver {}\n", a.gateway).as_bytes()));
+        let res = match wrote {
+            Ok(()) => match mount(
+                Some(&resolv),
+                "/etc/resolv.conf",
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            ) {
+                Ok(()) => serve(a, &mut sigint).await,
+                Err(e) => Err(Failure::runtime("bind resolv.conf", e)),
+            },
+            Err(e) => Err(Failure::runtime("write resolv.conf", e)),
+        };
+        let _ = std::fs::remove_file(&resolv);
+        res
+    })
 }
 
 /// Brings up `kage0` and its routes, relays its packets to kaged and runs the command.
 #[cfg(target_os = "linux")]
-async fn serve(a: &NetnsArgs) -> Result<u8, Failure> {
+async fn serve(a: &NetnsArgs, sigint: &mut tokio::signal::unix::Signal) -> Result<u8, Failure> {
     use std::net::Ipv4Addr;
     use std::sync::Arc;
 
@@ -308,16 +318,38 @@ async fn serve(a: &NetnsArgs) -> Result<u8, Failure> {
     }
     cmd.env("NODE_EXTRA_CA_CERTS", &a.ca);
     let waited = match cmd.spawn() {
-        Ok(mut child) => tokio::task::spawn_blocking(move || child.wait())
+        Ok(child) => wait_ignoring_sigint(child, sigint)
             .await
-            .map_err(|e| Failure::runtime("wait", e))
-            .and_then(|r| r.map_err(|e| Failure::runtime("wait", e))),
+            .map_err(|e| Failure::runtime("wait", e)),
         Err(e) => Err(Failure::runtime(prog, e)),
     };
     if bundle != a.ca {
         let _ = std::fs::remove_file(&bundle);
     }
     Ok(code_of(waited?))
+}
+
+/// Waits for `child` while draining `SIGINT` on `sigint` (POSIX `execve` resets the caught
+/// signal handler back to `SIG_DFL` in the child, so Ctrl-C reaches only the child).
+#[cfg(any(target_os = "linux", all(unix, test)))]
+async fn wait_ignoring_sigint(
+    mut child: std::process::Child,
+    sigint: &mut tokio::signal::unix::Signal,
+) -> Result<std::process::ExitStatus, String> {
+    let wait = tokio::task::spawn_blocking(move || child.wait());
+    tokio::pin!(wait);
+    let mut sigint_open = true;
+    let res = loop {
+        tokio::select! {
+            r = &mut wait => break r,
+            ev = sigint.recv(), if sigint_open => {
+                if ev.is_none() {
+                    sigint_open = false;
+                }
+            }
+        }
+    };
+    res.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
 }
 
 /// System trust bundles, in the order they are looked for.
@@ -379,5 +411,37 @@ mod tests {
         assert!(b.starts_with(b"SYSTEM"));
         assert!(b.ends_with(b"KAGE"));
         assert_eq!(build_bundle(None, b"KAGE"), b"KAGE");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_ignoring_sigint_delivers_sigint_to_child() {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "trap 'kill $pid 2>/dev/null; exit 42' INT; echo ready; sleep 10 & pid=$!; wait $pid",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let pid = child.id();
+        let mut out = BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        out.read_line(&mut line).expect("read ready");
+        assert_eq!(line.trim(), "ready");
+        let kill_status = Command::new("kill")
+            .args(["-INT", &pid.to_string()])
+            .status()
+            .expect("kill -INT");
+        assert!(kill_status.success());
+        let status = super::wait_ignoring_sigint(child, &mut sigint)
+            .await
+            .expect("wait");
+        assert_eq!(status.code(), Some(42));
     }
 }

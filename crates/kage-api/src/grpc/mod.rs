@@ -320,7 +320,10 @@ pub async fn call(
             let mut h = vec![
                 header("content-type", "application/proto"),
                 header("connect-protocol-version", "1"),
-                header("connect-timeout-ms", (secs * 1000).to_string()),
+                header(
+                    "connect-timeout-ms",
+                    timeout.as_millis().clamp(1, 9_999_999_999).to_string(),
+                ),
                 header("accept-encoding", "gzip, deflate, zstd"),
             ];
             let msg = messages.first().cloned().unwrap_or_default();
@@ -347,6 +350,8 @@ pub async fn call(
                     existing.as_str(),
                     "content-type"
                         | "accept"
+                        | "accept-encoding"
+                        | "content-encoding"
                         | "grpc-timeout"
                         | "x-grpc-web"
                         | "connect-protocol-version"
@@ -380,18 +385,25 @@ pub async fn call(
         .to_ascii_lowercase();
     match wire {
         Wire::Connect => {
-            let coding = first(&out.headers, "content-encoding")
-                .and_then(frame::Compression::parse)
-                .filter(|c| *c != frame::Compression::Identity);
-            let plain = match coding {
-                Some(c) => match c.decompress(&body, MAX_CALL_BODY) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        out.decode_error = Some(e);
+            let enc = first(&out.headers, "content-encoding")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let plain = match enc {
+                None => body.clone(),
+                Some(enc) => match frame::Compression::parse(enc) {
+                    Some(frame::Compression::Identity) => body.clone(),
+                    Some(c) => match c.decompress(&body, MAX_CALL_BODY) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            out.decode_error = Some(e);
+                            Vec::new()
+                        }
+                    },
+                    None => {
+                        out.decode_error = Some(format!("unsupported content-encoding {enc}"));
                         Vec::new()
                     }
                 },
-                None => body.clone(),
             };
             if resp.status == 200 {
                 out.grpc_status = Some(0);
@@ -399,7 +411,11 @@ pub async fn call(
                     out.messages.push(plain);
                 }
             } else {
-                let err: Option<serde_json::Value> = serde_json::from_slice(&plain).ok();
+                let err: Option<serde_json::Value> = if out.decode_error.is_none() {
+                    serde_json::from_slice(&plain).ok()
+                } else {
+                    None
+                };
                 let code = err
                     .as_ref()
                     .and_then(|e| e.get("code"))
@@ -419,7 +435,11 @@ pub async fn call(
             let raw = if wire == Wire::GrpcWebText
                 && content_type.starts_with("application/grpc-web-text")
             {
-                frame::text_decode(&body)
+                if out.truncated {
+                    frame::text_decode_partial(&body)
+                } else {
+                    frame::text_decode(&body)
+                }
             } else {
                 Ok(body.clone())
             };
@@ -494,5 +514,244 @@ mod tests {
         assert_eq!(normalize_path("/pkg.Svc/M").unwrap(), "/pkg.Svc/M");
         assert!(normalize_path("pkg.Svc").is_err());
         assert_eq!("grpc-web".parse::<Wire>().unwrap(), Wire::GrpcWeb);
+    }
+
+    async fn spawn_one_shot_http(
+        raw_response: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = ln.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = ln.accept().await.expect("accept");
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(&raw_response).await.expect("write");
+            let _ = s.shutdown().await;
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        (format!("http://{addr}"), srv)
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_unsupported_content_encoding() {
+        use crate::http::ClientConfig;
+
+        // HTTP 200 with unsupported `content-encoding: br`
+        let resp200 = b"HTTP/1.1 200 OK\r\nContent-Type: application/proto\r\nContent-Encoding: br\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x01\x02\x03\x04".to_vec();
+        let (url, srv) = spawn_one_shot_http(resp200).await;
+        let mut conn = Connection::open(&ClientConfig::default(), &url, Version::Http1)
+            .await
+            .expect("open");
+        let res = call(
+            &mut conn,
+            &url,
+            Wire::Connect,
+            "pkg.Svc/M",
+            &[],
+            &[vec![]],
+            Duration::from_secs(5),
+            frame::Compression::Identity,
+        )
+        .await
+        .expect("call");
+        let _ = srv.await.expect("srv");
+        assert_eq!(
+            res.decode_error.as_deref(),
+            Some("unsupported content-encoding br")
+        );
+        assert!(
+            res.messages.is_empty(),
+            "must not push raw compressed bytes"
+        );
+
+        // Non-200 error response with unsupported `content-encoding: br`
+        let body = br#"{"code":"permission_denied","message":"secret"}"#;
+        let resp403 = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Encoding: br\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        let mut raw = resp403;
+        raw.extend_from_slice(body);
+        let (url, srv) = spawn_one_shot_http(raw).await;
+        let mut conn = Connection::open(&ClientConfig::default(), &url, Version::Http1)
+            .await
+            .expect("open");
+        let res = call(
+            &mut conn,
+            &url,
+            Wire::Connect,
+            "pkg.Svc/M",
+            &[],
+            &[vec![]],
+            Duration::from_secs(5),
+            frame::Compression::Identity,
+        )
+        .await
+        .expect("call");
+        let _ = srv.await.expect("srv");
+        assert_eq!(
+            res.decode_error.as_deref(),
+            Some("unsupported content-encoding br")
+        );
+        assert_eq!(res.grpc_status, Some(7)); // inferred from HTTP 403, not JSON body
+        assert_eq!(res.grpc_message, "");
+
+        // `content-encoding: identity` still decodes raw body cleanly
+        let resp_id = b"HTTP/1.1 200 OK\r\nContent-Type: application/proto\r\nContent-Encoding: identity\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_vec();
+        let (url, srv) = spawn_one_shot_http(resp_id).await;
+        let mut conn = Connection::open(&ClientConfig::default(), &url, Version::Http1)
+            .await
+            .expect("open");
+        let res = call(
+            &mut conn,
+            &url,
+            Wire::Connect,
+            "pkg.Svc/M",
+            &[],
+            &[vec![]],
+            Duration::from_secs(5),
+            frame::Compression::Identity,
+        )
+        .await
+        .expect("call");
+        let _ = srv.await.expect("srv");
+        assert_eq!(res.decode_error, None);
+        assert_eq!(res.messages, vec![b"abc".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_ms_and_encoding_header_dedup() {
+        use crate::http::ClientConfig;
+
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Type: application/proto\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+
+        // Sub-second timeout (250ms) and caller overriding accept-encoding + content-encoding
+        let (url, srv) = spawn_one_shot_http(ok.clone()).await;
+        let mut conn = Connection::open(&ClientConfig::default(), &url, Version::Http1)
+            .await
+            .expect("open");
+        let meta = vec![
+            ("Accept-Encoding".into(), "identity".into()),
+            ("Content-Encoding".into(), "gzip".into()),
+        ];
+        let res = call(
+            &mut conn,
+            &url,
+            Wire::Connect,
+            "pkg.Svc/M",
+            &meta,
+            &[b"hi".to_vec()],
+            Duration::from_millis(250),
+            frame::Compression::Gzip,
+        )
+        .await
+        .expect("call");
+        let _ = srv.await.expect("srv");
+        assert_eq!(
+            first(&res.request.headers, "connect-timeout-ms"),
+            Some("250")
+        );
+        let ae_count = res
+            .request
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .count();
+        let ce_count = res
+            .request
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            .count();
+        assert_eq!(ae_count, 1, "{:?}", res.request.headers);
+        assert_eq!(ce_count, 1, "{:?}", res.request.headers);
+        assert_eq!(
+            first(&res.request.headers, "accept-encoding"),
+            Some("identity")
+        );
+
+        // Large timeout clamps to 10-digit max `9_999_999_999`.
+        let (url, srv) = spawn_one_shot_http(ok).await;
+        let mut conn = Connection::open(&ClientConfig::default(), &url, Version::Http1)
+            .await
+            .expect("open");
+        let res = call(
+            &mut conn,
+            &url,
+            Wire::Connect,
+            "pkg.Svc/M",
+            &[],
+            &[vec![]],
+            Duration::from_secs(20_000_000),
+            frame::Compression::Identity,
+        )
+        .await
+        .expect("call");
+        let _ = srv.await.expect("srv");
+        assert_eq!(
+            first(&res.request.headers, "connect-timeout-ms"),
+            Some("9999999999")
+        );
+    }
+
+    #[tokio::test]
+    async fn grpc_web_text_truncated_salvages_complete_frames() {
+        use crate::http::ClientConfig;
+
+        // First frame (small), newline, then enough base64 data to exceed MAX_CALL_BODY so
+        // `out.truncated == true` and the cut falls off a 4-byte base64 boundary.
+        let first_frame = frame::encode_frames(&[b"\x0a\x05hello".to_vec()]);
+        let first_b64 = frame::text_encode(&first_frame);
+        let second_frame = frame::encode_frames(&[vec![0x42u8; MAX_CALL_BODY]]);
+        let second_b64 = frame::text_encode(&second_frame);
+        let mut body = Vec::with_capacity(MAX_CALL_BODY + 1024);
+        body.extend_from_slice(first_b64.as_bytes());
+        // Insert 1 newline so MAX_CALL_BODY (divisible by 4) leaves (MAX_CALL_BODY - 1) % 4 == 3
+        // non-whitespace base64 bytes before the cut!
+        body.push(b'\n');
+        let fill = MAX_CALL_BODY + 32 - body.len();
+        body.extend_from_slice(&second_b64.as_bytes()[..fill]);
+
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/grpc-web-text\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let mut raw = head.into_bytes();
+        raw.extend_from_slice(&body);
+
+        let (url, srv) = spawn_one_shot_http(raw).await;
+        let mut conn = Connection::open(&ClientConfig::default(), &url, Version::Http1)
+            .await
+            .expect("open");
+        let res = call(
+            &mut conn,
+            &url,
+            Wire::GrpcWebText,
+            "pkg.Svc/M",
+            &[],
+            &[vec![]],
+            Duration::from_secs(10),
+            frame::Compression::Identity,
+        )
+        .await
+        .expect("call");
+        let _ = srv.await;
+        assert!(
+            res.truncated,
+            "response should be truncated at MAX_CALL_BODY"
+        );
+        assert_eq!(res.decode_error, None, "partial text decode should succeed");
+        assert_eq!(res.messages, vec![b"\x0a\x05hello".to_vec()]);
     }
 }

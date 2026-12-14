@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use super::{
     field,
     grid::{self, Grid, GridRow},
-    shared::{self, Debounce, Items},
+    shared::{self, Debounce, Items, Shared},
     widgets,
 };
 
@@ -239,8 +239,19 @@ impl IssueDefsView {
         self.rebuild_filters(cx);
     }
 
+    /// Initial load once the daemon answers.
+    pub(super) fn ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh(window, cx);
+        cx.notify();
+    }
+
     /// Reads the rules and the alert filters.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.global::<Shared>().api.is_none() {
+            self.error = Some("Not connected to kaged".into());
+            return;
+        }
+        self.error = None;
         self.loaded = true;
         self.rules_task = Some(shared::request(
             window,
@@ -291,10 +302,13 @@ impl IssueDefsView {
             args,
             |view: &mut Self, result: Result<Value, String>, window, cx| {
                 view.mutate = None;
-                if let Err(e) = result {
-                    view.error = Some(e);
+                match result {
+                    Ok(_) => view.refresh(window, cx),
+                    Err(e) => {
+                        view.error = Some(e);
+                        cx.notify();
+                    }
                 }
-                view.refresh(window, cx);
             },
         ));
         cx.notify();
@@ -533,7 +547,10 @@ impl Render for IssueDefsView {
                     .child(
                         widgets::button("issue-def-refresh", "Refresh", cx)
                             .ghost()
-                            .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.refresh(window, cx);
+                                cx.notify();
+                            })),
                     ),
             )
             .when_some(self.error.clone(), |el, e| {

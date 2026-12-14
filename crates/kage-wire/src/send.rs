@@ -205,12 +205,41 @@ async fn h3_exchange(
     max_response: usize,
 ) -> Result<H2Response, WireError> {
     use kage_quic::h3;
+
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    struct ResetOnDrop {
+        send: kage_quic::quinn::SendStream,
+        finished: bool,
+    }
+    impl ResetOnDrop {
+        fn finish(&mut self) -> Result<(), kage_quic::quinn::ClosedStream> {
+            self.send.finish()?;
+            self.finished = true;
+            Ok(())
+        }
+    }
+    impl Drop for ResetOnDrop {
+        fn drop(&mut self) {
+            if !self.finished {
+                let _ = self
+                    .send
+                    .reset(h3::frame::code(h3::frame::H3_REQUEST_CANCELLED));
+            }
+        }
+    }
+
     let h3_err = |e: h3::H3Error| WireError::Protocol(format!("HTTP/3: {e}"));
     let (sender, driver) = h3::handshake(conn, &h3::ClientSpec::raw())
         .await
         .map_err(h3_err)?;
-    tokio::spawn(driver);
-    let mut stream = sender.open_raw().await.map_err(h3_err)?;
+    let _driver = AbortOnDrop(tokio::spawn(driver));
+    let stream = sender.open_raw().await.map_err(h3_err)?;
     let mut out = h3::frame::frame(
         h3::frame::HEADERS,
         &kage_quic::qpack::encode_literal(fields),
@@ -219,21 +248,31 @@ async fn h3_exchange(
         out.extend_from_slice(&h3::frame::header(h3::frame::DATA, body.len()));
         out.extend_from_slice(body);
     }
-    stream
-        .send
-        .write_all(&out)
-        .await
-        .map_err(|e| WireError::Io(e.to_string()))?;
-    stream
-        .send
-        .finish()
-        .map_err(|e| WireError::Io(e.to_string()))?;
-    // Read past the cap so content decoding sees the whole body when it fits after decoding.
-    let raw = stream
-        .recv
-        .read(raw_cap(max_response))
-        .await
-        .map_err(h3_err)?;
+    let raw = {
+        let mut send = ResetOnDrop {
+            send: stream.send,
+            finished: false,
+        };
+        let send_fut = async move {
+            send.send
+                .write_all(&out)
+                .await
+                .map_err(|e| WireError::Io(e.to_string()))?;
+            send.finish().map_err(|e| WireError::Io(e.to_string()))
+        };
+        // Read past the cap so content decoding sees the whole body when it fits after decoding.
+        let recv_fut = stream.recv.read(raw_cap(max_response));
+        tokio::pin!(send_fut, recv_fut);
+
+        tokio::select! {
+            recv_res = &mut recv_fut => recv_res.map_err(h3_err)?,
+            send_res = &mut send_fut => match (send_res, recv_fut.await) {
+                (_, Ok(raw)) => raw,
+                (Err(send_err), Err(h3::H3Error::Closed)) => return Err(send_err),
+                (_, Err(recv_err)) => return Err(h3_err(recv_err)),
+            },
+        }
+    };
     let mut head = format!("HTTP/3 {}\r\n", raw.status).into_bytes();
     for (n, v) in &raw.headers {
         head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
@@ -349,6 +388,7 @@ pub async fn send_h1(
             })
             .unwrap_or_default();
         let decoded = resp.decoded;
+        truncated |= resp.truncated;
         let mut body = resp.body;
         if body.len() > max_response {
             body.truncate(max_response);
@@ -702,8 +742,8 @@ fn h2_block(
 }
 
 /// Turns a raw HTTP/1 request into HTTP/2 fields and its body: `:method`, `:scheme`,
-/// `:authority` (the `Host` value if present, else `authority`), `:path`, then every other
-/// header in order, byte for byte (`Host` removed).
+/// `:authority` (the first `Host` value if present, else `authority`), `:path`, then every other
+/// header in order, byte for byte (only the first `Host`, promoted to `:authority`, is omitted).
 #[allow(clippy::type_complexity)]
 pub fn h1_to_h2_fields(
     raw: &[u8],
@@ -712,13 +752,36 @@ pub fn h1_to_h2_fields(
 ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>), WireError> {
     let (start, headers, body_at) = split_message(raw)
         .ok_or_else(|| WireError::Protocol("request has no blank line ending its head".into()))?;
-    let mut parts = start.split(|&b| b == b' ').filter(|p| !p.is_empty());
-    let method = parts
-        .next()
-        .ok_or_else(|| WireError::Protocol("empty request line".into()))?;
-    let target = parts
-        .next()
-        .ok_or_else(|| WireError::Protocol("request line has no target".into()))?;
+    fn trim_leading_spaces(mut s: &[u8]) -> &[u8] {
+        while let Some(rest) = s.strip_prefix(b" ") {
+            s = rest;
+        }
+        s
+    }
+    let line = trim_leading_spaces(start);
+    if line.is_empty() {
+        return Err(WireError::Protocol("empty request line".into()));
+    }
+    let Some(sp) = line.iter().position(|&b| b == b' ') else {
+        return Err(WireError::Protocol("request line has no target".into()));
+    };
+    let method = &line[..sp];
+    let rest = trim_leading_spaces(&line[sp..]);
+    if rest.is_empty() {
+        return Err(WireError::Protocol("request line has no target".into()));
+    }
+    let rest_end = rest.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+    let rest_trimmed = &rest[..rest_end];
+    let target = match rest_trimmed.iter().rposition(|&b| b == b' ') {
+        Some(last_sp)
+            if rest_trimmed[last_sp + 1..]
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"HTTP/")) =>
+        {
+            &rest_trimmed[..last_sp]
+        }
+        _ => rest,
+    };
     // Absolute-form targets keep only their path and query. Only match a valid scheme prefix
     // (RFC 3986 §3.1) so origin-form paths with `://` in query parameters are not corrupted.
     let scheme_end = target.windows(3).position(|w| w == b"://").filter(|&i| {
@@ -753,8 +816,10 @@ pub fn h1_to_h2_fields(
         (b":authority".to_vec(), host),
         (b":path".to_vec(), path),
     ];
+    let mut skipped_host = false;
     for (n, v) in headers {
-        if n.eq_ignore_ascii_case(b"host") {
+        if !skipped_host && n.eq_ignore_ascii_case(b"host") {
+            skipped_host = true;
             continue;
         }
         fields.push((n.to_vec(), v.to_vec()));
@@ -851,5 +916,138 @@ mod tests {
         let (fields, _) = h1_to_h2_fields(raw, "http", "x.test:8080").unwrap();
         assert_eq!(fields[2].1, b"x.test:8080");
         assert_eq!(fields[3].1, b"/p");
+    }
+
+    #[test]
+    fn h1_to_h2_preserves_spaces_in_target() {
+        let raw = b"GET /search?q=1 OR 1=1 HTTP/1.1\r\nHost: h.test\r\n\r\n";
+        let (fields, _) = h1_to_h2_fields(raw, "https", "fallback").unwrap();
+        assert_eq!(fields[0], (b":method".to_vec(), b"GET".to_vec()));
+        assert_eq!(
+            fields[3],
+            (b":path".to_vec(), b"/search?q=1 OR 1=1".to_vec())
+        );
+
+        // Case-insensitive HTTP/ version token and leading/consecutive spaces around method.
+        let raw = b"  POST   /a  b  c http/1.0\r\nHost: h.test\r\n\r\n";
+        let (fields, _) = h1_to_h2_fields(raw, "https", "fallback").unwrap();
+        assert_eq!(fields[0].1, b"POST");
+        assert_eq!(fields[3].1, b"/a  b  c");
+
+        // Missing HTTP version keeps the entire rest as target verbatim.
+        let raw = b"GET /search?q=1 OR 1=1\r\nHost: h.test\r\n\r\n";
+        let (fields, _) = h1_to_h2_fields(raw, "https", "fallback").unwrap();
+        assert_eq!(fields[3].1, b"/search?q=1 OR 1=1");
+
+        // Absolute-form target with spaces preserves spaces in path/query.
+        let raw = b"GET http://x.test/search?q=1 OR 1=1 HTTP/1.1\r\n\r\n";
+        let (fields, _) = h1_to_h2_fields(raw, "http", "x.test").unwrap();
+        assert_eq!(fields[3].1, b"/search?q=1 OR 1=1");
+
+        // Empty or targetless request lines still error.
+        assert!(h1_to_h2_fields(b"   \r\n\r\n", "http", "h").is_err());
+        assert!(h1_to_h2_fields(b"GET\r\n\r\n", "http", "h").is_err());
+        assert!(h1_to_h2_fields(b"GET   \r\n\r\n", "http", "h").is_err());
+    }
+
+    #[test]
+    fn h1_to_h2_preserves_duplicate_host_headers() {
+        let raw = b"GET / HTTP/1.1\r\nHost: target.test\r\nX-Mid: 1\r\nHost: evil.test\r\nhost: third.test\r\n\r\n";
+        let (fields, _) = h1_to_h2_fields(raw, "https", "fallback").unwrap();
+        assert_eq!(
+            fields,
+            vec![
+                (b":method".to_vec(), b"GET".to_vec()),
+                (b":scheme".to_vec(), b"https".to_vec()),
+                (b":authority".to_vec(), b"target.test".to_vec()),
+                (b":path".to_vec(), b"/".to_vec()),
+                (b"X-Mid".to_vec(), b"1".to_vec()),
+                (b"Host".to_vec(), b"evil.test".to_vec()),
+                (b"host".to_vec(), b"third.test".to_vec()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_h1_propagates_decompression_truncation() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct DuplexIo(tokio::io::DuplexStream);
+        impl tokio::io::AsyncRead for DuplexIo {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+        impl tokio::io::AsyncWrite for DuplexIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+        impl kage_engine::UpstreamIo for DuplexIo {}
+
+        let text: Vec<u8> = (0..)
+            .flat_map(|i: u32| format!("line {i} of a long text body {}\n", i * 7919).into_bytes())
+            .take(256 << 10)
+            .collect();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&text).unwrap();
+        let mut raw_gz = gz.finish().unwrap();
+        raw_gz.truncate(4096);
+
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            raw_gz.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&raw_gz);
+
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 1024];
+            let _ = server.read(&mut req_buf).await.unwrap();
+            server.write_all(&response).await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+
+        let io: BoxUpstreamIo = Box::new(DuplexIo(client));
+        let resp = send_h1(
+            io,
+            b"GET / HTTP/1.1\r\nHost: h.test\r\n\r\n",
+            false,
+            Duration::from_secs(5),
+            1 << 20,
+        )
+        .await
+        .unwrap();
+        server_task.await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(resp.decoded);
+        assert!(
+            resp.truncated,
+            "partial prefix from truncated gzip must set truncated=true"
+        );
+        assert!(!resp.body.is_empty());
+        assert!(text.starts_with(&resp.body));
     }
 }

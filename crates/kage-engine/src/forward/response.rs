@@ -117,9 +117,30 @@ pub(crate) fn build_client_response(
             // Preserve HTTP/2 and chunked HTTP/1.1 trailers (e.g. gRPC grpc-status).
             // Drop Content-Length on HTTP/1.1 so hyper uses chunked encoding for trailers.
             resp.header.del("Transfer-Encoding");
+            let body_len = bytes.len();
             let body = full_body_with_trailers(bytes, buffered_trailers);
             if multiplexed {
-                body
+                if resp.header.has("Content-Length") {
+                    let typed = resp
+                        .keep_length
+                        .then(|| resp.header.values("Content-Length").first())
+                        .flatten()
+                        .and_then(|v| String::from_utf8_lossy(v).trim().parse::<u64>().ok());
+                    match typed {
+                        Some(n) => {
+                            resp.header
+                                .set("Content-Length", n.to_string().into_bytes());
+                            unsized_body(body)
+                        }
+                        None => {
+                            resp.header
+                                .set("Content-Length", body_len.to_string().into_bytes());
+                            body
+                        }
+                    }
+                } else {
+                    body
+                }
             } else {
                 resp.header.del("Content-Length");
                 unsized_body(body)
@@ -301,5 +322,71 @@ mod tests {
         assert!(out.contains("trailer: x-checksum\r\n"), "{out}");
         assert!(!out.contains("content-length"), "{out}");
         assert!(out.ends_with("0\r\nx-checksum: 1\r\n\r\n"), "{out}");
+    }
+
+    #[test]
+    fn multiplexed_trailers_recompute_stale_content_length_and_honor_keep_length() {
+        use hyper::body::Body as _;
+
+        let make_resp = |cl: Option<&str>, keep_length: bool, body: &[u8]| {
+            let mut h = Headers::new();
+            if let Some(cl) = cl {
+                h.set("Content-Length", cl.as_bytes().to_vec());
+            }
+            let mut resp = FlowResponse::with_body(200, h, body.to_vec());
+            let mut t = Headers::new();
+            t.set("grpc-status", b"0".to_vec());
+            resp.trailers = Some(t);
+            resp.keep_length = keep_length;
+            resp
+        };
+
+        for ver in [Version::HTTP_2, Version::HTTP_3] {
+            // Addon mutated body length without removing Content-Length -> updated to actual len.
+            let out = build_client_response(
+                "POST",
+                make_resp(Some("5"), false, b"hello world"),
+                None,
+                None,
+                None,
+                ver,
+            );
+            assert_eq!(out.headers()[http::header::CONTENT_LENGTH], "11");
+            assert_eq!(out.body().size_hint().exact(), Some(11));
+
+            // Response without Content-Length (e.g. standard gRPC) stays without Content-Length.
+            let out = build_client_response(
+                "POST",
+                make_resp(None, false, b"hello"),
+                None,
+                None,
+                None,
+                ver,
+            );
+            assert!(out.headers().get(http::header::CONTENT_LENGTH).is_none());
+
+            // Explicit keep_length keeps typed Content-Length and sends body unsized.
+            let out = build_client_response(
+                "POST",
+                make_resp(Some("3"), true, b"abcdef"),
+                None,
+                None,
+                None,
+                ver,
+            );
+            assert_eq!(out.headers()[http::header::CONTENT_LENGTH], "3");
+            assert_eq!(out.body().size_hint().exact(), None);
+
+            // Unparsable keep_length falls back to recomputed body length.
+            let out = build_client_response(
+                "POST",
+                make_resp(Some("abc"), true, b"abcdef"),
+                None,
+                None,
+                None,
+                ver,
+            );
+            assert_eq!(out.headers()[http::header::CONTENT_LENGTH], "6");
+        }
     }
 }

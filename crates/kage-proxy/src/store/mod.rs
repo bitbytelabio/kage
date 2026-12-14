@@ -13,6 +13,8 @@ mod views;
 mod write;
 mod writer;
 
+#[allow(unused_imports)]
+pub(crate) use agent::head_header;
 pub use agent::{
     BlobLocation, BodyRead, BodySide, ExchangeParts, IssueQuery, IssueRow, ListPage, NewHost,
     NewIssue, ScopeAuditRow, StoredEvent, severity_rank,
@@ -39,7 +41,7 @@ pub(crate) use views::{
 };
 pub(crate) use write::{
     INSERT_EXCHANGE_SQL, RecordMeta, StoredBody, StoredFp, WriteLock, WriteLockGuard,
-    clear_replaced_exchange, sha256_hex,
+    clear_replaced_exchange, head_proto, sha256_hex,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -116,7 +118,7 @@ pub struct Traffic {
     pub(crate) tcp_reverse: Mutex<Vec<Arc<crate::listener::tcp_reverse::TcpReverseServer>>>,
     pub(crate) reverse: Mutex<Vec<crate::net_rules::ReverseServer>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) tun: Mutex<Option<Arc<crate::listener::tun::TunServer>>>,
+    pub(crate) tun: Mutex<crate::listener::tun::TunSlot>,
     #[cfg(target_os = "linux")]
     pub(crate) local: crate::listener::local::LocalServers,
     pub(crate) quic_reverse: Mutex<Option<Arc<crate::listener::quic_reverse::QuicReverseServer>>>,
@@ -137,6 +139,8 @@ pub struct Traffic {
     pub(crate) scope: ArcSwapOption<agent::ScopeState>,
     /// Live WebSockets by recorded exchange id (see `ws_live`).
     pub(crate) ws_live: Mutex<HashMap<String, crate::ws_live::LiveWs>>,
+    /// Cancelled by [`Traffic::close`] to stop owned `ws_open` tasks and reject late inserts.
+    pub(crate) ws_stop: tokio_util::sync::CancellationToken,
     /// Operator network rules (passthrough lists, upstream routes).
     pub(crate) net: RwLock<crate::net_rules::NetRules>,
     /// Proxied traffic is recorded ([`Traffic::set_capture`]); tool traffic always is.
@@ -279,7 +283,7 @@ impl Traffic {
             tcp_reverse: Mutex::new(Vec::new()),
             reverse: Mutex::new(Vec::new()),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            tun: Mutex::new(None),
+            tun: Mutex::new(crate::listener::tun::TunSlot::Stopped),
             #[cfg(target_os = "linux")]
             local: Mutex::new(HashMap::new()),
             quic_reverse: Mutex::new(None),
@@ -295,6 +299,7 @@ impl Traffic {
             sessions: Arc::new(kage_session::Registry::new()),
             scope: ArcSwapOption::empty(),
             ws_live: Mutex::new(HashMap::new()),
+            ws_stop: tokio_util::sync::CancellationToken::new(),
             net: RwLock::new(crate::net_rules::NetRules::default()),
             capture: std::sync::atomic::AtomicBool::new(true),
         });
@@ -480,6 +485,15 @@ impl Traffic {
         // Release held flows and hold no new ones.
         self.intercept.set_config(InterceptConfig::default());
         self.proxy.close();
+        // Cancel, drain, and abort owned `ws_open` tasks before closing SQLite.
+        let live_ws: Vec<crate::ws_live::LiveWs> = {
+            let mut g = self.ws_live.lock().unwrap_or_else(|e| e.into_inner());
+            self.ws_stop.cancel();
+            g.drain().map(|(_, v)| v).collect()
+        };
+        for ws in live_ws {
+            ws.shutdown();
+        }
         if let Some(srv) = self.socks.lock().unwrap_or_else(|e| e.into_inner()).take() {
             srv.close();
         }
@@ -511,7 +525,12 @@ impl Traffic {
             srv.close();
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(tun) = self.tun.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(tun) = self
+            .tun
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_running()
+        {
             tun.close();
         }
         #[cfg(target_os = "linux")]

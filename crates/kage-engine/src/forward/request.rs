@@ -137,17 +137,21 @@ pub(super) fn build_outgoing_request(
                 }
                 None => req.url.clone(),
             }
-        } else if req.url.path_and_query().is_some_and(|p| p.as_str() == "*") {
-            // OPTIONS * on HTTP/2: preserve asterisk path and pass authority via Host header.
-            http::Uri::from_static("*")
         } else {
             let mut parts = req.url.clone().into_parts();
             parts.scheme = Some(Scheme::HTTPS);
-            if parts.authority.is_none()
-                && !host_str.is_empty()
-                && let Ok(auth) = host_str.parse::<Authority>()
-            {
-                parts.authority = Some(auth);
+            if parts.authority.is_none() {
+                let auth = (!host_str.is_empty())
+                    .then(|| host_str.parse::<Authority>().ok())
+                    .flatten()
+                    .or_else(|| {
+                        (!req.raw.host.is_empty())
+                            .then(|| req.raw.host.parse::<Authority>().ok())
+                            .flatten()
+                    });
+                if let Some(auth) = auth {
+                    parts.authority = Some(auth);
+                }
             }
             if parts.path_and_query.is_none() {
                 parts.path_and_query = Some(PathAndQuery::from_static("/"));
@@ -184,8 +188,9 @@ pub(super) fn build_outgoing_request(
         .uri()
         .path_and_query()
         .is_some_and(|p| p.as_str() == "*");
+    let uri_has_authority = out_req.uri().authority().is_some();
     let headers = out_req.headers_mut();
-    if (!use_h2 || is_asterisk_uri)
+    if (!use_h2 || (is_asterisk_uri && !uri_has_authority))
         && !host_str.is_empty()
         && let Ok(hv) = HeaderValue::from_str(host_str)
     {
@@ -210,10 +215,12 @@ pub(super) fn build_outgoing_request(
 
     // For buffered bodies on POST/PUT/PATCH, ensure Content-Length is set (even if 0); it keeps
     // the client's position when the client sent one. Skip Content-Length on HTTP/1.1 when
-    // request trailers are present so hyper uses chunked encoding.
+    // request trailers are present so hyper uses chunked encoding (taking precedence over
+    // keep_length).
     // An Intercept edit may keep the Content-Length it typed.
+    let h1_req_trailers = has_req_trailers && !use_h2;
     let typed_length = match req.header.values("Content-Length").first() {
-        Some(v) if req.keep_length => {
+        Some(v) if req.keep_length && !h1_req_trailers => {
             let text = String::from_utf8_lossy(v);
             let n: u64 = text.trim().parse().map_err(|_| {
                 ProxyError::Other(format!("Content-Length {text:?} is not a number"))
@@ -225,7 +232,7 @@ pub(super) fn build_outgoing_request(
     let content_length = typed_length.or_else(|| {
         exact_len
             .filter(|&exact| {
-                !(has_req_trailers && !use_h2)
+                !h1_req_trailers
                     && (exact > 0 || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH"))
             })
             .and_then(|exact| HeaderValue::from_str(&exact.to_string()).ok())
@@ -274,7 +281,11 @@ pub(super) fn build_outgoing_request(
     if let Some(cl) = content_length.filter(|_| content_length_pending) {
         headers.insert(http::header::CONTENT_LENGTH, cl);
     }
-    if has_req_trailers && !use_h2 {
+    if h1_req_trailers {
+        headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
         declare_trailers(
             headers,
             req.trailers.iter().flat_map(|t| t.iter().map(|(k, _)| k)),
@@ -726,5 +737,183 @@ mod tests {
         let out = build_outgoing_request(&req, body, Version::HTTP_2).expect("request");
         assert_eq!(out.headers()[http::header::CONTENT_LENGTH], "5");
         assert!(out.headers().get(http::header::TRAILER).is_none());
+    }
+
+    #[test]
+    fn http1_get_head_and_keep_length_trailers_send_chunked_on_wire() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            for (method, keep_length, payload) in [
+                ("GET", false, b"hello".as_slice()),
+                ("HEAD", false, b"".as_slice()),
+                ("POST", true, b"hello".as_slice()),
+            ] {
+                let mut req = flow("http://a.example/x", "a.example");
+                req.method = method.to_owned();
+                if keep_length {
+                    req.header.set("Content-Length", b"5".to_vec());
+                    req.keep_length = true;
+                }
+                let mut trailers = Headers::new();
+                trailers.set("x-checksum", b"1".to_vec());
+                let body =
+                    full_body_with_trailers(payload.to_vec(), Some(trailers.to_http_headers()));
+                req.trailers = Some(trailers);
+                let out = build_outgoing_request(&req, body, Version::HTTP_11).expect("request");
+                assert!(
+                    out.headers().get(http::header::CONTENT_LENGTH).is_none(),
+                    "{method}: unexpected Content-Length"
+                );
+                assert_eq!(
+                    out.headers()[http::header::TRANSFER_ENCODING],
+                    "chunked",
+                    "{method}: missing Transfer-Encoding: chunked"
+                );
+                assert_eq!(out.headers()[http::header::TRAILER], "x-checksum");
+
+                let (client_io, mut server_io) = tokio::io::duplex(1 << 16);
+                let server = tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = server_io.read(&mut buf).await.expect("read wire");
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.ends_with(b"0\r\nx-checksum: 1\r\n\r\n") {
+                            server_io
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                .await
+                                .expect("write resp");
+                            break;
+                        }
+                    }
+                    String::from_utf8(raw).expect("utf-8")
+                });
+
+                let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+                    .handshake(TokioIo::new(client_io))
+                    .await
+                    .expect("h1 handshake");
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let resp = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    sender.send_request(out),
+                )
+                .await
+                .expect("send in time")
+                .expect("send ok");
+                assert_eq!(resp.status(), 200);
+                let wire = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+                    .await
+                    .expect("server in time")
+                    .expect("server join");
+                conn_task.abort();
+
+                let low = wire.to_ascii_lowercase();
+                assert_eq!(
+                    low.matches("transfer-encoding: chunked\r\n").count(),
+                    1,
+                    "{method}: {wire}"
+                );
+                assert!(!low.contains("content-length:"), "{method}: {wire}");
+                assert!(low.contains("trailer: x-checksum\r\n"), "{method}: {wire}");
+                assert!(
+                    low.ends_with("0\r\nx-checksum: 1\r\n\r\n"),
+                    "{method}: {wire}"
+                );
+                if !payload.is_empty() {
+                    assert!(wire.contains("5\r\nhello\r\n"), "{method}: {wire}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn options_asterisk_populates_h2_scheme_and_authority_without_duplicate_host() {
+        let mut req = flow("*", "a.example");
+        req.method = "OPTIONS".to_owned();
+        for ver in [Version::HTTP_2, Version::HTTP_3] {
+            let out = build(&req, ver);
+            assert_eq!(out.uri().scheme_str(), Some("https"));
+            assert_eq!(
+                out.uri().authority().map(Authority::as_str),
+                Some("a.example")
+            );
+            assert_eq!(
+                out.uri().path_and_query().map(PathAndQuery::as_str),
+                Some("*")
+            );
+            assert!(out.headers().get(http::header::HOST).is_none());
+        }
+
+        // Invalid pentest Host edit on scheme-less `*`: falls back to raw.host for :authority
+        // and emits literal Host header.
+        let mut edited = flow("*", "a.example");
+        edited.method = "OPTIONS".to_owned();
+        edited.header.set("Host", b"evil.example/x".to_vec());
+        let out = build(&edited, Version::HTTP_2);
+        assert_eq!(out.uri().scheme_str(), Some("https"));
+        assert_eq!(
+            out.uri().authority().map(Authority::as_str),
+            Some("a.example")
+        );
+        assert_eq!(
+            out.uri().path_and_query().map(PathAndQuery::as_str),
+            Some("*")
+        );
+        assert_eq!(out.headers()[http::header::HOST], "evil.example/x");
+
+        // Verify hyper HTTP/2 client + server accept the built `OPTIONS *` request end-to-end.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            use hyper::service::service_fn;
+            use hyper_util::rt::TokioExecutor;
+            use std::convert::Infallible;
+
+            let (client_io, server_io) = tokio::io::duplex(1 << 16);
+            let server = tokio::spawn(async move {
+                let svc = service_fn(|r: Request<hyper::body::Incoming>| async move {
+                    assert_eq!(r.method(), Method::OPTIONS);
+                    assert_eq!(r.uri().scheme_str(), Some("https"));
+                    assert_eq!(
+                        r.uri().authority().map(Authority::as_str),
+                        Some("a.example")
+                    );
+                    assert_eq!(
+                        r.uri().path_and_query().map(PathAndQuery::as_str),
+                        Some("*")
+                    );
+                    Ok::<_, Infallible>(Response::new(crate::forward::empty_body()))
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(server_io), svc)
+                    .await;
+            });
+            let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .handshake(TokioIo::new(client_io))
+                .await
+                .expect("h2 handshake");
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let out = build(&req, Version::HTTP_2);
+            let resp = sender.send_request(out).await.expect("h2 OPTIONS * ok");
+            assert_eq!(resp.status(), 200);
+            drop(sender);
+            conn_task.abort();
+            server.abort();
+        });
     }
 }

@@ -270,12 +270,25 @@ pub fn text_encode(frames: &[u8]) -> String {
 /// Decodes a `-text` body; each 4-character group decodes alone, so `=` padding between
 /// separately encoded frames is accepted.
 pub fn text_decode(body: &[u8]) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = body
+    text_decode_with(body, false)
+}
+
+/// [`text_decode`] that drops trailing base64 bytes past the last 4-character boundary of a
+/// truncated body.
+pub fn text_decode_partial(body: &[u8]) -> Result<Vec<u8>, String> {
+    text_decode_with(body, true)
+}
+
+fn text_decode_with(body: &[u8], partial: bool) -> Result<Vec<u8>, String> {
+    let mut clean: Vec<u8> = body
         .iter()
         .copied()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if !clean.len().is_multiple_of(4) {
+    if partial {
+        let len = clean.len();
+        clean.truncate(len - (len % 4));
+    } else if !clean.len().is_multiple_of(4) {
         return Err("invalid grpc-web-text body: length is not a multiple of 4".into());
     }
     let mut out = Vec::with_capacity(clean.len() / 4 * 3);
@@ -422,5 +435,20 @@ mod tests {
         let (msgs, trailers) = decode_frames(&raw, None).unwrap();
         assert_eq!(msgs, vec![vec![1, 2]]);
         assert_eq!(trailers[0].1, "0");
+    }
+
+    #[test]
+    fn text_decode_partial_salvages_complete_frames_after_non_mod4_cut() {
+        let first = encode_frames(&[vec![1, 2, 3]]);
+        let second = encode_frames(&[vec![4, 5, 6, 7, 8]]);
+        let full = format!("{}\n{}", text_encode(&first), text_encode(&second));
+        // Cut inside the second frame's base64 off a 4-byte boundary.
+        let cut = &full.as_bytes()[..text_encode(&first).len() + 4]; // '\n' + 3 base64 chars
+        assert!(text_decode(cut).is_err());
+        let raw = text_decode_partial(cut).unwrap();
+        let (msgs, trailers) = decode_frames_partial(&raw, None).unwrap();
+        assert_eq!(msgs, vec![vec![1, 2, 3]]);
+        assert!(trailers.is_empty());
+        assert_eq!(text_decode_partial(b"ab").unwrap(), Vec::<u8>::new());
     }
 }

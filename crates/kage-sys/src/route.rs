@@ -2,11 +2,15 @@
 //! traffic leaves through it even when a route sends the destination into a TUN device.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 
 use nix::libc;
+
+fn is_routable_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local()
+}
 
 /// Index of the interface that owns this host's default-route IPv4 source address, or the
 /// first active non-loopback non-TUN IPv4 interface in airgapped/private labs.
@@ -75,9 +79,7 @@ pub fn default_ipv4_ifindex_excluding(exclude_iface: Option<&str>) -> io::Result
             .address
             .as_ref()
             .and_then(|a| a.as_sockaddr_in())
-            .is_some_and(|a| {
-                !a.ip().is_loopback() && !a.ip().is_unspecified() && !a.ip().is_link_local()
-            });
+            .is_some_and(|a| is_routable_ipv4(a.ip()));
         if active
             && has_v4
             && let Some(idx) = ifindex_of(name)
@@ -107,7 +109,7 @@ pub fn ifindex_usable(idx: NonZeroU32) -> bool {
                 .address
                 .as_ref()
                 .and_then(|a| a.as_sockaddr_in())
-                .is_some_and(|a| !a.ip().is_loopback() && !a.ip().is_unspecified())
+                .is_some_and(|a| is_routable_ipv4(a.ip()))
     })
 }
 
@@ -140,6 +142,25 @@ mod tests {
     use std::os::fd::AsFd as _;
 
     use super::*;
+
+    #[test]
+    fn routable_ipv4_rejects_loopback_unspecified_and_link_local() {
+        assert!(!is_routable_ipv4(Ipv4Addr::LOCALHOST));
+        assert!(!is_routable_ipv4(Ipv4Addr::new(127, 1, 2, 3)));
+        assert!(!is_routable_ipv4(Ipv4Addr::UNSPECIFIED));
+        assert!(!is_routable_ipv4(Ipv4Addr::new(169, 254, 0, 1)));
+        assert!(!is_routable_ipv4(Ipv4Addr::new(169, 254, 255, 254)));
+        assert!(is_routable_ipv4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(is_routable_ipv4(Ipv4Addr::new(172, 16, 0, 1)));
+        assert!(is_routable_ipv4(Ipv4Addr::new(192, 168, 1, 10)));
+        assert!(is_routable_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
+
+        if let Ok(lo) = nix::net::if_::if_nametoindex("lo0")
+            && let Some(idx) = NonZeroU32::new(lo)
+        {
+            assert!(!ifindex_usable(idx));
+        }
+    }
 
     #[test]
     fn binds_a_socket_to_the_default_interface() {

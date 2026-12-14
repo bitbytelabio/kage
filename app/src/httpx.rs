@@ -78,11 +78,17 @@ fn wire(text: &str, update_length: bool) -> (String, Vec<Span>) {
         }
         src += line.len() + 1;
     }
-    let length = update_length.then(|| format!("Content-Length: {}", body.len()));
+    let has_te = lines
+        .iter()
+        .skip(1)
+        .any(|(_, l)| is_header(l, "transfer-encoding"));
+    let length = (update_length && !has_te).then(|| format!("Content-Length: {}", body.len()));
     let rewrite = length.as_ref().and_then(|_| {
         lines
             .iter()
+            .skip(1)
             .position(|(_, l)| is_header(l, "content-length"))
+            .map(|i| i + 1)
     });
     let mut out = String::with_capacity(text.len() + 32);
     let mut spans = Vec::with_capacity(lines.len() + 1);
@@ -295,8 +301,14 @@ pub(super) fn snippet(text: &str, url: &str, kind: Snippet, update_length: bool)
             out.push_str("}\n");
             let data = if parsed.body.is_empty() {
                 String::new()
-            } else {
+            } else if parsed.body.is_ascii() {
                 out.push_str(&format!("data = {}\n", json(&parsed.body)));
+                ", data=data".to_owned()
+            } else {
+                out.push_str(&format!(
+                    "data = {}.encode(\"utf-8\")\n",
+                    json(&parsed.body)
+                ));
                 ", data=data".to_owned()
             };
             out.push_str(&format!(
@@ -1001,9 +1013,22 @@ mod tests {
             to_wire_with("POST / HTTP/1.1\ncontent-length: 99\n\nhello", false),
             "POST / HTTP/1.1\r\ncontent-length: 99\r\n\r\nhello"
         );
+        assert!(to_wire_with("POST / HTTP/1.1\n\nabc", false) == "POST / HTTP/1.1\r\n\r\nabc");
+    }
+
+    #[test]
+    fn transfer_encoding_skips_content_length_updates() {
+        let chunked =
+            "POST / HTTP/1.1\nHost: a.test\nTransfer-Encoding: chunked\n\n5\r\nhello\r\n0\r\n\r\n";
         assert_eq!(
-            to_wire_with("POST / HTTP/1.1\n\nabc", false),
-            "POST / HTTP/1.1\r\n\r\nabc"
+            to_wire_with(chunked, true),
+            "POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        );
+        // Existing Content-Length alongside case-variant Transfer-Encoding is also left verbatim.
+        let both = "POST / HTTP/1.1\ntransfer-encoding: chunked\nContent-Length: 99\n\n0\r\n\r\n";
+        assert_eq!(
+            to_wire_with(both, true),
+            "POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\nContent-Length: 99\r\n\r\n0\r\n\r\n"
         );
     }
 
@@ -1104,6 +1129,28 @@ mod tests {
             "{python}"
         );
         assert!(python.contains("    \"X-Latin\": \"café\",\n"), "{python}");
+        let utf8_body = snippet(
+            "POST / HTTP/1.1\nHost: a.test\n\n{\"name\":\"Nguyễn\",\"city\":\"café\"}",
+            "http://a.test/",
+            Snippet::Python,
+            true,
+        );
+        assert!(
+            utf8_body.contains(
+                "data = \"{\\\"name\\\":\\\"Nguyễn\\\",\\\"city\\\":\\\"café\\\"}\".encode(\"utf-8\")\n"
+            ),
+            "{utf8_body}"
+        );
+        let latin1_body = snippet(
+            "POST / HTTP/1.1\nHost: a.test\n\ncafé",
+            "http://a.test/",
+            Snippet::Python,
+            true,
+        );
+        assert!(
+            latin1_body.contains("data = \"café\".encode(\"utf-8\")\n"),
+            "{latin1_body}"
+        );
     }
 
     #[test]

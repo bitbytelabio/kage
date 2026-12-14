@@ -52,6 +52,8 @@ struct DaemonTransport {
     timeout: Duration,
     /// The recorded exchange of the last request (proxy mode records it).
     exchange: std::sync::Mutex<Option<String>>,
+    /// The first non-runtime gate error (`budget`, `scope_blocked`, `usage`, `not_found`, `cancelled`).
+    gate_err: GateErr,
 }
 
 impl Transport for DaemonTransport {
@@ -60,6 +62,7 @@ impl Transport for DaemonTransport {
         req: HttpRequest,
     ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, String>> + Send + 'a>> {
         Box::pin(async move {
+            gate_tripped(&self.gate_err)?;
             let draft = Draft {
                 method: req.method,
                 url: req.url,
@@ -82,7 +85,7 @@ impl Transport for DaemonTransport {
             };
             let (r, _, _) = send_draft(&self.cx, draft, opts)
                 .await
-                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                .map_err(|e| gate_record(&self.gate_err, e))?;
             if !r.exchange_id.is_empty() {
                 *self.exchange.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(r.exchange_id.clone());
@@ -105,12 +108,27 @@ impl Transport for DaemonTransport {
     }
 }
 
+fn validate_persona(
+    sessions: &kage_session::Registry,
+    persona: Option<&str>,
+) -> Result<(), CallError> {
+    if let Some(p) = persona {
+        sessions
+            .snapshot(p)
+            .ok_or_else(|| CallError::not_found(format!("persona {p}")))?;
+    }
+    Ok(())
+}
+
 fn transport(cx: &Cx, a: &Args<'_>) -> Result<DaemonTransport, CallError> {
+    let persona = a.str("persona");
+    validate_persona(cx.d.traffic.sessions(), persona.as_deref())?;
     Ok(DaemonTransport {
         cx: cx.clone(),
-        persona: a.str("persona"),
+        persona,
         timeout: timeout_of(a)?,
         exchange: std::sync::Mutex::new(None),
+        gate_err: GateErr::default(),
     })
 }
 
@@ -159,6 +177,24 @@ fn descriptor_pool(cx: &Cx, path: &str) -> Result<DescriptorPool, CallError> {
     kage_api::grpc::schema::pool_from_file(&bytes).map_err(CallError::usage)
 }
 
+/// [`descriptor_pool`] off the async worker threads.
+async fn descriptor_pool_async(cx: &Cx, path: String) -> Result<DescriptorPool, CallError> {
+    let cx = cx.clone();
+    tokio::task::spawn_blocking(move || descriptor_pool(&cx, &path))
+        .await
+        .map_err(|e| CallError::runtime(e.to_string()))?
+}
+
+/// Offline `descriptor_set` inspection reads local files only; server reflection sends traffic.
+fn grpc_schema_effect(v: &Value) -> Effect {
+    let a = Args::new("grpc", v);
+    if a.str("endpoint").is_none() && a.str("descriptor_set").is_some() {
+        Effect::Reads
+    } else {
+        Effect::Sends
+    }
+}
+
 fn wire_of(a: &Args<'_>) -> Result<Wire, CallError> {
     Wire::from_str(&a.str_or("wire", "grpc")).map_err(CallError::usage)
 }
@@ -177,18 +213,28 @@ async fn admit_slot(cx: &Cx, endpoint: &str) -> Result<Admitted, CallError> {
 }
 
 /// Waits for `host`'s pace (the call's rate, else the configured one).
-async fn pace(cx: &Cx, host: &str) {
+async fn pace(cx: &Cx, host: &str) -> Result<(), CallError> {
+    let rps = cx
+        .rps
+        .unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
+    pace_with(&cx.d.pacer, host, rps, cx.job.as_deref()).await
+}
+
+async fn pace_with(
+    pacer: &crate::pacer::Pacer,
+    host: &str,
+    rps: f64,
+    ctl: Option<&crate::jobs::JobCtl>,
+) -> Result<(), CallError> {
     if !host.is_empty() {
-        let rps = cx
-            .rps
-            .unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
-        cx.d.pacer.acquire(host, rps).await;
+        pacer.acquire_ctl(host, rps, ctl).await?;
     }
+    Ok(())
 }
 
 /// The host's pace, then [`admit_slot`]: a pacer wait never holds a pool slot.
 async fn admit(cx: &Cx, endpoint: &str) -> Result<Admitted, CallError> {
-    pace(cx, &host_of(endpoint)).await;
+    pace(cx, &host_of(endpoint)).await?;
     admit_slot(cx, endpoint).await
 }
 
@@ -211,8 +257,28 @@ fn check_reflection(cx: &Cx, endpoint: &str) -> Result<(), CallError> {
     Ok(())
 }
 
-/// The first gate error of a reflection session, kept whole (its code survives).
+/// The first gate error of a reflection or GraphQL session, kept whole (its code survives).
 type GateErr = Arc<std::sync::Mutex<Option<CallError>>>;
+
+/// Returns `Err` when a prior gate error already tripped `err`.
+fn gate_tripped(err: &GateErr) -> Result<(), String> {
+    if let Some(e) = err.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        return Err(format!("{}: {}", e.code, e.message));
+    }
+    Ok(())
+}
+
+/// Stores the first non-`"runtime"` `CallError` in `err` and formats it for `Transport`.
+fn gate_record(err: &GateErr, e: CallError) -> String {
+    let msg = format!("{}: {}", e.code, e.message);
+    if e.code != "runtime" {
+        let mut g = err.lock().unwrap_or_else(|p| p.into_inner());
+        if g.is_none() {
+            *g = Some(e);
+        }
+    }
+    msg
+}
 
 /// Bills and paces each reflection RPC to `host`; stops the session at the first budget error.
 /// With `prepaid`, the first RPC was billed (and paced) before the connection was dialed.
@@ -231,7 +297,11 @@ fn reflect_gate(cx: &Cx, host: String, err: GateErr, prepaid: bool) -> BeforeCal
                 *err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
                 return Err(m);
             }
-            pace(&cx, &host).await;
+            if let Err(e) = pace(&cx, &host).await {
+                let m = format!("{}: {}", e.code, e.message);
+                *err.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                return Err(m);
+            }
             Ok(())
         })
     })
@@ -331,7 +401,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let tr = GqlTransport::from_str(&a.str_or("transport", "post-json")).map_err(CallError::usage)?;
             let req = build_request(&url, &header_pairs(&a)?, tr, &[op]).map_err(CallError::usage)?;
             let t = transport(&cx, &a)?;
-            let reply = send(&t, req).await.map_err(CallError::runtime)?;
+            let reply = send(&t, req).await.map_err(|e| gate_or(&t.gate_err, e))?;
+            if let Some(e) = gate_err(&t.gate_err) {
+                return Err(e);
+            }
             let data = reply.json.as_ref().map(|j| j.get("data").cloned().unwrap_or_else(|| j.clone()));
             let mut out = json!({"status": reply.status, "data": data, "errors": reply.errors, "errors_truncated": reply.errors_truncated, "truncated": reply.truncated});
             if let Some(id) = t.exchange.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -359,7 +432,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let t = transport(&cx, &a)?;
             let out = kage_api::graphql::introspection::introspect(&t, &url, &header_pairs(&a)?)
                 .await
-                .map_err(CallError::runtime)?;
+                .map_err(|e| gate_or(&t.gate_err, e))?;
+            if let Some(e) = gate_err(&t.gate_err) {
+                return Err(e);
+            }
             let mut res = json!({"used": out.used, "attempts": out.attempts});
             if let Some(schema) = &out.schema {
                 res["summary"] = serde_json::to_value(kage_api::graphql::introspection::summarize(schema)).unwrap_or_default();
@@ -393,7 +469,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let t = transport(&cx, &a)?;
             let fp = kage_api::graphql::fingerprint::fingerprint(&t, &url, &header_pairs(&a)?)
                 .await
-                .map_err(CallError::runtime)?;
+                .map_err(|e| gate_or(&t.gate_err, e))?;
+            if let Some(e) = gate_err(&t.gate_err) {
+                return Err(e);
+            }
             serde_json::to_value(fp).map_err(|e| CallError::runtime(e.to_string()))
         },
     );
@@ -415,6 +494,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     ls_opts.extend_from_slice(grpc_common);
     r.register(
         FnDesc::new("grpc.ls", Effect::Sends)
+            .dynamic_effect(grpc_schema_effect)
             .takes_secrets()
             .doc("Services and methods through server reflection (each reflection RPC is paced, counted against the budget and recorded, origin api), or offline from a descriptor_set. Returns {services: [{name, methods}], recorded, schema}.")
             .opt_arg("endpoint", "string", "https://host:port")
@@ -425,7 +505,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let endpoint = match (a.str("endpoint"), a.str("descriptor_set")) {
                 (Some(e), None) => e,
                 (None, Some(path)) => {
-                    let pool = descriptor_pool(&cx, &path)?;
+                    let pool = descriptor_pool_async(&cx, path).await?;
                     let services: Vec<Value> = kage_api::grpc::schema::service_list(&pool, 50)
                         .into_iter()
                         .map(|(name, methods)| json!({"name": name, "methods": methods}))
@@ -518,16 +598,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let base = endpoint.trim_end_matches('/');
             let slash = if path.starts_with('/') { "" } else { "/" };
             crate::egress::check_url(&cx, &format!("{base}{slash}{path}"))?;
-            let reflect = !a.bool("raw")? && a.str("descriptor_set").is_none();
+            let raw = a.bool("raw")?;
+            let descriptor_set = a.str("descriptor_set");
+            let reflect = !raw && descriptor_set.is_none();
             if reflect {
                 check_reflection(&cx, base)?;
             }
+            let preloaded_pool = match (raw, descriptor_set) {
+                (false, Some(path)) => Some(descriptor_pool_async(&cx, path).await?),
+                _ => None,
+            };
             super::http::spend_async(&cx, 1).await?;
             let (rpool, host, _slot) = admit(&cx, &endpoint).await?;
             let mut conn = grpc_conn(&cx, &a, &endpoint, wire).await?;
-            let pool = match (a.bool("raw")?, a.str("descriptor_set")) {
+            let pool = match (raw, preloaded_pool) {
                 (true, _) => None,
-                (false, Some(path)) => Some(descriptor_pool(&cx, &path)?),
+                (false, Some(pool)) => Some(pool),
                 (false, None) => {
                     let err = GateErr::default();
                     let mut refl = Reflector::new(&endpoint, wire, &metadata, timeout)
@@ -574,6 +660,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     describe_opts.extend_from_slice(grpc_common);
     r.register(
         FnDesc::new("grpc.describe", Effect::Sends)
+            .dynamic_effect(grpc_schema_effect)
             .takes_secrets()
             .doc("The proto of a symbol (service, pkg.Svc/Method, message or enum), from server reflection or a descriptor set. Each reflection RPC is paced, counted against the budget and recorded (origin api). Returns {symbol, proto, schema}.")
             .arg("symbol", "string", "service, pkg.Svc/Method, message or enum")
@@ -583,7 +670,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("grpc.describe", &v);
             let symbol = a.req_str("symbol")?;
             let (pool, source) = match (a.str("endpoint"), a.str("descriptor_set")) {
-                (None, Some(path)) => (descriptor_pool(&cx, &path)?, "descriptor_set"),
+                (None, Some(path)) => (descriptor_pool_async(&cx, path).await?, "descriptor_set"),
                 (Some(endpoint), None) => {
                     let wire = wire_of(&a)?;
                     let metadata = header_pairs(&a)?;
@@ -639,7 +726,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 _ => return Err(CallError::usage("one of base64 or hex is required")),
             };
             let pool = match (a.str("descriptor_set"), a.str("message_type")) {
-                (Some(path), _) => Some(descriptor_pool(&cx, &path)?),
+                (Some(path), _) => Some(descriptor_pool_async(&cx, path).await?),
                 (None, Some(_)) => return Err(CallError::usage("message_type requires descriptor_set")),
                 (None, None) => None,
             };
@@ -691,7 +778,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let t = transport(&cx, &a)?;
             let out = kage_api::graphql::recover::recover(&t, &url, &header_pairs(&a)?, &cfg)
                 .await
-                .map_err(CallError::runtime)?;
+                .map_err(|e| gate_or(&t.gate_err, e))?;
+            if let Some(e) = gate_err(&t.gate_err) {
+                return Err(e);
+            }
             Ok(json!({
                 "roots": out.roots,
                 "requests_used": out.requests_used,
@@ -703,4 +793,253 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }))
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct GatedMockTransport {
+        gate_err: GateErr,
+        calls: AtomicUsize,
+        fail_at: usize,
+        err: CallError,
+        body: &'static [u8],
+    }
+
+    impl Transport for GatedMockTransport {
+        fn send<'a>(
+            &'a self,
+            _req: HttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, String>> + Send + 'a>> {
+            Box::pin(async move {
+                gate_tripped(&self.gate_err)?;
+                let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= self.fail_at {
+                    return Err(gate_record(&self.gate_err, self.err.clone()));
+                }
+                Ok(HttpResponse {
+                    status: 400,
+                    headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                    body: self.body.to_vec(),
+                    trailers: Vec::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn grpc_ls_and_describe_effect_is_reads_only_for_offline_descriptor_set() {
+        let mut r = Registry::new();
+        register(&mut r);
+        for name in ["grpc.ls", "grpc.describe"] {
+            let desc = r.get(name).expect("registered");
+            assert_eq!(
+                desc.effect_of(&json!({"descriptor_set": "schema.pb"})),
+                Effect::Reads,
+                "{name} offline descriptor_set"
+            );
+            assert_eq!(
+                desc.effect_of(&json!({"endpoint": "", "descriptor_set": "schema.pb"})),
+                Effect::Reads,
+                "{name} empty endpoint + descriptor_set"
+            );
+            assert_eq!(
+                desc.effect_of(&json!({"endpoint": "https://h:443"})),
+                Effect::Sends,
+                "{name} remote endpoint"
+            );
+            assert_eq!(
+                desc.effect_of(
+                    &json!({"endpoint": "https://h:443", "descriptor_set": "schema.pb"})
+                ),
+                Effect::Sends,
+                "{name} both endpoint and descriptor_set"
+            );
+            assert_eq!(
+                desc.effect_of(&json!({})),
+                Effect::Sends,
+                "{name} neither arg"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_persona_rejects_missing_and_accepts_registered() {
+        let reg = kage_session::Registry::new();
+        assert!(validate_persona(&reg, None).is_ok());
+        let err = validate_persona(&reg, Some("ghost")).expect_err("unknown persona");
+        assert_eq!(err.code, "not_found");
+        assert_eq!(err.message, "persona ghost");
+        reg.upsert(kage_session::Persona {
+            key: "alice".to_owned(),
+            ..kage_session::Persona::default()
+        });
+        assert!(validate_persona(&reg, Some("alice")).is_ok());
+    }
+
+    #[test]
+    fn gate_err_preserves_first_non_runtime_and_ignores_runtime() {
+        let gate = GateErr::default();
+        assert!(gate_tripped(&gate).is_ok());
+        assert_eq!(
+            gate_record(&gate, CallError::runtime("transient")),
+            "runtime: transient"
+        );
+        assert!(gate_tripped(&gate).is_ok());
+        assert_eq!(
+            gate_or(&gate, "boom".to_owned()),
+            CallError::runtime("boom")
+        );
+
+        for e in [
+            CallError::budget("out of requests"),
+            CallError::new("scope_blocked", "blocked host", kage_rpc::exit::DAEMON),
+            CallError::usage("bad arg"),
+            CallError::not_found("persona x"),
+            CallError::new("cancelled", "job 1 cancelled", kage_rpc::exit::CANCELLED),
+        ] {
+            let g = GateErr::default();
+            let msg = gate_record(&g, e.clone());
+            assert!(msg.starts_with(&format!("{}: ", e.code)));
+            assert!(gate_tripped(&g).is_err());
+            // A subsequent error must not overwrite the first recorded gate error.
+            let _ = gate_record(&g, CallError::usage("second"));
+            assert_eq!(gate_or(&g, "fallback".to_owned()), e);
+        }
+    }
+
+    #[tokio::test]
+    async fn graphql_gate_err_short_circuits_and_surfaces_mid_run_budget_errors() {
+        const DISABLED: &[u8] = br#"{"errors":[{"message":"introspection disabled"}]}"#;
+        const QUERY_ROOT: &[u8] =
+            br#"{"errors":[{"message":"Cannot query field \"IAmWrongField\" on type \"Query\"."}]}"#;
+
+        // graphql.query preserves CallError code via gate_or.
+        let t = GatedMockTransport {
+            gate_err: GateErr::default(),
+            calls: AtomicUsize::new(0),
+            fail_at: 1,
+            err: CallError::budget("request budget exhausted"),
+            body: DISABLED,
+        };
+        let req = build_request(
+            "https://t/graphql",
+            &[],
+            GqlTransport::PostJson,
+            &[Operation::new("{ __typename }")],
+        )
+        .expect("req");
+        let err = send(&t, req)
+            .await
+            .map_err(|e| gate_or(&t.gate_err, e))
+            .expect_err("budget error");
+        assert_eq!(err.code, "budget");
+        assert_eq!(err.exit, kage_rpc::exit::BUDGET);
+
+        // Attempt 1 gets HTTP 400, attempt 2 hits budget: introspect returns Ok(out),
+        // subsequent attempts short-circuit, and gate_err surfaces the budget CallError.
+        let t = GatedMockTransport {
+            gate_err: GateErr::default(),
+            calls: AtomicUsize::new(0),
+            fail_at: 2,
+            err: CallError::budget("request budget exhausted"),
+            body: DISABLED,
+        };
+        let out = kage_api::graphql::introspection::introspect(&t, "https://t/graphql", &[])
+            .await
+            .map_err(|e| gate_or(&t.gate_err, e))
+            .expect("introspect returns Ok after first HTTP reply");
+        assert!(out.schema.is_none());
+        assert_eq!(
+            t.calls.load(Ordering::Relaxed),
+            2,
+            "must short-circuit after trip"
+        );
+        let err = gate_err(&t.gate_err).expect("budget error preserved");
+        assert_eq!(err.code, "budget");
+        assert_eq!(err.exit, kage_rpc::exit::BUDGET);
+
+        // Same mid-run budget error in graphql.fingerprint.
+        let t = GatedMockTransport {
+            gate_err: GateErr::default(),
+            calls: AtomicUsize::new(0),
+            fail_at: 2,
+            err: CallError::budget("request budget exhausted"),
+            body: DISABLED,
+        };
+        let _fp = kage_api::graphql::fingerprint::fingerprint(&t, "https://t/graphql", &[])
+            .await
+            .map_err(|e| gate_or(&t.gate_err, e))
+            .expect("fingerprint returns Ok after first HTTP reply");
+        assert_eq!(
+            t.calls.load(Ordering::Relaxed),
+            2,
+            "must short-circuit after trip"
+        );
+        let err = gate_err(&t.gate_err).expect("budget error preserved");
+        assert_eq!(err.code, "budget");
+
+        // Mid-run budget error in graphql.recover after root Query is identified:
+        // recover returns Ok(out) with out.error set, and gate_err surfaces the budget error.
+        let t = GatedMockTransport {
+            gate_err: GateErr::default(),
+            calls: AtomicUsize::new(0),
+            fail_at: 2,
+            err: CallError::budget("request budget exhausted"),
+            body: QUERY_ROOT,
+        };
+        let cfg = kage_api::graphql::recover::RecoverConfig {
+            candidates: vec!["user".to_owned(), "admin".to_owned()],
+            max_requests: 10,
+            max_depth: 1,
+            ..kage_api::graphql::recover::RecoverConfig::default()
+        };
+        let rec = kage_api::graphql::recover::recover(&t, "https://t/graphql", &[], &cfg)
+            .await
+            .map_err(|e| gate_or(&t.gate_err, e))
+            .expect("recover returns Ok with out.error set once root is found");
+        assert!(rec.error.is_some());
+        assert_eq!(t.calls.load(Ordering::Relaxed), 2);
+        let err = gate_err(&t.gate_err).expect("budget error preserved");
+        assert_eq!(err.code, "budget");
+
+        // First-attempt scope_blocked returns Err directly with original code preserved.
+        let t = GatedMockTransport {
+            gate_err: GateErr::default(),
+            calls: AtomicUsize::new(0),
+            fail_at: 1,
+            err: CallError::new("scope_blocked", "out of scope", kage_rpc::exit::DAEMON),
+            body: DISABLED,
+        };
+        let err = kage_api::graphql::introspection::introspect(&t, "https://t/graphql", &[])
+            .await
+            .map_err(|e| gate_or(&t.gate_err, e))
+            .expect_err("all attempts failed");
+        assert_eq!(t.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(err.code, "scope_blocked");
+    }
+
+    #[tokio::test]
+    async fn pace_with_cancels_when_job_is_cancelled() {
+        let pacer = crate::pacer::Pacer::default();
+        let ctl = crate::jobs::JobCtl::for_test(9);
+        // Empty host does not wait even if cancelled.
+        assert!(pace_with(&pacer, "", 0.05, Some(&ctl)).await.is_ok());
+        // Consume the single burst token, then cancel before the next pace call.
+        assert!(
+            pace_with(&pacer, "slow.api.test", 0.05, Some(&ctl))
+                .await
+                .is_ok()
+        );
+        ctl.cancel.cancel();
+        let err = pace_with(&pacer, "slow.api.test", 0.05, Some(&ctl))
+            .await
+            .expect_err("cancelled job must abort pace");
+        assert_eq!(err.code, "cancelled");
+        assert_eq!(err.exit, kage_rpc::exit::CANCELLED);
+    }
 }

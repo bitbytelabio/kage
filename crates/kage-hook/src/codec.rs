@@ -7,8 +7,11 @@ use rhai::{Blob, Dynamic, Engine, EvalAltResult, Position};
 use crate::engine::MAX_DATA_BYTES;
 use crate::stdlib::{Fallible, with_bytes, with_text};
 
-/// Longest input of a base58 or base62 conversion, which is quadratic in the input length.
+/// Longest decoded payload of a base58 or base62 conversion, which is quadratic in length.
 const MAX_RADIX_BYTES: usize = 4096;
+/// Longest encoded base58 or base62 input accepted by [`radix_decode`] (covers the ~1.366×
+/// base58 expansion of [`MAX_RADIX_BYTES`], at most 5594 characters).
+const MAX_RADIX_ENCODED: usize = 5600;
 const BASE58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -307,11 +310,11 @@ fn radix_encode(alphabet: &[u8], data: &[u8], func: &str) -> Fallible<String> {
 
 /// Inverse of [`radix_encode`].
 fn radix_decode(alphabet: &[u8], text: &str, func: &str) -> Fallible<Blob> {
-    if text.len() > MAX_RADIX_BYTES {
-        return Err(format!("{func}: input exceeds {MAX_RADIX_BYTES} bytes").into());
+    if text.len() > MAX_RADIX_ENCODED {
+        return Err(format!("{func}: input exceeds {MAX_RADIX_ENCODED} bytes").into());
     }
     let base = alphabet.len() as u32;
-    let mut zeros = 0;
+    let mut zeros: usize = 0;
     // Bytes, least significant first.
     let mut bytes: Vec<u8> = Vec::with_capacity(text.len());
     for c in text.chars() {
@@ -332,6 +335,9 @@ fn radix_decode(alphabet: &[u8], text: &str, func: &str) -> Fallible<Blob> {
             bytes.push((carry & 0xff) as u8);
             carry >>= 8;
         }
+    }
+    if zeros.saturating_add(bytes.len()) > MAX_RADIX_BYTES {
+        return Err(format!("{func}: output exceeds {MAX_RADIX_BYTES} bytes").into());
     }
     let mut out = vec![0u8; zeros];
     out.extend(bytes.iter().rev());
@@ -770,4 +776,60 @@ fn rot47(text: &str) -> String {
             c => c,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radix_base58_and_base62_round_trip_up_to_4096_bytes() {
+        // 3,500 bytes, worst-case 4,096 x 0xff (expands to 5,594 base58 / 5,504 base62 chars),
+        // and 4,096 x 0x00 must all round-trip cleanly.
+        let pseudo_random: Vec<u8> = (0..3500usize)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let max_ff = vec![0xffu8; MAX_RADIX_BYTES];
+        let max_zero = vec![0x00u8; MAX_RADIX_BYTES];
+
+        for (label, alpha) in [("base58", BASE58), ("base62", BASE62)] {
+            for payload in [&pseudo_random, &max_ff, &max_zero] {
+                let encoded = radix_encode(alpha, payload, label).expect("encode");
+                assert!(
+                    encoded.len() <= MAX_RADIX_ENCODED,
+                    "{label} len={}",
+                    encoded.len()
+                );
+                let decoded = radix_decode(alpha, &encoded, label).expect("decode");
+                assert_eq!(decoded, *payload, "{label} len={}", payload.len());
+            }
+
+            // Encode rejects > 4096 bytes.
+            let over = vec![0x42u8; MAX_RADIX_BYTES + 1];
+            let err = radix_encode(alpha, &over, label).unwrap_err().to_string();
+            assert!(err.contains("input exceeds 4096 bytes"), "{label}: {err}");
+
+            // Decode rejects > 5600 encoded chars.
+            let zero_char = char::from(alpha[0]);
+            let too_long = zero_char.to_string().repeat(MAX_RADIX_ENCODED + 1);
+            let err = radix_decode(alpha, &too_long, label)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("input exceeds 5600 bytes"), "{label}: {err}");
+
+            // Decode rejects <= 5600 chars whose decoded output exceeds 4096 bytes.
+            let over_zeros = zero_char.to_string().repeat(MAX_RADIX_BYTES + 1);
+            let err = radix_decode(alpha, &over_zeros, label)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("output exceeds 4096 bytes"), "{label}: {err}");
+
+            let max_char = char::from(*alpha.last().unwrap());
+            let over_digits = max_char.to_string().repeat(MAX_RADIX_ENCODED);
+            let err = radix_decode(alpha, &over_digits, label)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("output exceeds 4096 bytes"), "{label}: {err}");
+        }
+    }
 }

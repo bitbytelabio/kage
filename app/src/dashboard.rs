@@ -166,6 +166,23 @@ fn job_title(job: &Job) -> &str {
     }
 }
 
+/// The Live audit task title reflecting whether passive scanning is limited to in-scope traffic.
+fn live_audit_title(live_cfg: Option<&LiveCfg>) -> &'static str {
+    if live_cfg.is_some_and(|c| c.passive_scope == "in") {
+        "Live audit from Proxy (in scope)"
+    } else {
+        "Live audit from Proxy (all traffic)"
+    }
+}
+
+/// Whether the Dashboard workspace shows a Restart button for a job in `state`.
+fn can_restart_job(state: &str) -> bool {
+    matches!(
+        state,
+        "done" | "partial" | "failed" | "cancelled" | "interrupted"
+    )
+}
+
 impl Desktop {
     pub(super) fn dashboard(&self, window: &Window, cx: &Context<Self>) -> Div {
         let m = self.metrics;
@@ -336,18 +353,10 @@ impl Desktop {
                     .gap(px(6.))
                     .child(
                         self.card("task-live-audit", TaskRef::LiveAudit, cx)
-                            .child(Self::card_title(
-                                if self
-                                    .live_cfg
-                                    .as_ref()
-                                    .is_some_and(|c| c.passive_scope == "in")
-                                {
-                                    "1. Live audit from Proxy (in scope)"
-                                } else {
-                                    "1. Live audit from Proxy (all traffic)"
-                                }
-                                .into(),
-                            ))
+                            .child(Self::card_title(format!(
+                                "1. {}",
+                                live_audit_title(self.live_cfg.as_ref())
+                            )))
                             .child(meta(cx).child(
                                 if self.live_cfg.as_ref().is_some_and(|c| !c.passive) {
                                     "Passive scan checks · Paused"
@@ -479,7 +488,7 @@ impl Desktop {
         let m = self.metrics;
         let job = self.selected_job();
         let title = match self.task {
-            TaskRef::LiveAudit => "Live audit from Proxy (all traffic)".to_owned(),
+            TaskRef::LiveAudit => live_audit_title(self.live_cfg.as_ref()).to_owned(),
             TaskRef::LiveCapture => "Live capture from Proxy".to_owned(),
             TaskRef::Job(id) => {
                 format!("#{id}. {}", job.as_ref().map(job_title).unwrap_or_default())
@@ -534,7 +543,7 @@ impl Desktop {
                         job_button("Resume", "job.resume", id),
                         job_button("Cancel", "job.cancel", id),
                     ],
-                    "done" | "failed" | "cancelled" | "interrupted" => {
+                    s if can_restart_job(s) => {
                         vec![job_button("Restart", "job.restart", id)]
                     }
                     _ => Vec::new(),
@@ -1366,5 +1375,29 @@ mod tests {
         assert!(job_matches(&job(1, "running"), 1, "INTRU"));
         assert!(job_matches(&job(7, "done"), 0, "#7"));
         assert!(!job_matches(&job(8, "done"), 0, "#7"));
+    }
+
+    #[test]
+    fn partial_jobs_restartable_and_live_audit_title_reflects_scope() {
+        for s in ["done", "partial", "failed", "cancelled", "interrupted"] {
+            assert!(can_restart_job(s), "{s} should be restartable");
+        }
+        for s in ["running", "paused", "queued", ""] {
+            assert!(!can_restart_job(s), "{s} should not be restartable");
+        }
+        assert_eq!(
+            live_audit_title(None),
+            "Live audit from Proxy (all traffic)"
+        );
+        let all = LiveCfg::from_show(&json!({"effective": {"scan": {"passive_scope": "all"}}}));
+        assert_eq!(
+            live_audit_title(Some(&all)),
+            "Live audit from Proxy (all traffic)"
+        );
+        let in_scope = LiveCfg::from_show(&json!({"effective": {"scan": {"passive_scope": "in"}}}));
+        assert_eq!(
+            live_audit_title(Some(&in_scope)),
+            "Live audit from Proxy (in scope)"
+        );
     }
 }

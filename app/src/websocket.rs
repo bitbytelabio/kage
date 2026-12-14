@@ -46,6 +46,8 @@ pub(super) struct WsPageMeta {
     pub next: Option<i64>,
     /// Rows the page read (filters may keep fewer).
     pub scanned: i64,
+    /// Messages whose Rhai filter errored or timed out.
+    pub errors: u32,
 }
 
 /// What "Send to Repeater" hands over: the socket and, from a message row, that message.
@@ -166,5 +168,22 @@ mod tests {
         assert_eq!(direction_label("c2s"), "→ To server");
         assert_eq!(direction_label("s2c"), "← To client");
         assert_eq!(direction_label("meta"), "—");
+    }
+
+    #[test]
+    fn ws_page_meta_deserializes_filter_errors() {
+        let page: WsPage = serde_json::from_str(
+            r#"{"items":[],"meta":{"total":2500,"next":1000,"scanned":1000,"errors":7}}"#,
+        )
+        .expect("ws page");
+        assert_eq!(page.meta.total, 2500);
+        assert_eq!(page.meta.next, Some(1000));
+        assert_eq!(page.meta.scanned, 1000);
+        assert_eq!(page.meta.errors, 7);
+
+        let no_errors: WsPage =
+            serde_json::from_str(r#"{"items":[],"meta":{"total":10,"scanned":10}}"#)
+                .expect("ws page without errors field");
+        assert_eq!(no_errors.meta.errors, 0);
     }
 }

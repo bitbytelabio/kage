@@ -235,6 +235,11 @@ pub(crate) fn start_job(
     let count = a.i64_or("count", DEFAULT_COUNT)?.clamp(1, MAX_COUNT);
     let workers = usize::try_from(a.i64_or("concurrency", 4)?.clamp(1, 32)).unwrap_or(4);
     let persona = a.str("persona");
+    if let Some(p) = &persona
+        && cx.d.traffic.sessions().snapshot(p).is_none()
+    {
+        return Err(CallError::not_found(format!("persona {p}")));
+    }
     let rate = Some(super::jobs::rps(cx, &a)?);
     let job = crate::jobs::Resume::or_new(resume, || {
         cx.d.jobs.create(
@@ -255,15 +260,17 @@ pub(crate) fn start_job(
     let mut cx0 = cx.clone();
     cx0.job = Some(Arc::clone(&live.ctl));
     tokio::spawn(async move {
+        let stopped: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..workers {
-            let (cx2, draft, ex, persona, live, next) = (
+            let (cx2, draft, ex, persona, live, next, stopped) = (
                 cx0.clone(),
                 draft.clone(),
                 ex.clone(),
                 persona.clone(),
                 live.clone(),
                 Arc::clone(&next),
+                Arc::clone(&stopped),
             );
             set.spawn(async move {
                 while !live.cancel.is_cancelled()
@@ -311,11 +318,12 @@ pub(crate) fn start_job(
                             }
                         }
                         Err(e) if e.exit == kage_rpc::exit::BUDGET => {
+                            stopped
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert_with(|| format!("stopped: {}", e.message));
                             live.cancel.cancel();
-                            Row {
-                                error: e.message,
-                                ..Row::default()
-                            }
+                            break;
                         }
                         // Cut short by a cancel or shutdown: collected again on resume.
                         Err(_) if live.cancel.is_cancelled() => break,
@@ -331,15 +339,16 @@ pub(crate) fn start_job(
             });
         }
         while set.join_next().await.is_some() {}
+        let stop = stopped.lock().unwrap_or_else(|e| e.into_inner()).take();
         let cx3 = cx0.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let tokens = from_job(&cx3, id).unwrap_or_default();
-            let state = if live.cancel.is_cancelled() {
-                "cancelled"
-            } else {
-                "done"
+            let (state, err) = match stop {
+                Some(why) => ("done", why),
+                None if live.cancel.is_cancelled() => ("cancelled", String::new()),
+                None => ("done", String::new()),
             };
-            super::jobs::finish(&cx3.d, id, &cx3.s.id, state, "", job_summary(&tokens));
+            super::jobs::finish(&cx3.d, id, &cx3.s.id, state, &err, job_summary(&tokens));
         })
         .await;
     });
@@ -499,5 +508,36 @@ mod tests {
         assert!(
             Extract::from_args(&Args::new("t", &json!({"cookie": "a", "header": "b"}))).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn start_job_rejects_unknown_persona_upfront() {
+        let td = super::super::jobs::tests::TestDaemon::new("seq-persona");
+        let ex = td.record_exchange("GET", "https://t.test/tok", kage_proxy::origin::PROXY);
+        let v = json!({"from": ex, "cookie": "SID", "persona": "ghost", "count": 5});
+        let err = start_job(&td.cx, &v, None).expect_err("unknown persona");
+        assert_eq!(err.code, "not_found");
+        assert_eq!(err.message, "persona ghost");
+        assert_eq!(jobs::list(&td.d.state, 10).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn sequencer_budget_stop_finishes_done_with_error_and_no_bogus_rows() {
+        let td = super::super::jobs::tests::TestDaemon::new("seq-budget");
+        let ex = td.record_exchange("GET", "https://t.test/tok", kage_proxy::origin::PROXY);
+        td.set_budget("0");
+        let v = json!({"from": ex, "cookie": "SID", "count": 5, "concurrency": 2});
+        let started = start_job(&td.cx, &v, None).expect("start sequencer");
+        let id = super::super::jobs::job_id(started["job"].as_str().unwrap()).unwrap();
+        let finished = td.wait_job(id).await;
+        assert_eq!(finished["state"], json!("done"), "{finished}");
+        assert!(
+            finished["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("stopped: request budget"),
+            "{finished}"
+        );
+        assert_eq!(jobs::ranked(&td.d.state, id).unwrap().len(), 0);
     }
 }

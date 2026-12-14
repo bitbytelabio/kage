@@ -27,14 +27,14 @@ use crate::store::writer::WriteJob;
 
 /// Provenance of a recorded exchange: where it came from, which source tag sent it, the
 /// exchange it was derived from and the client fingerprint of a proxied connection.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct RecordMeta {
     pub origin: String,
     pub tag: String,
     pub parent_id: String,
     pub fp: Option<StoredFp>,
-    /// Nonce of a proxy-mode replay; recording reports the exchange id under it.
-    pub replay_nonce: String,
+    /// Resolves to the committed exchange id of a proxy-mode replay once written.
+    pub replay_tx: Option<tokio::sync::oneshot::Sender<String>>,
     /// Highlight and note set while Intercept held the flow.
     pub annotation: crate::intercept::Annotation,
     /// HTTP version of the request (`HTTP/1.1`, `HTTP/2.0`); empty: taken from the request.
@@ -50,7 +50,7 @@ impl Default for RecordMeta {
             tag: String::new(),
             parent_id: String::new(),
             fp: None,
-            replay_nonce: String::new(),
+            replay_tx: None,
             annotation: Default::default(),
             proto: String::new(),
             ip: String::new(),
@@ -181,9 +181,6 @@ impl Traffic {
         let resp_index = index_body(&rs.header, &rs.body);
         let ts = unix_now();
         let id = self.new_exchange_id(ts);
-        if !meta.replay_nonce.is_empty() {
-            crate::repeater::note_replay_id(&meta.replay_nonce, &id);
-        }
         let job = WriteJob {
             id,
             ts,
@@ -205,8 +202,9 @@ impl Traffic {
     }
 
     /// Commits `jobs` in one transaction under the write lock, one savepoint per job so a
-    /// failing exchange is logged and skipped; then queues full-text jobs and fires events.
-    pub(crate) fn write_batch(&self, jobs: Vec<WriteJob>) {
+    /// failing exchange is logged and skipped; then queues full-text jobs, fires events, and
+    /// resolves any proxy-mode replay waiters.
+    pub(crate) fn write_batch(&self, mut jobs: Vec<WriteJob>) {
         let guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let mut tx = match self.db.begin() {
             Ok(tx) => tx,
@@ -222,7 +220,7 @@ impl Traffic {
             }
         };
         let mut written = Vec::with_capacity(jobs.len());
-        for job in &jobs {
+        for job in &mut jobs {
             if let Err(source) = tx.exec("SAVEPOINT j", []) {
                 log_record_failure(
                     job,
@@ -234,15 +232,15 @@ impl Traffic {
                 continue;
             }
             match self.write_one(&mut tx, job) {
-                Ok(done) => {
+                Ok((fts, ev)) => {
                     let _ = tx.exec("RELEASE j", []);
-                    written.push(done);
+                    written.push((fts, ev, job.meta.replay_tx.take()));
                 }
                 Err(err) => {
                     log_record_failure(job, &err);
                     if tx.exec("ROLLBACK TO j", []).is_err() || tx.exec("RELEASE j", []).is_err() {
                         // The transaction is unusable: drop it (rolls back) and lose the batch.
-                        for (_, ev) in &written {
+                        for (_, ev, _) in &written {
                             error!(url = %ev.url, "[traffic] failed to record exchange: batch rolled back");
                         }
                         return;
@@ -261,11 +259,15 @@ impl Traffic {
             return;
         }
         drop(guard);
-        for (fts, ev) in written {
+        for (fts, ev, replay_tx) in written {
             if let (Some(job), Some(q)) = (fts, &self.ftsq) {
                 q.add(job);
             }
+            let id = ev.id.clone();
             self.emit(ev);
+            if let Some(tx) = replay_tx {
+                let _ = tx.send(id);
+            }
         }
     }
 
@@ -586,11 +588,18 @@ impl Traffic {
 }
 
 /// Inserts (or replaces) one `exchanges` row with its provenance columns.
-/// The protocol token (`HTTP/1.1`) of a request head's first line, else "".
-fn head_proto(head: &str) -> &str {
-    head.lines()
-        .next()
-        .and_then(|l| l.rsplit(' ').next())
+/// The protocol token (`HTTP/1.1`, `HTTP/2`, `HTTP/3`) of a request head's first line
+/// (requires at least 3 space-separated tokens so a 2-token start line never treats its target
+/// as a protocol), else `""`.
+pub(crate) fn head_proto(head: &str) -> &str {
+    let Some(line) = head.lines().next() else {
+        return "";
+    };
+    let mut parts = line.split(' ').filter(|s| !s.is_empty());
+    let _method = parts.next();
+    let _target = parts.next();
+    parts
+        .next_back()
         .filter(|p| p.starts_with("HTTP/"))
         .unwrap_or("")
 }
@@ -681,4 +690,84 @@ fn log_record_failure(job: &WriteJob, err: &RecordError) {
 
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kage_engine::Headers;
+
+    #[test]
+    fn head_proto_requires_three_tokens() {
+        assert_eq!(head_proto("GET / HTTP/1.1\nHost: a.test"), "HTTP/1.1");
+        assert_eq!(head_proto("GET /path HTTP/2\nHost: a.test"), "HTTP/2");
+        assert_eq!(head_proto("GET /path HTTP/3\nHost: a.test"), "HTTP/3");
+        assert_eq!(head_proto("\t / HTTP/1.1\nHost: a.test"), "HTTP/1.1");
+        assert_eq!(
+            head_proto("GET /search?q=1 OR 1=1 HTTP/1.1\nHost: a.test"),
+            "HTTP/1.1"
+        );
+        // 2-token start lines must never mistake target for proto.
+        assert_eq!(head_proto("GET HTTP/1.1\nHost: a.test"), "");
+        assert_eq!(head_proto("GET  HTTP/1.1\nHost: a.test"), "");
+        assert_eq!(head_proto("GET /path\nHost: a.test"), "");
+        assert_eq!(head_proto("GET /path BADVER\nHost: a.test"), "");
+        assert_eq!(head_proto(""), "");
+    }
+
+    #[tokio::test]
+    async fn replay_tx_resolves_only_after_commit_and_emit() {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-replay-tx-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let mut events = tr.subscribe();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        let rq = RequestView {
+            method: "GET".into(),
+            url: Some("https://a.test/hi".parse().expect("uri")),
+            proto: "HTTP/2".into(),
+            header: Headers::new(),
+            raw_host: "a.test".into(),
+            body: Vec::new(),
+            unavailable: false,
+        };
+        let rs = ResponseView {
+            status: 200,
+            header: Headers::new(),
+            body: b"ok".to_vec(),
+        };
+        tr.record_views(
+            rq,
+            rs,
+            &[],
+            RecordMeta {
+                origin: crate::origin::REPEATER.into(),
+                replay_tx: Some(tx),
+                proto: "HTTP/2".into(),
+                ..RecordMeta::default()
+            },
+        );
+
+        let id = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("oneshot timeout")
+            .expect("oneshot resolved");
+        assert!(!id.is_empty());
+        // Committed row must be visible immediately without needing an extra flush.
+        let meta = tr.meta(&id).expect("committed exchange readable");
+        assert_eq!(meta.proto, "HTTP/2");
+        assert_eq!(meta.origin, crate::origin::REPEATER);
+        // Event was already emitted before the oneshot resolved.
+        let ev = events.try_recv().expect("event already queued");
+        assert_eq!(ev.id, id);
+        assert_eq!(ev.proto, "HTTP/2");
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

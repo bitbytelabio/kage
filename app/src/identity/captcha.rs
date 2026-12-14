@@ -21,15 +21,13 @@ use super::super::{
     field,
     grid::{self, Grid, GridRow},
     live,
-    shared::{self, Items, ToolEvent},
+    shared::{self, ToolEvent},
     widgets,
 };
 use super::names;
 
 /// What `captcha.*` answers without a 2Captcha key (`captcha_unconfigured`).
 const NO_KEY: &str = "no 2Captcha API key";
-/// The secret holding the key.
-const KEY_SECRET: &str = "2captcha.api_key";
 /// Image captchas 2Captcha takes.
 const MAX_IMAGE: usize = 4 << 20;
 
@@ -188,22 +186,18 @@ impl CaptchaPanel {
             cx,
             |mut api| async move {
                 let usage: Value = live::call(&mut api, true, "captcha.usage", json!({})).await?;
-                // A sealed vault cannot say: the key is assumed set.
-                let key = live::call::<Items<Value>>(&mut api, true, "secret.ls", json!({}))
-                    .await
-                    .map(|s| s.items.iter().any(|x| x["label"] == KEY_SECRET))
-                    .unwrap_or(true);
                 let profiles = names(&mut api, "browser.ls", "name")
                     .await
                     .unwrap_or_default();
-                Ok((usage, key, profiles))
+                Ok((usage, profiles))
             },
-            |view: &mut Self, result: Result<(Value, bool, Vec<String>), String>, _, cx| {
+            |view: &mut Self, result: Result<(Value, Vec<String>), String>, _, cx| {
                 view.usage_task = None;
                 match result {
-                    Ok((usage, key, profiles)) => {
+                    Ok((usage, profiles)) => {
+                        let configured = usage["meta"]["configured"].as_bool().unwrap_or(true);
                         view.usage = usage;
-                        view.no_key = !key;
+                        view.no_key = !configured;
                         let current = view.profiles.get(view.profile).cloned();
                         view.profile = current
                             .and_then(|p| profiles.iter().position(|x| *x == p))
@@ -263,7 +257,9 @@ impl CaptchaPanel {
                 view.usage_task = None;
                 match result {
                     Ok(usage) => {
+                        let configured = usage["meta"]["configured"].as_bool().unwrap_or(true);
                         view.usage = usage;
+                        view.no_key = !configured;
                         view.update_usage(cx);
                     }
                     Err(e) => view.fail(e),
@@ -357,13 +353,14 @@ impl CaptchaPanel {
             |view: &mut Self, result, _, cx| {
                 view.file_task = None;
                 match result {
-                    Ok(bytes) if bytes.len() > MAX_IMAGE => {
+                    Ok(Some(bytes)) if bytes.len() > MAX_IMAGE => {
                         view.error = Some("The image is over 4 MiB.".into());
                     }
-                    Ok(bytes) => {
+                    Ok(Some(bytes)) => {
                         view.image = Some(base64::engine::general_purpose::STANDARD.encode(bytes));
                         view.error = None;
                     }
+                    Ok(None) => {}
                     Err(e) => view.error = Some(e),
                 }
                 cx.notify();
@@ -593,7 +590,7 @@ impl Render for CaptchaPanel {
                         .border_1()
                         .border_color(t.warning.alpha(0.5))
                         .child(div().flex_1().text_color(t.warning).child(
-                            "2Captcha is not set up: set the key in Identity › Secrets › 2captcha.api_key (the daily cap is in Settings › Mail & Captcha). Detect works without it.",
+                            "2Captcha is not set up: set the key in Identity › Secrets › 2captcha.api_key or KAGE_2CAPTCHA_KEY (the daily cap is in Settings › Mail & Captcha). Detect works without it.",
                         ))
                         .child(
                             widgets::button("captcha-secrets", "Open Secrets", cx)

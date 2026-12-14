@@ -51,80 +51,105 @@ thread_local! {
 
 pub(crate) fn register(engine: &mut Engine) {
     engine
-        .register_fn("regex_is_match", |pattern: &str, text: &str| {
-            with_regex(pattern, |re| re.is_match(text))
-        })
-        .register_fn("regex_find", |pattern: &str, text: &str| {
-            with_regex(pattern, |re| {
-                re.find(text).map_or(Dynamic::UNIT, |m| m.as_str().into())
-            })
-        })
-        .register_fn("regex_find_all", |pattern: &str, text: &str| {
-            with_regex_fallible(pattern, |re| {
-                let mut out = Array::new();
-                let mut total_bytes = 0usize;
-                for m in re.find_iter(text) {
-                    if out.len() >= MAX_REGEX_ELEMENTS {
-                        return Err(format!(
-                            "regex_find_all: match count exceeds {MAX_REGEX_ELEMENTS}"
-                        )
-                        .into());
-                    }
-                    total_bytes = total_bytes.saturating_add(m.as_str().len());
-                    if total_bytes > MAX_DATA_BYTES {
-                        return Err(format!(
-                            "regex_find_all: output exceeds {MAX_DATA_BYTES} bytes"
-                        )
-                        .into());
-                    }
-                    out.push(Dynamic::from(m.as_str().to_owned()));
-                }
-                Ok(out)
-            })
-        })
-        // One array per match: index 0 is the whole match, index i group i (`()` when the
-        // group did not take part).
-        .register_fn("regex_captures_all", |pattern: &str, text: &str| {
-            with_regex_fallible(pattern, |re| {
-                let mut out = Array::new();
-                let mut total_items = 0usize;
-                let mut total_bytes = 0usize;
-                for caps in re.captures_iter(text) {
-                    let mut group_arr = Array::with_capacity(caps.len());
-                    for g in caps.iter() {
-                        total_items += 1;
-                        if total_items > MAX_REGEX_ELEMENTS {
-                            return Err(format!(
-                                "regex_captures_all: capture count exceeds {MAX_REGEX_ELEMENTS}"
-                            )
-                            .into());
-                        }
-                        if let Some(m) = g {
-                            total_bytes = total_bytes.saturating_add(m.as_str().len());
-                            if total_bytes > MAX_DATA_BYTES {
+        .register_fn(
+            "regex_is_match",
+            |pattern: &str, text: Dynamic| -> Fallible<bool> {
+                with_text(&text, "regex_is_match", |text| {
+                    with_regex(pattern, |re| re.is_match(text))
+                })?
+            },
+        )
+        .register_fn(
+            "regex_find",
+            |pattern: &str, text: Dynamic| -> Fallible<Dynamic> {
+                with_text(&text, "regex_find", |text| {
+                    with_regex(pattern, |re| {
+                        re.find(text).map_or(Dynamic::UNIT, |m| m.as_str().into())
+                    })
+                })?
+            },
+        )
+        .register_fn(
+            "regex_find_all",
+            |pattern: &str, text: Dynamic| -> Fallible<Array> {
+                with_text(&text, "regex_find_all", |text| {
+                    with_regex_fallible(pattern, |re| {
+                        let mut out = Array::new();
+                        let mut total_bytes = 0usize;
+                        for m in re.find_iter(text) {
+                            if out.len() >= MAX_REGEX_ELEMENTS {
                                 return Err(format!(
-                                    "regex_captures_all: output exceeds {MAX_DATA_BYTES} bytes"
+                                    "regex_find_all: match count exceeds {MAX_REGEX_ELEMENTS}"
                                 )
                                 .into());
                             }
-                            group_arr.push(Dynamic::from(m.as_str().to_owned()));
-                        } else {
-                            group_arr.push(Dynamic::UNIT);
+                            total_bytes = total_bytes.saturating_add(m.as_str().len());
+                            if total_bytes > MAX_DATA_BYTES {
+                                return Err(format!(
+                                    "regex_find_all: output exceeds {MAX_DATA_BYTES} bytes"
+                                )
+                                .into());
+                            }
+                            out.push(Dynamic::from(m.as_str().to_owned()));
                         }
-                    }
-                    out.push(Dynamic::from_array(group_arr));
-                }
-                Ok(out)
-            })
-        })
+                        Ok(out)
+                    })
+                })?
+            },
+        )
+        // One array per match: index 0 is the whole match, index i group i (`()` when the
+        // group did not take part).
+        .register_fn(
+            "regex_captures_all",
+            |pattern: &str, text: Dynamic| -> Fallible<Array> {
+                with_text(&text, "regex_captures_all", |text| {
+                    with_regex_fallible(pattern, |re| {
+                        let mut out = Array::new();
+                        let mut total_items = 0usize;
+                        let mut total_bytes = 0usize;
+                        for caps in re.captures_iter(text) {
+                            let mut group_arr = Array::with_capacity(caps.len());
+                            for g in caps.iter() {
+                                total_items += 1;
+                                if total_items > MAX_REGEX_ELEMENTS {
+                                    return Err(format!(
+                                        "regex_captures_all: capture count exceeds {MAX_REGEX_ELEMENTS}"
+                                    )
+                                    .into());
+                                }
+                                if let Some(m) = g {
+                                    total_bytes = total_bytes.saturating_add(m.as_str().len());
+                                    if total_bytes > MAX_DATA_BYTES {
+                                        return Err(format!(
+                                            "regex_captures_all: output exceeds {MAX_DATA_BYTES} bytes"
+                                        )
+                                        .into());
+                                    }
+                                    group_arr.push(Dynamic::from(m.as_str().to_owned()));
+                                } else {
+                                    group_arr.push(Dynamic::UNIT);
+                                }
+                            }
+                            out.push(Dynamic::from_array(group_arr));
+                        }
+                        Ok(out)
+                    })
+                })?
+            },
+        )
         .register_fn(
             "regex_replace_all",
-            |pattern: &str, text: &str, replacement: &str| {
-                with_regex_fallible(pattern, |re| {
-                    replace_all_bounded(re, text, replacement, MAX_DATA_BYTES).ok_or_else(|| {
-                        format!("regex_replace_all: output exceeds {MAX_DATA_BYTES} bytes").into()
+            |pattern: &str, text: Dynamic, replacement: &str| -> Fallible<String> {
+                with_text(&text, "regex_replace_all", |text| {
+                    with_regex_fallible(pattern, |re| {
+                        replace_all_bounded(re, text, replacement, MAX_DATA_BYTES).ok_or_else(
+                            || {
+                                format!("regex_replace_all: output exceeds {MAX_DATA_BYTES} bytes")
+                                    .into()
+                            },
+                        )
                     })
-                })
+                })?
             },
         )
         .register_fn("json_encode", |value: Dynamic| -> Fallible<String> {
@@ -254,13 +279,13 @@ fn with_regex_fallible<R>(pattern: &str, f: impl FnOnce(&Regex) -> Fallible<R>) 
     })
 }
 
-struct BoundedWriter {
-    buf: Vec<u8>,
+pub(crate) struct BoundedWriter {
+    pub(crate) buf: Vec<u8>,
     limit: usize,
 }
 
 impl BoundedWriter {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             buf: Vec::new(),
             limit,
@@ -483,13 +508,19 @@ pub(crate) fn check_shape(v: &Dynamic, func: &str) -> Fallible<()> {
 
 /// The bytes `v` holds as [`check_shape`] counts them; fails past its bounds.
 pub(crate) fn shape_bytes(v: &Dynamic, func: &str) -> Fallible<usize> {
+    const MAX_SHAPE_DEPTH: usize = 256;
     fn spend(budget: &mut usize, n: usize, func: &str) -> Fallible<()> {
         *budget = budget
             .checked_sub(n)
             .ok_or_else(|| format!("{func}: value exceeds {MAX_DATA_BYTES} bytes"))?;
         Ok(())
     }
-    fn walk(v: &Dynamic, budget: &mut usize, func: &str) -> Fallible<()> {
+    fn walk(v: &Dynamic, depth: usize, budget: &mut usize, func: &str) -> Fallible<()> {
+        if depth > MAX_SHAPE_DEPTH {
+            return Err(
+                format!("{func}: maps and arrays nested deeper than {MAX_SHAPE_DEPTH}").into(),
+            );
+        }
         if let Some(s) = v.read_lock::<ImmutableString>() {
             return spend(budget, s.len(), func);
         }
@@ -499,7 +530,7 @@ pub(crate) fn shape_bytes(v: &Dynamic, func: &str) -> Fallible<usize> {
         if let Some(a) = v.read_lock::<Array>() {
             spend(budget, a.len(), func)?;
             for x in a.iter() {
-                walk(x, budget, func)?;
+                walk(x, depth + 1, budget, func)?;
             }
             return Ok(());
         }
@@ -512,14 +543,14 @@ pub(crate) fn shape_bytes(v: &Dynamic, func: &str) -> Fallible<usize> {
             spend(budget, m.len(), func)?;
             for (k, x) in m.iter() {
                 spend(budget, k.len(), func)?;
-                walk(x, budget, func)?;
+                walk(x, depth + 1, budget, func)?;
             }
             return Ok(());
         }
         spend(budget, 8, func)
     }
     let mut budget = MAX_DATA_BYTES;
-    walk(v, &mut budget, func)?;
+    walk(v, 0, &mut budget, func)?;
     Ok(MAX_DATA_BYTES - budget)
 }
 

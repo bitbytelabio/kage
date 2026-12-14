@@ -54,6 +54,9 @@ pub struct RawExchange {
     /// header names and values stored escaped (a raw replay may send or receive malformed
     /// messages on purpose).
     pub request_head_raw: Option<String>,
+    /// HTTP version of the request (`HTTP/1.1`, `HTTP/2`, `HTTP/3`); empty derives from the
+    /// request head's start line.
+    pub proto: String,
 }
 
 impl Traffic {
@@ -89,12 +92,17 @@ impl Traffic {
             Ok(u) if !uri_hostname(&u).is_empty() => u,
             _ => return Err(Error::InvalidUrl { url: e.url }),
         };
-        let method = e.method.trim().to_uppercase();
-        if method.is_empty() {
-            return Err(Error::EmptyMethod { url: e.url });
-        }
         // A raw replay records what was sent and received, malformed or not.
         let raw = e.request_head_raw.is_some();
+        let trimmed_method = e.method.trim();
+        let method = if trimmed_method.is_empty() {
+            if !raw {
+                return Err(Error::EmptyMethod { url: e.url });
+            }
+            head_safe(&e.method).into_owned()
+        } else {
+            trimmed_method.to_uppercase()
+        };
         if !raw {
             if !valid_header_name(&method) {
                 return Err(Error::InvalidMethod { method: e.method });
@@ -133,6 +141,11 @@ impl Traffic {
         let id = self.new_exchange_id(now);
         let raw_url = u.to_string();
         let tmpl = template_path(u.path());
+        let proto = if e.proto.trim().is_empty() {
+            crate::store::head_proto(&req_head).to_owned()
+        } else {
+            e.proto.trim().to_owned()
+        };
         let meta = RecordMeta {
             origin: if e.origin.is_empty() {
                 crate::origin::API.to_owned()
@@ -142,9 +155,9 @@ impl Traffic {
             tag: e.tag,
             parent_id: e.parent_id,
             fp,
-            replay_nonce: String::new(),
+            replay_tx: None,
             annotation: Default::default(),
-            proto: String::new(),
+            proto: proto.clone(),
             ip: String::new(),
         };
 
@@ -175,6 +188,7 @@ impl Traffic {
             tag: meta.tag,
             origin: meta.origin,
             parent_id: meta.parent_id,
+            proto,
             host: host.to_owned(),
             method,
             url: raw_url,
@@ -226,4 +240,88 @@ fn head_safe(s: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TrafficOptions;
+
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-ext-{name}-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn raw_accepts_whitespace_and_empty_methods_and_emits_proto() {
+        let dir = tmp_dir("raw-ws-proto");
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        let mut evs = tr.subscribe();
+
+        // Non-raw rejects whitespace-only method.
+        let err = tr
+            .record_raw(RawExchange {
+                method: "\t".into(),
+                url: "https://a.test/".into(),
+                ..RawExchange::default()
+            })
+            .expect_err("non-raw whitespace method must fail");
+        assert!(matches!(err, Error::EmptyMethod { .. }));
+
+        // Raw accepts tab, form-feed, and empty methods, preserving head_safe(&method).
+        for (m, expected) in [("\t", "\t"), ("\x0c", "\x0c"), ("", ""), ("\r\n", "\\r\\n")] {
+            let id = tr
+                .record_raw(RawExchange {
+                    method: m.into(),
+                    url: "https://a.test/ws".into(),
+                    status: 200,
+                    request_head_raw: Some(format!("{m} /ws HTTP/1.1\nHost: a.test\n")),
+                    ..RawExchange::default()
+                })
+                .expect("raw whitespace/empty method must record");
+            let meta = tr.meta(&id).expect("meta");
+            assert_eq!(meta.method, expected);
+            let ev = evs.try_recv().expect("event");
+            assert_eq!(ev.id, id);
+            assert_eq!(ev.method, expected);
+        }
+
+        // Explicit proto propagates to both SQLite and live ExchangeEvent.
+        let id = tr
+            .record_raw(RawExchange {
+                method: "GET".into(),
+                url: "https://a.test/h2".into(),
+                status: 200,
+                request_head_raw: Some("GET /h2 HTTP/2\nHost: a.test\n".into()),
+                proto: "HTTP/2".into(),
+                ..RawExchange::default()
+            })
+            .expect("record h2");
+        assert_eq!(tr.meta(&id).expect("meta").proto, "HTTP/2");
+        let ev = evs.try_recv().expect("h2 event");
+        assert_eq!(ev.id, id);
+        assert_eq!(ev.proto, "HTTP/2");
+
+        // Derived proto from non-raw request head also populates ExchangeEvent.proto.
+        let id_h1 = tr
+            .record_raw(RawExchange {
+                method: "GET".into(),
+                url: "https://a.test/h1".into(),
+                status: 200,
+                ..RawExchange::default()
+            })
+            .expect("record h1");
+        assert_eq!(tr.meta(&id_h1).expect("meta").proto, "HTTP/1.1");
+        let ev_h1 = evs.try_recv().expect("h1 event");
+        assert_eq!(ev_h1.id, id_h1);
+        assert_eq!(ev_h1.proto, "HTTP/1.1");
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

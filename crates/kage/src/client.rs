@@ -20,6 +20,63 @@ use tonic::transport::Channel;
 /// How long `kage` waits for a spawned daemon.
 const SPAWN_WAIT: Duration = Duration::from_secs(10);
 
+fn explicit_data(flag: Option<&Path>) -> Option<PathBuf> {
+    flag.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("KAGE_DATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn walk_data(cwd: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut dir = Some(cwd);
+    while let Some(d) = dir {
+        let cand = d.join("kage-data");
+        if cand.join("_kaged").is_dir() || cand.join("_index").is_dir() {
+            return Some(cand);
+        }
+        if home.as_deref() == Some(d) {
+            break;
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// Finds an existing project data directory without creating any directory: `--data`, `KAGE_DATA`,
+/// or the nearest `kage-data/` above cwd holding `_kaged/` or `_index/` (stopping at `$HOME`).
+/// Returns `Ok(None)` when none exists yet.
+pub(crate) fn find_data(flag: Option<&Path>) -> Result<Option<PathBuf>, RpcError> {
+    let io = |p: &Path, e: std::io::Error| {
+        RpcError::new(
+            "io",
+            format!("data dir {}: {e}", p.display()),
+            exit::RUNTIME,
+        )
+    };
+    if let Some(p) = explicit_data(flag) {
+        if !p.exists() {
+            return Ok(None);
+        }
+        return fs::canonicalize(&p).map(Some).map_err(|e| io(&p, e));
+    }
+    let cwd = std::env::current_dir().map_err(|e| io(Path::new("."), e))?;
+    match walk_data(&cwd) {
+        Some(cand) => fs::canonicalize(&cand).map(Some).map_err(|e| io(&cand, e)),
+        None => Ok(None),
+    }
+}
+
+/// Error returned when a non-spawning probe (`daemon status`/`stop`) finds no data directory.
+pub(crate) fn no_daemon_err(flag: Option<&Path>) -> RpcError {
+    let label = explicit_data(flag)
+        .or_else(|| std::env::current_dir().ok().map(|d| d.join("kage-data")))
+        .unwrap_or_else(|| PathBuf::from("./kage-data"));
+    daemon_err(format!("no kaged serves {}", label.display()))
+        .with_hint("any other kage verb starts one")
+}
+
 /// The project data directory: `--data`, `KAGE_DATA`, the nearest `kage-data/` above the
 /// working directory that holds `_kaged/` or `_index/` (stopping at `$HOME`), else a new
 /// `./kage-data`. Always canonical.
@@ -31,26 +88,13 @@ pub(crate) fn resolve_data(flag: Option<&Path>) -> Result<PathBuf, RpcError> {
             exit::RUNTIME,
         )
     };
-    if let Some(p) = flag.map(Path::to_path_buf).or_else(|| {
-        std::env::var_os("KAGE_DATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }) {
+    if let Some(p) = explicit_data(flag) {
         kage_rpc::paths::create_dir_0700(&p).map_err(|e| io(&p, e))?;
         return fs::canonicalize(&p).map_err(|e| io(&p, e));
     }
     let cwd = std::env::current_dir().map_err(|e| io(Path::new("."), e))?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut dir = Some(cwd.as_path());
-    while let Some(d) = dir {
-        let cand = d.join("kage-data");
-        if cand.join("_kaged").is_dir() || cand.join("_index").is_dir() {
-            return fs::canonicalize(&cand).map_err(|e| io(&cand, e));
-        }
-        if home.as_deref() == Some(d) {
-            break;
-        }
-        dir = d.parent();
+    if let Some(cand) = walk_data(&cwd) {
+        return fs::canonicalize(&cand).map_err(|e| io(&cand, e));
     }
     let p = cwd.join("kage-data");
     kage_rpc::paths::create_dir_0700(&p).map_err(|e| io(&p, e))?;
@@ -238,13 +282,6 @@ pub(crate) async fn connect(data: &Path, session: String, spawn: bool) -> Result
 
 async fn connect_rw(data: &Path, session: String, spawn: bool) -> Result<Conn, RpcError> {
     let paths = DaemonPaths::new(data);
-    paths.ensure_dirs().map_err(|e| {
-        RpcError::new(
-            "io",
-            format!("create {}: {e}", paths.dir.display()),
-            exit::RUNTIME,
-        )
-    })?;
     for _ in 0..3 {
         if lock_held(&paths) {
             let deadline = Instant::now() + SPAWN_WAIT;
@@ -279,6 +316,13 @@ async fn connect_rw(data: &Path, session: String, spawn: bool) -> Result<Conn, R
             return Err(daemon_err(format!("no kaged serves {}", data.display()))
                 .with_hint("any other kage verb starts one"));
         }
+        paths.ensure_dirs().map_err(|e| {
+            RpcError::new(
+                "io",
+                format!("create {}: {e}", paths.dir.display()),
+                exit::RUNTIME,
+            )
+        })?;
         spawn_daemon(&paths, true).await?;
     }
     Err(daemon_err("could not reach kaged"))
@@ -403,4 +447,35 @@ impl Conn {
 /// Whether stdout is a terminal (tables) or not (NDJSON for agents).
 pub(crate) fn stdout_tty() -> bool {
     std::io::stdout().is_terminal()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_data_does_not_create_missing_dir() {
+        let missing =
+            std::env::temp_dir().join(format!("kage-find-data-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing);
+        assert_eq!(find_data(Some(&missing)).unwrap(), None);
+        assert!(!missing.exists(), "find_data must not create directories");
+    }
+
+    #[tokio::test]
+    async fn connect_no_spawn_does_not_create_kaged_dir() {
+        let dir = std::env::temp_dir().join(format!("kage-no-spawn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let err = connect_rw(&dir, "test:1".to_owned(), false)
+            .await
+            .err()
+            .expect("no daemon running");
+        assert_eq!(err.exit, exit::DAEMON);
+        assert!(
+            !dir.join("_kaged").exists(),
+            "connect(spawn=false) must not create _kaged/"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

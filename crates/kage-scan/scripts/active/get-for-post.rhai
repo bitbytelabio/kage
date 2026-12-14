@@ -3,7 +3,7 @@
 
 fn check(ex) {
     let found = [];
-    if ex.m != "POST" {
+    if ex.method != "POST" {
         return found;
     }
     if !kg_req_header(ex, "content-type").to_lower().contains("application/x-www-form-urlencoded") {

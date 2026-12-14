@@ -68,6 +68,28 @@ impl ActiveClock {
     }
 }
 
+pub(super) fn reap_cancelled_hops(shared: &RunShared) {
+    let released: Vec<Arc<EngineCore>> = {
+        let mut map = lock(&shared.hop_owner);
+        let mut owners = Vec::new();
+        map.retain(|_, (hop, owner)| {
+            if hop.is_cancelled() {
+                owners.push(Arc::clone(owner));
+                false
+            } else {
+                true
+            }
+        });
+        owners
+    };
+    for owner in released {
+        let _ = owner
+            .outstanding
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        owner.touch();
+    }
+}
+
 fn watchdog(shared: &RunShared) {
     let cancelled = shared.cancel.is_cancelled();
     let paused = is_paused(shared);
@@ -89,9 +111,10 @@ fn watchdog(shared: &RunShared) {
             core.cancel("Cancelling run due to total timeout exceeded");
         }
     }
+    reap_cancelled_hops(shared);
 }
 
-fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
+pub(super) fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
     match event {
         Event::Completed {
             engine: core,
@@ -99,15 +122,21 @@ fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
             callback,
             gate,
         } => {
-            if core.is_cancelled() {
-                return;
-            }
             // The first engine of a redirect chain that left it: its held count goes when the
-            // chain ends (or moves to the next hop).
+            // chain ends (or moves to the next hop), including when this hop engine was cancelled.
             let mut hold = {
                 let id = lock(&record).id;
-                lock(&shared.hop_owner).remove(&id)
+                lock(&shared.hop_owner).remove(&id).map(|(_, owner)| owner)
             };
+            if core.is_cancelled() {
+                if let Some(owner) = hold {
+                    let _ = owner
+                        .outstanding
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                    owner.touch();
+                }
+                return;
+            }
             if !matches!(callback, Callback::Sync(_))
                 && let Some(r) = &shared.redirects
                 && follow(shared, &core, &record, &callback, &mut hold, r)
@@ -271,7 +300,7 @@ fn follow(
         if !held {
             owner.outstanding.fetch_add(1, Ordering::SeqCst);
         }
-        lock(&shared.hop_owner).insert(new_id, owner);
+        lock(&shared.hop_owner).insert(new_id, (Arc::clone(&target), owner));
     }
     target.queue.push_retry(job);
     target.touch();
@@ -323,6 +352,7 @@ pub(super) fn complete(
     let mut active = ActiveClock::new(shared);
     let limit = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs as u64));
     while !core.is_finished() {
+        reap_cancelled_hops(shared);
         let active_elapsed = active.tick(shared);
         let outstanding = core.outstanding.load(Ordering::SeqCst);
         if outstanding == 0 {

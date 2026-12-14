@@ -201,6 +201,14 @@ fn stdlib_functions() {
                 + url_host("https://a.test/", "") + "|" + url_host("nope", "x"));
             req.set_header("X-All", regex_find_all("\\d+", "a1b22c333").len().to_string());
             req.set_header("X-Match", `${regex_is_match("^GET$", req.method)}`);
+            req.set_header("X-Blob-Match", `${regex_is_match("\\d+", to_blob("abc123"))}`);
+            req.set_header("X-Blob-Find", regex_find("\\d+", to_blob("ab456c")));
+            req.set_header("X-Blob-All", `${regex_find_all("\\d+", to_blob("a1b22")).len()}`);
+            req.set_header("X-Blob-Caps", `${regex_captures_all("([a-z])(\\d)", to_blob("a1b2")).len()}`);
+            req.set_header("X-Blob-Rep", regex_replace_all("\\d+", to_blob("x9y8"), "X"));
+            let bad_utf8 = "";
+            try { regex_is_match("a", hex_decode("fffe")); } catch (e) { bad_utf8 = e; }
+            req.set_header("X-Blob-Utf8", bad_utf8);
             req.set_header("X-B64", base64_encode("hi?"));
             req.set_header("X-B64url", base64url_encode(base64_decode("aGk/")));
             req.set_header("X-Hex", hex_encode(hex_decode("ff00")));
@@ -221,6 +229,16 @@ fn stdlib_functions() {
     assert_eq!(header("X-Host"), "kage.example|a.test|a.test|");
     assert_eq!(header("X-All"), "3");
     assert_eq!(header("X-Match"), "true");
+    assert_eq!(header("X-Blob-Match"), "true");
+    assert_eq!(header("X-Blob-Find"), "456");
+    assert_eq!(header("X-Blob-All"), "2");
+    assert_eq!(header("X-Blob-Caps"), "2");
+    assert_eq!(header("X-Blob-Rep"), "xXyX");
+    assert!(
+        header("X-Blob-Utf8").contains("not valid UTF-8"),
+        "{}",
+        header("X-Blob-Utf8")
+    );
     assert_eq!(header("X-B64"), "aGk/");
     assert_eq!(header("X-B64url"), "aGk_");
     assert_eq!(header("X-Hex"), "ff00");

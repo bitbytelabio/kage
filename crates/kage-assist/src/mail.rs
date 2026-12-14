@@ -22,6 +22,14 @@ static URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s"'<>)\]]+"#).expect("valid literal regex"));
 static CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b\d{4,8}\b").expect("valid literal regex"));
+static HTML_COMMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").expect("valid literal regex"));
+static STYLE_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<style\b[^>]*>.*?</style\s*>").expect("valid literal regex")
+});
+static SCRIPT_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<script\b[^>]*>.*?</script\s*>").expect("valid literal regex")
+});
 static TAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").expect("valid literal regex"));
 
@@ -96,10 +104,19 @@ pub fn links_and_codes(
     (links, codes)
 }
 
-/// Text of an HTML body: tags stripped, whitespace collapsed.
+/// Text of an HTML body: comments, style/script blocks and tags stripped, entities decoded,
+/// whitespace collapsed.
 pub fn html_text(html: &str) -> String {
-    let t = TAG.replace_all(html, " ");
+    let t = HTML_COMMENT.replace_all(html, " ");
+    let t = STYLE_BLOCK.replace_all(&t, " ");
+    let t = SCRIPT_BLOCK.replace_all(&t, " ");
+    let t = TAG.replace_all(&t, " ");
     t.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
         .replace("&amp;", "&")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -367,6 +384,61 @@ Content-Type: text/html; charset=utf-8\r\n\
         assert_eq!(m.codes, ["482913"]);
         assert_eq!(parse(RAW.as_bytes(), 4).text, "Your");
         assert_eq!(parse(b"", 10), Mail::default());
+    }
+
+    #[test]
+    fn html_text_strips_style_script_comments_and_decodes_entities_without_double_decoding() {
+        let html = r#"<!doctype html>
+<html>
+<head>
+<!-- comment with 111111 and 222222 -->
+<STYLE type="text/css">
+  body { color: #000000; background: #111111; border-color: #222222; }
+  .a { color: #333333; } .b { color: #444444; } .c { color: #555555; }
+  .d { color: #666666; } .e { color: #111827; } .f { color: #374151; }
+  .g { color: #202124; } .h { color: #999999; }
+</STYLE>
+<script>
+  var track = 888888;
+</script>
+</head>
+<body>
+  <p>Code:&nbsp;<b>482913</b> &lt;ok&gt; &quot;hi&quot; &#39;yo&#39; &apos;z&apos; &amp;lt;literal&amp;gt; A&amp;B</p>
+</body>
+</html>"#;
+        let text = html_text(html);
+        assert_eq!(
+            text,
+            r#"Code: 482913 <ok> "hi" 'yo' 'z' &lt;literal&gt; A&B"#
+        );
+        let (_, codes) = links_and_codes("Verify", &text, Some(html));
+        assert_eq!(codes, ["482913"]);
+    }
+
+    #[test]
+    fn parse_html_only_email_ignores_css_hex_colors_for_otp() {
+        let raw = "From: auth@example.com\r\n\
+To: user@example.com\r\n\
+Subject: Verification code\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/alternative; boundary=\"b2\"\r\n\
+\r\n\
+--b2\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+   \r\n\
+--b2\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<html><head><style>\
+.c1{color:#000000}.c2{color:#111111}.c3{color:#222222}.c4{color:#333333}\
+.c5{color:#444444}.c6{color:#555555}.c7{color:#666666}.c8{color:#111827}\
+.c9{color:#374151}.c10{color:#202124}.c11{color:#777777}\
+</style></head><body><p>Your code is 739104</p></body></html>\r\n\
+--b2--\r\n";
+        let m = parse(raw.as_bytes(), 8192);
+        assert_eq!(m.text, "Your code is 739104");
+        assert_eq!(m.codes, ["739104"]);
     }
 
     #[tokio::test]

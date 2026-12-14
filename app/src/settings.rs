@@ -95,7 +95,7 @@ const GROUPS: [(&str, &str); 2] = [("Kage", "Global · Project"), ("User interfa
 
 pub(super) struct Settings {
     pub page: Page,
-    search: Entity<InputState>,
+    pub(super) search: Entity<InputState>,
     accent: Entity<InputState>,
     ui: Entity<InputState>,
     mono: Entity<InputState>,
@@ -122,10 +122,17 @@ pub(super) struct Settings {
 impl Settings {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let search = field("Search settings…", window, cx);
-        cx.subscribe(&search, |_, _, e: &InputEvent, cx| {
-            if matches!(e, InputEvent::Change) {
+        cx.subscribe(&search, |app, _, e: &InputEvent, cx| match e {
+            InputEvent::Focus => {
+                if app.settings.project.recording.take().is_some() {
+                    cx.notify();
+                }
+            }
+            InputEvent::Change => {
+                app.settings.project.recording = None;
                 cx.notify();
             }
+            _ => {}
         })
         .detach();
         let accent = field("#RRGGBB", window, cx);
@@ -334,6 +341,7 @@ impl Desktop {
         self.theme_task = None;
         self.custom = None;
         self.settings.theme_error = None;
+        self.settings.project.recording = None;
         self.store.protected = false;
         self.store.prefs = Preferences::default();
         self.close_drawer();

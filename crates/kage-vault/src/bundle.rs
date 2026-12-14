@@ -66,14 +66,7 @@ impl Vault {
             .map(|s| (s.kind, s.label))
             .collect();
         let otp_labels = self.otp_labels(name)?;
-        let passkeys = self
-            .passkey_ls(Some(name), None)?
-            .into_iter()
-            .map(|mut p| {
-                p.private_key_pkcs8.clear();
-                p
-            })
-            .collect();
+        let passkeys = self.passkey_ls_meta(Some(name), None)?;
         Ok(AccountMeta {
             account,
             secret_labels,
@@ -142,7 +135,7 @@ impl Vault {
             .collect();
         let have_otp = self.otp_labels(&a.name)?;
         let have_pk: Vec<Vec<u8>> = self
-            .passkey_ls(Some(&a.name), None)?
+            .passkey_ls_meta(Some(&a.name), None)?
             .into_iter()
             .map(|p| p.credential_id)
             .collect();
@@ -267,6 +260,49 @@ mod tests {
             (pa[0].credential_id.clone(), pa[0].private_key_pkcs8.clone()),
             (pb[0].credential_id.clone(), pb[0].private_key_pkcs8.clone())
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn account_meta_works_on_sealed_vault_without_key() {
+        let base = std::env::temp_dir().join(format!("kv-bundle-sealed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let v = Vault::open(&base).unwrap();
+        v.account_new(&Account {
+            name: "alice".into(),
+            role: "admin".into(),
+            ..Account::default()
+        })
+        .unwrap();
+        v.secret_set(Some("alice"), "password", "password", b"pw1", &json!({}))
+            .unwrap();
+        v.otp_add(
+            "alice",
+            "default",
+            &OtpSpec {
+                secret: b"12345678901234567890".to_vec(),
+                ..OtpSpec::default()
+            },
+        )
+        .unwrap();
+        v.passkey_new(&NewPasskey {
+            account: "alice".into(),
+            rp_id: "t.com".into(),
+            ..NewPasskey::default()
+        })
+        .unwrap();
+        let key_path = v.seal().unwrap().unwrap();
+        drop(v);
+        std::fs::remove_file(&key_path).unwrap();
+
+        let locked = Vault::open(&base).unwrap();
+        let meta = locked.account_meta("alice").unwrap();
+        assert_eq!(meta.account.name, "alice");
+        assert_eq!(meta.secret_labels, [("password".into(), "password".into())]);
+        assert_eq!(meta.otp_labels, ["default"]);
+        assert_eq!(meta.passkeys.len(), 1);
+        assert_eq!(meta.passkeys[0].rp_id, "t.com");
+        assert!(meta.passkeys[0].private_key_pkcs8.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

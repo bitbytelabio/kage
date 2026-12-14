@@ -3977,6 +3977,21 @@ async fn wireguard_peer_tunnels_tcp_udp_and_dns() {
         }
     });
 
+    // Mock upstream DNS resolver that sets the QR response bit while echoing the query payload.
+    let dns_up = UdpSocket::bind("127.0.0.1:0").await.expect("bind mock DNS");
+    let SocketAddr::V4(dns_up_addr) = dns_up.local_addr().expect("dns addr") else {
+        unreachable!("bound to IPv4");
+    };
+    let dns_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_535];
+        while let Ok((n, from)) = dns_up.recv_from(&mut buf).await {
+            if n >= 12 {
+                buf[2] |= 0x80;
+            }
+            let _ = dns_up.send_to(&buf[..n], from).await;
+        }
+    });
+
     // Devices may not reach the host's loopback, so they talk to TEST-NET addresses the
     // test's dialers send to the local servers.
     let SocketAddr::V4(origin) = origin else {
@@ -4004,7 +4019,7 @@ async fn wireguard_peer_tunnels_tcp_udp_and_dns() {
     let bound = tr
         .start_wireguard(kage_proxy::WireGuardConfig {
             addr: "127.0.0.1:0".into(),
-            dns_upstream: Some(SocketAddr::V4(echo_addr)),
+            dns_upstream: Some(SocketAddr::V4(dns_up_addr)),
             dial_context: Some(dial_context),
             dial_context_udp: Some(dial_context_udp),
             ..Default::default()
@@ -4032,10 +4047,16 @@ async fn wireguard_peer_tunnels_tcp_udp_and_dns() {
         sock,
     };
 
-    // DNS to the tunnel address reaches the upstream resolver (here: the echo server).
+    // DNS to the tunnel address reaches the upstream resolver through DNS interception & recording.
     let dns = SocketAddrV4::new(Ipv4Addr::new(10, 66, 0, 1), 53);
-    wg.send_udp(5353, dns, b"dns-probe").await;
-    assert_eq!(wg.recv_udp(dns, 5353).await, b"dns-probe");
+    let dns_query: &[u8] = &[
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 2, b'w', b'g', 4,
+        b't', b'e', b's', b't', 0, 0x00, 0x01, 0x00, 0x01,
+    ];
+    let mut expected_dns_reply = dns_query.to_vec();
+    expected_dns_reply[2] |= 0x80;
+    wg.send_udp(5353, dns, dns_query).await;
+    assert_eq!(wg.recv_udp(dns, 5353).await, expected_dns_reply);
 
     // Other UDP is relayed to its destination.
     wg.send_udp(5354, udp_dst, b"udp-probe").await;
@@ -4047,9 +4068,16 @@ async fn wireguard_peer_tunnels_tcp_udp_and_dns() {
         .tcp_exchange(40000, tcp_dst, req.as_bytes(), "path=/wg")
         .await;
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-    let rows = wait_exchanges(&tr, 1).await;
-    assert_eq!(rows[0].tag, "phone-1");
-    assert!(rows[0].url.contains("/wg"), "{}", rows[0].url);
+    let rows = wait_exchanges(&tr, 2).await;
+    let http_row = rows
+        .iter()
+        .find(|r| r.url.contains("/wg"))
+        .unwrap_or_else(|| panic!("missing /wg exchange in {rows:?}"));
+    assert_eq!(http_row.tag, "phone-1");
+    assert!(
+        rows.iter().any(|r| r.url == "dns://wg.test/?type=A"),
+        "expected recorded WireGuard DNS query in {rows:?}"
+    );
 
     // The CA onboarding page answers inside the tunnel.
     let onboard = SocketAddrV4::new(Ipv4Addr::new(10, 66, 0, 1), 80);
@@ -4082,6 +4110,7 @@ async fn wireguard_peer_tunnels_tcp_udp_and_dns() {
         .expect("restart on the same port");
     assert_eq!(again, bound);
 
+    dns_task.abort();
     echo_task.abort();
     origin_task.abort();
     proxy_task.abort();

@@ -23,10 +23,12 @@ use serde_json::json;
 
 use super::{
     grid::{self, Grid, GridRow},
-    message::{Message, raw_text},
     shared::{self, Handoff, ToolEvent},
     widgets,
 };
+
+/// Most body bytes read raw when an exchange is handed to Comparer.
+const RAW_MAX: u64 = 4 * 1024 * 1024;
 
 struct Item {
     data: Vec<u8>,
@@ -191,10 +193,13 @@ impl ComparerView {
     pub(super) fn reset(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.items.clear();
         self.pick = [None, None];
+        self.pair = None;
         self.result = None;
         self.task = None;
         self.adds.clear();
         self.error = None;
+        self.first.update(cx, |t, cx| t.clear_selection(cx));
+        self.second.update(cx, |t, cx| t.clear_selection(cx));
         self.update_tables(cx);
     }
 
@@ -231,22 +236,21 @@ impl ComparerView {
     pub(super) fn add(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         match handoff {
             Handoff::Text(text) => self.push(text.into_bytes(), "Text".into(), cx),
+            Handoff::Bytes(bytes) => self.push(bytes, "Bytes".into(), cx),
             Handoff::Request { text, .. } => self.push(text.into_bytes(), "Request".into(), cx),
             Handoff::WebSocket(_) | Handoff::RepeaterTab(_) => {}
             Handoff::Exchange { id, .. } => {
                 let label = format!("Response {id}");
                 let key = self.next_add;
                 self.next_add += 1;
-                let task = shared::request(
+                let task = shared::spawn(
                     window,
                     cx,
-                    false,
-                    "history.message",
-                    json!({"id": id, "part": "resp"}),
-                    move |view: &mut Self, result: Result<Message, String>, _, cx| {
+                    move |api| shared::read_raw_message(api, id, "resp", RAW_MAX),
+                    move |view: &mut Self, result: Result<Vec<u8>, String>, _, cx| {
                         view.adds.remove(&key);
                         match result {
-                            Ok(msg) => view.push(raw_text(&msg).into_bytes(), label, cx),
+                            Ok(bytes) => view.push(bytes, label, cx),
                             Err(e) => view.error = Some(e),
                         }
                     },
@@ -263,6 +267,7 @@ impl ComparerView {
         if ix < self.items.len() {
             self.items.remove(ix);
             self.pick = [None, None];
+            self.pair = None;
             self.first.update(cx, |t, cx| t.clear_selection(cx));
             self.second.update(cx, |t, cx| t.clear_selection(cx));
             self.update_tables(cx);
@@ -527,7 +532,8 @@ impl Render for ComparerView {
                                 |view: &mut Self, result, _, cx| {
                                     view.task = None;
                                     match result {
-                                        Ok(bytes) => view.push(bytes, "File".into(), cx),
+                                        Ok(Some(bytes)) => view.push(bytes, "File".into(), cx),
+                                        Ok(None) => {}
                                         Err(e) => view.error = Some(e),
                                     }
                                 },
@@ -547,6 +553,11 @@ impl Render for ComparerView {
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.items.clear();
                                 view.pick = [None, None];
+                                view.pair = None;
+                                view.result = None;
+                                view.task = None;
+                                view.first.update(cx, |t, cx| t.clear_selection(cx));
+                                view.second.update(cx, |t, cx| t.clear_selection(cx));
                                 view.update_tables(cx);
                             })),
                     )

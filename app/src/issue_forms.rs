@@ -100,6 +100,33 @@ fn add_args(
     Ok(args)
 }
 
+/// Interprets an `issue.add` reply: `Ok(notice)` when filed, `Err(reason)` when dropped by an
+/// alert filter.
+fn issue_add_outcome(v: &Value) -> Result<String, String> {
+    if v["dropped"].as_bool() == Some(true) {
+        let reason = v["reason"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Dropped by scan alert filter");
+        return Err(reason.to_owned());
+    }
+    Ok(format!(
+        "Filed issue {}",
+        v["id"]
+            .as_i64()
+            .map_or_else(|| v["issue"].to_string(), |n| format!("#{n}"))
+    ))
+}
+
+/// Keeps the selected browser profile across a `browser.ls` refresh (0 = Session default).
+fn remap_browser(old: &[String], new: &[String], selected: usize) -> usize {
+    selected
+        .checked_sub(1)
+        .and_then(|i| old.get(i))
+        .and_then(|name| new.iter().position(|n| n == name))
+        .map_or(0, |i| i + 1)
+}
+
 pub(super) struct NewIssueForm {
     title: Entity<InputState>,
     severity: usize,
@@ -188,6 +215,7 @@ impl NewIssueForm {
                 return;
             }
         };
+        self.error = None;
         self.task = Some(shared::request(
             window,
             cx,
@@ -196,13 +224,8 @@ impl NewIssueForm {
             args,
             |view: &mut Self, result: Result<Value, String>, _, cx| {
                 view.task = None;
-                match result {
-                    Ok(v) => cx.emit(ToolEvent::Info(format!(
-                        "Filed issue {}",
-                        v["id"]
-                            .as_i64()
-                            .map_or_else(|| v["issue"].to_string(), |n| format!("#{n}"))
-                    ))),
+                match result.and_then(|v| issue_add_outcome(&v)) {
+                    Ok(msg) => cx.emit(ToolEvent::Info(msg)),
                     Err(e) => view.error = Some(e),
                 }
                 cx.notify();
@@ -365,6 +388,7 @@ impl ReportForm {
             |view: &mut Self, result: Result<Vec<String>, String>, _, cx| {
                 view.task = None;
                 if let Ok(names) = result {
+                    view.browser = remap_browser(&view.browsers, &names, view.browser);
                     view.browsers = names;
                 }
                 cx.notify();
@@ -558,5 +582,32 @@ mod tests {
             report_filters(" a.test ", 4, 2, true, true),
             json!({"scope": "all", "host": "a.test", "severity": "high", "state": "confirmed", "fp": true})
         );
+    }
+
+    #[test]
+    fn issue_add_outcome_handles_dropped_and_filed() {
+        assert_eq!(
+            issue_add_outcome(&json!({"dropped": true, "reason": "a scan filter drops it"})),
+            Err("a scan filter drops it".to_owned())
+        );
+        assert_eq!(
+            issue_add_outcome(&json!({"dropped": true})),
+            Err("Dropped by scan alert filter".to_owned())
+        );
+        assert_eq!(
+            issue_add_outcome(&json!({"id": 42})),
+            Ok("Filed issue #42".to_owned())
+        );
+    }
+
+    #[test]
+    fn remap_browser_preserves_selection_by_name() {
+        let old = vec!["a".to_owned(), "b".to_owned()];
+        let reordered = vec!["b".to_owned(), "c".to_owned()];
+        assert_eq!(remap_browser(&old, &reordered, 0), 0);
+        assert_eq!(remap_browser(&old, &reordered, 2), 1);
+        assert_eq!(remap_browser(&old, &["a".to_owned()], 2), 0);
+        assert_eq!(remap_browser(&old, &[], 1), 0);
+        assert_eq!(remap_browser(&old, &reordered, 9), 0);
     }
 }

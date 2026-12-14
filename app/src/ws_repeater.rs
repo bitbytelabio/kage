@@ -676,6 +676,15 @@ impl WsRepeater {
                             view.connect(window, cx);
                         }
                     }
+                    Err(e) if e.contains("no live WebSocket") => {
+                        view.closed();
+                        view.status = Some("Already disconnected".into());
+                        view.poll = None;
+                        view.fetch_live(window, cx);
+                        if then_connect {
+                            view.connect(window, cx);
+                        }
+                    }
                     Err(e) => view.error = Some(e),
                 }
                 cx.notify();

@@ -69,18 +69,25 @@ fn set(c: &Connection, env: &str, name: &str, value: &str, ts: i64) -> Result<()
 }
 
 fn unset(c: &Connection, env: &str, name: &str) -> Result<(), CallError> {
+    let env = env.trim();
+    let name = name.trim();
     let n = c
         .execute(
             "DELETE FROM env_vars WHERE env=? AND name=?",
-            params![env.trim(), name.trim()],
+            params![env, name],
         )
         .map_err(db_err)?;
     if n == 0 {
-        return Err(CallError::not_found(format!(
-            "{} is not set in {}",
-            name.trim(),
-            env.trim()
-        )));
+        return Err(CallError::not_found(format!("{name} is not set in {env}")));
+    }
+    let remaining = c
+        .query_row("SELECT 1 FROM env_vars WHERE env=? LIMIT 1", [env], |_| {
+            Ok(())
+        })
+        .optional()
+        .map_err(db_err)?;
+    if remaining.is_none() && active(c)? == env {
+        set_active(c, "")?;
     }
     Ok(())
 }
@@ -318,6 +325,36 @@ mod tests {
                 .unwrap_err()
                 .code,
             "usage"
+        );
+    }
+
+    #[test]
+    fn unset_last_var_clears_active_environment() {
+        let s = db("unset-active");
+        let c = s.conn();
+        set(&c, "dev", "a", "1", 1).expect("set a");
+        set(&c, "dev", "b", "2", 1).expect("set b");
+        set(&c, "prod", "x", "9", 1).expect("set prod");
+        use_env(&c, "dev").expect("use dev");
+
+        // Removing one of two vars keeps `dev` active.
+        unset(&c, "dev", "a").expect("unset a");
+        assert_eq!(active(&c).expect("active"), "dev");
+
+        // Removing the sole var of a non-active env leaves `dev` active.
+        unset(&c, "prod", "x").expect("unset prod");
+        assert_eq!(active(&c).expect("active"), "dev");
+
+        // Removing the last var of the active env clears `env.active`.
+        unset(&c, "dev", "b").expect("unset b");
+        assert_eq!(active(&c).expect("active"), "");
+        assert_eq!(ls(&c).expect("ls")["active"], "");
+        let err = value(&c, "b").unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert!(
+            err.message.contains("no active environment"),
+            "{}",
+            err.message
         );
     }
 }

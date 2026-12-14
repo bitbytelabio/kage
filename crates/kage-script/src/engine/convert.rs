@@ -76,6 +76,11 @@ pub(crate) fn to_json(d: &Dynamic, mode: Mode) -> Value {
     Value::String(d.to_string())
 }
 
+/// Whether `m` is an internal `$secret` envelope (`{"$secret": {…}}` with no sibling keys).
+pub(crate) fn is_secret_envelope(m: &Map<String, Value>) -> bool {
+    m.len() == 1 && m.get("$secret").is_some_and(Value::is_object)
+}
+
 /// JSON to Rhai; objects of the form `{"$secret": {masked, value, ref}}` become [`Secret`]s.
 pub(crate) fn from_json(v: Value) -> Dynamic {
     match v {
@@ -88,12 +93,35 @@ pub(crate) fn from_json(v: Value) -> Dynamic {
         Value::String(s) => s.into(),
         Value::Array(a) => Dynamic::from_array(a.into_iter().map(from_json).collect()),
         Value::Object(mut m) => {
-            if let Some(Value::Object(s)) = m.remove("$secret") {
+            if is_secret_envelope(&m)
+                && let Some(Value::Object(s)) = m.remove("$secret")
+            {
                 return Dynamic::from(Secret::from_json(&s));
             }
             let mut out = RMap::new();
             for (k, v) in m {
                 out.insert(k.into(), from_json(v));
+            }
+            Dynamic::from_map(out)
+        }
+    }
+}
+
+/// JSON to Rhai without `$secret` sentinel decoding (for untrusted target and browser data).
+pub(crate) fn from_json_plain(v: Value) -> Dynamic {
+    match v {
+        Value::Null => Dynamic::UNIT,
+        Value::Bool(b) => b.into(),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => i.into(),
+            None => n.as_f64().unwrap_or(0.0).into(),
+        },
+        Value::String(s) => s.into(),
+        Value::Array(a) => Dynamic::from_array(a.into_iter().map(from_json_plain).collect()),
+        Value::Object(m) => {
+            let mut out = RMap::new();
+            for (k, v) in m {
+                out.insert(k.into(), from_json_plain(v));
             }
             Dynamic::from_map(out)
         }
@@ -106,7 +134,7 @@ pub(crate) fn from_json(v: Value) -> Dynamic {
 /// other the JSON text; a field reads out of it as a Secret (`s["data"]`, `s.data`).
 pub(crate) fn taint_json(v: Value) -> Value {
     match v {
-        Value::Object(m) if m.contains_key("$secret") => Value::Object(m),
+        Value::Object(m) if is_secret_envelope(&m) => Value::Object(m),
         Value::String(s) => derived(s),
         other => derived(other.to_string()),
     }

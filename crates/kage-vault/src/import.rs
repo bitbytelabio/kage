@@ -190,9 +190,33 @@ impl Vault {
                 rep.skipped.push(format!("{name}: exists"));
                 continue;
             }
-            // Opened before anything is written: a bad key leaves no half-imported account.
+            // Opened and validated before anything is written: a bad key or TOTP spec
+            // leaves no half-imported account.
             let pw = open(key, AAD_PASSWORD, &g("password"))?;
             let seed = open(key, AAD_TOTP, &g("totp_secret"))?;
+            let otp_spec = if !seed.is_empty() {
+                let secret = base32_decode(&seed).ok_or_else(|| {
+                    VaultError::Invalid(format!("{name}: TOTP secret is not base32"))
+                })?;
+                let period: u64 = g("totp_period").parse().unwrap_or(30);
+                if period == 0 {
+                    return Err(VaultError::Invalid(format!(
+                        "{name}: OTP period must be at least 1 second"
+                    )));
+                }
+                Some(OtpSpec {
+                    kind: OtpKind::Totp,
+                    secret,
+                    algorithm: Algorithm::parse(&g("totp_algorithm")).unwrap_or(Algorithm::Sha1),
+                    digits: g("totp_digits").parse().unwrap_or(6),
+                    period,
+                    account: name.clone(),
+                    issuer: g("domain"),
+                    ..OtpSpec::default()
+                })
+            } else {
+                None
+            };
             let mut notes = g("note");
             if !g("login_url").is_empty() {
                 notes = format!(
@@ -205,16 +229,13 @@ impl Vault {
                     g("login_url")
                 );
             }
-            let mailbox = boxes.get_mut(&g("mailbox_id"));
-            let email = match &mailbox {
+            let mailbox_id = g("mailbox_id");
+            let email = match boxes.get(&mailbox_id) {
                 Some(b) => b.address.clone(),
                 None if g("username").contains('@') => g("username"),
                 None => String::new(),
             };
-            if let Some(b) = mailbox {
-                b.accounts.push(name.clone());
-            }
-            self.account_new(&Account {
+            let account = Account {
                 name: name.clone(),
                 target: g("domain"),
                 username: g("username"),
@@ -224,35 +245,33 @@ impl Vault {
                 source: "import:fujin".to_owned(),
                 tags: vec![format!("fujin:{}", g("id"))],
                 ..Account::default()
+            };
+            let created = self.with_tx(|tx| {
+                if Self::account_get_tx(tx, &name).is_ok() {
+                    return Ok(false);
+                }
+                Self::account_new_tx(tx, &account)?;
+                if !pw.is_empty() {
+                    self.secret_set_tx(
+                        tx,
+                        Some(&name),
+                        "password",
+                        "password",
+                        pw.as_bytes(),
+                        &json!({"source": "import:fujin"}),
+                    )?;
+                }
+                if let Some(spec) = &otp_spec {
+                    self.otp_add_tx(tx, &name, "default", spec)?;
+                }
+                Ok(true)
             })?;
-            if !pw.is_empty() {
-                self.secret_set(
-                    Some(&name),
-                    "password",
-                    "password",
-                    pw.as_bytes(),
-                    &json!({"source": "import:fujin"}),
-                )?;
+            if !created {
+                rep.skipped.push(format!("{name}: exists"));
+                continue;
             }
-            if !seed.is_empty() {
-                let secret = base32_decode(&seed).ok_or_else(|| {
-                    VaultError::Invalid(format!("{name}: TOTP secret is not base32"))
-                })?;
-                self.otp_add(
-                    &name,
-                    "default",
-                    &OtpSpec {
-                        kind: OtpKind::Totp,
-                        secret,
-                        algorithm: Algorithm::parse(&g("totp_algorithm"))
-                            .unwrap_or(Algorithm::Sha1),
-                        digits: g("totp_digits").parse().unwrap_or(6),
-                        period: g("totp_period").parse().unwrap_or(30),
-                        account: name.clone(),
-                        issuer: g("domain"),
-                        ..OtpSpec::default()
-                    },
-                )?;
+            if let Some(b) = boxes.get_mut(&mailbox_id) {
+                b.accounts.push(name.clone());
             }
             rep.accounts.push(name);
         }
@@ -350,6 +369,85 @@ mod tests {
             .unwrap();
         assert_eq!(again.accounts, ["carol@u.com"]);
         assert_eq!(again.skipped.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_totp_or_sealed_vault_leaves_no_half_imported_account() {
+        let dir = std::env::temp_dir().join(format!("kv-imp-atom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = Vault::open(&dir).unwrap();
+        let boxes = "id,server,endpoint,correlation_id,secret_key,private_key,domain,address,label,created_task_id,last_error,created_at,updated_at,provider\n3,,,,,,,k-1@mail.t,,,,,,fumi\n";
+
+        // 1. Invalid base32 TOTP seed leaves no account or password behind.
+        let bad_seed = "id,domain,username,password,totp_secret,totp_period,mailbox_id\n\
+                        1,t.com,eve,pw1,!!!,30,3\n";
+        assert!(matches!(
+            v.import_fujin(
+                &FujinExport {
+                    accounts_csv: bad_seed,
+                    mailboxes_csv: Some(boxes),
+                    ..FujinExport::default()
+                },
+                None
+            ),
+            Err(VaultError::Invalid(_))
+        ));
+        assert!(v.account_get("eve@t.com").is_err());
+
+        // 2. totp_period=0 leaves no account or password behind.
+        let bad_period = "id,domain,username,password,totp_secret,totp_period,mailbox_id\n\
+                          1,t.com,eve,pw1,GEZDGNBVGY3TQOJQ,0,3\n";
+        assert!(matches!(
+            v.import_fujin(
+                &FujinExport {
+                    accounts_csv: bad_period,
+                    mailboxes_csv: Some(boxes),
+                    ..FujinExport::default()
+                },
+                None
+            ),
+            Err(VaultError::Invalid(_))
+        ));
+        assert!(v.account_get("eve@t.com").is_err());
+
+        // 3. After fixing the CSV, re-import succeeds completely (not skipped).
+        let fixed = "id,domain,username,password,totp_secret,totp_period,mailbox_id\n\
+                     1,t.com,eve,pw1,GEZDGNBVGY3TQOJQ,30,3\n";
+        let rep = v
+            .import_fujin(
+                &FujinExport {
+                    accounts_csv: fixed,
+                    mailboxes_csv: Some(boxes),
+                    ..FujinExport::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(rep.accounts, ["eve@t.com"]);
+        assert_eq!(rep.mailboxes[0].accounts, ["eve@t.com"]);
+        assert_eq!(v.password("eve@t.com").unwrap(), b"pw1");
+        assert!(v.otp_get("eve@t.com", None).is_ok());
+
+        // 4. Mid-row failure inside the transaction (sealed vault with missing key fails on
+        //    secret_set_tx / otp_add_tx) rolls back account_new_tx atomically.
+        let key_path = v.seal().unwrap().unwrap();
+        drop(v);
+        std::fs::remove_file(&key_path).unwrap();
+        let locked = Vault::open(&dir).unwrap();
+        let frank = "id,domain,username,password,totp_secret,totp_period\n\
+                     2,t.com,frank,pw2,GEZDGNBVGY3TQOJQ,30\n";
+        assert!(matches!(
+            locked.import_fujin(
+                &FujinExport {
+                    accounts_csv: frank,
+                    ..FujinExport::default()
+                },
+                None
+            ),
+            Err(VaultError::Sealed)
+        ));
+        assert!(locked.account_get("frank@t.com").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

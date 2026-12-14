@@ -37,20 +37,30 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
         Ok(c) => c,
         Err(e) => return fail_all(&core, jobs, &e),
     };
+    run_on_conn(core, conn, jobs).await;
+}
+
+async fn run_on_conn(core: Arc<EngineCore>, conn: H2Conn, mut jobs: Vec<Job>) {
     let shared = &conn.shared;
     let mut seen = shared.settings_seen.subscribe();
     let _ = tokio::time::timeout(core.cfg.timeout, seen.wait_for(|s| *s)).await;
-    let (max_concurrent, max_frame, closed, (mut conn_window, stream_window)) = {
+    let (max_concurrent, max_frame, closed, goaway, (mut conn_window, stream_window)) = {
         let st = lock(&shared.state);
         (
             st.max_concurrent,
             st.max_frame,
             st.closed,
+            st.goaway,
             st.send_windows(),
         )
     };
-    if closed {
-        return fail_all(&core, jobs, "connection closed");
+    if closed || goaway {
+        let err = if closed {
+            "connection closed"
+        } else {
+            "server sent GOAWAY"
+        };
+        return fail_all(&core, jobs, err);
     }
     if jobs.len() > max_concurrent {
         let err = format!("gate exceeds server SETTINGS_MAX_CONCURRENT_STREAMS ({max_concurrent})");
@@ -81,6 +91,15 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
             core.fail_permanently(job, err);
             continue;
         }
+        let delay_ms = job.delay_ms;
+        if !shared.register(id, job, req.body.len(), FinalFrame::Held) {
+            // The connection is going away: the batch's other jobs go back to the queue too
+            // (dropping them would leave the run waiting on them forever).
+            for rest in pending.by_ref() {
+                core.requeue(rest);
+            }
+            break;
+        }
         conn_window -= need;
         phase1.extend(frame::headers(
             id,
@@ -98,18 +117,13 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
             phase1.extend(frame::data(id, chunk, false));
         }
         finals
-            .entry(job.delay_ms)
+            .entry(delay_ms)
             .or_default()
             .push((id, frame::data(id, last, true)));
-        if !shared.register(id, job, req.body.len(), FinalFrame::Held) {
-            // The connection is going away: the batch's other jobs go back to the queue too
-            // (dropping them would leave the run waiting on them forever).
-            for rest in pending.by_ref() {
-                core.requeue(rest);
-            }
-            break;
-        }
         id += 2;
+    }
+    if finals.is_empty() {
+        return;
     }
     if let Err(e) = shared.write(&phase1).await {
         shared.fail_all(&format!("write: {e}"));
@@ -367,5 +381,212 @@ mod tests {
             "{:?}",
             reads[0].1
         );
+    }
+
+    #[tokio::test]
+    async fn goaway_prevents_transmitting_unregistered_frames() {
+        use std::sync::atomic::Ordering;
+
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let saw_req_frames = Arc::new(AtomicUsize::new(0));
+        let saw = Arc::clone(&saw_req_frames);
+        let srv = tokio::spawn(async move {
+            let mut preface = [0u8; 24];
+            if server.read_exact(&mut preface).await.is_err() {
+                return;
+            }
+            // Send SETTINGS followed immediately by GOAWAY(last_stream_id=0, error_code=0).
+            let mut init = frame::settings(&[(frame::SETTINGS_MAX_CONCURRENT_STREAMS, 100)]);
+            init.extend([
+                0,
+                0,
+                8,
+                frame::GOAWAY,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            if server.write_all(&init).await.is_err() {
+                return;
+            }
+            let mut buf = Vec::new();
+            let mut chunk = vec![0u8; 16 * 1024];
+            loop {
+                let n = match server.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                while let Some(f) = frame::parse(&mut buf) {
+                    if matches!(f.kind, frame::HEADERS | frame::DATA) {
+                        saw.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let mut opts = rhai::Map::new();
+        opts.insert("endpoint".into(), "http://127.0.0.1:80".into());
+        opts.insert("engine".into(), "http2".into());
+        let cfg = super::super::EngineConfig::from_map(&opts, 0).expect("cfg");
+        let (events, rx) = std::sync::mpsc::channel();
+        let core = Arc::new(
+            super::super::EngineCore::new(
+                cfg,
+                events,
+                tokio::runtime::Handle::current(),
+                crate::log::Log(None),
+                None,
+                None,
+                super::super::RunHooks::default(),
+            )
+            .expect("core"),
+        );
+        let conn = super::H2Conn::from_io(&core, Box::new(client))
+            .await
+            .expect("from_io");
+
+        let gate = Arc::new(crate::gate::Gate::new());
+        let mk_job = || super::super::Job {
+            record: Arc::default(),
+            bytes: Arc::from(
+                &b"POST /pay HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\nbody"[..],
+            ),
+            callback: super::super::Callback::Sync(Arc::default()),
+            gate: Some(Arc::clone(&gate)),
+            gate_reached: false,
+            pause_before: 0,
+            pause_time_ms: 0,
+            pause_markers: Vec::new(),
+            delay_ms: 0,
+            attempts: 0,
+            head_request: false,
+            kettled: false,
+            slot: None,
+        };
+        let jobs = vec![mk_job(), mk_job(), mk_job()];
+        super::run_on_conn(Arc::clone(&core), conn, jobs).await;
+        let _ = srv.await;
+
+        assert_eq!(core.sent.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            saw_req_frames.load(Ordering::SeqCst),
+            0,
+            "unregistered/failed gated jobs must never transmit HEADERS or DATA frames"
+        );
+        let mut failed = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if let super::super::Event::Completed { record, .. } = ev {
+                assert!(super::lock(&record).error.is_some());
+                failed += 1;
+            }
+        }
+        assert_eq!(failed, 3);
+    }
+
+    #[tokio::test]
+    async fn mid_loop_register_failure_writes_no_unregistered_frames() {
+        use std::sync::atomic::Ordering;
+
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let saw_req_frames = Arc::new(AtomicUsize::new(0));
+        let saw = Arc::clone(&saw_req_frames);
+        let srv = tokio::spawn(async move {
+            let mut preface = [0u8; 24];
+            if server.read_exact(&mut preface).await.is_err() {
+                return;
+            }
+            // Send SETTINGS only so initial check passes; all jobs fail flow-control window ->
+            // finals.is_empty() returns early without writing any request or PING frames.
+            let init = frame::settings(&[
+                (frame::SETTINGS_MAX_CONCURRENT_STREAMS, 100),
+                (frame::SETTINGS_INITIAL_WINDOW_SIZE, 2),
+            ]);
+            if server.write_all(&init).await.is_err() {
+                return;
+            }
+            let mut buf = Vec::new();
+            let mut chunk = vec![0u8; 16 * 1024];
+            loop {
+                let n = match server.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                while let Some(f) = frame::parse(&mut buf) {
+                    if matches!(f.kind, frame::HEADERS | frame::DATA | frame::PING) {
+                        saw.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let mut opts = rhai::Map::new();
+        opts.insert("endpoint".into(), "http://127.0.0.1:80".into());
+        opts.insert("engine".into(), "http2".into());
+        let cfg = super::super::EngineConfig::from_map(&opts, 0).expect("cfg");
+        let (events, rx) = std::sync::mpsc::channel();
+        let core = Arc::new(
+            super::super::EngineCore::new(
+                cfg,
+                events,
+                tokio::runtime::Handle::current(),
+                crate::log::Log(None),
+                None,
+                None,
+                super::super::RunHooks::default(),
+            )
+            .expect("core"),
+        );
+        let conn = super::H2Conn::from_io(&core, Box::new(client))
+            .await
+            .expect("from_io");
+
+        let gate = Arc::new(crate::gate::Gate::new());
+        let job = super::super::Job {
+            record: Arc::default(),
+            bytes: Arc::from(
+                &b"POST /pay HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nhello"[..],
+            ),
+            callback: super::super::Callback::Sync(Arc::default()),
+            gate: Some(Arc::clone(&gate)),
+            gate_reached: false,
+            pause_before: 0,
+            pause_time_ms: 0,
+            pause_markers: Vec::new(),
+            delay_ms: 0,
+            attempts: 0,
+            head_request: false,
+            kettled: false,
+            slot: None,
+        };
+        super::run_on_conn(Arc::clone(&core), conn, vec![job]).await;
+        let _ = srv.await;
+
+        assert_eq!(core.sent.load(Ordering::SeqCst), 0);
+        assert_eq!(saw_req_frames.load(Ordering::SeqCst), 0);
+        let ev = rx.try_recv().expect("failed job event");
+        match ev {
+            super::super::Event::Completed { record, .. } => {
+                assert!(
+                    super::lock(&record)
+                        .error
+                        .as_deref()
+                        .unwrap()
+                        .contains("flow-control")
+                );
+            }
+            _ => panic!("expected Completed"),
+        }
     }
 }

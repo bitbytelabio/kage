@@ -196,6 +196,15 @@ impl Jobs {
     }
 
     fn register(&self, id: i64, pool: &str) -> Live {
+        let mut map = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        Self::register_locked(&mut map, id, pool)
+    }
+
+    fn register_locked(
+        map: &mut HashMap<i64, (Live, watch::Sender<bool>)>,
+        id: i64,
+        pool: &str,
+    ) -> Live {
         let (tx, rx) = watch::channel(false);
         let cancel = CancellationToken::new();
         let live = Live {
@@ -203,53 +212,68 @@ impl Jobs {
             cancel,
             done: rx,
         };
-        self.live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, (live.clone(), tx));
+        map.insert(id, (live.clone(), tx));
         live
     }
 
     /// Pauses a running job: its requests wait at their gate until resumed.
     pub(crate) fn pause(&self, db: &StateDb, id: i64) -> Result<(), CallError> {
-        let live = self
-            .live(id)
-            .ok_or_else(|| CallError::usage(format!("job {id} is not running")))?;
-        // Pausing again changes nothing (and must not resume it below).
+        let map = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((live, _)) = map.get(&id) else {
+            return Err(CallError::usage(format!("job {id} is not running")));
+        };
+        // Pausing again changes nothing.
         if live.ctl.is_paused() {
             return Ok(());
         }
-        live.ctl.set_paused(true);
-        // A job that finished meanwhile keeps its final state.
-        let changed = db
-            .conn()
+        // Uniform lock order (`self.live` -> `db.conn()`): serialize DB state and `JobCtl`.
+        let c = db.conn();
+        let changed = c
             .execute(
                 "UPDATE jobs SET state='paused' WHERE id=? AND state='running'",
                 params![id],
             )
             .map_err(db_err)?;
-        if changed == 0 {
-            live.ctl.set_paused(false);
-            return Err(CallError::usage(format!("job {id} is not running")));
+        if changed == 1 {
+            live.ctl.set_paused(true);
+            return Ok(());
         }
-        Ok(())
+        let already_paused = c
+            .query_row("SELECT state FROM jobs WHERE id=?", params![id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(db_err)?
+            .is_some_and(|s| s == "paused");
+        if already_paused {
+            live.ctl.set_paused(true);
+            return Ok(());
+        }
+        Err(CallError::usage(format!("job {id} is not running")))
     }
 
     /// Unpauses a live job; `false` when the job is not live.
     pub(crate) fn resume_live(&self, db: &StateDb, id: i64) -> bool {
-        let Some(live) = self.live(id) else {
+        let map = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((live, _)) = map.get(&id) else {
             return false;
         };
-        live.ctl.set_paused(false);
         let _ = db.conn().execute(
             "UPDATE jobs SET state='running' WHERE id=? AND state='paused'",
             params![id],
         );
+        live.ctl.set_paused(false);
         true
     }
 
     /// Takes a paused or interrupted job row back to running, with a new live handle.
     pub(crate) fn adopt(&self, db: &StateDb, id: i64, pool: &str) -> Result<Live, CallError> {
+        let mut map = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&id) {
+            return Err(CallError::usage(format!(
+                "job {id} is not paused or interrupted"
+            )));
+        }
         let n = db
             .conn()
             .execute(
@@ -262,21 +286,20 @@ impl Jobs {
                 "job {id} is not paused or interrupted"
             )));
         }
-        Ok(self.register(id, pool))
+        Ok(Self::register_locked(&mut map, id, pool))
     }
 
     /// Undoes [`Self::adopt`] when the job could not start: back to `state`, no live handle.
     pub(crate) fn abandon(&self, db: &StateDb, id: i64, state: &str) {
-        let _ = db.conn().execute(
-            "UPDATE jobs SET state=?2, finished=?3 WHERE id=?1",
-            params![id, state, now()],
-        );
-        if let Some((_, tx)) = self
-            .live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id)
-        {
+        let removed = {
+            let mut map = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = db.conn().execute(
+                "UPDATE jobs SET state=?2, finished=?3 WHERE id=?1",
+                params![id, state, now()],
+            );
+            map.remove(&id)
+        };
+        if let Some((_, tx)) = removed {
             let _ = tx.send(true);
         }
     }
@@ -322,32 +345,36 @@ impl Jobs {
     }
 
     /// Cancels every running job (daemon shutdown); they end `paused` or `interrupted`.
-    pub(crate) fn cancel_all(&self) {
+    /// Returns each live job's `done` receiver so shutdown can await finalization.
+    pub(crate) fn cancel_all(&self) -> Vec<watch::Receiver<bool>> {
         self.shutting_down.store(true, Ordering::Relaxed);
-        for (l, _) in self.live.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        let map = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dones = Vec::with_capacity(map.len());
+        for (l, _) in map.values() {
+            dones.push(l.done.clone());
             l.cancel.cancel();
         }
+        dones
     }
 
     /// Ends a job: final state, error and result, then wakes waiters. A job cancelled by the
     /// shutdown ends `paused` (it was paused) or `interrupted`, both resumable.
     pub(crate) fn finish(&self, db: &StateDb, id: i64, state: &str, error: &str, result: &Value) {
-        let state = if state == "cancelled" && self.shutting_down.load(Ordering::Relaxed) {
-            let paused = self.live(id).is_some_and(|l| l.ctl.is_paused());
-            if paused { "paused" } else { "interrupted" }
-        } else {
-            state
+        let removed = {
+            let mut map = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            let state = if state == "cancelled" && self.shutting_down.load(Ordering::Relaxed) {
+                let paused = map.get(&id).is_some_and(|(l, _)| l.ctl.is_paused());
+                if paused { "paused" } else { "interrupted" }
+            } else {
+                state
+            };
+            let _ = db.conn().execute(
+                "UPDATE jobs SET state=?2, error=?3, result=?4, finished=?5 WHERE id=?1",
+                params![id, state, error, result.to_string(), now()],
+            );
+            map.remove(&id)
         };
-        let _ = db.conn().execute(
-            "UPDATE jobs SET state=?2, error=?3, result=?4, finished=?5 WHERE id=?1",
-            params![id, state, error, result.to_string(), now()],
-        );
-        if let Some((_, tx)) = self
-            .live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id)
-        {
+        if let Some((_, tx)) = removed {
             let _ = tx.send(true);
         }
     }
@@ -655,9 +682,12 @@ mod tests {
             vec![running],
             "a paused job does not hold shutdown"
         );
-        jobs.cancel_all();
+        let dones = jobs.cancel_all();
+        assert_eq!(dones.len(), 2);
+        assert!(dones.iter().all(|rx| !*rx.borrow()));
         jobs.finish(&db, paused, "cancelled", "", &Value::Null);
         jobs.finish(&db, running, "cancelled", "", &Value::Null);
+        assert!(dones.iter().all(|rx| *rx.borrow()));
         assert_eq!(state(&db, paused), "paused");
         assert_eq!(state(&db, running), "interrupted");
         let live = jobs.adopt(&db, paused, "default").expect("adopt");
@@ -667,6 +697,59 @@ mod tests {
             jobs.adopt(&db, paused, "default").is_err(),
             "a running job is not adopted twice"
         );
+    }
+
+    #[test]
+    fn concurrent_pause_and_resume_keep_db_and_ctl_in_sync() {
+        let db = db("pause-race");
+        let jobs = Jobs::default();
+        let (id, live) = jobs
+            .create(&db, "intruder", "s", "", 10, &json!({}), "default")
+            .expect("create");
+        // Many concurrent pause calls must all succeed and leave both live.ctl and DB paused.
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| jobs.pause(&db, id).expect("concurrent pause"));
+            }
+        });
+        assert!(live.ctl.is_paused());
+        assert_eq!(state(&db, id), "paused");
+
+        // Interleaving pause and resume_live must never split-brain live.ctl vs DB state.
+        std::thread::scope(|s| {
+            let (jobs, db) = (&jobs, &db);
+            for t in 0..8 {
+                s.spawn(move || {
+                    for i in 0..25 {
+                        if (t + i) % 2 == 0 {
+                            let _ = jobs.pause(db, id);
+                        } else {
+                            assert!(jobs.resume_live(db, id));
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(live.ctl.is_paused(), state(&db, id) == "paused");
+    }
+
+    #[test]
+    fn pause_reconciles_if_db_already_paused_and_never_unpauses() {
+        let db = db("pause-db-paused");
+        let jobs = Jobs::default();
+        let (id, live) = jobs
+            .create(&db, "intruder", "s", "", 10, &json!({}), "default")
+            .expect("create");
+        // Simulate DB already marked paused while live.ctl is still false.
+        db.conn()
+            .execute("UPDATE jobs SET state='paused' WHERE id=?", params![id])
+            .expect("update");
+        jobs.pause(&db, id).expect("idempotent pause");
+        assert!(
+            live.ctl.is_paused(),
+            "must mark live.ctl paused, never false"
+        );
+        assert_eq!(state(&db, id), "paused");
     }
 
     #[tokio::test]

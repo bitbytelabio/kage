@@ -97,6 +97,16 @@ pub(super) fn open_existing(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Like [`open_existing`], descending into `kage-data/` if present (mirroring `kage link add`).
+pub(super) fn open_existing_or_data(path: &Path) -> io::Result<PathBuf> {
+    let mut p = resolve_project(path)?;
+    let nested = p.join("kage-data");
+    if nested.is_dir() {
+        p = nested;
+    }
+    open_existing(&p)
+}
+
 pub(super) fn discover(index: Option<&Path>) -> io::Result<Vec<PathBuf>> {
     let Some(index) = index else {
         return Ok(Vec::new());
@@ -255,6 +265,42 @@ mod tests {
         assert_eq!(open_existing(&made).unwrap(), made);
         assert!(!is_temporary(&made));
         assert_eq!(display_name(&made), "made");
+    }
+
+    #[test]
+    fn open_existing_or_data_resolves_kage_data_and_rejects_non_projects() {
+        let dir = Fixture::new("open-or-data");
+        // Direct project directory.
+        let direct = dir.0.join("direct");
+        fs::create_dir_all(direct.join("_kaged")).unwrap();
+        assert_eq!(open_existing_or_data(&direct).unwrap(), direct);
+
+        // CLI-style parent directory containing `kage-data/_index/`.
+        let cli_root = dir.0.join("cli-proj");
+        let cli_data = cli_root.join("kage-data");
+        fs::create_dir_all(cli_data.join("_index")).unwrap();
+        assert_eq!(open_existing_or_data(&cli_root).unwrap(), cli_data);
+        assert_eq!(open_existing_or_data(&cli_data).unwrap(), cli_data);
+
+        // Symlink to CLI project root resolves to canonical `kage-data/`.
+        let alias = dir.0.join("cli-alias");
+        std::os::unix::fs::symlink(&cli_root, &alias).unwrap();
+        assert_eq!(open_existing_or_data(&alias).unwrap(), cli_data);
+
+        // Plain directory without `_kaged/` or `_index/` is rejected.
+        let plain = dir.0.join("not-a-project");
+        fs::create_dir(&plain).unwrap();
+        let err = open_existing_or_data(&plain).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().starts_with("Not a Kage project"), "{err}");
+
+        // Parent directory with an empty `kage-data/` is rejected.
+        let empty_nested = dir.0.join("empty-nested");
+        fs::create_dir_all(empty_nested.join("kage-data")).unwrap();
+        assert_eq!(
+            open_existing_or_data(&empty_nested).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

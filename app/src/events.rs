@@ -99,7 +99,7 @@ impl Events {
                 (level.is_none_or(|l| l == e.level)
                     && (needle.is_empty()
                         || e.message.to_lowercase().contains(&needle)
-                        || e.kind.contains(&needle)))
+                        || e.kind.to_lowercase().contains(&needle)))
                 .then_some(i)
             })
             .collect()
@@ -128,6 +128,9 @@ mod tests {
         log.push(Level::Error, "connection", "Blocked");
         assert_eq!(log.rows[0].seq, 502);
         assert!(!log.unread);
+        log.push(Level::Info, "HTTP-Proxy", "started");
+        assert_eq!(log.filtered(None, "http-proxy"), [1]);
+        assert_eq!(log.filtered(None, "PROXY"), [1]);
     }
 
     #[test]

@@ -56,6 +56,17 @@ const PAGE_OPTS: &[(&str, &str, &str)] = &[
 /// Largest HAR file `import.har` reads.
 const MAX_HAR: u64 = 2 << 30;
 
+fn emit_import(cx: &Cx, name: &str, imported: i32) {
+    if imported > 0 {
+        cx.d.events.emit(
+            "history-import",
+            &cx.s.id,
+            &format!("{name}: {imported} imported"),
+            json!({"kind": name, "imported": imported}),
+        );
+    }
+}
+
 pub(super) fn register(r: &mut Registry<Cx>) {
     let mut export_opts: Vec<(&str, &str, &str)> = vec![
         ("max", "int", "entries (default 5000)"),
@@ -131,6 +142,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     ..HarImportOptions::default()
                 };
                 let res = cx.d.traffic.import_har(&raw, opts).map_err(proxy_err)?;
+                emit_import(&cx, "import.har", res.imported);
                 serde_json::to_value(res).map_err(|e| CallError::runtime(e.to_string()))
             })
         },
@@ -175,6 +187,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         ..HarImportOptions::default()
                     };
                     let res = run(&cx.d.traffic, &raw, opts).map_err(proxy_err)?;
+                    emit_import(&cx, name, res.imported);
                     serde_json::to_value(res).map_err(|e| CallError::runtime(e.to_string()))
                 })
             },
@@ -209,6 +222,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     allowed_targets: None,
                 };
                 let res = cx.d.traffic.import_spec(&raw, opts).map_err(proxy_err)?;
+                emit_import(&cx, "import.spec", res.imported);
                 let mut out = serde_json::to_value(&res).map_err(|e| CallError::runtime(e.to_string()))?;
                 out["handles"] = json!(res.ids.iter().map(|i| Handle::new(Kind::Exchange, i.clone()).to_string()).collect::<Vec<_>>());
                 Ok(out)
@@ -241,4 +255,79 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             })
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn imports_emit_history_import_event_only_when_rows_imported() {
+        let td = super::super::http::test_support::TestDaemon::new("porting-import-event");
+        let har = json!({
+            "log": {
+                "version": "1.2",
+                "entries": [{
+                    "startedDateTime": "2025-01-01T00:00:00Z",
+                    "request": {
+                        "method": "GET",
+                        "url": "https://imported.test/a",
+                        "httpVersion": "HTTP/1.1",
+                        "headers": []
+                    },
+                    "response": {
+                        "status": 200,
+                        "statusText": "OK",
+                        "httpVersion": "HTTP/1.1",
+                        "headers": [{"name": "Content-Type", "value": "text/plain"}],
+                        "content": {"size": 2, "mimeType": "text/plain", "text": "ok"}
+                    }
+                }]
+            }
+        });
+        std::fs::write(td.root.join("sample.har"), har.to_string()).expect("write har");
+
+        let mut rx = td.cx.d.events.subscribe();
+        let res = td
+            .call("import.har", json!({"file": "sample.har"}))
+            .await
+            .expect("import.har");
+        assert_eq!(res["imported"], json!(1), "{res}");
+        let ev = rx.try_recv().expect("history-import event");
+        assert_eq!(ev.kind, "history-import");
+        assert!(ev.line.contains("import.har: 1 imported"), "{}", ev.line);
+        let data: Value = serde_json::from_str(&ev.json).expect("event json");
+        assert_eq!(data["imported"], json!(1), "{data}");
+
+        // Re-importing the exact same HAR skips duplicates (imported == 0) -> no event.
+        let res2 = td
+            .call("import.har", json!({"file": "sample.har"}))
+            .await
+            .expect("import.har dup");
+        assert_eq!(res2["imported"], json!(0), "{res2}");
+        assert!(rx.try_recv().is_err(), "no event when imported == 0");
+
+        // OpenAPI spec import also emits history-import.
+        let spec = json!({
+            "openapi": "3.0.0",
+            "info": {"title": "t", "version": "1"},
+            "servers": [{"url": "https://api.test"}],
+            "paths": {
+                "/ping": {
+                    "get": {"responses": {"200": {"description": "ok"}}}
+                }
+            }
+        });
+        std::fs::write(td.root.join("spec.json"), spec.to_string()).expect("write spec");
+        let sres = td
+            .call("import.spec", json!({"file": "spec.json"}))
+            .await
+            .expect("import.spec");
+        assert_eq!(sres["imported"], json!(1), "{sres}");
+        let sev = rx.try_recv().expect("history-import spec event");
+        assert_eq!(sev.kind, "history-import");
+        assert!(sev.line.contains("import.spec: 1 imported"), "{}", sev.line);
+        let sdata: Value = serde_json::from_str(&sev.json).expect("event json");
+        assert_eq!(sdata["imported"], json!(1), "{sdata}");
+    }
 }

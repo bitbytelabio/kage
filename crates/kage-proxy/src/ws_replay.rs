@@ -411,15 +411,38 @@ where
         .map(|m| tokio::time::Instant::now() + delay_of(m));
     let mut last_activity = tokio::time::Instant::now();
     let mut received_bytes = 0usize;
+    enum Step {
+        Incoming(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+        SendDue,
+        Idle,
+    }
     while out.received < MAX_WS_REPLAY_RECEIVED && received_bytes < MAX_WS_REPLAY_RECEIVED_BYTES {
         let idle_at = queue.is_empty().then_some(last_activity + idle);
-        tokio::select! {
-            biased;
-            () = tokio::time::sleep_until(deadline) => break,
-            frame = stream.next() => {
+        let step = tokio::time::timeout_at(deadline, async {
+            tokio::select! {
+                frame = stream.next() => Step::Incoming(frame),
+                () = sleep_opt(send_at) => Step::SendDue,
+                () = sleep_opt(idle_at) => Step::Idle,
+            }
+        })
+        .await;
+        match step {
+            Err(_) | Ok(Step::Idle) => break,
+            Ok(Step::Incoming(frame)) => {
                 let (kind, payload) = match frame {
                     Some(Ok(Message::Text(t))) => (WS_TEXT, t.as_bytes().to_vec()),
                     Some(Ok(Message::Binary(b))) => (WS_BINARY, b.to_vec()),
+                    // tungstenite queues the Pong: flush it within the deadline.
+                    Some(Ok(Message::Ping(_))) => {
+                        match tokio::time::timeout_at(deadline, sink.flush()).await {
+                            Ok(Ok(())) => continue,
+                            Ok(Err(_)) => {
+                                out.closed = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     Some(Ok(Message::Close(cf))) => {
                         out.closed = true;
                         out.close_code = cf.map(|c| u16::from(c.code));
@@ -436,7 +459,7 @@ where
                 out.received += 1;
                 last_activity = tokio::time::Instant::now();
             }
-            () = sleep_opt(send_at) => {
+            Ok(Step::SendDue) => {
                 let Some(m) = queue.pop_front() else {
                     send_at = None;
                     continue;
@@ -445,20 +468,107 @@ where
                     (false, Ok(text)) => (WS_TEXT, Message::Text(text.into())),
                     _ => (WS_BINARY, Message::Binary(m.data.clone().into())),
                 };
-                if sink.send(frame).await.is_err() {
-                    out.closed = true;
-                    break;
+                match tokio::time::timeout_at(deadline, sink.send(frame)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        out.closed = true;
+                        break;
+                    }
+                    Err(_) => break,
                 }
                 out.log.push((true, kind, m.data, SystemTime::now()));
                 out.sent += 1;
                 last_activity = tokio::time::Instant::now();
                 send_at = queue.front().map(|m| last_activity + delay_of(m));
             }
-            () = sleep_opt(idle_at) => break,
         }
     }
     if !out.closed {
-        let _ = tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Close(None))).await;
+        let close_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
+        let _ = tokio::time::timeout_at(close_deadline, sink.send(Message::Close(None))).await;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn converse_flushes_pong_on_server_ping_during_idle() {
+        let (c_io, s_io) = tokio::io::duplex(8192);
+        let client_ws = WebSocketStream::from_raw_socket(c_io, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(s_io, Role::Server, None).await;
+
+        let server = tokio::spawn(async move {
+            server_ws
+                .send(Message::Ping(b"keepalive".as_slice().into()))
+                .await
+                .expect("send ping");
+            let reply = tokio::time::timeout(Duration::from_secs(2), server_ws.next())
+                .await
+                .expect("pong must arrive promptly")
+                .expect("frame")
+                .expect("ok");
+            assert_eq!(reply, Message::Pong(b"keepalive".as_slice().into()));
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let _conv = converse(client_ws, Vec::new(), Duration::from_millis(300), deadline).await;
+        server.await.expect("server saw pong");
+    }
+
+    #[tokio::test]
+    async fn converse_does_not_starve_sends_under_chatty_server() {
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let client_ws = WebSocketStream::from_raw_socket(c_io, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(s_io, Role::Server, None).await;
+
+        // Pre-fill server->client frames so stream.next() is continuously ready.
+        for i in 0..50 {
+            server_ws
+                .send(Message::Text(format!("spam-{i}").into()))
+                .await
+                .expect("spam");
+        }
+        let msgs = vec![
+            WsReplayMessage {
+                binary: false,
+                data: b"client-1".to_vec(),
+                delay_ms: 0,
+            },
+            WsReplayMessage {
+                binary: false,
+                data: b"client-2".to_vec(),
+                delay_ms: 0,
+            },
+        ];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let conv = converse(client_ws, msgs, Duration::from_millis(100), deadline).await;
+        assert_eq!(conv.sent, 2, "client sends must not be starved");
+        assert_eq!(conv.received, 50);
+    }
+
+    #[tokio::test]
+    async fn converse_enforces_deadline_on_stalled_send() {
+        // Tiny duplex buffer with nobody reading on the server side forces sink.send to block.
+        let (c_io, _s_io) = tokio::io::duplex(64);
+        let client_ws = WebSocketStream::from_raw_socket(c_io, Role::Client, None).await;
+        let msgs = vec![WsReplayMessage {
+            binary: true,
+            data: vec![0xAA; 4096],
+            delay_ms: 0,
+        }];
+        let t0 = Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        let conv = converse(client_ws, msgs, Duration::from_secs(5), deadline).await;
+        assert_eq!(conv.sent, 0);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "stalled send must exit at deadline, took {:?}",
+            t0.elapsed()
+        );
+    }
 }

@@ -18,7 +18,7 @@ mod plan;
 mod skill;
 mod verbs;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -189,15 +189,7 @@ fn main() -> ExitCode {
     if let Cmd::NetnsRun(a) = &cli.cmd {
         return ExitCode::from(local::netns_main(a));
     }
-    let fmt = Fmt::pick(cli.json, cli.text);
-    if let Some(k) = cli
-        .idempotency_key
-        .clone()
-        .or_else(|| std::env::var("KAGE_IDEMPOTENCY_KEY").ok())
-        .filter(|k| !k.is_empty())
-    {
-        client::set_idempotency_key(k);
-    }
+    let mut fmt = Fmt::pick(cli.json, cli.text);
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -208,7 +200,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rt.block_on(run(cli, fmt)) {
+    match rt.block_on(run(cli, &mut fmt)) {
         Ok(code) => ExitCode::from(code),
         Err(err) => ExitCode::from(output::error(fmt, &err)),
     }
@@ -297,118 +289,269 @@ fn remote_token(file: Option<&std::path::Path>) -> Result<String, RpcError> {
 }
 
 /// The project data directory; none over `--remote` (the daemon has its own).
-fn data_dir(flag: Option<&std::path::Path>) -> Result<PathBuf, RpcError> {
+pub(crate) fn data_dir(flag: Option<&Path>) -> Result<PathBuf, RpcError> {
     if client::remote().is_some() {
         return Ok(PathBuf::new());
     }
     client::resolve_data(flag)
 }
 
-async fn run(cli: Cli, fmt: Fmt) -> Result<u8, RpcError> {
+/// Resolves leading, trailing and environment `--idempotency-key`: trailing > leading > env,
+/// refusing conflicting leading and trailing flags.
+fn resolve_idempotency_key(
+    leading: Option<&str>,
+    trailing: Option<&str>,
+    env: Option<&str>,
+) -> Result<Option<String>, RpcError> {
+    let leading = leading.filter(|k| !k.is_empty());
+    let trailing = trailing.filter(|k| !k.is_empty());
+    let env = env.filter(|k| !k.is_empty());
+    if let (Some(l), Some(t)) = (leading, trailing)
+        && l != t
+    {
+        return Err(usage("--idempotency-key given twice with different keys"));
+    }
+    Ok(trailing.or(leading).or(env).map(str::to_owned))
+}
+
+enum OastListenParse {
+    Run(oast::OastArgs),
+    Display(String),
+}
+
+fn parse_oast_listen(
+    words: &[String],
+    cli_json: bool,
+    cli_text: bool,
+) -> Result<OastListenParse, RpcError> {
+    let mut l = match OastListen::try_parse_from(words[1..].iter()) {
+        Ok(l) => l,
+        Err(e)
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            return Ok(OastListenParse::Display(e.to_string()));
+        }
+        Err(e) => return Err(RpcError::new("usage", e.to_string(), exit::USAGE)),
+    };
+    if cli_text && l.args.json {
+        return Err(usage("--json and --text cannot be combined"));
+    }
+    l.args.json |= cli_json;
+    Ok(OastListenParse::Run(l.args))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ExternalTarget {
+    remote: Option<(String, Option<PathBuf>)>,
+    project: Option<String>,
+    data_flag: Option<PathBuf>,
+}
+
+/// Merges leading and trailing `--remote`, `--token-file`, `--project` and `--data` for
+/// external registry verbs in one unified validation pass.
+#[allow(clippy::too_many_arguments)]
+fn resolve_external_target(
+    lead_remote: Option<&str>,
+    trail_remote: Option<&str>,
+    lead_token_file: Option<&Path>,
+    trail_token_file: Option<&Path>,
+    lead_project: Option<&str>,
+    trail_project: Option<&str>,
+    lead_data: Option<&Path>,
+    trail_data: Option<&Path>,
+    words: &[String],
+) -> Result<ExternalTarget, RpcError> {
+    let lead_remote = lead_remote.filter(|a| !a.is_empty());
+    let trail_remote = trail_remote.filter(|a| !a.is_empty());
+    if let (Some(l), Some(t)) = (lead_remote, trail_remote)
+        && l != t
+    {
+        return Err(usage("--remote given twice with different addresses"));
+    }
+    let remote = trail_remote.or(lead_remote);
+
+    let lead_project = lead_project.filter(|p| !p.is_empty());
+    let trail_project = trail_project.filter(|p| !p.is_empty());
+    if let (Some(l), Some(t)) = (lead_project, trail_project)
+        && l != t
+    {
+        return Err(usage("--project given twice with different links"));
+    }
+    let project = trail_project.or(lead_project);
+
+    if remote.is_some() && project.is_some() {
+        return Err(remote_refused("--project"));
+    }
+    if let Some(addr) = remote {
+        if let Some(name) = local_verb(words) {
+            return Err(remote_refused(name));
+        }
+        let token_file = trail_token_file.or(lead_token_file).map(Path::to_path_buf);
+        return Ok(ExternalTarget {
+            remote: Some((addr.to_owned(), token_file)),
+            project: None,
+            data_flag: None,
+        });
+    }
+    if let Some(p) = project
+        && local_verb(words).is_some()
+    {
+        return Err(read_only_refused(p));
+    }
+    let data_flag = external_data(
+        project,
+        trail_data.map(Path::to_path_buf),
+        lead_data.map(Path::to_path_buf),
+    )?;
+    Ok(ExternalTarget {
+        remote: None,
+        project: project.map(str::to_owned),
+        data_flag,
+    })
+}
+
+fn resolve_project_data(data_flag: Option<&Path>, link: &str) -> Result<PathBuf, RpcError> {
+    let Some(here) = client::find_data(data_flag)? else {
+        return Err(RpcError::new(
+            "not_found",
+            format!("no project link {link:?}"),
+            exit::NOT_FOUND,
+        )
+        .with_hint("kage link add PATH --as NAME; kage link ls"));
+    };
+    links::resolve(&here, link)
+}
+
+async fn run(cli: Cli, fmt: &mut Fmt) -> Result<u8, RpcError> {
+    let env_idem = std::env::var("KAGE_IDEMPOTENCY_KEY").ok();
+    if let Cmd::External(words) = cli.cmd {
+        if words.first().map(String::as_str) == Some("oast")
+            && words.get(1).map(String::as_str) == Some("listen")
+        {
+            if cli.remote.as_deref().is_some_and(|a| !a.is_empty()) {
+                if cli.project.as_deref().is_some_and(|p| !p.is_empty()) {
+                    return Err(remote_refused("--project"));
+                }
+                return Err(remote_refused("oast listen"));
+            }
+            if let Some(p) = cli.project.as_deref().filter(|p| !p.is_empty()) {
+                return Err(read_only_refused(p));
+            }
+            return match parse_oast_listen(&words, cli.json, cli.text)? {
+                OastListenParse::Display(text) => {
+                    print!("{text}");
+                    Ok(exit::OK)
+                }
+                OastListenParse::Run(args) => {
+                    if args.json {
+                        *fmt = Fmt::Json;
+                    }
+                    legacy(oast::run(args).await)
+                }
+            };
+        }
+        let (words, g) = domain::globals(words)?;
+        if (cli.json || g.json) && (cli.text || g.text) {
+            return Err(usage("--json and --text cannot be combined"));
+        }
+        if g.json {
+            *fmt = Fmt::Json;
+        } else if g.text {
+            *fmt = Fmt::Text;
+        }
+        if let Some(k) = resolve_idempotency_key(
+            cli.idempotency_key.as_deref(),
+            g.idempotency_key.as_deref(),
+            env_idem.as_deref(),
+        )? {
+            client::set_idempotency_key(k);
+        }
+        let target = resolve_external_target(
+            cli.remote.as_deref(),
+            g.remote.as_deref(),
+            cli.token_file.as_deref(),
+            g.token_file.as_deref(),
+            cli.project.as_deref(),
+            g.project.as_deref(),
+            cli.data.as_deref(),
+            g.data.as_deref(),
+            &words,
+        )?;
+        if let Some((addr, token_file)) = target.remote {
+            client::set_remote(addr, remote_token(token_file.as_deref())?);
+        }
+        let mut data_flag = target.data_flag;
+        if let Some(p) = target.project {
+            data_flag = Some(resolve_project_data(data_flag.as_deref(), &p)?);
+            client::set_read_only();
+        }
+        let key = client::session_key(g.session.as_deref().or(cli.session.as_deref()));
+        return domain::run(*fmt, data_flag.as_deref(), key, words).await;
+    }
+
+    if let Some(k) =
+        resolve_idempotency_key(cli.idempotency_key.as_deref(), None, env_idem.as_deref())?
+    {
+        client::set_idempotency_key(k);
+    }
     if let Some(addr) = cli.remote.clone().filter(|a| !a.is_empty()) {
         if let Some(name) = local_only(&cli) {
             return Err(remote_refused(name));
         }
-        // Registry verbs connect after parsing their trailing globals: `--token-file` may follow.
-        if !matches!(cli.cmd, Cmd::External(_)) {
-            client::set_remote(addr, remote_token(cli.token_file.as_deref())?);
-        }
+        client::set_remote(addr, remote_token(cli.token_file.as_deref())?);
     }
     let mut data_flag = cli.data.clone();
-    if let Some(p) = &cli.project {
+    if let Some(p) = cli.project.as_deref().filter(|p| !p.is_empty()) {
         if !read_only_ok(&cli.cmd) {
             return Err(read_only_refused(p));
         }
-        let here = client::resolve_data(data_flag.as_deref())?;
-        data_flag = Some(links::resolve(&here, p)?);
+        data_flag = Some(resolve_project_data(data_flag.as_deref(), p)?);
         client::set_read_only();
     }
     match cli.cmd {
         Cmd::Ca { cmd } => ca(cmd.as_ref()),
-        Cmd::External(words)
-            if words.first().map(String::as_str) == Some("oast")
-                && words.get(1).map(String::as_str) == Some("listen") =>
-        {
-            let l = OastListen::try_parse_from(words[1..].iter())
-                .map_err(|e| RpcError::new("usage", e.to_string(), exit::USAGE))?;
-            legacy(oast::run(l.args).await)
-        }
-        Cmd::External(words) => {
-            let (words, g) = domain::globals(words)?;
-            if let Some(k) = g.idempotency_key.filter(|k| !k.is_empty()) {
-                client::set_idempotency_key(k);
-            }
-            let fmt = if g.json {
-                Fmt::Json
-            } else if g.text {
-                Fmt::Text
-            } else {
-                fmt
-            };
-            // Trailing `--remote`/`--token-file`/`--project` act like the leading ones.
-            let lead = cli.remote.clone().filter(|a| !a.is_empty());
-            let trail = g.remote.filter(|a| !a.is_empty());
-            if let (Some(l), Some(t)) = (&lead, &trail)
-                && l != t
-            {
-                return Err(usage("--remote given twice with different addresses"));
-            }
-            if let Some(addr) = trail.or(lead) {
-                if let Some(name) = local_verb(&words) {
-                    return Err(remote_refused(name));
-                }
-                let file = g.token_file.as_deref().or(cli.token_file.as_deref());
-                client::set_remote(addr, remote_token(file)?);
-            }
-            let project = g.project.as_deref().or(cli.project.as_deref());
-            let trailing = external_data(project, g.data, None)?;
-            if let Some(p) = g.project.as_deref() {
-                match cli.project.as_deref() {
-                    Some(c) if c != p => {
-                        return Err(usage("--project given twice with different links"));
-                    }
-                    Some(_) => {}
-                    None => {
-                        if client::remote().is_some() {
-                            return Err(remote_refused("--project"));
-                        }
-                        if local_verb(&words).is_some() {
-                            return Err(read_only_refused(p));
-                        }
-                        let here = client::resolve_data(data_flag.as_deref())?;
-                        data_flag = Some(links::resolve(&here, p)?);
-                        client::set_read_only();
-                    }
-                }
-            }
-            let data = data_dir(trailing.or(data_flag).as_deref())?;
-            let key = client::session_key(g.session.as_deref().or(cli.session.as_deref()));
-            domain::run(fmt, &data, key, words).await
-        }
         #[cfg(feature = "browser-fingerprint")]
         Cmd::Fp(args) => legacy(fp::run(args).await),
-        Cmd::Ref(args) => verbs::reference(fmt, args),
-        Cmd::Skill(cmd) => skill::run(fmt, cmd),
+        Cmd::Ref(args) => verbs::reference(*fmt, args),
+        Cmd::Skill(cmd) => skill::run(*fmt, cmd),
         Cmd::Mcp(args) => {
             let data = data_dir(data_flag.as_deref())?;
             mcp::serve(data, args).await
         }
         Cmd::Link(cmd) => {
             let data = client::resolve_data(data_flag.as_deref())?;
-            links::run(fmt, &data, cmd)
+            links::run(*fmt, &data, cmd)
         }
         Cmd::Proxy(args) => verbs::proxy(data_flag.as_deref(), args),
         Cmd::Run(args) => local::run(data_flag.as_deref(), cli.session.as_deref(), args).await,
         Cmd::NetnsRun(_) => unreachable!("handled before the runtime starts"),
+        Cmd::Plan(plan::PlanCmd::Check { file }) => plan::check(&file),
         Cmd::Plan(cmd) => {
             let data = data_dir(data_flag.as_deref())?;
             let key = client::session_key(cli.session.as_deref());
             plan::run(&data, key, cmd).await
         }
+        Cmd::Daemon(verbs::DaemonCmd::Ls) => verbs::daemon_ls(*fmt),
+        Cmd::Daemon(d @ (verbs::DaemonCmd::Status | verbs::DaemonCmd::Stop { .. })) => {
+            let data = if client::remote().is_some() {
+                PathBuf::new()
+            } else {
+                match client::find_data(data_flag.as_deref())? {
+                    Some(p) => p,
+                    None => return Err(client::no_daemon_err(data_flag.as_deref())),
+                }
+            };
+            let key = client::session_key(cli.session.as_deref());
+            verbs::run(*fmt, &data, key, Cmd::Daemon(d)).await
+        }
+        Cmd::External(_) => unreachable!("handled above"),
         cmd => {
             let data = data_dir(data_flag.as_deref())?;
             let key = client::session_key(cli.session.as_deref());
-            verbs::run(fmt, &data, key, cmd).await
+            verbs::run(*fmt, &data, key, cmd).await
         }
     }
 }
@@ -575,5 +718,158 @@ mod tests {
             Cmd::Scope(ScopeCmd::Enforce { on: true })
         ));
         assert!(Cli::try_parse_from(["kage", "scope", "enforce", "maybe"]).is_err());
+    }
+
+    #[test]
+    fn oast_listen_parses_help_and_merges_leading_json() {
+        let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let help = super::parse_oast_listen(&words("oast listen --help"), false, false)
+            .expect("help succeeds");
+        assert!(
+            matches!(help, super::OastListenParse::Display(ref t) if t.contains("--server")),
+            "expected help output"
+        );
+        let run = super::parse_oast_listen(
+            &words("oast listen --server http://127.0.0.1:9"),
+            true,
+            false,
+        )
+        .expect("leading --json merges");
+        assert!(matches!(run, super::OastListenParse::Run(ref a) if a.json));
+
+        let err = super::parse_oast_listen(&words("oast listen --json"), false, true)
+            .err()
+            .expect("conflict");
+        assert_eq!(err.code, "usage");
+    }
+
+    #[test]
+    fn idempotency_key_precedence_and_conflict() {
+        assert_eq!(
+            super::resolve_idempotency_key(None, Some("cli"), Some("env")).unwrap(),
+            Some("cli".to_owned())
+        );
+        assert_eq!(
+            super::resolve_idempotency_key(Some("lead"), None, Some("env")).unwrap(),
+            Some("lead".to_owned())
+        );
+        assert_eq!(
+            super::resolve_idempotency_key(None, None, Some("env")).unwrap(),
+            Some("env".to_owned())
+        );
+        assert_eq!(
+            super::resolve_idempotency_key(Some("same"), Some("same"), Some("env")).unwrap(),
+            Some("same".to_owned())
+        );
+        let err = super::resolve_idempotency_key(Some("a"), Some("b"), None).unwrap_err();
+        assert_eq!(err.code, "usage");
+    }
+
+    #[test]
+    fn external_target_enforces_remote_project_exclusion_and_token_file_merge() {
+        let words = vec!["issue".to_owned(), "ls".to_owned()];
+        // All 4 combinations of leading/trailing --remote + --project are refused.
+        for (lr, tr, lp, tp) in [
+            (Some("127.0.0.1:9"), None, Some("linkA"), None),
+            (Some("127.0.0.1:9"), None, None, Some("linkA")),
+            (None, Some("127.0.0.1:9"), Some("linkA"), None),
+            (None, Some("127.0.0.1:9"), None, Some("linkA")),
+        ] {
+            let err =
+                super::resolve_external_target(lr, tr, None, None, lp, tp, None, None, &words)
+                    .unwrap_err();
+            assert_eq!(err.code, "usage");
+            assert!(err.message.contains("--project"), "{}", err.message);
+        }
+
+        // Leading --remote / KAGE_REMOTE + trailing --token-file keeps trailing token file.
+        let t = super::resolve_external_target(
+            Some("127.0.0.1:9"),
+            None,
+            Some(std::path::Path::new("/lead.tok")),
+            Some(std::path::Path::new("/trail.tok")),
+            None,
+            None,
+            None,
+            None,
+            &words,
+        )
+        .unwrap();
+        assert_eq!(
+            t.remote,
+            Some((
+                "127.0.0.1:9".to_owned(),
+                Some(std::path::PathBuf::from("/trail.tok"))
+            ))
+        );
+
+        // Conflicting --remote or --project values error cleanly.
+        assert_eq!(
+            super::resolve_external_target(
+                Some("127.0.0.1:9"),
+                Some("127.0.0.1:10"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &words,
+            )
+            .unwrap_err()
+            .code,
+            "usage"
+        );
+        assert_eq!(
+            super::resolve_external_target(
+                None,
+                None,
+                None,
+                None,
+                Some("a"),
+                Some("b"),
+                None,
+                None,
+                &words,
+            )
+            .unwrap_err()
+            .code,
+            "usage"
+        );
+
+        // Local-only `account share` is refused under both --remote and --project.
+        let share = vec!["account".to_owned(), "share".to_owned()];
+        assert_eq!(
+            super::resolve_external_target(
+                None,
+                Some("127.0.0.1:9"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &share,
+            )
+            .unwrap_err()
+            .code,
+            "usage"
+        );
+        assert_eq!(
+            super::resolve_external_target(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("linkA"),
+                None,
+                None,
+                &share,
+            )
+            .unwrap_err()
+            .code,
+            "read_only"
+        );
     }
 }

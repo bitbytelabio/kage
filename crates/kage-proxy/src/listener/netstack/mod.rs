@@ -54,6 +54,9 @@ const CLOSING_RST_EVERY: std::time::Duration = std::time::Duration::from_millis(
 
 /// Bookkeeping for one TCP 4-tuple inside smoltcp.
 pub(super) struct TcpTrack {
+    /// Monotonic flow generation ID so `handle_tcp` and `TcpCleanup` only operate on the
+    /// exact connection instance they accepted (never a reused 4-tuple).
+    pub(super) id: u64,
     /// Next sequence number smoltcp expects from the client: the SYN's, then only what
     /// smoltcp's own ACKs say (client packets cannot move it, so a synthetic RST lands in
     /// smoltcp's window unless a delayed ACK lags; see `closing`).
@@ -86,13 +89,14 @@ pub(super) fn finish_tcp_track(
     rst_tx: &mpsc::Sender<Vec<u8>>,
     src: SocketAddrV4,
     dst: SocketAddrV4,
+    id: u64,
 ) {
     let seq = {
         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
         let Some(t) = table.get_mut(&(src, dst)) else {
             return;
         };
-        if t.closing.is_some() {
+        if t.id != id || t.closing.is_some() {
             return;
         }
         t.permit = None;
@@ -345,6 +349,7 @@ async fn stack_in<S>(
 {
     let mut stop = host.stop();
     let mut sweep = tokio::time::interval(HALF_OPEN_SWEEP);
+    let mut next_tcp_id: u64 = 0;
     loop {
         // Prioritize synthetic RSTs so aborted sockets free their buffers immediately.
         let p = tokio::select! {
@@ -368,6 +373,7 @@ async fn stack_in<S>(
                         Some((seen, ..)) => seen.elapsed() < CLOSING_LINGER,
                         None if !t.established && t.born.elapsed() >= HALF_OPEN_TIMEOUT => {
                             out.push(build_ipv4_tcp_rst(*src, *dst, t.client_next_seq));
+                            t.ready.notify_one();
                             false
                         }
                         None => true,
@@ -393,53 +399,93 @@ async fn stack_in<S>(
         }
         let mut reserved = None;
         let tcp = parse_ipv4_tcp(&p);
-        // The client's first ACK completes the handshake: `handle_tcp` may now dial.
-        if let Some((src, dst, flags, ..)) = tcp
-            && flags & 0x12 == 0x10
-        {
-            let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(t) = table.get_mut(&(src, dst))
-                && !t.established
-                && t.closing.is_none()
-            {
-                t.established = true;
-                t.ready.notify_one();
+        if let Some((src, dst, flags, seq, _ack, _len)) = tcp {
+            if flags & 0x04 != 0 {
+                // RST (or RST+ACK) aborts a half-open connection immediately instead of
+                // triggering a spurious dial or pinning the slot until HALF_OPEN_TIMEOUT.
+                let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
+                if table
+                    .get(&(src, dst))
+                    .is_some_and(|t| !t.established && t.closing.is_none())
+                    && let Some(t) = table.remove(&(src, dst))
+                {
+                    t.ready.notify_one();
+                }
+            } else if flags & 0x16 == 0x10 {
+                // The client's first pure ACK (SYN and RST clear) completes the handshake:
+                // `handle_tcp` may now dial.
+                let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(t) = table.get_mut(&(src, dst))
+                    && !t.established
+                    && t.closing.is_none()
+                {
+                    t.established = true;
+                    t.ready.notify_one();
+                }
+            } else if flags & 0x16 == 0x02 {
+                if !syn_allowed(host.as_ref(), src, dst) {
+                    continue;
+                }
+                let mut old_seq = None;
+                let inserted = {
+                    let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
+                    let live = table.values().filter(|t| t.closing.is_none()).count();
+                    let blocked = match table.get(&(src, dst)) {
+                        Some(t) if t.closing.is_some() => {
+                            old_seq = Some(t.client_next_seq);
+                            false
+                        }
+                        Some(_) => true,
+                        None => false,
+                    };
+                    if blocked || live >= MAX_ACTIVE_TCP_SOCKETS {
+                        None
+                    } else if let Ok(permit) = Arc::clone(host.sem()).try_acquire_owned() {
+                        next_tcp_id += 1;
+                        let id = next_tcp_id;
+                        table.insert(
+                            (src, dst),
+                            TcpTrack {
+                                id,
+                                client_next_seq: seq.wrapping_add(1),
+                                permit: Some(permit),
+                                born: std::time::Instant::now(),
+                                established: false,
+                                ready: Arc::default(),
+                                closing: None,
+                            },
+                        );
+                        Some((src, dst, id))
+                    } else {
+                        None
+                    }
+                };
+                let Some(res) = inserted else {
+                    continue;
+                };
+                reserved = Some(res);
+                if let Some(old_seq) = old_seq
+                    && let Err(err) = sink.send(build_ipv4_tcp_rst(src, dst, old_seq)).await
+                {
+                    let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
+                    if table.get(&(src, dst)).is_some_and(|t| t.id == res.2) {
+                        table.remove(&(src, dst));
+                    }
+                    if err.kind() == io::ErrorKind::BrokenPipe {
+                        return;
+                    }
+                    tracing::debug!("[traffic/netstack] the stack rejected a reuse RST: {err}");
+                    continue;
+                }
             }
-        }
-        if let Some((src, dst, flags, seq, _ack, _len)) = tcp
-            && flags & 0x12 == 0x02
-        {
-            if !syn_allowed(host.as_ref(), src, dst) {
-                continue;
-            }
-            let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
-            let live = table.values().filter(|t| t.closing.is_none()).count();
-            if table.contains_key(&(src, dst)) || live >= MAX_ACTIVE_TCP_SOCKETS {
-                continue;
-            }
-            let Ok(permit) = Arc::clone(host.sem()).try_acquire_owned() else {
-                continue;
-            };
-            table.insert(
-                (src, dst),
-                TcpTrack {
-                    client_next_seq: seq.wrapping_add(1),
-                    permit: Some(permit),
-                    born: std::time::Instant::now(),
-                    established: false,
-                    ready: Arc::default(),
-                    closing: None,
-                },
-            );
-            reserved = Some((src, dst));
         }
         if let Err(err) = sink.send(p).await {
             // A SYN the stack refused gets no socket: its reservation goes now.
-            if let Some(key) = reserved {
-                tcp_table
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
+            if let Some((src, dst, id)) = reserved {
+                let mut table = tcp_table.lock().unwrap_or_else(|e| e.into_inner());
+                if table.get(&(src, dst)).is_some_and(|t| t.id == id) {
+                    table.remove(&(src, dst));
+                }
             }
             if err.kind() == io::ErrorKind::BrokenPipe {
                 return;
@@ -548,11 +594,11 @@ where
     }
 }
 
-/// Whether `p` (an IPv4 packet [`stack_accepts`]) opens a TCP connection: SYN without ACK.
+/// Whether `p` (an IPv4 packet [`stack_accepts`]) opens a TCP connection: SYN without ACK/RST.
 #[cfg(test)]
 fn is_tcp_syn(p: &[u8]) -> bool {
     let ihl = usize::from(p[0] & 0x0f) * 4;
-    p.len() > ihl + 13 && p[9] == 6 && p[ihl + 13] & 0x12 == 0x02
+    p.len() > ihl + 13 && p[9] == 6 && p[ihl + 13] & 0x16 == 0x02
 }
 
 /// Whether the stack can parse `p`: a well-formed IPv4 packet whose TCP or UDP header is
@@ -684,5 +730,168 @@ mod tests {
             &IpAddress::Ipv4(ip.src_addr()),
             &IpAddress::Ipv4(ip.dst_addr()),
         ));
+    }
+
+    fn build_ipv4_tcp(src: SocketAddrV4, dst: SocketAddrV4, flags: u8, seq: u32) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&src.ip().octets());
+        pkt[16..20].copy_from_slice(&dst.ip().octets());
+        let ip_sum = super::inet_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+        pkt[20..22].copy_from_slice(&src.port().to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst.port().to_be_bytes());
+        pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = flags;
+        let tcp_sum = super::tcp_checksum(src.ip().octets(), dst.ip().octets(), &pkt[20..40]);
+        pkt[36..38].copy_from_slice(&tcp_sum.to_be_bytes());
+        pkt
+    }
+
+    #[tokio::test]
+    async fn stack_in_aborts_half_open_on_rst_and_reuses_closing_four_tuple() {
+        let (stop_tx, stop) = watch::channel(false);
+        let sem = Arc::new(Semaphore::new(64));
+        let host: Arc<dyn StackHost> = Arc::new(Host {
+            traffic: Weak::new(),
+            pacer: Arc::new(crate::pace::NoopPacer),
+            sem: Arc::clone(&sem),
+            stop,
+        });
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+        let (rst_tx, rst_rx) = tokio::sync::mpsc::channel(16);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let sink = futures_util::sink::unfold(out_tx, |tx, pkt: Vec<u8>| async move {
+            let _ = tx.send(pkt).await;
+            Ok::<_, std::io::Error>(tx)
+        });
+        let table: super::TcpTable =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let task = tokio::spawn(super::stack_in(
+            Arc::clone(&host),
+            Box::pin(sink),
+            in_rx,
+            rst_rx,
+            Arc::clone(&table),
+        ));
+
+        let src = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 40000);
+        let dst = SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 443);
+
+        // 1. Half-open SYN followed by RST+ACK (0x14): must abort, NOT establish, and wake ready.
+        in_tx
+            .send(build_ipv4_tcp(src, dst, 0x02, 10))
+            .await
+            .unwrap();
+        let _ = out_rx.recv().await.unwrap();
+        let (id1, ready1) = {
+            let t = table.lock().unwrap();
+            let tr = t.get(&(src, dst)).expect("tracked");
+            assert!(!tr.established);
+            (tr.id, Arc::clone(&tr.ready))
+        };
+        assert_eq!(sem.available_permits(), 63);
+        in_tx
+            .send(build_ipv4_tcp(src, dst, 0x14, 11))
+            .await
+            .unwrap();
+        let _ = out_rx.recv().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), ready1.notified())
+            .await
+            .expect("RST+ACK wakes ready immediately");
+        assert!(table.lock().unwrap().get(&(src, dst)).is_none());
+        assert_eq!(sem.available_permits(), 64);
+
+        // 2. Half-open SYN followed by pure RST (0x04): also aborts and wakes immediately.
+        in_tx
+            .send(build_ipv4_tcp(src, dst, 0x02, 20))
+            .await
+            .unwrap();
+        let _ = out_rx.recv().await.unwrap();
+        let (id2, ready2) = {
+            let t = table.lock().unwrap();
+            let tr = t.get(&(src, dst)).expect("tracked");
+            assert!(tr.id > id1);
+            (tr.id, Arc::clone(&tr.ready))
+        };
+        in_tx
+            .send(build_ipv4_tcp(src, dst, 0x04, 21))
+            .await
+            .unwrap();
+        let _ = out_rx.recv().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), ready2.notified())
+            .await
+            .expect("pure RST wakes ready immediately");
+        assert!(table.lock().unwrap().get(&(src, dst)).is_none());
+        assert_eq!(sem.available_permits(), 64);
+
+        // 3. SYN -> ACK -> finish_tcp_track (closing) -> immediate SYN reuse on same 4-tuple.
+        in_tx
+            .send(build_ipv4_tcp(src, dst, 0x02, 100))
+            .await
+            .unwrap();
+        let _ = out_rx.recv().await.unwrap();
+        let id3 = table.lock().unwrap().get(&(src, dst)).expect("tracked").id;
+        assert!(id3 > id2);
+        in_tx
+            .send(build_ipv4_tcp(src, dst, 0x10, 101))
+            .await
+            .unwrap();
+        let _ = out_rx.recv().await.unwrap();
+        assert!(table.lock().unwrap().get(&(src, dst)).unwrap().established);
+
+        super::finish_tcp_track(&table, &rst_tx, src, dst, id3);
+        let _ = out_rx.recv().await.unwrap(); // synthetic RST from finish_tcp_track
+        assert!(
+            table
+                .lock()
+                .unwrap()
+                .get(&(src, dst))
+                .unwrap()
+                .closing
+                .is_some()
+        );
+
+        // New SYN during CLOSING_LINGER must flush old socket with RST(old_seq=101) before SYN.
+        in_tx
+            .send(build_ipv4_tcp(src, dst, 0x02, 500))
+            .await
+            .unwrap();
+        let first = out_rx.recv().await.unwrap();
+        let second = out_rx.recv().await.unwrap();
+        let (_, _, f1, seq1, _, _) = super::parse_ipv4_tcp(&first).expect("rst");
+        let (_, _, f2, seq2, _, _) = super::parse_ipv4_tcp(&second).expect("syn");
+        assert_eq!(f1 & 0x04, 0x04, "synthetic RST precedes new SYN");
+        assert_eq!(seq1, 101, "RST carries old client_next_seq");
+        assert_eq!(f2 & 0x16, 0x02, "new SYN follows RST");
+        assert_eq!(seq2, 500);
+
+        let id4 = {
+            let t = table.lock().unwrap();
+            let tr = t.get(&(src, dst)).expect("reused");
+            assert!(tr.id > id3);
+            assert!(tr.closing.is_none());
+            assert_eq!(tr.client_next_seq, 501);
+            tr.id
+        };
+
+        // 4. Stale generation cleanup (id3) must not close or reset the reused flow (id4).
+        super::finish_tcp_track(&table, &rst_tx, src, dst, id3);
+        {
+            let t = table.lock().unwrap();
+            let tr = t.get(&(src, dst)).expect("still present");
+            assert_eq!(tr.id, id4);
+            assert!(
+                tr.closing.is_none(),
+                "stale id must not mark new flow closing"
+            );
+        }
+
+        let _ = stop_tx.send(true);
+        let _ = task.await;
     }
 }

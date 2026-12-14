@@ -57,6 +57,17 @@ fn captcha_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> Result<reqwest:
     b.build().map_err(|e| format!("HTTP client: {e}"))
 }
 
+fn api_error(reply: &Value) -> Option<SolveError> {
+    if reply.get("errorId").and_then(Value::as_i64).unwrap_or(0) == 0 {
+        return None;
+    }
+    let f = |k: &str, d: &str| reply.get(k).and_then(Value::as_str).unwrap_or(d).to_owned();
+    Some(SolveError::Api {
+        code: f("errorCode", "ERROR_UNKNOWN"),
+        description: f("errorDescription", ""),
+    })
+}
+
 impl TwoCaptcha {
     /// Dials `host` only at `addrs` (vetted by the caller).
     #[must_use]
@@ -87,6 +98,7 @@ impl TwoCaptcha {
             .send()
             .await
             .map_err(|e| SolveError::Http(e.without_url().to_string()))?;
+        let status = resp.status();
         // Read up to the cap: a larger answer is refused before it is buffered whole.
         let mut bytes = Vec::new();
         while let Some(chunk) = resp
@@ -99,14 +111,19 @@ impl TwoCaptcha {
             }
             bytes.extend_from_slice(&chunk);
         }
+        if !status.is_success() {
+            if let Ok(reply) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(err) = api_error(&reply)
+            {
+                return Err(err);
+            }
+            let snippet: String = String::from_utf8_lossy(&bytes).chars().take(300).collect();
+            return Err(SolveError::Http(format!("HTTP {status}: {snippet}")));
+        }
         let reply: Value = serde_json::from_slice(&bytes)
             .map_err(|e| SolveError::Http(format!("response JSON: {e}")))?;
-        if reply.get("errorId").and_then(Value::as_i64).unwrap_or(0) != 0 {
-            let f = |k: &str, d: &str| reply.get(k).and_then(Value::as_str).unwrap_or(d).to_owned();
-            return Err(SolveError::Api {
-                code: f("errorCode", "ERROR_UNKNOWN"),
-                description: f("errorDescription", ""),
-            });
+        if let Some(err) = api_error(&reply) {
+            return Err(err);
         }
         Ok(reply)
     }
@@ -191,67 +208,80 @@ pub struct Widget {
     pub api_host: String,
 }
 
+#[derive(Clone, Copy)]
+enum MatchScope {
+    HtmlTag,
+    JsCall,
+}
+
 struct Pattern {
     kind: &'static str,
+    scope: MatchScope,
     re: Regex,
 }
 
 static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
-    let p = |kind, re: &str| Pattern {
+    let tag = |kind, re: &str| Pattern {
         kind,
+        scope: MatchScope::HtmlTag,
+        re: Regex::new(re).expect("valid literal regex"),
+    };
+    let js = |kind, re: &str| Pattern {
+        kind,
+        scope: MatchScope::JsCall,
         re: Regex::new(re).expect("valid literal regex"),
     };
     vec![
-        p(
+        tag(
             "turnstile",
             r#"(?is)class=["'][^"']*cf-turnstile[^"']*["'][^>]*?data-sitekey=["']([0-9A-Za-z_-]+)["']"#,
         ),
-        p(
+        tag(
             "turnstile",
             r#"(?is)data-sitekey=["']([0-9A-Za-z_-]+)["'][^>]*?class=["'][^"']*cf-turnstile"#,
         ),
-        p(
+        js(
             "turnstile",
             r#"(?is)turnstile\.render\([^)]*?sitekey["']?\s*:\s*["']([0-9A-Za-z_-]+)["']"#,
         ),
-        p(
+        tag(
             "hcaptcha",
             r#"(?is)class=["'][^"']*h-captcha[^"']*["'][^>]*?data-sitekey=["']([0-9a-f-]{36})["']"#,
         ),
-        p(
+        tag(
             "recaptcha",
             r#"(?is)class=["'][^"']*g-recaptcha[^"']*["'][^>]*?data-sitekey=["']([0-9A-Za-z_-]{40})["']"#,
         ),
-        p(
+        tag(
             "recaptcha",
             r#"(?is)data-sitekey=["']([0-9A-Za-z_-]{40})["'][^>]*?class=["'][^"']*g-recaptcha"#,
         ),
-        p(
+        tag(
             "recaptcha-v3",
             r#"(?i)recaptcha/(?:api|enterprise)\.js\?[^"'\s>]*render=([0-9A-Za-z_-]{40})"#,
         ),
-        p(
+        js(
             "recaptcha-v3",
             r#"(?i)grecaptcha(?:\.enterprise)?\.execute\(\s*["']([0-9A-Za-z_-]{40})["']"#,
         ),
-        p("funcaptcha", r#"(?i)data-pkey=["']([0-9A-F-]{36})["']"#),
-        p(
+        tag("funcaptcha", r#"(?i)data-pkey=["']([0-9A-F-]{36})["']"#),
+        tag(
             "funcaptcha",
             r#"(?i)arkoselabs\.com/v2/([0-9A-F-]{36})/api\.js"#,
         ),
-        p(
+        js(
             "geetest",
             r#"(?is)(?:captchaId|captcha_id)["']?\s*[:=]\s*["']([0-9a-f]{32})["']"#,
         ),
-        p(
+        js(
             "mtcaptcha",
             r#"(?is)["']?sitekey["']?\s*:\s*["'](MTPublic-[0-9A-Za-z]+)["']"#,
         ),
-        p(
+        tag(
             "friendly",
             r#"(?is)class=["'][^"']*frc-captcha[^"']*["'][^>]*?data-sitekey=["']([0-9A-Z]+)["']"#,
         ),
-        p(
+        tag(
             "yandex",
             r#"(?is)class=["'][^"']*smart-captcha[^"']*["'][^>]*?data-sitekey=["']([0-9A-Za-z_-]+)["']"#,
         ),
@@ -266,19 +296,87 @@ static RC_INVISIBLE: LazyLock<Regex> = LazyLock::new(|| {
 static DATA_ACTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)data-action=["']([^"']+)["']"#).expect("valid literal regex")
 });
+static JS_ACTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:^|[{,\s])["']?action["']?\s*:\s*["']([^"']+)["']"#)
+        .expect("valid literal regex")
+});
 static ARKOSE_HOST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)https?://([a-z0-9.-]*arkoselabs\.com)").expect("valid literal regex")
 });
+
+fn find_matching_paren(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    for (i, &b) in bytes[open..].iter().enumerate() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn widget_scope<'a>(html: &'a str, m: regex::Match<'a>, scope: MatchScope) -> &'a str {
+    match scope {
+        MatchScope::HtmlTag => {
+            let before = &html[..m.start()];
+            if let Some(lt) = before.rfind('<')
+                && !before[lt + 1..].contains('>')
+            {
+                let after = &html[m.end()..];
+                let end = match after.find(['>', '<']) {
+                    Some(i) if after.as_bytes()[i] == b'>' => m.end() + i + 1,
+                    Some(i) => m.end() + i,
+                    None => html.len(),
+                };
+                return &html[lt..end];
+            }
+            m.as_str()
+        }
+        MatchScope::JsCall => {
+            if let Some(rel_open) = m.as_str().find('(')
+                && let Some(end) = find_matching_paren(html, m.start() + rel_open)
+            {
+                return &html[m.start()..end];
+            }
+            m.as_str()
+        }
+    }
+}
 
 /// Captcha widgets in an HTML document (distinct by kind and sitekey).
 pub fn detect(html: &str) -> Vec<Widget> {
     let mut out: Vec<Widget> = Vec::new();
     for p in PATTERNS.iter() {
         for c in p.re.captures_iter(html) {
+            let m = c.get(0).expect("group 0 always matches");
             let key = c[1].to_owned();
             if out.iter().any(|w| w.sitekey == key) {
                 continue;
             }
+            let scope = widget_scope(html, m, p.scope);
             let mut w = Widget {
                 kind: p.kind.to_owned(),
                 sitekey: key,
@@ -286,12 +384,18 @@ pub fn detect(html: &str) -> Vec<Widget> {
             };
             if w.kind.starts_with("recaptcha") {
                 w.enterprise = RC_ENTERPRISE.is_match(html);
-                w.invisible = RC_INVISIBLE.is_match(html);
+                w.invisible = RC_INVISIBLE.is_match(scope);
             }
-            if matches!(w.kind.as_str(), "turnstile" | "recaptcha" | "recaptcha-v3")
-                && let Some(a) = DATA_ACTION.captures(html)
-            {
-                w.action = a[1].to_owned();
+            if matches!(w.kind.as_str(), "turnstile" | "recaptcha" | "recaptcha-v3") {
+                let action = match p.scope {
+                    MatchScope::HtmlTag => DATA_ACTION.captures(scope),
+                    MatchScope::JsCall => DATA_ACTION
+                        .captures(scope)
+                        .or_else(|| JS_ACTION.captures(scope)),
+                };
+                if let Some(a) = action {
+                    w.action = a[1].to_owned();
+                }
             }
             if w.kind == "funcaptcha"
                 && let Some(h) = ARKOSE_HOST.captures(html)
@@ -481,12 +585,57 @@ mod tests {
         let kinds: Vec<&str> = w.iter().map(|w| w.kind.as_str()).collect();
         assert_eq!(kinds, ["turnstile", "hcaptcha", "recaptcha", "funcaptcha"]);
         assert_eq!(w[0].action, "login");
+        assert_eq!(w[2].action, "");
+        assert!(!w[2].invisible);
         assert_eq!(w[3].api_host, "client-api.arkoselabs.com");
         let t = token_task(&w[0], "https://t.com/login", "UA").unwrap();
         assert_eq!(t["type"], "TurnstileTaskProxyless");
         assert_eq!(t["websiteKey"], "0x4AAAAAAABkMYinukE8nzY");
         assert!(token_task(&w[1], "u", "").is_err());
         assert_eq!(token_task(&w[3], "u", "UA").unwrap()["userAgent"], "UA");
+    }
+
+    #[test]
+    fn detect_scopes_invisible_and_action_per_widget_and_keeps_enterprise_page_level() {
+        let html = r#"
+            <script src="https://www.google.com/recaptcha/enterprise.js"></script>
+            <button data-action="unrelated">Click</button>
+            <div data-size="invisible" data-action="checkout" class="g-recaptcha" data-sitekey="6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKh1"></div>
+            <div class="g-recaptcha" data-sitekey="6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKh2"></div>
+            <script>
+                turnstile.render('#a', { sitekey: '0x4AAA111', action: 'signup' });
+                turnstile.render('#b', { sitekey: '0x4AAA222' });
+                grecaptcha.enterprise.execute('6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKh3', { action: 'verify' });
+                grecaptcha.enterprise.execute('6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKh4', {});
+            </script>
+        "#;
+        let w = detect(html);
+        let by_key = |k: &str| w.iter().find(|x| x.sitekey == k).unwrap();
+
+        let rc1 = by_key("6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKh1");
+        assert!(rc1.enterprise);
+        assert!(rc1.invisible);
+        assert_eq!(rc1.action, "checkout");
+
+        let rc2 = by_key("6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKh2");
+        assert!(rc2.enterprise);
+        assert!(!rc2.invisible);
+        assert_eq!(rc2.action, "");
+
+        let ts1 = by_key("0x4AAA111");
+        assert_eq!(ts1.action, "signup");
+        let ts2 = by_key("0x4AAA222");
+        assert_eq!(ts2.action, "");
+
+        let v3a = by_key("6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKh3");
+        assert!(v3a.enterprise);
+        assert!(!v3a.invisible);
+        assert_eq!(v3a.action, "verify");
+
+        let v3b = by_key("6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKh4");
+        assert!(v3b.enterprise);
+        assert!(!v3b.invisible);
+        assert_eq!(v3b.action, "");
     }
 
     #[test]
@@ -541,5 +690,56 @@ mod tests {
             .unwrap();
         assert_eq!((s.task_id, s.cost.as_str()), (7, "0.00145"));
         assert_eq!(solution_token(&s.solution).as_deref(), Some("T"));
+    }
+
+    #[tokio::test]
+    async fn non_2xx_responses_fail_with_api_or_http_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = c.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status_line, body) = if req.starts_with("POST /getBalance") {
+                    ("HTTP/1.1 500 Internal Server Error", "{}")
+                } else if req.starts_with("POST /reportCorrect") {
+                    (
+                        "HTTP/1.1 400 Bad Request",
+                        r#"{"errorId":1,"errorCode":"ERROR_TASKID","errorDescription":"bad id"}"#,
+                    )
+                } else {
+                    ("HTTP/1.1 502 Bad Gateway", "upstream down")
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                c.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let c = TwoCaptcha::new("k", &format!("http://{addr}"));
+        match c.balance().await {
+            Err(SolveError::Http(msg)) => assert!(msg.contains("500"), "{msg}"),
+            other => panic!("expected Http error for 500 {{}}, got {other:?}"),
+        }
+        match c.report(1, true).await {
+            Err(SolveError::Api { code, description }) => {
+                assert_eq!(code, "ERROR_TASKID");
+                assert_eq!(description, "bad id");
+            }
+            other => panic!("expected Api error for 400 with errorId!=0, got {other:?}"),
+        }
+        match c.report(1, false).await {
+            Err(SolveError::Http(msg)) => {
+                assert!(
+                    msg.contains("502") && msg.contains("upstream down"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Http error for 502 text, got {other:?}"),
+        }
     }
 }

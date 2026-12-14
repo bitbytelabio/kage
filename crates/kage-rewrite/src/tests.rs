@@ -722,6 +722,12 @@ fn a_broken_first_line_is_an_error() {
         ("^GET", "CONNECT"),
         ("^GET /a", "GET a"),
         ("^GET", "G(T"),
+        ("/a", "/x y"),
+        ("/a", "/a b"),
+        ("HTTP/1.1", "HTTP/1.1 extra"),
+        ("HTTP/1.1", "HTTP/"),
+        ("HTTP/1.1", "BOGUS"),
+        ("HTTP/1.1", "HTTP/1.1\r\nX-Injected: 1"),
     ] {
         let s = Set::compile(
             &[rule(
@@ -744,7 +750,7 @@ fn a_broken_first_line_is_an_error() {
             "{re} -> {value}"
         );
     }
-    assert_eq!(log.get(1).map(|e| e.count), Some(4));
+    assert_eq!(log.get(1).map(|e| e.count), Some(10));
 }
 
 #[test]

@@ -549,12 +549,20 @@ impl Work<'_, '_, '_> {
                 // Checked here: the result depends on the request.
                 let after = str::from_utf8(&out).map_err(|_| trace::ERR_CLASS_INVALID_URL)?;
                 let mut parts = after.splitn(3, ' ');
-                let (Some(method), Some(target), Some(_version)) =
+                let (Some(method), Some(target), Some(version)) =
                     (parts.next(), parts.next(), parts.next())
                 else {
                     return Err(trace::ERR_CLASS_INVALID_URL);
                 };
                 if !is_valid_token(method) || method.eq_ignore_ascii_case("CONNECT") {
+                    return Err(trace::ERR_CLASS_INVALID_URL);
+                }
+                if !version.starts_with("HTTP/")
+                    || version.len() <= 5
+                    || version
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                {
                     return Err(trace::ERR_CLASS_INVALID_URL);
                 }
                 let pq = parse_path_query(target).ok_or(trace::ERR_CLASS_INVALID_URL)?;

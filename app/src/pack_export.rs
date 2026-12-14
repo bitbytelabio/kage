@@ -38,11 +38,15 @@ fn export_args(
     label: &str,
 ) -> Result<Value, String> {
     let mut args = json!({"issues": issues, "scope": scope});
-    if !target.hosts.is_empty() {
-        args["hosts"] = json!(target.hosts);
-    }
-    if !target.ids.is_empty() {
-        args["exchanges"] = json!(target.ids);
+    if target.hosts.is_empty() && target.ids.is_empty() {
+        args["all"] = json!(true);
+    } else {
+        if !target.hosts.is_empty() {
+            args["hosts"] = json!(target.hosts);
+        }
+        if !target.ids.is_empty() {
+            args["exchanges"] = json!(target.ids);
+        }
     }
     if !accounts.is_empty() {
         args["accounts"] = json!(accounts);
@@ -167,17 +171,20 @@ impl PackExportForm {
                     return Ok(None);
                 };
                 let shown = dest.display().to_string();
-                transfer::export_staged(data, "kpack", dest, |out| async move {
+                let reply = transfer::export_staged(data, "kpack", dest, |out| async move {
                     args["out"] = json!(out);
                     super::live::call::<Value>(&mut api, false, "pack.export", args).await
                 })
                 .await?;
-                Ok(Some(shown))
+                let exchanges = reply["manifest"]["exchanges"].as_u64().unwrap_or(0);
+                Ok(Some((shown, exchanges)))
             },
-            |view: &mut Self, result: Result<Option<String>, String>, _, cx| {
+            |view: &mut Self, result: Result<Option<(String, u64)>, String>, _, cx| {
                 view.task = None;
                 match result {
-                    Ok(Some(path)) => cx.emit(ToolEvent::Info(format!("Pack saved to {path}"))),
+                    Ok(Some((path, exchanges))) => cx.emit(ToolEvent::Info(format!(
+                        "Pack saved to {path} ({exchanges} exchanges)"
+                    ))),
                     Ok(None) => {}
                     Err(e) => view.error = Some(format!("Export pack: {e}")),
                 }
@@ -293,5 +300,9 @@ mod tests {
         assert_eq!(args["include_secrets"], true);
         assert_eq!(args["passphrase"], "pw");
         assert_eq!(args["label"], "x");
+        assert_eq!(
+            export_args(&PackTarget::default(), true, true, &[], None, "").unwrap(),
+            json!({"issues": true, "scope": true, "all": true})
+        );
     }
 }

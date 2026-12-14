@@ -9,7 +9,7 @@ fn remediation() {
 fn sinks(ex, max) {
     let res = [];
     let seen = [];
-    if ex.m == "GET" {
+    if ex.method == "GET" {
         res.push(#{url: ex.url, id: ex.id});
         seen.push(ex.url);
     }
@@ -40,7 +40,7 @@ fn primed(hits, id) {
 
 fn check(ex) {
     let found = [];
-    if ex.m == "GET" && kg_strength() == "low" {
+    if ex.method == "GET" && kg_strength() == "low" {
         return found;
     }
     let pages = sinks(ex, kg_scale(8));

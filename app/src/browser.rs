@@ -564,10 +564,14 @@ impl BrowserView {
     /// The passkeys of the selected profile's linked vault account.
     fn load_passkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.passkeys.clear();
+        self.passkeys_task = None;
+        let Some(profile) = self.selected.clone() else {
+            return;
+        };
         let Some(account) = self
-            .selected
-            .as_ref()
-            .and_then(|n| self.profiles.iter().find(|p| &p.name == n))
+            .profiles
+            .iter()
+            .find(|p| p.name == profile)
             .map(|p| p.account.clone())
             .filter(|a| !a.is_empty())
         else {
@@ -579,8 +583,11 @@ impl BrowserView {
             false,
             "passkey.ls",
             json!({"account": account}),
-            |view: &mut Self, result: Result<Items<Value>, String>, _, cx| {
+            move |view: &mut Self, result: Result<Items<Value>, String>, _, cx| {
                 view.passkeys_task = None;
+                if view.selected.as_deref() != Some(profile.as_str()) {
+                    return;
+                }
                 if let Ok(list) = result {
                     view.passkeys = list.items;
                 }
@@ -682,13 +689,25 @@ impl BrowserView {
         self.debounce.cancel();
         self.section = 0;
         self.clear_inspect(window, cx);
+        self.cdp_page = false;
+        self.shot_full = false;
         self.accounts.clear();
         self.accounts_task = None;
         self.engine = None;
         self.engine_open = false;
         self.engine_task = None;
-        fill(&self.url, "", window, cx);
-        fill(&self.form_name, "", window, cx);
+        for f in [
+            &self.url,
+            &self.form_name,
+            &self.cookie_domain,
+            &self.storage_origin,
+            &self.cdp_method,
+        ] {
+            fill(f, "", window, cx);
+        }
+        for e in [&self.js, &self.cdp_params] {
+            e.update(cx, |e, cx| e.set_value("", window, cx));
+        }
         self.rebuild_table(cx);
         cx.notify();
     }

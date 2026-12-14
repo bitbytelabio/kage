@@ -104,17 +104,27 @@ pub(crate) fn literal(template: &str, fix_content_length: bool) -> Vec<u8> {
 
 fn fix_length(bytes: &mut Vec<u8>) {
     const NAME: &[u8] = b"Content-Length: ";
-    let Some(head_end) = find(bytes, b"\r\n\r\n") else {
+    let (head_end, sep_len) = match (find(bytes, b"\r\n\r\n"), find(bytes, b"\n\n")) {
+        (Some(a), Some(b)) if a <= b => (a, 4),
+        (Some(a), None) => (a, 4),
+        (_, Some(b)) => (b, 2),
+        (None, None) => return,
+    };
+    let body_len = bytes.len() - (head_end + sep_len);
+    let Some(first_nl) = bytes[..head_end].iter().position(|&b| b == b'\n') else {
         return;
     };
-    let body_len = bytes.len() - (head_end + 4);
-    let mut line_start = match find(&bytes[..head_end], b"\r\n") {
-        Some(i) => i + 2,
-        None => return,
-    };
+    let mut line_start = first_nl + 1;
     while line_start <= head_end {
-        let line_end =
-            find(&bytes[line_start..head_end], b"\r\n").map_or(head_end, |i| line_start + i);
+        let nl = bytes[line_start..head_end]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(head_end, |i| line_start + i);
+        let line_end = if nl > line_start && bytes[nl - 1] == b'\r' {
+            nl - 1
+        } else {
+            nl
+        };
         let line = &bytes[line_start..line_end];
         let name_at = usize::from(line.first() == Some(&b' '));
         if line[name_at..].starts_with(NAME) {
@@ -122,7 +132,10 @@ fn fix_length(bytes: &mut Vec<u8>) {
             bytes.splice(value_at..line_end, body_len.to_string().into_bytes());
             return;
         }
-        line_start = line_end + 2;
+        if nl == head_end {
+            break;
+        }
+        line_start = nl + 1;
     }
 }
 
@@ -223,5 +236,34 @@ mod tests {
             normalize_line_endings(b"a\r\nb\n"),
             (b"a\r\nb\n".to_vec(), false)
         );
+    }
+
+    #[test]
+    fn fixes_content_length_with_lf_only_and_earliest_separator() {
+        let out = expand(
+            "POST / HTTP/1.1\nHost: t\nContent-Length: 0\n\n%s",
+            &w(&["hello"]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out, b"POST / HTTP/1.1\nHost: t\nContent-Length: 5\n\nhello");
+
+        // LF-only head whose body contains \r\n\r\n must stop at the earlier \n\n.
+        let out = expand(
+            "POST / HTTP/1.1\nContent-Length: 0\n\n%s",
+            &w(&["a\r\n\r\nb"]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out, b"POST / HTTP/1.1\nContent-Length: 6\n\na\r\n\r\nb");
+
+        // CRLF head whose body contains \n\n must stop at the earlier \r\n\r\n.
+        let out = expand(
+            "POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n%s",
+            &w(&["a\n\nb"]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out, b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\na\n\nb");
     }
 }

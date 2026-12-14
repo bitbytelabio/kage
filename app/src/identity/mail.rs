@@ -30,8 +30,8 @@ use super::super::{
 use super::{editor_box, names, side};
 
 const PROVIDERS: [&str; 3] = ["Auto", "fumi", "oast"];
-/// Messages listed per mailbox (the most `mail.ls` returns; its default is 50).
-const MESSAGES: i64 = 1000;
+/// Messages fetched per page (`mail.ls`, newest first).
+const MESSAGES: i64 = 200;
 
 /// A `mail.ls` mailbox.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -53,6 +53,7 @@ struct Mailbox {
 struct Message {
     /// `kage://mail/<box>/<id>`.
     h: String,
+    id: i64,
     from: String,
     to: String,
     subject: String,
@@ -60,6 +61,19 @@ struct Message {
     links: Vec<String>,
     t: i64,
     text: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct MessageMeta {
+    has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct MessagePage {
+    items: Vec<Message>,
+    meta: MessageMeta,
 }
 
 /// What one refresh loads.
@@ -80,6 +94,8 @@ pub(in crate::desktop) struct MailPanel {
     selected_msg: Option<String>,
     /// The selected message as `mail.read` returned it.
     message: Option<Message>,
+    /// The `before` cursor (oldest loaded message id) when `mail.ls` has older pages.
+    next_before: Option<i64>,
     provider: usize,
     /// 0 = no account, else the index into `accounts` plus one.
     account_ix: usize,
@@ -158,6 +174,8 @@ impl MailPanel {
                         view.messages.clear();
                         view.selected_msg = None;
                         view.message = None;
+                        view.read_task = None;
+                        view.next_before = None;
                         view.rebuild_messages(window, cx);
                         view.load_messages(window, cx);
                     }
@@ -187,6 +205,7 @@ impl MailPanel {
             selected_box: None,
             selected_msg: None,
             message: None,
+            next_before: None,
             provider: 0,
             account_ix: 0,
             label: field("Label (optional)", window, cx),
@@ -226,6 +245,7 @@ impl MailPanel {
         self.selected_box = None;
         self.selected_msg = None;
         self.message = None;
+        self.next_before = None;
         self.provider = 0;
         self.account_ix = 0;
         self.list_task = None;
@@ -313,6 +333,8 @@ impl MailPanel {
                 self.messages.clear();
                 self.selected_msg = None;
                 self.message = None;
+                self.read_task = None;
+                self.next_before = None;
             }
             // Set before the table selects, so its SelectRow event is a no-op.
             self.selected_box = selected;
@@ -345,12 +367,12 @@ impl MailPanel {
                 .sort_key(0, m.t)
             })
             .collect();
-        // Newest first is the last one stored.
+        // Newest first (`mail.ls newest=true`), so the newest message is at index 0.
         let key = self
             .selected_msg
             .as_ref()
             .and_then(|h| self.messages.iter().position(|m| &m.h == h))
-            .or_else(|| self.messages.len().checked_sub(1));
+            .or_else(|| (!self.messages.is_empty()).then_some(0));
         let selected = key.map(|k| self.messages[k].h.clone());
         let changed = selected != self.selected_msg;
         self.selected_msg = selected;
@@ -361,7 +383,11 @@ impl MailPanel {
                 None => cx.notify(),
             }
         });
-        if changed {
+        if changed
+            || (self.selected_msg.is_some()
+                && self.read_task.is_none()
+                && self.message.as_ref().map(|m| &m.h) != self.selected_msg.as_ref())
+        {
             self.load_message(window, cx);
         }
         cx.notify();
@@ -372,10 +398,11 @@ impl MailPanel {
         let Some(handle) = self.selected_box.clone() else {
             return;
         };
-        let args = if self.unmatched {
-            json!({"all": true, "cached": true, "limit": MESSAGES})
+        let unmatched = self.unmatched;
+        let args = if unmatched {
+            json!({"all": true, "cached": true, "newest": true, "limit": MESSAGES})
         } else {
-            json!({"box": handle, "cached": true, "limit": MESSAGES})
+            json!({"box": handle, "cached": true, "newest": true, "limit": MESSAGES})
         };
         self.msgs_task = Some(shared::request(
             window,
@@ -383,20 +410,70 @@ impl MailPanel {
             false,
             "mail.ls",
             args,
-            move |view: &mut Self, result: Result<Items<Message>, String>, window, cx| {
+            move |view: &mut Self, result: Result<MessagePage, String>, window, cx| {
                 view.msgs_task = None;
-                if view.selected_box.as_ref() != Some(&handle) {
+                if view.selected_box.as_ref() != Some(&handle) || view.unmatched != unmatched {
                     return;
                 }
                 match result {
                     Ok(list) => {
                         view.messages = list.items;
+                        view.next_before = list
+                            .meta
+                            .has_more
+                            .then(|| view.messages.last().map(|m| m.id))
+                            .flatten();
                         view.rebuild_messages(window, cx);
                     }
                     Err(e) => view.error = Some(e),
                 }
             },
         ));
+    }
+
+    /// Loads the next older page of stored messages (before `next_before`).
+    fn load_older(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.msgs_task.is_some() {
+            return;
+        }
+        let Some(handle) = self.selected_box.clone() else {
+            return;
+        };
+        let Some(before) = self.next_before else {
+            return;
+        };
+        let unmatched = self.unmatched;
+        let args = if unmatched {
+            json!({"all": true, "cached": true, "newest": true, "before": before, "limit": MESSAGES})
+        } else {
+            json!({"box": handle, "cached": true, "newest": true, "before": before, "limit": MESSAGES})
+        };
+        self.msgs_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "mail.ls",
+            args,
+            move |view: &mut Self, result: Result<MessagePage, String>, window, cx| {
+                view.msgs_task = None;
+                if view.selected_box.as_ref() != Some(&handle) || view.unmatched != unmatched {
+                    return;
+                }
+                match result {
+                    Ok(list) => {
+                        view.messages.extend(list.items);
+                        view.next_before = list
+                            .meta
+                            .has_more
+                            .then(|| view.messages.last().map(|m| m.id))
+                            .flatten();
+                        view.rebuild_messages(window, cx);
+                    }
+                    Err(e) => view.error = Some(e),
+                }
+            },
+        ));
+        cx.notify();
     }
 
     fn load_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -467,7 +544,15 @@ impl MailPanel {
                         }
                         cx.emit(ToolEvent::Info(line));
                         if let Some(h) = reply["h"].as_str() {
+                            view.unmatched = false;
+                            view.wait_task = None;
+                            view.messages.clear();
+                            view.selected_msg = None;
+                            view.message = None;
+                            view.read_task = None;
+                            view.next_before = None;
                             view.selected_box = Some(h.to_owned());
+                            view.rebuild_messages(window, cx);
                         }
                         fill(&view.label, "", window, cx);
                         view.refresh(window, cx);
@@ -490,10 +575,11 @@ impl MailPanel {
         if self.check_task.is_some() {
             return;
         }
-        let args = if self.unmatched {
-            json!({"all": true, "limit": MESSAGES})
+        let unmatched = self.unmatched;
+        let args = if unmatched {
+            json!({"all": true, "newest": true, "limit": MESSAGES})
         } else {
-            json!({"box": handle, "limit": MESSAGES})
+            json!({"box": handle, "newest": true, "limit": MESSAGES})
         };
         self.error = None;
         self.check_task = Some(shared::request(
@@ -502,12 +588,19 @@ impl MailPanel {
             true,
             "mail.ls",
             args,
-            move |view: &mut Self, result: Result<Items<Message>, String>, window, cx| {
+            move |view: &mut Self, result: Result<MessagePage, String>, window, cx| {
                 view.check_task = None;
                 match result {
                     Ok(list) => {
-                        if view.selected_box.as_ref() == Some(&handle) {
+                        if view.selected_box.as_ref() == Some(&handle)
+                            && view.unmatched == unmatched
+                        {
                             view.messages = list.items;
+                            view.next_before = list
+                                .meta
+                                .has_more
+                                .then(|| view.messages.last().map(|m| m.id))
+                                .flatten();
                             view.rebuild_messages(window, cx);
                         }
                         // The message counts changed.
@@ -530,6 +623,8 @@ impl MailPanel {
         self.messages.clear();
         self.selected_msg = None;
         self.message = None;
+        self.read_task = None;
+        self.next_before = None;
         if on {
             self.selected_box = Some("all".into());
             self.box_table.update(cx, |t, cx| t.clear_selection(cx));
@@ -588,6 +683,9 @@ impl MailPanel {
                     }
                     if let Some(h) = v["h"].as_str() {
                         view.selected_msg = Some(h.to_owned());
+                        view.message = None;
+                        view.read_task = None;
+                        view.text.update(cx, |s, cx| s.set_value("", window, cx));
                     }
                     view.load_messages(window, cx);
                     view.refresh(window, cx);
@@ -693,6 +791,15 @@ impl MailPanel {
                 .tooltip("Poll until a matching message arrives (50 s per round)")
                 .on_click(cx.listener(|view, _, window, cx| view.wait(window, cx))),
             )
+            .child(div().flex_1())
+            .when(self.next_before.is_some(), |el| {
+                el.child(
+                    widgets::button("mail-older", "Load older", cx)
+                        .ghost()
+                        .disabled(self.msgs_task.is_some())
+                        .on_click(cx.listener(|view, _, window, cx| view.load_older(window, cx))),
+                )
+            })
     }
 
     fn detail(&self, m: &Message, cx: &Context<Self>) -> Div {
@@ -856,6 +963,17 @@ mod tests {
             "subject": "Code", "codes": ["123456"], "links": [], "t": 1_700_000_000
         }))
         .unwrap();
+        assert_eq!(m.id, 3);
         assert_eq!(m.codes, ["123456"]);
+        let page: MessagePage = serde_json::from_value(json!({
+            "items": [{
+                "h": "kage://mail/b1a2/10", "id": 10, "from": "a@t.com", "to": "k-1@x",
+                "subject": "Newest", "codes": [], "links": [], "t": 1_700_000_010
+            }],
+            "meta": {"has_more": true}
+        }))
+        .unwrap();
+        assert!(page.meta.has_more);
+        assert_eq!(page.items[0].id, 10);
     }
 }

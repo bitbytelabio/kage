@@ -64,6 +64,8 @@ const SEND_TARGETS: [Tool; 6] = [
 
 /// Ids one `history.annotate` call takes at most.
 const ANNOTATE_BATCH: usize = 10_000;
+/// Ids one `history.rm` call takes at most (`MAX_RM_IDS`).
+const RM_BATCH: usize = 10_000;
 
 /// Row tint alpha of a highlight; marked rows use the stronger one.
 const HL_ALPHA: f32 = 0.18;
@@ -319,6 +321,9 @@ fn merge_rows<'a>(
 pub(in crate::desktop) enum RowSource {
     /// `Traffic`, by row number.
     Traffic,
+    /// A frozen snapshot of visible `Traffic` rows (sorted by ascending `Row::n`), immune to
+    /// `Traffic::insert_older` renumbering, `backlog` reloads, and `CAP` eviction.
+    Snapshot(Vec<Row>),
     /// A server search's results: row `n` is result `n` (1-based), oldest last.
     Server(Vec<Row>),
 }
@@ -327,6 +332,7 @@ pub(in crate::desktop) enum RowSource {
 #[derive(Clone, Copy)]
 enum Src<'a> {
     Traffic(&'a Traffic),
+    Snapshot(&'a [Row]),
     Server(&'a [Row]),
 }
 
@@ -334,6 +340,7 @@ impl<'a> Src<'a> {
     fn of(source: &'a RowSource, traffic: &'a Entity<Traffic>, cx: &'a App) -> Self {
         match source {
             RowSource::Traffic => Src::Traffic(traffic.read(cx)),
+            RowSource::Snapshot(rows) => Src::Snapshot(rows),
             RowSource::Server(rows) => Src::Server(rows),
         }
     }
@@ -341,6 +348,10 @@ impl<'a> Src<'a> {
     fn get(self, n: u64) -> Option<&'a Row> {
         match self {
             Src::Traffic(t) => t.get(n),
+            Src::Snapshot(rows) => rows
+                .binary_search_by_key(&n, |r| r.n)
+                .ok()
+                .map(|at| &rows[at]),
             Src::Server(rows) => rows.get(usize::try_from(n.checked_sub(1)?).ok()?),
         }
     }
@@ -348,7 +359,7 @@ impl<'a> Src<'a> {
     fn find(self, id: &str) -> Option<&'a Row> {
         match self {
             Src::Traffic(t) => t.find(id),
-            Src::Server(rows) => rows.iter().find(|r| r.id == id),
+            Src::Snapshot(rows) | Src::Server(rows) => rows.iter().find(|r| r.id == id),
         }
     }
 }
@@ -568,44 +579,28 @@ impl HistoryTable {
             .collect();
     }
 
-    /// The ids Delete acts on: the marked rows, else the `selected` one.
-    fn delete_ids(&self, selected: Option<usize>, cx: &App) -> Vec<String> {
-        if !self.marked.is_empty() {
-            let src = self.src(cx);
-            return self
-                .rows
-                .iter()
-                .filter_map(|&n| src.get(n))
-                .filter(|r| self.marked.contains(&r.id))
-                .map(|r| r.id.clone())
-                .collect();
-        }
-        selected
-            .and_then(|ix| self.id_at(ix, cx))
-            .into_iter()
-            .collect()
+    /// The ids Delete acts on: the marked rows, else `selected_id` when still shown in the
+    /// table, else `selected_row`.
+    fn delete_ids(
+        &self,
+        selected_id: Option<&str>,
+        selected_row: Option<usize>,
+        cx: &App,
+    ) -> Vec<String> {
+        let src = self.src(cx);
+        resolve_delete_ids(
+            &self.marked,
+            &self.rows,
+            selected_id,
+            selected_row,
+            |n| src.get(n),
+            |id| src.find(id).and_then(|r| self.index_of(r.n)),
+        )
     }
 
     /// Shows or hides column `col` (one column always stays).
     fn toggle_col(&mut self, col: Col) {
-        let sorted = self.sort.map(|(ix, s)| (self.cols[ix], s));
-        match self.cols.iter().position(|&c| c == col) {
-            Some(_) if self.cols.len() == 1 => return,
-            Some(i) => {
-                self.cols.remove(i);
-            }
-            None => {
-                // Back at its default place among the shown columns.
-                let rank = |c: Col| self.all_cols.iter().position(|&x| x == c);
-                let at = self
-                    .cols
-                    .iter()
-                    .position(|&c| rank(c) > rank(col))
-                    .unwrap_or(self.cols.len());
-                self.cols.insert(at, col);
-            }
-        }
-        self.sort = sorted.and_then(|(c, s)| Some((self.cols.iter().position(|&x| x == c)?, s)));
+        toggle_col_state(&mut self.cols, self.all_cols, &mut self.sort, col);
     }
 
     /// The shown column names, as persisted.
@@ -863,6 +858,12 @@ impl TableDelegate for HistoryTable {
     ) {
         self.sort = Some((col_ix, sort));
         self.apply_sort(cx);
+        // The table is leased while it calls this: reselect once that is over so
+        // `TableState::selected_row()` stays synced with `HistoryPane.selected`.
+        let pane = self.pane.clone();
+        cx.defer(move |cx| {
+            let _ = pane.update(cx, |p, cx| p.reselect(cx));
+        });
     }
 
     fn move_column(
@@ -1078,6 +1079,18 @@ struct ServerPage {
 struct ServerMeta {
     next: Option<String>,
     scanned: u64,
+    rhai_errors: usize,
+    rhai_error: Option<String>,
+}
+
+/// Parameters for an "All history" server search (`HistoryPane::set_server`).
+pub(in crate::desktop) struct ServerQuery {
+    pub q: String,
+    pub opts: TextOpts,
+    pub scope_in: bool,
+    pub scope_rev: u64,
+    /// Optional inclusive lower timestamp bound (`history.ls --since`, unix seconds).
+    pub since: Option<i64>,
 }
 
 /// "All history": the query kaged runs over every recorded exchange, paged.
@@ -1087,11 +1100,17 @@ struct ServerSearch {
     scope_in: bool,
     /// The scope revision the search ran under (in-scope searches restart on a scope edit).
     scope_rev: u64,
+    /// Optional inclusive lower timestamp bound (`history.ls --since`, unix seconds).
+    since: Option<i64>,
+    /// Active Rhai filter script (`history.ls --filter`).
+    rhai: Option<String>,
     /// Where the next page starts; `None` at the end (or before the first page).
     next: Option<String>,
     /// A page arrived: `next == None` means the end of history.
     started: bool,
     scanned: u64,
+    /// Cumulative Rhai evaluation/timeout errors across fetched pages.
+    rhai_errors: usize,
     task: Option<Task<()>>,
     /// Pages fetched without the user scrolling.
     calls: u8,
@@ -1099,13 +1118,65 @@ struct ServerSearch {
 }
 
 impl ServerSearch {
-    /// Whether this search is `q`/`opts`/`scope_in` under scope revision `scope_rev`.
-    fn same(&self, q: &str, opts: &TextOpts, scope_in: bool, scope_rev: u64) -> bool {
+    /// Whether this search matches all query parameters.
+    fn same(
+        &self,
+        q: &str,
+        opts: &TextOpts,
+        scope_in: bool,
+        scope_rev: u64,
+        since: Option<i64>,
+        rhai: Option<&str>,
+    ) -> bool {
         self.q == q
             && self.opts == *opts
             && self.scope_in == scope_in
             && self.scope_rev == scope_rev
+            && self.since == since
+            && self.rhai.as_deref() == rhai
     }
+
+    /// Resets cursors to start fetching from page 1 again (e.g. Rhai filter changed).
+    fn restart(&mut self) {
+        self.next = None;
+        self.started = false;
+        self.scanned = 0;
+        self.rhai_errors = 0;
+        self.task = None;
+        self.calls = 0;
+        self.error = None;
+    }
+
+    /// Resets this search to an empty finished state (e.g. after "Clear all history…").
+    fn reset_empty(&mut self) {
+        self.restart();
+        self.started = true;
+    }
+}
+
+/// Builds the `history.ls` RPC arguments for one page of `s`.
+fn server_ls_args(s: &ServerSearch) -> Value {
+    let mut args = json!({
+        "q": s.q,
+        "q_opts": {
+            "regex": s.opts.regex,
+            "case": s.opts.case,
+            "negative": s.opts.negative,
+            "deep": s.opts.deep,
+        },
+        "scope": if s.scope_in { "in" } else { "all" },
+        "limit": 200,
+    });
+    if let Some(since) = s.since {
+        args["since"] = json!(since.to_string());
+    }
+    if let Some(filter) = &s.rhai {
+        args["filter"] = json!(filter);
+    }
+    if let Some(c) = &s.next {
+        args["cursor"] = json!(c);
+    }
+    args
 }
 
 /// One `rewrite.trace` line.
@@ -1469,15 +1540,42 @@ impl HistoryPane {
         self.recompute(cx);
     }
 
+    /// Snapshots the currently shown `Traffic` rows into `RowSource::Snapshot` so `Traffic`
+    /// renumbering, `backlog` reloads, or `CAP` eviction cannot shift or corrupt a frozen view.
+    fn snapshot_visible(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            if matches!(d.source, RowSource::Traffic) {
+                let traffic = self.traffic.read(cx);
+                let mut snap: Vec<Row> = d
+                    .rows
+                    .iter()
+                    .filter_map(|&n| traffic.get(n).cloned())
+                    .collect();
+                snap.sort_unstable_by_key(|r| r.n);
+                d.source = RowSource::Snapshot(snap);
+            }
+        });
+    }
+
     pub(in crate::desktop) fn set_frozen(
         &mut self,
         frozen: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.frozen == frozen {
+            return;
+        }
         self.frozen = frozen;
         self.refresh_can_load(cx);
-        if !frozen {
+        if frozen {
+            if self.server.is_none() {
+                self.snapshot_visible(cx);
+            }
+        } else if self.server.is_none() {
+            self.table
+                .update(cx, |t, _| t.delegate_mut().source = RowSource::Traffic);
             self.full = true;
             self.recompute(cx);
             self.pump(window, cx);
@@ -1508,15 +1606,31 @@ impl HistoryPane {
             error: None,
             warning: None,
         });
+        if let Some(s) = self.server.as_mut() {
+            s.rhai = self.rhai.as_ref().map(|r| r.source.clone());
+            s.restart();
+            self.table.update(cx, |t, cx| {
+                let d = t.delegate_mut();
+                d.source = RowSource::Server(Vec::new());
+                d.set_rows(Vec::new(), cx);
+                cx.notify();
+            });
+            self.reselect(cx);
+            self.fetch_server(window, cx);
+            return;
+        }
         self.full = true;
         self.recompute(cx);
         self.pump(window, cx);
     }
 
     pub(in crate::desktop) fn rhai_status(&self) -> Option<RhaiStatus> {
+        let server_rhai = self.server.as_ref().filter(|s| s.rhai.is_some());
+        let server_busy = server_rhai.is_some_and(|s| s.task.is_some());
+        let server_scanned = server_rhai.map(|s| s.scanned as usize);
         self.rhai.as_ref().map(|r| RhaiStatus {
-            busy: r.task.is_some(),
-            checked: r.verdicts.len(),
+            busy: r.task.is_some() || server_busy,
+            checked: server_scanned.unwrap_or(r.verdicts.len()),
             error: r.error.clone(),
             warning: r.warning.clone(),
         })
@@ -1779,10 +1893,14 @@ impl HistoryPane {
         }
         let skipped = annotated.wrapping_sub(self.annotated_seen) > 1;
         self.annotated_seen = annotated;
-        if self.server.is_some() {
+        if self.server.is_some() || self.frozen {
             let ids: HashSet<&str> = mark.ids.iter().map(String::as_str).collect();
             self.table.update(cx, |t, cx| {
-                if let RowSource::Server(rows) = &mut t.delegate_mut().source {
+                let rows = match &mut t.delegate_mut().source {
+                    RowSource::Server(rows) | RowSource::Snapshot(rows) => Some(rows),
+                    RowSource::Traffic => None,
+                };
+                if let Some(rows) = rows {
                     for r in rows.iter_mut().filter(|r| ids.contains(r.id.as_str())) {
                         if let Some(hl) = &mark.hl {
                             r.hl.clone_from(hl);
@@ -1796,7 +1914,7 @@ impl HistoryPane {
             });
             return;
         }
-        if self.frozen || !self.filter.uses_annotations() {
+        if !self.filter.uses_annotations() {
             cx.notify();
             return;
         }
@@ -1848,7 +1966,7 @@ impl HistoryPane {
         cx.notify();
     }
 
-    /// Exchanges were deleted: drops them from "All history" rows.
+    /// Exchanges were deleted: drops them from "All history" and frozen snapshot rows.
     fn follow_removals(&mut self, cx: &mut Context<Self>) {
         let (removed, removal) = {
             let t = self.traffic.read(cx);
@@ -1858,21 +1976,36 @@ impl HistoryPane {
             return;
         }
         self.removed_seen = removed;
-        if self.server.is_none() {
-            return;
+        if removal == Removal::All
+            && let Some(s) = self.server.as_mut()
+        {
+            s.reset_empty();
         }
-        self.table.update(cx, |t, cx| {
+        let updated = self.table.update(cx, |t, cx| {
             let d = t.delegate_mut();
-            let RowSource::Server(rows) = &mut d.source else {
-                return;
-            };
-            prune_server_rows(rows, &removal);
-            let ns: Vec<u64> = (1..=rows.len() as u64).collect();
-            d.set_rows(ns, cx);
-            cx.notify();
+            match &mut d.source {
+                RowSource::Server(rows) => {
+                    prune_server_rows(rows, &removal);
+                    let ns: Vec<u64> = (1..=rows.len() as u64).collect();
+                    d.set_rows(ns, cx);
+                    cx.notify();
+                    true
+                }
+                RowSource::Snapshot(rows) => {
+                    let dropped = prune_snapshot_rows(rows, &removal);
+                    if !dropped.is_empty() {
+                        d.remove_rows(&dropped, cx);
+                    }
+                    cx.notify();
+                    true
+                }
+                RowSource::Traffic => false,
+            }
         });
-        // The selected exchange may be gone: `sync_selection` then empties its viewers.
-        self.reselect(cx);
+        if updated {
+            // The selected exchange may be gone: `sync_selection` then empties its viewers.
+            self.reselect(cx);
+        }
     }
 
     /// kaged connected: an "All history" search that failed or never ran fetches again.
@@ -1889,31 +2022,45 @@ impl HistoryPane {
         cx.notify();
     }
 
-    /// Switches to "All history" (`Some((q, opts, in_scope_only, scope_rev))`): kaged runs `q`
-    /// over every recorded exchange, paged; new traffic is not added. `None` lists `Traffic`
-    /// again.
+    /// Switches to "All history": kaged runs `search` (and any active Rhai filter) over every
+    /// recorded exchange, paged; new traffic is not added. `None` lists `Traffic` again.
     pub(in crate::desktop) fn set_server(
         &mut self,
-        search: Option<(String, TextOpts, bool, u64)>,
+        search: Option<ServerQuery>,
         cx: &mut Context<Self>,
     ) {
         match search {
-            Some((q, opts, scope_in, scope_rev)) => {
+            Some(ServerQuery {
+                q,
+                opts,
+                scope_in,
+                scope_rev,
+                since,
+            }) => {
+                let rhai = self.rhai.as_ref().map(|r| r.source.clone());
                 if self
                     .server
                     .as_ref()
-                    .is_some_and(|s| s.same(&q, &opts, scope_in, scope_rev))
+                    .is_some_and(|s| s.same(&q, &opts, scope_in, scope_rev, since, rhai.as_deref()))
                 {
                     return;
+                }
+                if let Some(r) = self.rhai.as_mut() {
+                    r.task = None;
+                    r.error = None;
+                    r.warning = None;
                 }
                 self.server = Some(ServerSearch {
                     q,
                     opts,
                     scope_in,
                     scope_rev,
+                    since,
+                    rhai,
                     next: None,
                     started: false,
                     scanned: 0,
+                    rhai_errors: 0,
                     task: None,
                     calls: 0,
                     error: None,
@@ -1933,12 +2080,21 @@ impl HistoryPane {
                 if self.server.take().is_none() {
                     return;
                 }
+                if let Some(r) = self.rhai.as_mut() {
+                    r.warning = None;
+                }
                 self.table
                     .update(cx, |t, _| t.delegate_mut().source = RowSource::Traffic);
                 self.full = true;
-                self.recompute(cx);
-                self.reselect(cx);
-                self.pump_pending = true;
+                if self.frozen {
+                    self.refilter(cx);
+                    self.snapshot_visible(cx);
+                    self.reselect(cx);
+                } else {
+                    self.recompute(cx);
+                    self.reselect(cx);
+                    self.pump_pending = true;
+                }
             }
         }
         cx.notify();
@@ -1952,18 +2108,15 @@ impl HistoryPane {
         if s.task.is_some() || (s.started && s.next.is_none()) {
             return;
         }
-        let mut args = json!({
-            "q": s.q,
-            "q_opts": {"regex": s.opts.regex, "case": s.opts.case, "negative": s.opts.negative, "deep": s.opts.deep},
-            "scope": if s.scope_in { "in" } else { "all" },
-            "limit": 200,
-        });
-        if let Some(c) = &s.next {
-            args["cursor"] = json!(c);
-        }
+        let args = server_ls_args(s);
         s.calls = s.calls.saturating_add(1);
         s.error = None;
         let q = s.q.clone();
+        let opts = s.opts;
+        let scope_in = s.scope_in;
+        let scope_rev = s.scope_rev;
+        let since = s.since;
+        let rhai = s.rhai.clone();
         s.task = Some(shared::request(
             window,
             cx,
@@ -1971,7 +2124,11 @@ impl HistoryPane {
             "history.ls",
             args,
             move |pane: &mut Self, result: Result<ServerPage, String>, window, cx| {
-                let Some(s) = pane.server.as_mut().filter(|s| s.q == q) else {
+                let Some(s) = pane
+                    .server
+                    .as_mut()
+                    .filter(|s| s.same(&q, &opts, scope_in, scope_rev, since, rhai.as_deref()))
+                else {
                     return;
                 };
                 s.task = None;
@@ -1980,6 +2137,19 @@ impl HistoryPane {
                         s.started = true;
                         s.scanned += page.meta.scanned;
                         s.next = page.meta.next;
+                        if s.rhai.is_some() {
+                            if page.meta.rhai_errors > 0 {
+                                s.rhai_errors = s.rhai_errors.saturating_add(page.meta.rhai_errors);
+                                let err = page.meta.rhai_error.unwrap_or_default();
+                                if let Some(r) = pane.rhai.as_mut() {
+                                    r.error = None;
+                                    r.warning =
+                                        Some(format!("{} rows failed: {err}", s.rhai_errors));
+                                }
+                            } else if let Some(r) = pane.rhai.as_mut() {
+                                r.error = None;
+                            }
+                        }
                         let more = s.next.is_some() && s.calls < SERVER_CALLS;
                         let len = pane.table.update(cx, |t, cx| {
                             let d = t.delegate_mut();
@@ -2000,6 +2170,13 @@ impl HistoryPane {
                         pane.reselect(cx);
                         if more && len < SERVER_ROWS {
                             pane.fetch_server(window, cx);
+                        }
+                    }
+                    Err(e) if s.rhai.is_some() && e.starts_with("filter:") => {
+                        s.started = true;
+                        s.next = None;
+                        if let Some(r) = pane.rhai.as_mut() {
+                            r.error = Some(e);
                         }
                     }
                     Err(e) => s.error = Some(format!("Search failed: {e}")),
@@ -2223,6 +2400,12 @@ impl HistoryPane {
     }
 
     pub(in crate::desktop) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_state(false, window, cx);
+    }
+
+    /// Resets transient pane state; `keep_server` keeps an active "All history" mode (emptied)
+    /// when clearing history within the same project instead of switching projects.
+    fn reset_state(&mut self, keep_server: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.stall = 0;
         self.stall_before = None;
         self.older_task = None;
@@ -2233,12 +2416,25 @@ impl HistoryPane {
         self.trace_task = None;
         fill(&self.note, "", window, cx);
         self.note_shown.clear();
-        // A new project: "All history" of the old one goes with its rows and marks.
-        self.server = None;
         self.shown = None;
+        if keep_server && let Some(s) = self.server.as_mut() {
+            s.reset_empty();
+        } else {
+            // A new project: "All history" of the old one goes with its rows and marks.
+            self.server = None;
+        }
+        let server_kept = self.server.is_some();
+        let keep_snapshot = keep_server && self.frozen && !server_kept;
         self.table.update(cx, |t, cx| {
             let d = t.delegate_mut();
-            d.source = RowSource::Traffic;
+            d.source = if server_kept {
+                RowSource::Server(Vec::new())
+            } else if keep_snapshot {
+                RowSource::Snapshot(Vec::new())
+            } else {
+                RowSource::Traffic
+            };
+            d.rows.clear();
             d.marked.clear();
             d.anchor = None;
             t.clear_selection(cx);
@@ -2439,11 +2635,21 @@ impl HistoryPane {
     }
 
     fn toggle_col(&mut self, col: Col, cx: &mut Context<Self>) {
-        self.table.update(cx, |t, cx| {
-            t.delegate_mut().toggle_col(col);
+        let sort_changed = self.table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            let before = d.sort_by();
+            d.toggle_col(col);
+            let changed = d.sort_by() != before;
+            if changed {
+                d.apply_sort(cx);
+            }
             t.refresh(cx);
             cx.notify();
+            changed
         });
+        if sort_changed {
+            self.reselect(cx);
+        }
         self.columns_changed(cx);
     }
 
@@ -2501,7 +2707,9 @@ impl HistoryPane {
     /// Delete/Backspace: asks to delete the marked rows (or the selected one).
     fn delete_rows(&mut self, cx: &mut Context<Self>) {
         let table = self.table.read(cx);
-        let ids = table.delegate().delete_ids(table.selected_row(), cx);
+        let ids = table
+            .delegate()
+            .delete_ids(self.selected.as_deref(), table.selected_row(), cx);
         self.ask(Confirm::Ids(ids), cx);
     }
 
@@ -2515,10 +2723,54 @@ impl HistoryPane {
             return;
         };
         self.error = None;
+        if let Confirm::Ids(ids) = confirm {
+            self.delete_task = Some(shared::spawn(
+                window,
+                cx,
+                move |mut api| async move {
+                    let mut done: Vec<String> = Vec::with_capacity(ids.len());
+                    for chunk in ids.chunks(RM_BATCH) {
+                        let args = json!({"ids": chunk});
+                        if let Err(e) =
+                            live::call::<Value>(&mut api, false, "history.rm", args).await
+                        {
+                            return Ok((done, Some(e)));
+                        }
+                        done.extend_from_slice(chunk);
+                    }
+                    Ok((done, None))
+                },
+                move |pane: &mut Self,
+                      result: Result<(Vec<String>, Option<String>), String>,
+                      _,
+                      cx| {
+                    pane.delete_task = None;
+                    let (done, failed) = match result {
+                        Ok(r) => r,
+                        Err(e) => (Vec::new(), Some(e)),
+                    };
+                    if !done.is_empty() {
+                        let deleted: HashSet<&str> = done.iter().map(String::as_str).collect();
+                        pane.table.update(cx, |t, _| {
+                            t.delegate_mut()
+                                .marked
+                                .retain(|id| !deleted.contains(id.as_str()));
+                        });
+                        pane.traffic
+                            .update(cx, |t, cx| t.remove(Removal::Ids(done), cx));
+                    }
+                    if let Some(e) = failed {
+                        pane.error = Some(format!("Cannot delete history: {e}"));
+                    }
+                },
+            ));
+            cx.notify();
+            return;
+        }
         let args = match &confirm {
             Confirm::Hosts(hosts) => json!({"hosts": hosts}),
-            Confirm::Ids(ids) => json!({"ids": ids}),
             Confirm::All => json!({"all": true}),
+            Confirm::Ids(_) => unreachable!(),
         };
         self.delete_task = Some(shared::request(
             window,
@@ -2534,16 +2786,11 @@ impl HistoryPane {
                         pane.traffic
                             .update(cx, |t, cx| t.remove(Removal::Hosts(hosts), cx));
                     }
-                    (Ok(_), Confirm::Ids(ids)) => {
-                        pane.table
-                            .update(cx, |t, _| t.delegate_mut().marked.clear());
-                        pane.traffic
-                            .update(cx, |t, cx| t.remove(Removal::Ids(ids), cx));
-                    }
                     (Ok(_), Confirm::All) => {
                         pane.traffic.update(cx, |t, cx| t.clear(cx));
-                        pane.clear(window, cx);
+                        pane.reset_state(true, window, cx);
                     }
+                    (Ok(_), Confirm::Ids(_)) => unreachable!(),
                     (Err(e), _) => pane.error = Some(format!("Cannot delete history: {e}")),
                 }
             },
@@ -2753,7 +3000,7 @@ impl HistoryPane {
                 .border_color(cx.theme().border)
                 .child(
                     widgets::toolbar(cx).child(
-                        Button::new((self.id, 7usize))
+                        Button::new((self.id, 8usize))
                             .ghost()
                             .small()
                             .icon(if open {
@@ -2882,6 +3129,78 @@ fn prune_server_rows(rows: &mut Vec<Row>, removal: &Removal) {
     }
 }
 
+/// Drops the deleted rows from a frozen snapshot while preserving surviving `Row::n` values,
+/// returning the removed row numbers.
+fn prune_snapshot_rows(rows: &mut Vec<Row>, removal: &Removal) -> HashSet<u64> {
+    let mut dropped = HashSet::new();
+    rows.retain(|r| {
+        if removal.drops(r) {
+            dropped.insert(r.n);
+            false
+        } else {
+            true
+        }
+    });
+    dropped
+}
+
+/// Resolves the exchange IDs Delete acts on: marked rows in display order, else `selected_id`
+/// if still present in the table, else `selected_row`.
+fn resolve_delete_ids<'a>(
+    marked: &HashSet<String>,
+    rows: &[u64],
+    selected_id: Option<&str>,
+    selected_row: Option<usize>,
+    get: impl Fn(u64) -> Option<&'a Row>,
+    index_of_id: impl Fn(&str) -> Option<usize>,
+) -> Vec<String> {
+    if !marked.is_empty() {
+        return rows
+            .iter()
+            .filter_map(|&n| get(n))
+            .filter(|r| marked.contains(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
+    }
+    if let Some(id) = selected_id
+        && index_of_id(id).is_some()
+    {
+        return vec![id.to_owned()];
+    }
+    selected_row
+        .and_then(|ix| get(*rows.get(ix)?))
+        .map(|r| r.id.clone())
+        .into_iter()
+        .collect()
+}
+
+/// Shows or hides column `col` (at least one column stays), preserving `sort` on the same
+/// column if still visible or clearing it if the sorted column was hidden.
+fn toggle_col_state(
+    cols: &mut Vec<Col>,
+    all_cols: &[Col],
+    sort: &mut Option<(usize, ColumnSort)>,
+    col: Col,
+) {
+    let sorted = sort.map(|(ix, s)| (cols[ix], s));
+    match cols.iter().position(|&c| c == col) {
+        Some(_) if cols.len() == 1 => return,
+        Some(i) => {
+            cols.remove(i);
+        }
+        None => {
+            // Back at its default place among the shown columns.
+            let rank = |c: Col| all_cols.iter().position(|&x| x == c);
+            let at = cols
+                .iter()
+                .position(|&c| rank(c) > rank(col))
+                .unwrap_or(cols.len());
+            cols.insert(at, col);
+        }
+    }
+    *sort = sorted.and_then(|(c, s)| Some((cols.iter().position(|&x| x == c)?, s)));
+}
+
 /// The columns shown: the persisted names (unknown ones dropped), else every column.
 fn shown_cols(all: &[Col], shown: Option<&[String]>) -> Vec<Col> {
     let cols: Vec<Col> = shown
@@ -2940,22 +3259,176 @@ mod tests {
     }
 
     #[test]
-    fn server_search_restarts_on_scope_edit() {
-        let search = ServerSearch {
+    fn server_search_restarts_on_scope_since_or_rhai_edit() {
+        let mut search = ServerSearch {
             q: "origin:proxy".into(),
             opts: TextOpts::default(),
             scope_in: true,
             scope_rev: 3,
-            next: None,
+            since: Some(1_700_000_001),
+            rhai: Some("f.status >= 400".into()),
+            next: Some("100:x1".into()),
             started: true,
-            scanned: 0,
+            scanned: 500,
+            rhai_errors: 2,
             task: None,
-            calls: 0,
-            error: None,
+            calls: 4,
+            error: Some("err".into()),
         };
-        assert!(search.same("origin:proxy", &TextOpts::default(), true, 3));
-        assert!(!search.same("origin:proxy", &TextOpts::default(), true, 4));
-        assert!(!search.same("origin:proxy", &TextOpts::default(), false, 3));
+        assert!(search.same(
+            "origin:proxy",
+            &TextOpts::default(),
+            true,
+            3,
+            Some(1_700_000_001),
+            Some("f.status >= 400"),
+        ));
+        assert!(!search.same(
+            "origin:proxy",
+            &TextOpts::default(),
+            true,
+            4,
+            Some(1_700_000_001),
+            Some("f.status >= 400"),
+        ));
+        assert!(!search.same(
+            "origin:proxy",
+            &TextOpts::default(),
+            false,
+            3,
+            Some(1_700_000_001),
+            Some("f.status >= 400"),
+        ));
+        assert!(!search.same(
+            "origin:proxy",
+            &TextOpts::default(),
+            true,
+            3,
+            None,
+            Some("f.status >= 400"),
+        ));
+        assert!(!search.same(
+            "origin:proxy",
+            &TextOpts::default(),
+            true,
+            3,
+            Some(1_700_000_001),
+            None,
+        ));
+        let args = server_ls_args(&search);
+        assert_eq!(args["since"], "1700000001");
+        assert_eq!(args["filter"], "f.status >= 400");
+        assert_eq!(args["cursor"], "100:x1");
+        assert_eq!(args["scope"], "in");
+
+        search.reset_empty();
+        assert!(search.started);
+        assert!(search.next.is_none());
+        assert_eq!(search.scanned, 0);
+        assert_eq!(search.rhai_errors, 0);
+        assert!(search.error.is_none());
+
+        search.since = None;
+        search.rhai = None;
+        let args = server_ls_args(&search);
+        assert!(args.get("since").is_none());
+        assert!(args.get("filter").is_none());
+        assert!(args.get("cursor").is_none());
+    }
+
+    #[test]
+    fn snapshot_src_reads_and_prunes_preserving_row_numbers() {
+        let mut snap = rows(10, 5);
+        assert_eq!(
+            Src::Snapshot(&snap).get(12).map(|r| r.id.as_str()),
+            Some("r12")
+        );
+        assert_eq!(Src::Snapshot(&snap).find("r14").map(|r| r.n), Some(14));
+        assert!(Src::Snapshot(&snap).get(99).is_none());
+
+        let dropped =
+            prune_snapshot_rows(&mut snap, &Removal::Ids(vec!["r11".into(), "r13".into()]));
+        assert_eq!(dropped, HashSet::from([11, 13]));
+        assert_eq!(
+            snap.iter()
+                .map(|r| (r.id.as_str(), r.n))
+                .collect::<Vec<_>>(),
+            [("r10", 10), ("r12", 12), ("r14", 14)]
+        );
+        assert!(Src::Snapshot(&snap).get(11).is_none());
+        assert_eq!(
+            Src::Snapshot(&snap).get(12).map(|r| r.id.as_str()),
+            Some("r12")
+        );
+    }
+
+    #[test]
+    fn delete_ids_prefers_selected_id_over_stale_row_index() {
+        let rs = rows(1, 4);
+        // Display order after sorting: [r4, r2, r3, r1]
+        let display = [4u64, 2, 3, 1];
+        let src = Src::Snapshot(&rs);
+        let idx = |id: &str| {
+            src.find(id)
+                .and_then(|r| display.iter().position(|&n| n == r.n))
+        };
+        // No marks, stale row index 0 points to r4, but pane.selected is r1 (still in table).
+        assert_eq!(
+            resolve_delete_ids(
+                &HashSet::new(),
+                &display,
+                Some("r1"),
+                Some(0),
+                |n| src.get(n),
+                idx
+            ),
+            vec!["r1"]
+        );
+        // When selected_id is no longer in table, falls back to selected_row.
+        assert_eq!(
+            resolve_delete_ids(
+                &HashSet::new(),
+                &display,
+                Some("gone"),
+                Some(1),
+                |n| src.get(n),
+                idx
+            ),
+            vec!["r2"]
+        );
+        // Marked rows win in display order.
+        let marked = HashSet::from(["r1".to_owned(), "r4".to_owned()]);
+        assert_eq!(
+            resolve_delete_ids(&marked, &display, Some("r2"), Some(2), |n| src.get(n), idx),
+            vec!["r4", "r1"]
+        );
+    }
+
+    #[test]
+    fn toggle_col_clears_sort_when_sorted_col_hidden_and_tracks_shift() {
+        let all = [Col::N, Col::Host, Col::Status, Col::Length];
+        let mut cols = all.to_vec();
+        let mut sort = Some((2, ColumnSort::Ascending)); // Col::Status
+        // Hiding a column before Status keeps Status sorted at its new index.
+        toggle_col_state(&mut cols, &all, &mut sort, Col::Host);
+        assert_eq!(cols, [Col::N, Col::Status, Col::Length]);
+        assert_eq!(sort, Some((1, ColumnSort::Ascending)));
+        // Hiding the sorted column itself clears sort (caller must re-sort rows).
+        toggle_col_state(&mut cols, &all, &mut sort, Col::Status);
+        assert_eq!(cols, [Col::N, Col::Length]);
+        assert_eq!(sort, None);
+    }
+
+    #[test]
+    fn server_meta_deserializes_rhai_errors() {
+        let page: ServerPage = serde_json::from_str(
+            r#"{"items":[],"meta":{"next":"1:a","scanned":42,"rhai_errors":3,"rhai_error":"boom"}}"#,
+        )
+        .expect("server page");
+        assert_eq!(page.meta.next.as_deref(), Some("1:a"));
+        assert_eq!(page.meta.scanned, 42);
+        assert_eq!(page.meta.rhai_errors, 3);
+        assert_eq!(page.meta.rhai_error.as_deref(), Some("boom"));
     }
 
     #[test]

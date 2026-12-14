@@ -94,6 +94,18 @@ fn new_profile_id() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
 
+fn hw_template_id<'a>(config: &'a Value, fallback: &'a str) -> &'a str {
+    profile::template_id_of(config)
+        .filter(|id| mac_hw_configs(id).is_some())
+        .unwrap_or(fallback)
+}
+
+fn randomize_for_launch(profile: &mut Profile) {
+    let template_id = hw_template_id(&profile.config, &profile.id).to_owned();
+    randomize_hardware(&mut profile.config, Some(&template_id));
+    randomize_platform_version(&mut profile.config);
+}
+
 /// Top-level façade — bundles the runtime, fingerprint library, and browser
 /// launcher. Mirrors the Python `ShardX` class / Node `ShardX`.
 pub struct ShardX {
@@ -174,13 +186,14 @@ impl ShardX {
         refresh_rate: Option<u32>,
     ) -> Result<Profile> {
         self.runtime.install(false).await?;
-        let mut config = match template {
-            Some(id) => self.library.load(id)?.config,
-            None => self.random_profile(None).await?.config,
+        let src = match template {
+            Some(id) => self.library.load(id)?,
+            None => self.random_profile(None).await?,
         };
+        let template_id = hw_template_id(&src.config, &src.id).to_owned();
+        let mut config = src.config;
         let id = new_profile_id();
-        // Seed hardware by the new id so the pick is stable across reopens.
-        randomize_hardware(&mut config, Some(&id));
+        randomize_hardware(&mut config, Some(&template_id));
         randomize_platform_version(&mut config);
         randomize_device_claims(&mut config);
         if let Some(hz) = refresh_rate {
@@ -283,9 +296,7 @@ impl ShardX {
     ) -> Result<BrowserSession> {
         self.runtime.install(false).await?;
         if opts.randomize {
-            let id = profile.id.clone();
-            randomize_hardware(&mut profile.config, Some(&id));
-            randomize_platform_version(&mut profile.config);
+            randomize_for_launch(&mut profile);
         }
         self.browser.launch(profile, opts).await
     }
@@ -316,7 +327,7 @@ impl ShardX {
         let started = std::time::Instant::now();
         tokio::time::timeout(
             std::time::Duration::from_secs(6),
-            tokio::net::TcpStream::connect((parsed.host.as_str(), parsed.port)),
+            tokio::net::TcpStream::connect((parsed.connect_host(), parsed.port)),
         )
         .await
         .map_err(|_| {
@@ -336,7 +347,7 @@ impl ShardX {
     pub async fn install_widevine(&self) -> Result<()> {
         self.runtime.install(false).await?;
         let cdm = self.runtime.widevine_cache_dir();
-        widevine::ensure_widevine(&cdm, &self.runtime.chromium_version(), None).await;
+        widevine::install_widevine_direct(&cdm, &self.runtime.chromium_version(), None).await?;
         Ok(())
     }
 }
@@ -396,5 +407,66 @@ mod delete_profile_tests {
         )
         .unwrap();
         assert!(sdk.delete_profile(&"a".repeat(32)).is_err());
+    }
+
+    #[tokio::test]
+    async fn create_profile_and_launch_randomize_macos_hardware_via_template_id() {
+        let t = tmp();
+        let sdk = sdk(&t.0);
+        // Mark an offline dummy engine binary so create_profile never touches the CDN.
+        let bin = sdk.runtime.binary_path();
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, "bin").unwrap();
+        sdk.runtime.use_installed().unwrap();
+
+        let fp_dir = sdk.runtime.fingerprints_dir();
+        let template = serde_json::json!({
+            "name": "MacBook Pro 14 (M2 Pro)",
+            "_meta": { "gpu_preset_id": "mac-m2-pro-mbp14" },
+            "navigator": {
+                "platform": "macOS",
+                "hardware_concurrency": 2,
+                "device_memory": 2,
+                "platform_version": "14.8.8"
+            },
+            "webgl": {
+                "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Pro, Unspecified Version)"
+            }
+        });
+        fs::write(fp_dir.join("mac-m2-pro-mbp14.json"), template.to_string()).unwrap();
+
+        let created = sdk.create_profile(Some("mac-m2-pro-mbp14")).await.unwrap();
+        assert_eq!(created.id.len(), 32);
+        let pairs = mac_hw_configs("mac-m2-pro-mbp14").unwrap();
+        let got = (
+            created.config["navigator"]["hardware_concurrency"]
+                .as_u64()
+                .unwrap(),
+            created.config["navigator"]["device_memory"]
+                .as_u64()
+                .unwrap(),
+        );
+        assert!(
+            pairs.contains(&got),
+            "create_profile must randomize macOS hardware from template pairs, got {got:?}"
+        );
+
+        // Reopen with a 32-hex saved profile id and sentinel values, then run launch randomization.
+        let mut reopened = sdk.open_profile(&created.id).unwrap();
+        reopened.config["navigator"]["hardware_concurrency"] = serde_json::json!(1);
+        reopened.config["navigator"]["device_memory"] = serde_json::json!(1);
+        randomize_for_launch(&mut reopened);
+        let after = (
+            reopened.config["navigator"]["hardware_concurrency"]
+                .as_u64()
+                .unwrap(),
+            reopened.config["navigator"]["device_memory"]
+                .as_u64()
+                .unwrap(),
+        );
+        assert!(
+            pairs.contains(&after),
+            "launch randomize must resolve template id from config, got {after:?}"
+        );
     }
 }

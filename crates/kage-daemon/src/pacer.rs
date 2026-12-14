@@ -84,10 +84,61 @@ impl Pacer {
         true
     }
 
-    pub(crate) async fn acquire(&self, host: &str, rps: f64) {
+    /// Returns a reserved token for `host` (e.g. when a wait is cancelled before sending),
+    /// capped at the host's burst so debt is released without over-crediting.
+    pub(crate) fn refund(&self, host: &str, rps: f64) {
+        if rps.is_nan() || rps < MIN_RPS {
+            return;
+        }
+        let rps = rps.min(MAX_RPS);
+        let burst = rps.max(1.0);
+        let now = Instant::now();
+        let mut m = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = m.get_mut(&host.to_ascii_lowercase()) {
+            b.tokens = (b.tokens + now.duration_since(b.last).as_secs_f64() * rps + 1.0).min(burst);
+            b.last = now;
+        }
+    }
+
+    /// Waits for a token for `host` at `rps`, cancelling promptly (and refunding the reserved
+    /// token) when `ctl` is cancelled before or during the wait.
+    pub(crate) async fn acquire_ctl(
+        &self,
+        host: &str,
+        rps: f64,
+        ctl: Option<&crate::jobs::JobCtl>,
+    ) -> Result<(), CallError> {
+        let cancelled = |c: &crate::jobs::JobCtl| {
+            CallError::new(
+                "cancelled",
+                format!("job {} cancelled", c.id),
+                kage_rpc::exit::CANCELLED,
+            )
+        };
+        if let Some(c) = ctl
+            && c.cancel.is_cancelled()
+        {
+            return Err(cancelled(c));
+        }
         let w = self.reserve(host, rps);
-        if !w.is_zero() {
-            tokio::time::sleep(w).await;
+        if w.is_zero() {
+            return Ok(());
+        }
+        match ctl {
+            Some(c) => {
+                tokio::select! {
+                    biased;
+                    () = c.cancel.cancelled() => {
+                        self.refund(host, rps);
+                        Err(cancelled(c))
+                    }
+                    () = tokio::time::sleep(w) => Ok(()),
+                }
+            }
+            None => {
+                tokio::time::sleep(w).await;
+                Ok(())
+            }
         }
     }
 }
@@ -137,5 +188,65 @@ mod tests {
         assert!(check_rps(-1.0).is_err());
         assert_eq!(check_rps(0.0).ok(), Some(0.0));
         assert_eq!(check_rps(2.5).ok(), Some(2.5));
+    }
+
+    #[test]
+    fn refund_releases_debt_and_caps_at_burst() {
+        let p = Pacer::default();
+        assert_eq!(p.reserve("r.t", 1.0), Duration::ZERO);
+        let w1 = p.reserve("r.t", 1.0);
+        assert!(w1 > Duration::from_millis(800), "{w1:?}");
+        p.refund("r.t", 1.0);
+        // After refunding the second reservation, the next reserve only waits ~1s, not ~2s.
+        let w2 = p.reserve("r.t", 1.0);
+        assert!(
+            w2 <= Duration::from_secs(1),
+            "debt should be refunded: {w2:?}"
+        );
+
+        // Over-refunding never exceeds burst (1.0 token at rps=1.0).
+        p.refund("r.t", 1.0);
+        p.refund("r.t", 1.0);
+        p.refund("r.t", 1.0);
+        assert_eq!(p.reserve("r.t", 1.0), Duration::ZERO);
+        assert!(p.reserve("r.t", 1.0) > Duration::from_millis(800));
+    }
+
+    #[tokio::test]
+    async fn acquire_ctl_cancels_promptly_and_refunds_token() {
+        let p = std::sync::Arc::new(Pacer::default());
+        // Drain the burst (1 token at 0.05 rps = 20s per token).
+        assert_eq!(p.reserve("slow.t", 0.05), Duration::ZERO);
+
+        // Pre-cancelled ctl returns immediately without taking a token.
+        let pre = crate::jobs::JobCtl::for_test(1);
+        pre.cancel.cancel();
+        let err = p
+            .acquire_ctl("slow.t", 0.05, Some(&pre))
+            .await
+            .expect_err("cancelled");
+        assert_eq!(err.code, "cancelled");
+
+        // Cancelling mid-wait wakes immediately and refunds the reserved token.
+        let ctl = std::sync::Arc::new(crate::jobs::JobCtl::for_test(2));
+        let p2 = std::sync::Arc::clone(&p);
+        let c2 = std::sync::Arc::clone(&ctl);
+        let task = tokio::spawn(async move { p2.acquire_ctl("slow.t", 0.05, Some(&c2)).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!task.is_finished(), "should be waiting on pacer");
+        ctl.cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("cancel must wake promptly")
+            .expect("join")
+            .expect_err("cancelled");
+        assert_eq!(err.code, "cancelled");
+
+        // Refund restored the bucket so the next reserve waits ~20s, not ~40s.
+        let w = p.reserve("slow.t", 0.05);
+        assert!(
+            w <= Duration::from_secs(21),
+            "cancelled wait leaked debt: {w:?}"
+        );
     }
 }

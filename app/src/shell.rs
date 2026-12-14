@@ -161,19 +161,22 @@ pub(super) fn island_frame(m: Metrics, cx: &App) -> Div {
 fn scope_verdict(v: &Value) -> (bool, String) {
     let inside = v["in_scope"].as_bool().unwrap_or(false);
     let rule = |k: &str| v[k].as_str().map(str::to_owned);
-    let why = match (
+    match (
         inside,
         rule("exclude"),
         rule("include"),
         v["unset"].as_bool().unwrap_or(false),
     ) {
-        (_, Some(ex), _, _) => format!("Out of scope: excluded by {ex}"),
-        (true, None, Some(inc), _) => format!("In scope: included by {inc}"),
-        (true, None, None, true) => "In scope: no include rules (everything is)".to_owned(),
-        (true, None, None, false) => "In scope".to_owned(),
-        (false, None, _, _) => "Out of scope: no include rule matches".to_owned(),
-    };
-    (inside, why)
+        (_, Some(ex), _, _) => (false, format!("Out of scope: excluded by {ex}")),
+        (true, None, Some(inc), _) => (true, format!("In scope: included by {inc}")),
+        (_, None, None, true) => (
+            true,
+            "Scope unset: views show all traffic (enforced egress needs an include rule)"
+                .to_owned(),
+        ),
+        (true, None, None, false) => (true, "In scope".to_owned()),
+        (false, None, _, _) => (false, "Out of scope: no include rule matches".to_owned()),
+    }
 }
 
 /// The All issues state filter: any, then each triage state.
@@ -624,7 +627,7 @@ impl Desktop {
                                 div()
                                     .w(px(94.))
                                     .font_family(t.mono_font_family.clone())
-                                    .child(format!("{} UTC", duration(event.at % 86400))),
+                                    .child(events::local_time(event.at, "%H:%M:%S")),
                             )
                             .child(
                                 div()
@@ -857,6 +860,7 @@ impl Desktop {
         let Some(mut api) = self.api.clone() else {
             return;
         };
+        let generation = self.connection.generation;
         let job = self.runtime.spawn(async move {
             for id in ids {
                 let mut args = fields.clone();
@@ -868,11 +872,14 @@ impl Desktop {
         self.triage_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update_in(cx, |app, window, cx| {
+                if app.connection.generation != generation {
+                    return;
+                }
                 app.triage_task = None;
                 match result {
                     Ok(()) => {
                         if let Some(id) = app.issue {
-                            app.select_issue(id, window, cx);
+                            app.load_issue_detail(id, false, window, cx);
                         }
                     }
                     Err(e) => app.connection.events.push(
@@ -888,7 +895,7 @@ impl Desktop {
     }
 
     /// State, severity and confidence dropdowns and the note of the selected issue.
-    fn triage_row(&self, detail: &IssueDetail, cx: &Context<Self>) -> Div {
+    fn triage_row(&self, slot: usize, detail: &IssueDetail, cx: &Context<Self>) -> Div {
         let id = detail.issue.id;
         let at = |list: &[&str], value: &str| {
             list.iter()
@@ -908,7 +915,7 @@ impl Desktop {
                     .flex_wrap()
                     .child(widgets::label("State", cx))
                     .child(widgets::choice(
-                        "triage-state",
+                        ("triage-state", slot),
                         &issue_forms::STATES,
                         at(&issue_forms::STATES, &detail.issue.state),
                         cx,
@@ -916,7 +923,7 @@ impl Desktop {
                     ))
                     .child(widgets::label("Severity", cx))
                     .child(widgets::choice(
-                        "triage-sev",
+                        ("triage-sev", slot),
                         &issue_forms::SEVERITIES,
                         at(&issue_forms::SEVERITIES, &detail.issue.sev),
                         cx,
@@ -924,7 +931,7 @@ impl Desktop {
                     ))
                     .child(widgets::label("Confidence", cx))
                     .child(widgets::choice(
-                        "triage-conf",
+                        ("triage-conf", slot),
                         &issue_forms::CONFIDENCES,
                         at(&issue_forms::CONFIDENCES, &detail.confidence),
                         cx,
@@ -937,21 +944,21 @@ impl Desktop {
                     .child(
                         div()
                             .flex_1()
-                            .child(self.input(&self.triage_note, "Issue note")),
+                            .child(self.input(&self.triage_note[slot], "Issue note")),
                     )
                     .child(
-                        self.button("triage-note-save", "Save")
+                        self.button(("triage-note-save", slot), "Save")
                             .ghost()
                             .disabled(self.triage_task.is_some())
                             .on_click(cx.listener(move |app, _, window, cx| {
-                                let note = app.triage_note.read(cx).value().to_string();
+                                let note = app.triage_note[slot].read(cx).value().to_string();
                                 app.triage(vec![id], json!({"note": note}), window, cx)
                             })),
                     ),
             )
     }
 
-    fn issue_detail(&self, cx: &Context<Self>) -> Div {
+    fn issue_detail(&self, slot: usize, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let Some(detail) = &self.issue_detail else {
             return v_flex()
@@ -976,7 +983,7 @@ impl Desktop {
                                     .text_size(t.mono_font_size)
                             })
                             .child(SelectableText::new(
-                                SharedString::from(format!("issue-{label}")),
+                                SharedString::from(format!("issue-{slot}-{label}")),
                                 value.to_owned(),
                             )),
                     )
@@ -1020,7 +1027,7 @@ impl Desktop {
                     .map(|c| format!(" · CWE-{c}"))
                     .unwrap_or_default()
             )))
-            .child(self.triage_row(detail, cx))
+            .child(self.triage_row(slot, detail, cx))
             .children(section("URL", &detail.url, true))
             .children(section("Confidence", &detail.confidence, false))
             .children(section("Detail", live::unfence(&detail.detail), false))
@@ -1063,13 +1070,14 @@ impl Desktop {
         let selected = tabs.iter().position(|&tab| tab == current).unwrap_or(0);
         let tabs = tabs.to_vec();
         // One editor state must not be drawn twice in a frame.
-        let messages = &self.issue_messages[usize::from(place == IssuesPlace::Drawer)];
+        let slot = usize::from(place == IssuesPlace::Drawer);
+        let messages = &self.issue_messages[slot];
         let body = match current {
             IssueTab::Advisory => div()
                 .id(detail_id)
                 .size_full()
                 .overflow_y_scroll()
-                .child(self.issue_detail(cx))
+                .child(self.issue_detail(slot, cx))
                 .into_any_element(),
             IssueTab::Request => messages.0.clone().into_any_element(),
             IssueTab::Response => messages.1.clone().into_any_element(),
@@ -1077,7 +1085,7 @@ impl Desktop {
         v_flex()
             .size_full()
             .child(div().flex_none().px_3().py_1().child(widgets::tabs(
-                "issue-tab",
+                ("issue-tab", slot),
                 &labels,
                 selected,
                 true,
@@ -1100,6 +1108,12 @@ impl Desktop {
         let m = self.metrics;
         let t = cx.theme();
         let closable = place == IssuesPlace::Drawer;
+        let slot = usize::from(place == IssuesPlace::Drawer);
+        let (sev_id, row_id) = if slot == 1 {
+            ("severity-drawer", "issue-drawer")
+        } else {
+            ("severity-main", "issue-main")
+        };
         let (split_id, detail_id) = match place {
             IssuesPlace::Drawer => ("issues-split", "issue-detail"),
             IssuesPlace::Target => ("target-issues-split", "target-issue-detail"),
@@ -1108,7 +1122,7 @@ impl Desktop {
         let rows = live::filter_issues(
             &self.issues,
             self.severity,
-            &self.issue_filter.read(cx).value(),
+            &self.issue_filter[slot].read(cx).value(),
             (place == IssuesPlace::Dashboard).then_some("passive"),
             self.issue_state,
         );
@@ -1116,7 +1130,7 @@ impl Desktop {
         let owner = cx.entity();
         let selected = self.issue;
         let pills = SEVERITIES.iter().enumerate().map(|(i, &(label, sev))| {
-            self.button(("severity", i), label)
+            self.button((sev_id, i), label)
                 .ghost()
                 .selected(self.severity == sev)
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -1124,7 +1138,7 @@ impl Desktop {
                     cx.notify();
                 }))
         });
-        let table = uniform_list("issues", count, move |range, _, cx| {
+        let table = uniform_list(("issues", slot), count, move |range, _, cx| {
             let app = owner.read(cx);
             let t = cx.theme();
             range
@@ -1136,7 +1150,7 @@ impl Desktop {
                     let hover = t.list_hover;
                     Some(
                         h_flex()
-                            .id(("issue", i))
+                            .id((row_id, i))
                             .w_full()
                             .h(m.row)
                             .when(i % 2 == 1, |el| el.bg(t.table_even))
@@ -1344,7 +1358,7 @@ impl Desktop {
                             .and_then(|s| ISSUE_STATE_FILTER.iter().position(|l| *l == s))
                             .unwrap_or(0);
                         widgets::choice(
-                            "issue-state-filter",
+                            ("issue-state-filter", slot),
                             &ISSUE_STATE_FILTER,
                             at,
                             cx,
@@ -1356,17 +1370,17 @@ impl Desktop {
                     })
                     .child(
                         div().flex_1().min_w_0().child(
-                            self.input(&self.issue_filter, "Search issues")
+                            self.input(&self.issue_filter[slot], "Search issues")
                                 .cleanable(true),
                         ),
                     )
                     .child(
-                        self.button("issues-new", "New issue…")
+                        self.button(("issues-new", slot), "New issue…")
                             .ghost()
                             .on_click(cx.listener(|app, _, w, cx| app.open_new_issue(None, w, cx))),
                     )
                     .child(
-                        self.button("issues-report", "Export report…")
+                        self.button(("issues-report", slot), "Export report…")
                             .ghost()
                             .on_click(
                                 cx.listener(|app, _, w, cx| app.show(Overlay::Report, w, cx)),
@@ -1693,14 +1707,14 @@ impl Desktop {
         if url.is_empty() {
             return;
         }
-        self.scope_task = Some(shared::request(
+        self.scope_test_task = Some(shared::request(
             window,
             cx,
             false,
             "scope.check",
             json!({"url": url}),
             |app: &mut Self, result: Result<Value, String>, _, cx| {
-                app.scope_task = None;
+                app.scope_test_task = None;
                 app.scope_verdict = Some(match result {
                     Ok(v) => scope_verdict(&v),
                     Err(e) => (false, e),
@@ -1749,6 +1763,7 @@ impl Desktop {
                     .child(
                         self.button("scope-test", "Test")
                             .ghost()
+                            .disabled(self.scope_test_task.is_some() || self.api.is_none())
                             .on_click(cx.listener(|app, _, w, cx| app.test_scope(w, cx))),
                     )
                     .when_some(self.scope_verdict.clone(), |el, (inside, why)| {
@@ -2026,8 +2041,12 @@ mod tests {
             "Out of scope: excluded by https://a.test/logout"
         );
         assert_eq!(
-            v(json!({"in_scope": true, "unset": true})).1,
-            "In scope: no include rules (everything is)"
+            v(json!({"in_scope": false, "unset": true})),
+            (
+                true,
+                "Scope unset: views show all traffic (enforced egress needs an include rule)"
+                    .to_owned()
+            )
         );
         assert_eq!(
             v(json!({"in_scope": false})).1,

@@ -17,7 +17,7 @@ fn redirect_hit(r) {
 
 fn check(ex) {
     let found = [];
-    if ex.m != "GET" {
+    if ex.method != "GET" {
         return found;
     }
     let page = kg_origin(ex) + kg_path(ex);

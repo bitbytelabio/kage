@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
-use crate::runtime::{Runtime, SDK_VERSION};
+use crate::runtime::{Runtime, SDK_VERSION, version_lt};
 
 /// A boxed future of the provider methods.
 pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -49,15 +49,6 @@ pub struct ShardXCdn {
     pub runtime: Arc<Runtime>,
 }
 
-fn version_lt(a: &str, b: &str) -> bool {
-    let parse = |s: &str| {
-        s.split('.')
-            .map(|p| p.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>()
-    };
-    parse(a) < parse(b)
-}
-
 impl EngineProvider for ShardXCdn {
     fn id(&self) -> &'static str {
         "shardx-cdn"
@@ -72,7 +63,7 @@ impl EngineProvider for ShardXCdn {
             };
             Ok(EngineInfo {
                 id: self.id(),
-                version: self.runtime.chromium_version(),
+                version: self.runtime.installed_chromium_version(),
                 binary: self.runtime.binary_path(),
                 installed: self.runtime.installed(),
                 sdk_version: SDK_VERSION,
@@ -86,7 +77,7 @@ impl EngineProvider for ShardXCdn {
     }
 
     fn install(&self, force: bool) -> BoxFut<'_, Result<()>> {
-        Box::pin(self.runtime.install(force))
+        Box::pin(self.runtime.sync(force))
     }
 }
 
@@ -102,19 +93,67 @@ pub fn provider(name: &str, runtime: Arc<Runtime>) -> Result<Box<dyn EngineProvi
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn sdk_gate_compares_numerically() {
-        assert!(super::version_lt("2.1.8", "2.1.10"));
-        assert!(!super::version_lt("2.1.8", "2.1.8"));
+        assert!(version_lt("2.1.8", "2.1.10"));
+        assert!(!version_lt("2.1.8", "2.1.8"));
+        // Parity with runtime::version_lt: trailing zeroes and pre-release separators.
+        assert!(!version_lt("2.1.8", "2.1.8.0"));
+        assert!(!version_lt("2.1.8.0", "2.1.8"));
+        assert!(version_lt("2.1.8", "2.1.9-rc1"));
+        assert!(!version_lt("2.1.9-rc1", "2.1.8"));
         assert!(
-            super::provider(
+            provider(
                 "self-built",
-                std::sync::Arc::new(
+                Arc::new(
                     crate::Runtime::new(Some(std::env::temp_dir().join("ksx-t")), None, None)
                         .unwrap()
                 )
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_reads_installed_version_from_manifest_on_disk() {
+        let dir =
+            std::env::temp_dir().join(format!("shardx-engine-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = Arc::new(Runtime::new(Some(dir.clone()), None, None).unwrap());
+        let cdn = ShardXCdn {
+            runtime: Arc::clone(&rt),
+        };
+
+        // Nothing installed yet -> reports pinned CHROMIUM_VERSION.
+        let before = cdn.resolve(false).await.unwrap();
+        assert!(!before.installed);
+        assert_eq!(before.version, crate::CHROMIUM_VERSION);
+
+        // Place binary + manifest.json on disk without calling install() or use_installed().
+        let bin = rt.binary_path();
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "bin").unwrap();
+        std::fs::write(
+            rt.manifest_path(),
+            serde_json::json!({ "installed_chromium_version": "161.0.9999.1" }).to_string(),
+        )
+        .unwrap();
+
+        let installed = cdn.resolve(false).await.unwrap();
+        assert!(installed.installed);
+        assert_eq!(installed.version, "161.0.9999.1");
+
+        // External manifest update is reflected on the next resolve().
+        std::fs::write(
+            rt.manifest_path(),
+            serde_json::json!({ "installed_chromium_version": "162.0.1000.2" }).to_string(),
+        )
+        .unwrap();
+        let updated = cdn.resolve(false).await.unwrap();
+        assert_eq!(updated.version, "162.0.1000.2");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

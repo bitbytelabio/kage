@@ -76,7 +76,7 @@ pub(crate) async fn complete(
                 .map(|(n, v)| (n.into_bytes(), v.into_bytes()))
                 .collect();
             let head = render_head_as(b"HTTP/3", r.status.to_string().as_bytes(), &fields);
-            let (body, _, decoded) = decode_body_checked(&head, r.body, MAX_RESPONSE);
+            let (body, truncated, decoded) = decode_body_checked(&head, r.body, MAX_RESPONSE);
             core.finish(
                 job,
                 conn_id,
@@ -84,6 +84,7 @@ pub(crate) async fn complete(
                 RawResponse {
                     head,
                     body,
+                    truncated,
                     decoded,
                     close_after: false,
                     header_end_at: r.head_at,
@@ -309,5 +310,29 @@ fn handle_response(req, interesting) {}
             .expect("run");
         let err = out.script_error.expect("http3 over http fails");
         assert!(err.contains("http3 needs an https endpoint"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http3_single_packet_delayed_groups_do_not_inflate_early_ttfb() {
+        let script = r#"
+fn queue_requests(target, wordlists) {
+    let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 1, engine: "http3" });
+    engine.queue(target.req, (), #{ gate: "g", label: "early", delay: 0 });
+    engine.queue(target.req, (), #{ gate: "g", label: "late", delay: 350 });
+    engine.open_gate("g");
+}
+fn handle_response(req, interesting) { table.add(req); }
+"#;
+        let (rows, _) = run_script(script, origin()).await;
+        assert_eq!(rows.len(), 2);
+        let early = rows.iter().find(|r| r.label == "early").expect("early row");
+        let late = rows.iter().find(|r| r.label == "late").expect("late row");
+        assert_eq!(early.status, 200);
+        assert_eq!(late.status, 200);
+        assert!(
+            early.ttfb_us < 200_000,
+            "early group ttfb ({}us) was inflated by late group's 350ms delay",
+            early.ttfb_us
+        );
     }
 }

@@ -918,11 +918,10 @@ async fn watch(fmt: Fmt, data: &Path, key: String, w: WatchArgs) -> Result<u8, R
             }
             Err(e) => return Err(e),
         };
-        backoff = Duration::from_millis(500);
         let mut api = c.api.clone();
-        let mut stream = api
+        let mut stream = match api
             .watch(WatchReq {
-                session: key.clone(),
+                session: c.session.clone(),
                 since_seq: since,
                 types: w.types.clone(),
                 scope: w.scope.clone().unwrap_or_default(),
@@ -930,8 +929,20 @@ async fn watch(fmt: Fmt, data: &Path, key: String, w: WatchArgs) -> Result<u8, R
                 rows: false,
             })
             .await
-            .map_err(rpc)?
-            .into_inner();
+        {
+            Ok(resp) => resp.into_inner(),
+            Err(_) if !first => {
+                if remote {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                } else {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                continue;
+            }
+            Err(s) => return Err(rpc(s)),
+        };
+        backoff = Duration::from_millis(500);
         if first {
             output::text(&format!(
                 "KAGE-READY pid={} proxy={}",
@@ -973,37 +984,40 @@ async fn watch(fmt: Fmt, data: &Path, key: String, w: WatchArgs) -> Result<u8, R
     }
 }
 
+/// Lists every running `kaged` of this user (no project data directory needed).
+pub(crate) fn daemon_ls(fmt: Fmt) -> Result<u8, RpcError> {
+    let mut items = Vec::new();
+    if let Some(dir) = user_index_dir()
+        && let Ok(rd) = std::fs::read_dir(&dir)
+    {
+        for e in rd.filter_map(Result::ok) {
+            let Ok(rec) = Record::read(&e.path()) else {
+                continue;
+            };
+            let alive = lock_held(&DaemonPaths::new(&rec.data_dir));
+            if !alive {
+                let _ = std::fs::remove_file(e.path());
+                continue;
+            }
+            items.push(json!({"pid": rec.pid, "data": rec.data_dir, "proxy": rec.proxy_addr, "mode": if rec.managed { "managed" } else { "user" }, "version": rec.version}));
+        }
+    }
+    output::page(
+        fmt,
+        &json!({"items": items, "meta": {"total": items.len()}}),
+        &[
+            ("pid", "PID"),
+            ("mode", "MODE"),
+            ("proxy", "PROXY"),
+            ("data", "DATA"),
+        ],
+    );
+    Ok(exit::OK)
+}
+
 async fn daemon(fmt: Fmt, data: &Path, key: String, d: &DaemonCmd) -> Result<u8, RpcError> {
     match d {
-        DaemonCmd::Ls => {
-            let mut items = Vec::new();
-            if let Some(dir) = user_index_dir()
-                && let Ok(rd) = std::fs::read_dir(&dir)
-            {
-                for e in rd.filter_map(Result::ok) {
-                    let Ok(rec) = Record::read(&e.path()) else {
-                        continue;
-                    };
-                    let alive = lock_held(&DaemonPaths::new(&rec.data_dir));
-                    if !alive {
-                        let _ = std::fs::remove_file(e.path());
-                        continue;
-                    }
-                    items.push(json!({"pid": rec.pid, "data": rec.data_dir, "proxy": rec.proxy_addr, "mode": if rec.managed { "managed" } else { "user" }, "version": rec.version}));
-                }
-            }
-            output::page(
-                fmt,
-                &json!({"items": items, "meta": {"total": items.len()}}),
-                &[
-                    ("pid", "PID"),
-                    ("mode", "MODE"),
-                    ("proxy", "PROXY"),
-                    ("data", "DATA"),
-                ],
-            );
-            Ok(exit::OK)
-        }
+        DaemonCmd::Ls => daemon_ls(fmt),
         DaemonCmd::Status => {
             let mut c = connect(data, key, false).await?;
             let st = c

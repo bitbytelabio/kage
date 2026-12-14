@@ -46,7 +46,11 @@ pub(crate) fn raw_request(d: &Draft) -> Result<(String, String), CallError> {
         }
         s.push_str(&format!("{k}: {v}\r\n"));
     }
-    if !body.is_empty() {
+    if !body.is_empty()
+        || d.method.eq_ignore_ascii_case("POST")
+        || d.method.eq_ignore_ascii_case("PUT")
+        || d.method.eq_ignore_ascii_case("PATCH")
+    {
         s.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     s.push_str("\r\n");
@@ -124,5 +128,33 @@ mod tests {
             ..Draft::default()
         };
         assert_eq!(raw_request(&d).expect_err("binary").code, "usage");
+    }
+
+    #[test]
+    fn raw_request_emits_zero_length_on_empty_post_put_patch() {
+        for method in ["POST", "put", "Patch"] {
+            let d = Draft {
+                method: method.into(),
+                url: "https://a.test/submit".into(),
+                ..Draft::default()
+            };
+            let (raw, _) = raw_request(&d).expect("empty body");
+            assert!(
+                raw.contains("Content-Length: 0\r\n"),
+                "{method} must emit Content-Length: 0: {raw}"
+            );
+        }
+        for method in ["GET", "HEAD", "DELETE"] {
+            let d = Draft {
+                method: method.into(),
+                url: "https://a.test/submit".into(),
+                ..Draft::default()
+            };
+            let (raw, _) = raw_request(&d).expect("empty body");
+            assert!(
+                !raw.contains("Content-Length:"),
+                "{method} with empty body should omit Content-Length: {raw}"
+            );
+        }
     }
 }

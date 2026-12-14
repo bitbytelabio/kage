@@ -50,11 +50,11 @@ pub enum Encoding {
 
 impl Encoding {
     /// Whether every bit pattern of a character can occur, so the bit-level result is exact.
-    fn exact(self, alphabet: usize) -> bool {
+    fn exact(self, alphabet: usize, varying: usize) -> bool {
         match self {
             Encoding::Hex | Encoding::Base64 | Encoding::Base64url => true,
             Encoding::Decimal => false,
-            Encoding::Raw => alphabet.is_power_of_two(),
+            Encoding::Raw => alphabet.is_power_of_two() && varying == alphabet,
         }
     }
 }
@@ -210,11 +210,30 @@ pub fn analyze_tokens_with<S: AsRef<str>>(tokens: &[S], all_bits: bool) -> Token
         distinct: lens.len(),
     };
     let alphabet: BTreeSet<char> = toks.iter().flatten().copied().collect();
-    let encoding = detect_encoding(&alphabet, &toks);
+    let b64_shaped = !toks.is_empty() && toks.iter().all(|t| base64_shaped(t));
+    let varying_cols = build_columns(&toks, b64_shaped);
+    let varying_alphabet: BTreeSet<char> = varying_cols
+        .iter()
+        .filter(|c| c.len() > 1)
+        .flat_map(|c| c.keys().copied())
+        .collect();
+    let encoding = detect_encoding(&alphabet, &varying_alphabet, &toks);
     let alphabet_vec: Vec<char> = alphabet.iter().copied().collect();
 
-    let char_level = char_level(&toks, encoding);
-    let (bit_level, stream) = bit_level(&toks, encoding, &alphabet_vec, all_bits);
+    let padded = matches!(encoding, Encoding::Base64 | Encoding::Base64url);
+    let char_cols = if padded == b64_shaped {
+        varying_cols
+    } else {
+        build_columns(&toks, padded)
+    };
+    let char_level = char_level_from_columns(&char_cols);
+    let (bit_level, stream) = bit_level(
+        &toks,
+        encoding,
+        &alphabet_vec,
+        varying_alphabet.len(),
+        all_bits,
+    );
     let fips = (stream.len() >= FIPS_BLOCK_BITS).then(|| fips(&stream));
     let numeric = (encoding == Encoding::Decimal)
         .then(|| numeric(&toks))
@@ -317,7 +336,11 @@ fn base64_shaped(t: &[char]) -> bool {
         && body.len() >= 8
 }
 
-fn detect_encoding(alphabet: &BTreeSet<char>, toks: &[Vec<char>]) -> Encoding {
+fn detect_encoding(
+    alphabet: &BTreeSet<char>,
+    varying: &BTreeSet<char>,
+    toks: &[Vec<char>],
+) -> Encoding {
     if alphabet.is_empty() {
         return Encoding::Raw;
     }
@@ -335,52 +358,119 @@ fn detect_encoding(alphabet: &BTreeSet<char>, toks: &[Vec<char>]) -> Encoding {
     if (lower_hex || upper_hex) && symbols >= 12 {
         return Encoding::Hex;
     }
-    // An alphanumeric alphabet is base64 only when the sample shows the extra symbols, uses
-    // most of the alphabet, and every token is shaped like one encoded value (so paths such
-    // as `a/b` stay raw).
-    let has = |c: char| alphabet.contains(&c);
+    // An alphanumeric alphabet is base64 only when the varying positions show the extra
+    // symbols, use most of the alphabet, and every token is shaped like one encoded value
+    // (so paths such as `a/b` and prefixed base62 such as `sid_<base62>` stay raw).
+    let varying_has = |c: char| varying.contains(&c);
+    let varying_symbols = varying.iter().filter(|c| **c != '=').count();
     let shaped = toks.iter().all(|t| base64_shaped(t));
-    if shaped && all(B64_STD) && (has('+') || has('/')) && symbols >= 32 {
+    if shaped && all(B64_STD) && (varying_has('+') || varying_has('/')) && varying_symbols >= 32 {
         return Encoding::Base64;
     }
-    if shaped && all(B64_URL) && (has('-') || has('_')) && symbols >= 60 {
+    if shaped && all(B64_URL) && (varying_has('-') || varying_has('_')) && varying_symbols >= 60 {
         return Encoding::Base64url;
     }
     Encoding::Raw
 }
 
-fn char_level(toks: &[Vec<char>], encoding: Encoding) -> CharLevel {
-    // Base64 padding is framing, not data.
-    let padded = matches!(encoding, Encoding::Base64 | Encoding::Base64url);
-    let data = |t: &[char]| -> usize {
-        if padded {
-            t.len() - t.iter().rev().take_while(|c| **c == '=').count()
-        } else {
-            t.len()
+fn data_len(t: &[char], strip_pad: bool) -> usize {
+    if strip_pad {
+        t.len() - t.iter().rev().take_while(|c| **c == '=').count()
+    } else {
+        t.len()
+    }
+}
+
+/// For variable-length tokens that all split on the same non-alphanumeric delimiter into the
+/// same number of parts with at least one constant-length non-empty part, returns the delimiter
+/// maximizing total constant-part length along with each part's max length.
+fn find_delimiter(slices: &[&[char]]) -> Option<(char, Vec<usize>)> {
+    if slices.len() < 2 {
+        return None;
+    }
+    let first_len = slices[0].len();
+    if slices.iter().all(|s| s.len() == first_len) {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut candidates = Vec::new();
+    for &c in slices[0] {
+        if !c.is_alphanumeric() && c != '=' && seen.insert(c) {
+            candidates.push(c);
         }
-    };
-    let max_len = toks.iter().map(|t| data(t)).max().unwrap_or(0);
-    let columns: Vec<BTreeMap<char, usize>> = (0..max_len)
-        .map(|pos| {
-            let mut counts = BTreeMap::new();
-            for t in toks {
-                if pos < data(t) {
-                    *counts.entry(t[pos]).or_default() += 1;
+    }
+    let mut best: Option<(usize, char, Vec<usize>)> = None;
+    for d in candidates {
+        let expected = slices[0].iter().filter(|&&c| c == d).count();
+        if !slices[1..]
+            .iter()
+            .all(|s| s.iter().filter(|&&c| c == d).count() == expected)
+        {
+            continue;
+        }
+        let num_parts = expected + 1;
+        let mut min_lens = vec![usize::MAX; num_parts];
+        let mut max_lens = vec![0usize; num_parts];
+        for s in slices {
+            for (p, part) in s.split(|&c| c == d).enumerate() {
+                min_lens[p] = min_lens[p].min(part.len());
+                max_lens[p] = max_lens[p].max(part.len());
+            }
+        }
+        let const_chars: usize = min_lens
+            .iter()
+            .zip(&max_lens)
+            .filter(|&(&lo, &hi)| lo == hi && lo > 0)
+            .map(|(&lo, _)| lo)
+            .sum();
+        if const_chars > 0 && best.as_ref().is_none_or(|(b, _, _)| const_chars > *b) {
+            best = Some((const_chars, d, max_lens));
+        }
+    }
+    best.map(|(_, d, max_lens)| (d, max_lens))
+}
+
+fn build_columns(toks: &[Vec<char>], strip_pad: bool) -> Vec<BTreeMap<char, usize>> {
+    let slices: Vec<&[char]> = toks.iter().map(|t| &t[..data_len(t, strip_pad)]).collect();
+    if let Some((delim, max_lens)) = find_delimiter(&slices) {
+        let num_parts = max_lens.len();
+        let mut part_offsets = Vec::with_capacity(num_parts);
+        let mut total_cols = 0;
+        for (p, &part_max) in max_lens.iter().enumerate() {
+            if p > 0 {
+                total_cols += 1;
+            }
+            part_offsets.push(total_cols);
+            total_cols += part_max;
+        }
+        let mut columns = Vec::with_capacity(total_cols);
+        columns.resize_with(total_cols, BTreeMap::new);
+        for p in 1..num_parts {
+            columns[part_offsets[p] - 1].insert(delim, slices.len());
+        }
+        for s in &slices {
+            for (p, part) in s.split(|&c| c == delim).enumerate() {
+                let base = part_offsets[p];
+                for (i, &ch) in part.iter().enumerate() {
+                    *columns[base + i].entry(ch).or_default() += 1;
                 }
             }
-            counts
-        })
-        .collect();
-    // Uniformity is judged against the symbols seen where tokens vary: a constant position
-    // (prefix, delimiter, version digit) holds no entropy and its symbol is no candidate
-    // elsewhere.
-    let symbols: BTreeSet<char> = columns
-        .iter()
-        .filter(|c| c.len() > 1)
-        .flat_map(|c| c.keys().copied())
-        .collect();
-    let k = symbols.len().max(1);
-    let mut detail = Vec::with_capacity(max_len);
+        }
+        return columns;
+    }
+    let max_len = slices.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut columns = Vec::with_capacity(max_len);
+    columns.resize_with(max_len, BTreeMap::new);
+    for s in &slices {
+        for (pos, &ch) in s.iter().enumerate() {
+            *columns[pos].entry(ch).or_default() += 1;
+        }
+    }
+    columns
+}
+
+fn char_level_from_columns(columns: &[BTreeMap<char, usize>]) -> CharLevel {
+    let mut detail = Vec::with_capacity(columns.len());
     let mut entropy = 0.0;
     let mut passed = 0;
     let mut reliable = true;
@@ -397,6 +487,7 @@ fn char_level(toks: &[Vec<char>], encoding: Encoding) -> CharLevel {
                 -p * p.log2()
             })
             .sum();
+        let k = counts.len();
         let p_value = if k < 2 {
             0.0
         } else {
@@ -408,11 +499,9 @@ fn char_level(toks: &[Vec<char>], encoding: Encoding) -> CharLevel {
                 .values()
                 .map(|&c| (c as f64 - exp).powi(2) / exp)
                 .sum();
-            // Symbols of the alphabet never seen at this position count too.
-            let unseen = (k - counts.len()) as f64 * exp;
-            chi2_sf(observed + unseen, (k - 1) as f64)
+            chi2_sf(observed, (k - 1) as f64)
         };
-        let pass = p_value >= SIGNIFICANCE && counts.len() > 1;
+        let pass = p_value >= SIGNIFICANCE && k > 1;
         if pass {
             passed += 1;
             entropy += h;
@@ -420,7 +509,7 @@ fn char_level(toks: &[Vec<char>], encoding: Encoding) -> CharLevel {
         detail.push(CharPosition {
             pos,
             samples,
-            distinct: counts.len(),
+            distinct: k,
             entropy_bits: round3(h),
             p_value: round_p(p_value),
             pass,
@@ -510,6 +599,7 @@ fn bit_level(
     toks: &[Vec<char>],
     enc: Encoding,
     alphabet: &[char],
+    varying_len: usize,
     all_bits: bool,
 ) -> (BitLevel, Vec<bool>) {
     let cap = FIPS_BLOCK_BITS * MAX_FIPS_BLOCKS;
@@ -576,7 +666,7 @@ fn bit_level(
         BitLevel {
             bits: width,
             effective_bits: effective,
-            exact: enc.exact(alphabet.len()),
+            exact: enc.exact(alphabet.len(), varying_len),
             failing,
             all,
         },
@@ -1003,5 +1093,132 @@ mod tests {
         assert_eq!(r.duplicates, 49);
         assert_eq!(r.rating, "extremely poor");
         assert_eq!(r.bit_level.effective_bits, 0);
+    }
+
+    #[test]
+    fn prefixed_power_of_two_and_base62_tokens_rate_accurately() {
+        let mut s = 101u64;
+        // `token_` + 15 random digits -> full alphabet is 16 chars (power of 2), varying is 10.
+        let tok_digits: Vec<String> = (0..1000)
+            .map(|_| {
+                let body: String = (0..15)
+                    .map(|_| char::from(b'0' + (splitmix(&mut s) % 10) as u8))
+                    .collect();
+                format!("token_{body}")
+            })
+            .collect();
+        let r = analyze_tokens(&tok_digits);
+        assert_eq!(r.encoding, Encoding::Raw);
+        assert_eq!(r.alphabet_size, 16);
+        assert!(!r.bit_level.exact);
+        assert!(r.entropy_bits >= 45.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "reasonable");
+
+        // `TOKEN_` + 15 random [a-z] -> full alphabet is 32 chars (power of 2), varying is 26.
+        let tok_lower: Vec<String> = (0..1000)
+            .map(|_| {
+                let body: String = (0..15)
+                    .map(|_| char::from(b'a' + (splitmix(&mut s) % 26) as u8))
+                    .collect();
+                format!("TOKEN_{body}")
+            })
+            .collect();
+        let r = analyze_tokens(&tok_lower);
+        assert_eq!(r.encoding, Encoding::Raw);
+        assert_eq!(r.alphabet_size, 32);
+        assert!(!r.bit_level.exact);
+        assert!(r.entropy_bits >= 64.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "good");
+
+        // `sid_` + 32 random base62 -> `_` is only in constant prefix, so stays Raw (not Base64url).
+        let b62: Vec<char> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+            .chars()
+            .collect();
+        let sid_b62: Vec<String> = (0..1000)
+            .map(|_| {
+                let body: String = (0..32)
+                    .map(|_| b62[(splitmix(&mut s) % b62.len() as u64) as usize])
+                    .collect();
+                format!("sid_{body}")
+            })
+            .collect();
+        let r = analyze_tokens(&sid_b62);
+        assert_eq!(r.encoding, Encoding::Raw);
+        assert_eq!(r.alphabet_size, 63);
+        assert!(!r.bit_level.exact);
+        assert!(r.entropy_bits >= 160.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "excellent");
+
+        // Genuine 16-symbol raw alphabet with all symbols varying stays exact.
+        let custom16: Vec<String> = (0..1000)
+            .map(|_| {
+                (0..32)
+                    .map(|_| char::from(b'a' + (splitmix(&mut s) % 16) as u8))
+                    .collect()
+            })
+            .collect();
+        let r = analyze_tokens(&custom16);
+        assert_eq!(r.encoding, Encoding::Raw);
+        assert!(r.bit_level.exact);
+        assert!(r.entropy_bits >= 115.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "excellent");
+    }
+
+    #[test]
+    fn varying_prefix_and_delimited_variable_length_tokens_measure_random_body() {
+        let mut s = 202u64;
+        let mut mk_uuid = || {
+            let (a, b) = (splitmix(&mut s), splitmix(&mut s));
+            let h = format!("{a:016x}{b:016x}");
+            let variant = ['8', '9', 'a', 'b'][(b >> 60) as usize & 3];
+            format!(
+                "{}-{}-4{}-{variant}{}-{}",
+                &h[0..8],
+                &h[8..12],
+                &h[13..16],
+                &h[17..20],
+                &h[20..32]
+            )
+        };
+
+        // Low-cardinality varying prefix (`us-` / `eu-`, skewed 80/20) must not fail UUIDv4 columns.
+        let region_uuids: Vec<String> = (0..1000)
+            .map(|i| {
+                let prefix = if i % 5 == 0 { "eu-" } else { "us-" };
+                format!("{prefix}{}", mk_uuid())
+            })
+            .collect();
+        let r = analyze_tokens(&region_uuids);
+        assert_eq!(r.encoding, Encoding::Raw);
+        assert!(r.entropy_bits >= 100.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "excellent");
+
+        // Variable-length `<uid>-<32 hex>` aligns the 32-hex segment cleanly.
+        let hexes = random_hex(1000, 32);
+        let uid_hex: Vec<String> = hexes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| format!("{}-{h}", i + 1))
+            .collect();
+        let r = analyze_tokens(&uid_hex);
+        assert_eq!(r.encoding, Encoding::Raw);
+        assert!(r.entropy_bits >= 100.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "excellent");
+
+        // Multiple delimiters (`user_<uid>-<32 hex>`) pick `-` with the 32-char constant segment.
+        let multi_delim: Vec<String> = hexes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| format!("user_{}-{h}", i + 1))
+            .collect();
+        let r = analyze_tokens(&multi_delim);
+        assert!(r.entropy_bits >= 100.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "excellent");
+
+        // Variable-length `<uid>-static` stays extremely poor.
+        let weak: Vec<String> = (1..=1000).map(|i| format!("{i}-static")).collect();
+        let r = analyze_tokens(&weak);
+        assert!(r.entropy_bits < 16.0, "{}", r.entropy_bits);
+        assert_eq!(r.rating, "extremely poor");
     }
 }

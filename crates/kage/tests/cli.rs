@@ -98,3 +98,77 @@ fn ca_status_reports_untrusted_keychain() {
     );
     assert_eq!(v["sha256"].as_str().map(str::len), Some(64), "{v}");
 }
+
+#[test]
+fn empty_external_verb_returns_usage_json_without_panic_or_creating_data_dir() {
+    let t = Tmp::new("empty-ext");
+    let out = kage(&t.0, &["--", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON error on stdout");
+    assert_eq!(v["error"]["code"], "usage", "{v}");
+    assert!(
+        !t.0.join("kage-data").exists(),
+        "empty external verb must not create kage-data"
+    );
+}
+
+#[test]
+fn trailing_text_suppresses_json_error_line_on_pipe() {
+    let t = Tmp::new("trail-text");
+    let out = kage(&t.0, &["account", "new", "--text"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        out.stdout.is_empty(),
+        "expected no JSON error on stdout with --text, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!t.0.join("kage-data").exists());
+}
+
+#[test]
+fn help_unknown_plan_check_and_daemon_probes_never_create_data_dir() {
+    let t = Tmp::new("lazy-data");
+    let plan = t.0.join("ci.yaml");
+    std::fs::write(&plan, "fail_on: high\ntimeout: 5m\n").unwrap();
+
+    for (args, code) in [
+        (&["send", "--help"][..], 0),
+        (&["account", "--help"][..], 0),
+        (&["account", "share", "--help"][..], 0),
+        (&["nope"][..], 2),
+        (&["daemon", "ls"][..], 0),
+        (&["daemon", "status"][..], 4),
+        (&["daemon", "stop"][..], 4),
+    ] {
+        let out = kage(&t.0, args);
+        assert_eq!(out.status.code(), Some(code), "args={args:?} out={out:?}");
+        assert!(
+            !t.0.join("kage-data").exists(),
+            "args={args:?} must not create ./kage-data"
+        );
+    }
+
+    let out = kage(&t.0, &["plan", "check", plan.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!t.0.join("kage-data").exists());
+
+    // Huge plan timeout is rejected by `plan check` instead of overflowing `Instant`.
+    let huge = t.0.join("huge.yaml");
+    std::fs::write(&huge, "timeout: 999999999999999999h\n").unwrap();
+    let out = kage(&t.0, &["plan", "check", huge.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(!t.0.join("kage-data").exists());
+}
+
+#[test]
+fn oast_listen_help_exits_zero_and_conflicts_text_json() {
+    let t = Tmp::new("oast-help");
+    let out = kage(&t.0, &["oast", "listen", "--help"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--server"), "{stdout}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+
+    let out = kage(&t.0, &["--text", "oast", "listen", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}

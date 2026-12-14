@@ -103,6 +103,21 @@ impl KageConfig {
     }
 }
 
+/// What saving `text` into text field `key` on `layer` sends (`Some(Some(v))` for
+/// `config.set`, `Some(None)` for `config.unset`, `None` when unchanged).
+pub(super) fn plan_field_save(
+    cfg: &KageConfig,
+    layer: Layer,
+    key: &str,
+    text: &str,
+) -> Option<Option<Value>> {
+    let text = text.trim();
+    if text == scalar_text(cfg.shown(layer, key)) {
+        return None;
+    }
+    Some((!text.is_empty() || !cfg.is_set(layer, key)).then(|| json!(text)))
+}
+
 /// A scalar setting as text.
 pub(super) fn scalar_text(v: Option<&Value>) -> String {
     match v {
@@ -345,7 +360,7 @@ mod view {
     use gpui::component::{input::Editor, switch::Switch};
 
     use super::super::*;
-    use super::{KageConfig, Layer, Source, list_text, parse_list, scalar_text};
+    use super::{KageConfig, Layer, Source, list_text, parse_list, plan_field_save, scalar_text};
     use settings::{Page, heading, page_of};
 
     /// How [`Desktop::set_config`] treats the field being edited.
@@ -576,11 +591,7 @@ mod view {
             else {
                 return None;
             };
-            let text = input.read(cx).value().trim().to_owned();
-            if text == scalar_text(cfg.shown(s.layer, key)) {
-                return None;
-            }
-            Some((!text.is_empty() || !cfg.is_set(s.layer, key)).then(|| json!(text)))
+            plan_field_save(cfg, s.layer, key, &input.read(cx).value())
         }
 
         fn commit_list(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1133,5 +1144,58 @@ mod tests {
         assert_eq!(cfg.source(Layer::Global, "fumi.url"), Source::Default);
         assert!(cfg.is_set(Layer::Project, "oast.server"));
         assert!(!cfg.is_set(Layer::Project, "oast.poll_secs"));
+    }
+
+    #[test]
+    fn global_tab_edits_work_under_env_override() {
+        // `config.show` computes `inherited` from global + defaults (no env overrides), while
+        // `effective` applies environment overrides (`KAGE_OAST_SERVER`).
+        let cfg = KageConfig {
+            effective: json!({"oast": {"server": "https://env.example"}}),
+            inherited: json!({"oast": {"server": ""}}),
+            global: json!({}),
+            project: json!({}),
+            env: vec!["oast.server".into()],
+            ..Default::default()
+        };
+        // Project layer shows the effective env value badged as Env.
+        assert_eq!(
+            scalar_text(cfg.shown(Layer::Project, "oast.server")),
+            "https://env.example"
+        );
+        assert_eq!(cfg.source(Layer::Project, "oast.server"), Source::Env);
+
+        // Global layer shows the un-overridden default badged as Default, and allows saving
+        // even the same string as the active env override into `~/.kage/config.toml`.
+        assert_eq!(scalar_text(cfg.shown(Layer::Global, "oast.server")), "");
+        assert_eq!(cfg.source(Layer::Global, "oast.server"), Source::Default);
+        assert_eq!(
+            plan_field_save(&cfg, Layer::Global, "oast.server", "https://env.example"),
+            Some(Some(json!("https://env.example")))
+        );
+
+        // Once saved to `~/.kage/config.toml`, Global reflects the file value badged Global,
+        // and clearing it produces an unset (`Some(None)`).
+        let saved = KageConfig {
+            effective: json!({"oast": {"server": "https://env.example"}}),
+            inherited: json!({"oast": {"server": "https://global.example"}}),
+            global: json!({"oast": {"server": "https://global.example"}}),
+            project: json!({}),
+            env: vec!["oast.server".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            scalar_text(saved.shown(Layer::Global, "oast.server")),
+            "https://global.example"
+        );
+        assert_eq!(saved.source(Layer::Global, "oast.server"), Source::Global);
+        assert_eq!(
+            plan_field_save(&saved, Layer::Global, "oast.server", "https://env.example"),
+            Some(Some(json!("https://env.example")))
+        );
+        assert_eq!(
+            plan_field_save(&saved, Layer::Global, "oast.server", ""),
+            Some(None)
+        );
     }
 }

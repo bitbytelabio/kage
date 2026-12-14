@@ -15,12 +15,12 @@ use serde::{Deserialize, Serialize};
 use tracing::error;
 
 use crate::error::{Error, RecordError, RecordStep, Result};
-use crate::rewrite::flow::{Sink, applied_rules, write_trace};
+use crate::rewrite::flow::{Sink, applied_rules, flow_server_ip, write_trace};
 use crate::store::sqlite_pool::{DbError, TextBytes, row_bytes, row_opt_string, row_string};
 use crate::store::{
-    BLOB_PREVIEW, INSERT_EXCHANGE_SQL, MAX_STREAM_BYTES, MAX_STREAM_MESSAGES, MAX_STREAM_PAYLOAD,
-    RequestView, ResponseView, Traffic, binary_tag, clip_bytes, header_lines, is_binary_body,
-    opt_nonempty, request_head, truncate_utf8, unix_now,
+    ExchangeEvent, INSERT_EXCHANGE_SQL, MAX_STREAM_BYTES, MAX_STREAM_MESSAGES, MAX_STREAM_PAYLOAD,
+    RequestView, ResponseView, Traffic, binary_tag, clip_bytes, header_lines, opt_nonempty,
+    request_head, truncate_utf8, unix_now,
 };
 
 pub(crate) const WS_TEXT: i32 = 1;
@@ -28,6 +28,16 @@ pub(crate) const WS_BINARY: i32 = 2;
 pub(crate) const STREAM_PREVIEW: usize = 4 * 1024;
 pub(crate) const MAX_STREAM_INLINE: usize = STREAM_PREVIEW;
 pub(crate) const TOOL_STREAM_PREVIEW: usize = 1024;
+
+/// Provenance and metadata of a recorded stream exchange (WebSocket / SSE).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StreamStartMeta {
+    pub tag: String,
+    pub origin: String,
+    pub parent_id: String,
+    pub ip: String,
+    pub annotation: crate::intercept::Annotation,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct StreamState {
@@ -109,28 +119,35 @@ impl Sink {
             .unwrap_or_else(|e| e.into_inner())
             .insert(flow.id, Arc::clone(&st_arc));
 
-        let (rq, rs, lines, _res) = self.rewrite_stream(&t, flow, kind);
-        // Capture paused: the stream is proxied, not recorded.
-        if !t.capture_on() {
+        let (rq, rs, lines, _res, replay) = self.rewrite_stream(&t, flow, kind);
+        let (origin, parent_id, replay_tx) = match replay {
+            Some(info) => (info.origin, info.parent_id, info.replay_tx),
+            None => (crate::origin::PROXY.to_owned(), String::new(), None),
+        };
+        let annotation = t.intercept().take_note(&flow.id);
+        // Capture paused: proxied streams are not recorded; tool replays always are.
+        if origin == crate::origin::PROXY && !t.capture_on() {
             return;
         }
-        match t.record_stream_start(
-            &rq,
-            &rs,
-            kind,
-            &lines,
-            &self.conn_tag(flow),
-            crate::origin::PROXY,
-            "",
-        ) {
+        let meta = StreamStartMeta {
+            tag: self.conn_tag(flow),
+            origin,
+            parent_id,
+            ip: flow_server_ip(flow),
+            annotation,
+        };
+        match t.record_stream_start(&rq, &rs, kind, &lines, &meta) {
             Ok(id) => {
+                if let Some(tx) = replay_tx {
+                    let _ = tx.send(id.clone());
+                }
                 if kind == "websocket"
                     && let Some(ws) = &flow.websocket
                 {
                     t.ws_register(
                         &id,
                         flow.request.url.to_string(),
-                        self.conn_tag(flow),
+                        meta.tag,
                         Arc::clone(ws),
                         false,
                     );
@@ -174,21 +191,25 @@ impl Sink {
             .unwrap_or_else(|e| e.into_inner())
             .insert(flow.id, Arc::clone(&st_arc));
         if flow.response.is_none() {
+            self.forget_flow_by_ref(flow);
             return;
         }
-        let (rq, rs, lines, res) = self.rewrite_stream(&t, flow, "sse");
-        // Capture paused: the stream is proxied (rewritten), not recorded.
-        let rec_res = t.capture_on().then(|| {
-            t.record_stream_start(
-                &rq,
-                &rs,
-                "sse",
-                &lines,
-                &self.conn_tag(flow),
-                crate::origin::PROXY,
-                "",
-            )
-        });
+        let (rq, rs, lines, res, replay) = self.rewrite_stream(&t, flow, "sse");
+        let (origin, parent_id, replay_tx) = match replay {
+            Some(info) => (info.origin, info.parent_id, info.replay_tx),
+            None => (crate::origin::PROXY.to_owned(), String::new(), None),
+        };
+        let annotation = t.intercept().take_note(&flow.id);
+        let should_record = origin != crate::origin::PROXY || t.capture_on();
+        let meta = StreamStartMeta {
+            tag: self.conn_tag(flow),
+            origin,
+            parent_id,
+            ip: flow_server_ip(flow),
+            annotation,
+        };
+        // Capture paused: proxied streams are rewritten, not recorded; tool replays always are.
+        let rec_res = should_record.then(|| t.record_stream_start(&rq, &rs, "sse", &lines, &meta));
         if res.changed
             && let Some(resp) = flow.response.as_mut()
         {
@@ -200,6 +221,9 @@ impl Sink {
         };
         match rec_res {
             Ok(id) => {
+                if let Some(tx) = replay_tx {
+                    let _ = tx.send(id.clone());
+                }
                 st.id = id;
                 st.req_bytes = rq.body.len() as i64;
             }
@@ -412,16 +436,13 @@ fn stream_display_url(req_method: &str, req_url: &Uri, kind: &str) -> (String, S
 }
 
 impl Traffic {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_stream_start(
         &self,
         rq: &RequestView,
         rs: &ResponseView,
         kind: &str,
         lines: &[TraceLine],
-        tag: &str,
-        origin: &str,
-        parent_id: &str,
+        meta: &StreamStartMeta,
     ) -> Result<String, RecordError> {
         let now = unix_now();
         let id = self.new_exchange_id(now);
@@ -479,12 +500,12 @@ impl Traffic {
                 ct,
                 rq.body.len() as i64,
                 0i64,
-                origin,
-                tag,
-                parent_id,
+                meta.origin,
+                meta.tag,
+                meta.parent_id,
                 "",
                 rq.proto,
-                ""
+                meta.ip
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;
@@ -523,6 +544,28 @@ impl Traffic {
             .map_err(RecordError::at(RecordStep::WriteFullText))?;
         }
         tx.commit().map_err(RecordError::at(RecordStep::Commit))?;
+        drop(_guard);
+        self.emit(ExchangeEvent {
+            id: id.clone(),
+            ts: now,
+            tag: meta.tag.clone(),
+            origin: meta.origin.clone(),
+            parent_id: meta.parent_id.clone(),
+            proto: rq.proto.clone(),
+            ip: meta.ip.clone(),
+            host,
+            method,
+            url: display,
+            url_template: tmpl,
+            status,
+            content_type: ct,
+            resp_len: 0,
+            rewritten: lines
+                .iter()
+                .any(|l| l.outcome == kage_rewrite::OUTCOME_APPLIED),
+            hl: meta.annotation.hl.clone(),
+            note: meta.annotation.note.clone(),
+        });
         Ok(id)
     }
 
@@ -536,15 +579,13 @@ impl Traffic {
         parent_id: &str,
         msgs: Vec<(bool, i32, Vec<u8>, SystemTime)>,
     ) -> Result<String, RecordError> {
-        let id = self.record_stream_start(
-            rq,
-            &ResponseView::default(),
-            "websocket",
-            &[],
-            tag,
-            origin,
-            parent_id,
-        )?;
+        let meta = StreamStartMeta {
+            tag: tag.to_owned(),
+            origin: origin.to_owned(),
+            parent_id: parent_id.to_owned(),
+            ..StreamStartMeta::default()
+        };
+        let id = self.record_stream_start(rq, &ResponseView::default(), "websocket", &[], &meta)?;
         let mut st = StreamState {
             id: id.clone(),
             ..StreamState::default()
@@ -612,7 +653,12 @@ impl Traffic {
         let mut prepared = Vec::with_capacity(keep.len());
         for r in keep {
             st.seq += 1;
-            let body = self.spill_at(&r.payload, r.ctype, MAX_STREAM_INLINE);
+            let mut body = self.spill_at(&r.payload, r.ctype, MAX_STREAM_INLINE);
+            if !body.hash.is_empty() && r.kind != WS_BINARY {
+                // Keep a UTF-8 preview inline for spilled text WS and SSE frames even when
+                // they contain NUL bytes (avoiding `spill_at`'s synthetic `[binary ...]` tag).
+                body.inline = Some(truncate_utf8(&r.payload, STREAM_PREVIEW).into_bytes());
+            }
             prepared.push((r, st.seq, body));
         }
         let meta_seq = if meta.is_some() {
@@ -828,6 +874,12 @@ impl Traffic {
                     "base64".to_owned(),
                 )
             } else {
+                if msg_type != "meta"
+                    && !blob.is_empty()
+                    && let Ok((b, _)) = self.blob_range(&blob, 0, (STREAM_PREVIEW + 1) as i64)
+                {
+                    payload = b;
+                }
                 (truncate_utf8(&payload, STREAM_PREVIEW), String::new())
             };
             items.push(StreamMessage {
@@ -956,10 +1008,10 @@ fn stream_stored_cost(r: &StreamRow) -> i64 {
     if r.payload.len() <= MAX_STREAM_INLINE {
         return n;
     }
-    if is_binary_body(r.ctype, &r.payload) {
+    if r.kind == WS_BINARY {
         return n + binary_tag(r.ctype, &r.payload).len() as i64;
     }
-    n + truncate_utf8(&r.payload, BLOB_PREVIEW).len() as i64
+    n + truncate_utf8(&r.payload, STREAM_PREVIEW).len() as i64
 }
 
 fn stream_meta_payload(st: &StreamState) -> Vec<u8> {
@@ -994,8 +1046,25 @@ pub fn stream_tool_preview(m: &StreamMessage) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::stream_display_url;
+    use super::*;
+    use crate::TrafficOptions;
+    use crate::intercept::Annotation;
+    use crate::pace::NoopPacer;
+    use crate::repeater::{NonceInfo, register_replay_nonce};
+    use crate::rewrite::flow::Sink;
     use http::Uri;
+    use kage_engine::{Addon, ClientConn, ConnContext, FlowRequest, FlowResponse, ServerConn};
+    use std::collections::HashMap;
+
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-stream-{name}-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
 
     #[test]
     fn plain_ws_inside_connect_keeps_path_and_query() {
@@ -1004,5 +1073,194 @@ mod tests {
         assert_eq!(method, "GET");
         assert_eq!(url, "ws://example.com:8080/chat/42?room=1");
         assert_eq!(tpl, "/chat/{id}");
+    }
+
+    #[test]
+    fn record_stream_start_persists_ip_and_emits_event_with_annotation() {
+        let dir = tmp_dir("stream-emit");
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        let mut evs = tr.subscribe();
+
+        let mut resp_h = Headers::new();
+        resp_h.set("Content-Type", "text/event-stream");
+        let rq = RequestView {
+            method: "GET".into(),
+            url: Some("https://sse.test/events".parse().expect("uri")),
+            proto: "HTTP/1.1".into(),
+            header: Headers::new(),
+            raw_host: "sse.test".into(),
+            ..RequestView::default()
+        };
+        let rs = ResponseView {
+            status: 200,
+            header: resp_h,
+            body: Vec::new(),
+        };
+        let meta = StreamStartMeta {
+            tag: "tab-1".into(),
+            origin: crate::origin::REPEATER.into(),
+            parent_id: "parent-1".into(),
+            ip: "203.0.113.10".into(),
+            annotation: Annotation {
+                hl: "red".into(),
+                note: "watch this".into(),
+            },
+        };
+        let id = tr
+            .record_stream_start(&rq, &rs, "sse", &[], &meta)
+            .expect("record_stream_start");
+        let stored = tr.meta(&id).expect("meta");
+        assert_eq!(stored.ip, "203.0.113.10");
+        assert_eq!(stored.origin, crate::origin::REPEATER);
+        assert_eq!(stored.parent_id, "parent-1");
+        assert_eq!(stored.tag, "tab-1");
+
+        let ev = evs.try_recv().expect("stream start emits ExchangeEvent");
+        assert_eq!(ev.id, id);
+        assert_eq!(ev.ip, "203.0.113.10");
+        assert_eq!(ev.proto, "HTTP/1.1");
+        assert_eq!(ev.origin, crate::origin::REPEATER);
+        assert_eq!(ev.parent_id, "parent-1");
+        assert_eq!(ev.hl, "red");
+        assert_eq!(ev.note, "watch this");
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sse_replay_preserves_origin_parent_and_records_when_capture_paused() {
+        let dir = tmp_dir("sse-replay-paused");
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        tr.set_capture(false);
+        let mut evs = tr.subscribe();
+
+        let tags = Arc::new(Mutex::new(HashMap::new()));
+        let sink = Sink::new(Arc::downgrade(&tr), Arc::new(NoopPacer), tags);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let nonce = register_replay_nonce(NonceInfo {
+            bypass_rules: true,
+            origin: crate::origin::REPEATER.into(),
+            parent_id: "parent-sse".into(),
+            replay_tx: Some(tx),
+        })
+        .expect("nonce");
+
+        let mut req_h = Headers::new();
+        req_h.set("Host", "sse.test");
+        req_h.set(crate::REPLAY_NONCE_HEADER, nonce.as_str());
+        let req = FlowRequest::new(
+            "GET".into(),
+            "https://sse.test/feed".parse().expect("uri"),
+            "HTTP/1.1".into(),
+            req_h,
+            "sse.test".into(),
+        );
+        let conn = Arc::new(ConnContext::new(Arc::new(ClientConn::new(None))));
+        *conn.server_conn.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(ServerConn::new(
+                "sse.test:443".into(),
+                None,
+                Some("198.51.100.7:443".parse().expect("sa")),
+            )));
+        let mut flow = Flow::new(conn, req);
+        let mut resp_h = Headers::new();
+        resp_h.set("Content-Type", "text/event-stream");
+        flow.response = Some(FlowResponse::with_body(200, resp_h, Vec::new()));
+
+        sink.request_headers(&mut flow);
+        sink.sse_start(&mut flow);
+
+        let id = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .expect("replay_tx resolved promptly")
+            .expect("id sent");
+        let meta = tr
+            .meta(&id)
+            .expect("SSE replay recorded despite paused capture");
+        assert_eq!(meta.origin, crate::origin::REPEATER);
+        assert_eq!(meta.parent_id, "parent-sse");
+        assert_eq!(meta.ip, "198.51.100.7");
+        let ev = evs.try_recv().expect("SSE replay emitted event");
+        assert_eq!(ev.id, id);
+        assert_eq!(ev.origin, crate::origin::REPEATER);
+        assert_eq!(ev.parent_id, "parent-sse");
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spilled_text_stream_frames_with_nul_show_text_preview_and_heal_legacy_rows() {
+        let dir = tmp_dir("stream-nul");
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+
+        let rq = RequestView {
+            method: "GET".into(),
+            url: Some("ws://chat.test/ws".parse().expect("uri")),
+            proto: "HTTP/1.1".into(),
+            header: Headers::new(),
+            raw_host: "chat.test".into(),
+            ..RequestView::default()
+        };
+        let mut payload = b"hello\0world ".to_vec();
+        payload.extend(std::iter::repeat_n(b'x', STREAM_PREVIEW + 500));
+        // Put a 3-byte UTF-8 rune spanning the 4096-byte preview boundary.
+        let mut utf8_payload = vec![b'a'; STREAM_PREVIEW - 1];
+        utf8_payload[10] = 0;
+        utf8_payload.extend_from_slice("€tail".as_bytes());
+        utf8_payload.extend(std::iter::repeat_n(b'z', 100));
+
+        let id = tr
+            .record_ws_replay(
+                &rq,
+                "",
+                crate::origin::PROXY,
+                "",
+                vec![
+                    (true, WS_TEXT, payload, SystemTime::now()),
+                    (false, WS_TEXT, utf8_payload, SystemTime::now()),
+                ],
+            )
+            .expect("record_ws_replay");
+
+        let (msgs, total) = tr.stream_messages(&id, 0, 10).expect("stream_messages");
+        assert_eq!(total, 2);
+        assert!(
+            msgs[0].payload.starts_with("hello\0world "),
+            "got {:?}",
+            &msgs[0].payload[..msgs[0].payload.len().min(40)]
+        );
+        assert!(
+            !msgs[0].payload.starts_with("[binary "),
+            "must not show synthetic binary tag"
+        );
+        assert!(!msgs[0].blob.is_empty());
+        // Multi-byte UTF-8 rune at boundary must be trimmed cleanly without U+FFFD.
+        assert!(
+            !msgs[1].payload.contains('\u{FFFD}'),
+            "boundary rune should not produce replacement char"
+        );
+
+        // Simulate a legacy DB row storing `binary_tag` inline: page read must heal it from blob.
+        tr.db()
+            .exec(
+                "UPDATE stream_messages SET payload=? WHERE exchange_id=? AND seq=1",
+                params![
+                    b"[binary text/plain; charset=utf-8, 5000 bytes, magic=68656c6c]".as_slice(),
+                    id
+                ],
+            )
+            .expect("corrupt legacy row");
+        let (healed, _) = tr.stream_messages(&id, 0, 10).expect("healed page");
+        assert!(
+            healed[0].payload.starts_with("hello\0world "),
+            "legacy row must heal from blob, got {:?}",
+            &healed[0].payload[..healed[0].payload.len().min(40)]
+        );
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

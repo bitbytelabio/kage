@@ -187,18 +187,25 @@ fn encode_cookie_val(payload: &str, raw_mode: bool) -> String {
     out
 }
 
-/// Appends `name=val` to the first `Cookie:` header of `raw`, or adds one if absent.
+/// Appends `name=val` to all existing `Cookie:` headers of `raw` (joined with `; `),
+/// or adds one if absent.
 fn upsert_cookie(raw: &str, name: &str, val: &str) -> Result<String, String> {
     let pair = format!("{name}={val}");
     let head = raw.split_once("\r\n\r\n").map_or(raw, |(h, _)| h);
-    let existing = head.split("\r\n").skip(1).find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        k.trim().eq_ignore_ascii_case("cookie").then(|| v.trim())
-    });
-    let combined = match existing {
-        Some(c) if !c.is_empty() => format!("{c}; {pair}"),
-        _ => pair,
-    };
+    let mut parts: Vec<&str> = head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if !k.trim().eq_ignore_ascii_case("cookie") {
+                return None;
+            }
+            let v = v.trim();
+            (!v.is_empty()).then_some(v)
+        })
+        .collect();
+    parts.push(&pair);
+    let combined = parts.join("; ");
     kage_intruder::set_header(raw, "Cookie", &combined)
 }
 
@@ -239,13 +246,14 @@ fn shape_inner(raw: &str, s: &Shape, cookie_fallback: bool) -> Result<String, St
     }
     if s.method.is_some() || s.path.is_some() {
         out = shape_request_line(&out, s)?;
+    }
+    if s.body.as_deref() == Some("") {
         let method = out
             .lines()
             .next()
             .and_then(|l| l.split(' ').next())
             .unwrap_or_default();
-        if s.body.as_deref() == Some("") && BODYLESS.iter().any(|m| m.eq_ignore_ascii_case(method))
-        {
+        if BODYLESS.iter().any(|m| m.eq_ignore_ascii_case(method)) {
             out = kage_intruder::remove_header(&out, "Content-Length")?;
         }
     }
@@ -285,6 +293,50 @@ fn origin_of(url: &str) -> &str {
     &url[..end]
 }
 
+fn require_persona(
+    sessions: &kage_session::Registry,
+    persona: Option<&str>,
+) -> Result<(), CallError> {
+    if let Some(p) = persona {
+        sessions
+            .snapshot(p)
+            .ok_or_else(|| CallError::not_found(format!("persona {p}")))?;
+    }
+    Ok(())
+}
+
+fn point_item(
+    p: kage_intruder::InsertionPoint,
+    persona_set: &[String],
+    redact: bool,
+    mask: &impl Fn(&str) -> String,
+) -> Value {
+    // Nested points (`cookie:sid>b64>json:/token`) keep the credential
+    // of the cookie or header they sit in.
+    let in_header =
+        p.id.strip_prefix("header:")
+            .map(|h| h.split(['>', '#']).next().unwrap_or(h).to_ascii_lowercase());
+    let credential = matches!(p.kind, "cookie" | "header")
+        || p.id.starts_with("cookie:")
+        || in_header
+            .is_some_and(|h| persona_set.contains(&h) || kage_view::is_credential_header(&h));
+    let value: String = if redact && credential {
+        kage_view::redact_value(&p.value)
+    } else if redact {
+        // Masked whole, then cut: a cut through a vault value would not
+        // match it.
+        mask(&p.value).chars().take(200).collect::<String>()
+    } else {
+        // Scripts get whole values (a long JWT, a padding-oracle token).
+        p.value
+    };
+    let mut item = json!({"id": p.id, "kind": p.kind, "name": p.name, "value": value});
+    if let Some(s) = p.json_string {
+        item["json_string"] = json!(s);
+    }
+    item
+}
+
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("scan.points", Effect::Reads)
@@ -295,10 +347,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
                 let a = Args::new("scan.points", &v);
+                let ex = a.req_str("ex")?;
                 let persona = a
                     .str("persona")
                     .or_else(|| cx.persona.as_deref().map(str::to_owned));
-                let (draft, mut raw) = base(&cx, &a.req_str("ex")?)?;
+                require_persona(cx.d.traffic.sessions(), persona.as_deref())?;
+                let (draft, mut raw) = base(&cx, &ex)?;
                 let recorded_headers = raw_head_headers(&raw, false);
                 if let Some(key) = &persona {
                     let scheme = url::Url::parse(&draft.url)
@@ -338,30 +392,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .collect();
                 let items: Vec<Value> = kage_intruder::insertion_points(&raw)
                     .into_iter()
-                    .map(|p| {
-                        // Nested points (`cookie:sid>b64>json:/token`) keep the credential
-                        // of the cookie or header they sit in.
-                        let in_header = p.id.strip_prefix("header:").map(|h| {
-                            h.split(['>', '#']).next().unwrap_or(h).to_ascii_lowercase()
-                        });
-                        let credential = matches!(p.kind, "cookie" | "header")
-                            || p.id.starts_with("cookie:")
-                            || in_header.is_some_and(|h| {
-                                persona_set.contains(&h)
-                                    || kage_view::is_credential_header(&h)
-                            });
-                        let value: String = if redact && credential {
-                            kage_view::redact_value(&p.value)
-                        } else if redact {
-                            // Masked whole, then cut: a cut through a vault value would not
-                            // match it.
-                            mask(&p.value).chars().take(200).collect::<String>()
-                        } else {
-                            // Scripts get whole values (a long JWT, a padding-oracle token).
-                            p.value
-                        };
-                        json!({"id": p.id, "kind": p.kind, "name": p.name, "value": value})
-                    })
+                    .map(|p| point_item(p, &persona_set, redact, &mask))
                     .collect();
                 Ok(json!({"items": items, "headers": headers, "meta": {"total": items.len()}}))
             })
@@ -753,5 +784,87 @@ mod tests {
             out.contains("Cookie: auth=tok; old_sid='%20OR%201=1\r\n"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn empty_body_on_bodyless_method_without_override_strips_content_length() {
+        let s = Shape {
+            body: Some(String::new()),
+            ..Shape::default()
+        };
+        for m in BODYLESS {
+            let raw = format!("{m} /a HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello");
+            let out = shape(&raw, &s).expect("shape");
+            assert_eq!(out, format!("{m} /a HTTP/1.1\r\nHost: h\r\n\r\n"), "{m}");
+        }
+        // POST with empty body retains Content-Length: 0.
+        let post_out = shape(POST, &s).expect("post");
+        assert!(
+            post_out.ends_with("Content-Length: 0\r\n\r\n"),
+            "{post_out}"
+        );
+        // GET with non-empty body keeps its Content-Length.
+        let get_non_empty = shape(
+            "GET /a HTTP/1.1\r\nHost: h\r\n\r\n",
+            &Shape {
+                body: Some("abc".into()),
+                ..Shape::default()
+            },
+        )
+        .expect("get non-empty");
+        assert!(
+            get_non_empty.ends_with("Content-Length: 3\r\n\r\nabc"),
+            "{get_non_empty}"
+        );
+    }
+
+    #[test]
+    fn upsert_cookie_joins_all_existing_cookie_headers() {
+        let multi =
+            "GET / HTTP/1.1\r\nHost: h\r\nCookie: a=1\r\nX-T: 1\r\nCookie: b=2; c=3\r\n\r\n";
+        let out = upsert_cookie(multi, "sid", "tok").expect("upsert");
+        assert_eq!(
+            out,
+            "GET / HTTP/1.1\r\nHost: h\r\nCookie: a=1; b=2; c=3; sid=tok\r\nX-T: 1\r\n\r\n"
+        );
+        let with_blank = "GET / HTTP/1.1\r\nHost: h\r\nCookie:   \r\nCookie: a=1\r\n\r\n";
+        let out = upsert_cookie(with_blank, "sid", "tok").expect("upsert blank");
+        assert_eq!(
+            out,
+            "GET / HTTP/1.1\r\nHost: h\r\nCookie: a=1; sid=tok\r\n\r\n"
+        );
+        let absent = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        let out = upsert_cookie(absent, "sid", "tok").expect("upsert absent");
+        assert_eq!(out, "GET / HTTP/1.1\r\nHost: h\r\nCookie: sid=tok\r\n\r\n");
+    }
+
+    #[test]
+    fn scan_points_validates_persona_and_emits_json_string() {
+        let reg = kage_session::Registry::new();
+        assert!(require_persona(&reg, None).is_ok());
+        let err = require_persona(&reg, Some("typo")).expect_err("unknown persona");
+        assert_eq!(err.code, "not_found");
+        assert_eq!(err.message, "persona typo");
+        reg.upsert(kage_session::Persona {
+            key: "bob".to_owned(),
+            ..kage_session::Persona::default()
+        });
+        assert!(require_persona(&reg, Some("bob")).is_ok());
+
+        let body = r#"{"zip":"01234","count":42,"ok":true}"#;
+        let raw = format!(
+            "POST /api?q=1 HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let id = |v: &str| v.to_owned();
+        let items: Vec<Value> = kage_intruder::insertion_points(&raw)
+            .into_iter()
+            .map(|p| point_item(p, &[], false, &id))
+            .collect();
+        let find = |pid: &str| items.iter().find(|i| i["id"] == pid).expect(pid);
+        assert_eq!(find("json:/zip").get("json_string"), Some(&json!(true)));
+        assert_eq!(find("json:/count").get("json_string"), Some(&json!(false)));
+        assert_eq!(find("json:/ok").get("json_string"), Some(&json!(false)));
+        assert!(find("query:q").get("json_string").is_none());
     }
 }

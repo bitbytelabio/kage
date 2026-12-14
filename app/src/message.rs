@@ -177,6 +177,9 @@ const FULL_MAX: u64 = 32 * 1024 * 1024;
 /// Most protobuf bytes the structured view decodes.
 const PROTO_MAX: u64 = 4 * 1024 * 1024;
 
+/// Most body bytes handed raw to Decoder or Comparer.
+const HANDOFF_MAX: u64 = 4 * 1024 * 1024;
+
 /// Most selection bytes the Inspector decodes.
 const SELECTION_MAX: usize = 64 * 1024;
 
@@ -206,12 +209,18 @@ fn convert_action(op: &str) -> Box<dyn Action> {
 /// An Inspector section: its collapse key, title and rows.
 type Section<'a> = (&'static str, String, &'a [(String, String)]);
 
+/// Smart-decoded selection: UTF-8 text (`None` when binary) and the recipe that produced it.
+struct Decoded {
+    text: Option<String>,
+    recipe: Vec<String>,
+}
+
 /// What the Inspector's Selection section shows.
 #[derive(Default)]
 struct SelectionInfo {
     text: String,
     /// Smart decode: the result and its recipe.
-    decoded: Option<(String, Vec<String>)>,
+    decoded: Option<Decoded>,
     /// A convert button's result (read-only views).
     result: Option<String>,
 }
@@ -440,8 +449,8 @@ fn view_text(msg: &Message, mode: Mode, opts: ViewOpts) -> (String, bool) {
     let total = msg.body_total.max(msg.body.len() as u64);
     let (body, cut) = match mode {
         Mode::Hex => return (hex_text(&msg.head, msg.body.as_bytes(), total, opts), false),
+        Mode::Raw | Mode::Pretty | Mode::Render if msg.binary => (binary_note(msg), false),
         Mode::Render => return (pretty::html_text(view_prefix(&msg.body)), false),
-        Mode::Raw | Mode::Pretty if msg.binary => (binary_note(msg), false),
         Mode::Raw => capped(&msg.body, total as usize, opts),
         Mode::Pretty => match pretty::pretty_body(content_type_of(&msg.headers), &msg.body) {
             Some(body) => {
@@ -688,6 +697,9 @@ impl MessageView {
     /// in the Inspector, and no HTTP-only menu items.
     pub(super) fn set_frame_mode(&mut self, on: bool, cx: &mut Context<Self>) {
         self.frame = on;
+        if on && self.mode == Mode::Render {
+            self.mode = Mode::Pretty;
+        }
         if !on {
             self.frame_bytes = None;
             self.frame_binary = false;
@@ -722,6 +734,7 @@ impl MessageView {
         self.loading_full = false;
         self.full_task = None;
         self.facts_task = None;
+        self.row_edit = None;
         self.forget_selection();
         let (body, binary, bytes) = if base64 {
             let bytes = STANDARD.decode(data.trim()).unwrap_or_default();
@@ -744,7 +757,9 @@ impl MessageView {
             body_total: size,
             ..Message::default()
         }));
-        self.render_text(window, cx);
+        if !self.leave_render(window, cx) {
+            self.render_text(window, cx);
+        }
         self.refresh_facts(window, cx);
         cx.notify();
     }
@@ -797,10 +812,12 @@ impl MessageView {
         self.full_task = None;
         self.facts = None;
         self.facts_task = None;
+        self.row_edit = None;
         self.forget_selection();
         self.url = None;
         let Some(id) = id else {
             self.load = None;
+            self.leave_render(window, cx);
             self.set_editor(String::new(), window, cx);
             return;
         };
@@ -822,7 +839,10 @@ impl MessageView {
                         }
                         view.refresh_facts(window, cx);
                     }
-                    Err(e) => view.status = Some(e),
+                    Err(e) => {
+                        view.leave_render(window, cx);
+                        view.status = Some(e);
+                    }
                 }
             },
         ));
@@ -841,10 +861,13 @@ impl MessageView {
         self.loading_full = false;
         self.full_task = None;
         self.facts_task = None;
+        self.row_edit = None;
         self.forget_selection();
         self.set_editor(text.to_owned(), window, cx);
         if self.editable {
             self.text_changed(window, cx);
+        } else {
+            self.leave_render(window, cx);
         }
     }
 
@@ -905,6 +928,7 @@ impl MessageView {
     /// Whether the message is an HTML page (Render is offered).
     fn is_html(&self, cx: &App) -> bool {
         let ct = match &self.msg {
+            Some(msg) if msg.binary => String::new(),
             Some(msg) => content_type_of(&msg.headers).to_ascii_lowercase(),
             None if self.editable && !self.frame => {
                 let text = self.text(cx);
@@ -1023,6 +1047,11 @@ impl MessageView {
     }
 
     fn commit_row_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing() {
+            self.row_edit = None;
+            cx.notify();
+            return;
+        }
         let Some(edit) = self.row_edit.take() else {
             return;
         };
@@ -1282,6 +1311,7 @@ impl MessageView {
         if self.mode == mode {
             return;
         }
+        self.row_edit = None;
         self.mode = mode;
         if !self.editable {
             let lang = if matches!(mode, Mode::Hex | Mode::Render) {
@@ -1447,10 +1477,10 @@ impl MessageView {
                 if let Ok(codec) = result
                     && !codec.recipe.is_empty()
                 {
-                    let shown = codec
-                        .text()
-                        .map_or_else(|| "(binary)".to_owned(), str::to_owned);
-                    sel.decoded = Some((shown, codec.recipe_names()));
+                    sel.decoded = Some(Decoded {
+                        text: codec.text().map(str::to_owned),
+                        recipe: codec.recipe_names(),
+                    });
                 }
             },
         ));
@@ -1540,8 +1570,11 @@ impl MessageView {
 
     /// The decoded selection replaces it ("Apply decoded").
     fn apply_decoded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing() {
+            return;
+        }
         let Some(sel) = &self.selection else { return };
-        let Some((decoded, _)) = sel.decoded.clone() else {
+        let Some(decoded) = sel.decoded.as_ref().and_then(|d| d.text.clone()) else {
             return;
         };
         let expected = sel.text.clone();
@@ -1625,11 +1658,41 @@ impl MessageView {
         cx: &mut Context<Self>,
     ) {
         let selected = self.shown_editor().read(cx).selected_value().to_string();
-        let text = if selection && !selected.is_empty() {
-            selected
-        } else {
-            self.message_text(cx)
-        };
+        if selection && !selected.is_empty() {
+            self.emit(ToolEvent::SendTo(tool, Handoff::Text(selected)), window, cx);
+            return;
+        }
+        if !self.editable {
+            if self.frame
+                && let Some(bytes) = &self.frame_bytes
+            {
+                self.emit(
+                    ToolEvent::SendTo(tool, Handoff::Bytes((**bytes).clone())),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            if let (Some(id), Some(msg)) = (self.exchange.clone(), self.msg.as_ref())
+                && (msg.binary || msg.truncated)
+            {
+                let part = self.part.as_str();
+                self.action = Some(shared::spawn(
+                    window,
+                    cx,
+                    move |api| shared::read_raw_message(api, id, part, HANDOFF_MAX),
+                    move |view: &mut Self, result: Result<Vec<u8>, String>, window, cx| match result
+                    {
+                        Ok(bytes) => {
+                            view.emit(ToolEvent::SendTo(tool, Handoff::Bytes(bytes)), window, cx)
+                        }
+                        Err(e) => view.status = Some(e),
+                    },
+                ));
+                return;
+            }
+        }
+        let text = self.message_text(cx);
         self.emit(ToolEvent::SendTo(tool, Handoff::Text(text)), window, cx);
     }
 
@@ -1935,7 +1998,10 @@ impl MessageView {
     ) -> Div {
         let open = !self.collapsed.contains(key);
         let muted = cx.theme().muted_foreground;
-        let editing = self.row_edit.as_ref().filter(|e| e.key == key);
+        let editing = editable
+            .then_some(self.row_edit.as_ref())
+            .flatten()
+            .filter(|e| e.key == key);
         let edit_row =
             |edit: &RowEdit, cx: &mut Context<Self>| {
                 h_flex()
@@ -2059,10 +2125,11 @@ impl MessageView {
                 let mut el = v_flex()
                     .gap_1()
                     .child(div().text_color(muted).truncate().child(preview));
-                if let Some((decoded, recipe)) = &sel.decoded {
+                if let Some(decoded) = &sel.decoded {
+                    let shown = decoded.text.as_deref().unwrap_or("(binary)");
                     el = el
-                        .child(div().child(format!("Decoded: {decoded}")))
-                        .child(div().text_color(muted).child(recipe.join(" → ")));
+                        .child(div().child(format!("Decoded: {shown}")))
+                        .child(div().text_color(muted).child(decoded.recipe.join(" → ")));
                 }
                 let mut buttons = h_flex().flex_wrap().gap_1();
                 for (label, op) in CONVERTS.iter().take(6) {
@@ -2078,10 +2145,11 @@ impl MessageView {
                         );
                 }
                 if editing {
+                    let can_apply = sel.decoded.as_ref().is_some_and(|d| d.text.is_some());
                     buttons = buttons.child(
                         widgets::button("apply-decoded", "Apply decoded", cx)
                             .xsmall()
-                            .disabled(sel.decoded.is_none())
+                            .disabled(!can_apply)
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.apply_decoded(window, cx)),
                             ),
@@ -2120,6 +2188,7 @@ impl MessageView {
         let t = cx.theme();
         let m = cx.global::<Shared>().metrics;
         let modes = self.modes(cx);
+        let can_open_in_browser = self.mode == Mode::Render && modes.contains(&Mode::Render);
         let labels: Vec<SharedString> = modes.iter().map(|m| m.label().into()).collect();
         let selected = modes.iter().position(|&x| x == self.mode).unwrap_or(0);
         let hex_editing = self.hex_editing();
@@ -2227,7 +2296,7 @@ impl MessageView {
                         .on_click(cx.listener(|view, _, window, cx| view.apply_hex(window, cx))),
                 )
             })
-            .when(self.mode == Mode::Render, |el| {
+            .when(can_open_in_browser, |el| {
                 el.child(
                     widgets::button("render-open", "Open in browser (runs page scripts)", cx)
                         .ghost()
@@ -2546,5 +2615,53 @@ mod tests {
         assert_eq!(body_extension("application/json; charset=utf-8"), "json");
         assert_eq!(body_extension("image/png"), "bin");
         assert_eq!(body_extension("text/plain"), "txt");
+    }
+
+    #[test]
+    fn render_mode_respects_binary_guard() {
+        let msg = Message {
+            head: "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n".into(),
+            headers: vec![("Content-Type".into(), "text/html".into())],
+            body: "<p>corrupted\u{fffd}</p>".into(),
+            binary: true,
+            body_total: 42,
+            ..Message::default()
+        };
+        let (text, cut) = view_text(&msg, Mode::Render, ViewOpts::default());
+        assert!(!cut);
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\nContent-Type: text/html\n\n"),
+            "{text}"
+        );
+        assert!(text.contains("[binary body, 42 bytes — see Hex]"), "{text}");
+    }
+
+    #[test]
+    fn decoded_selection_distinguishes_binary_from_literal_text() {
+        let binary_codec = Codec {
+            data: json!({"$b64": "H4sI"}),
+            binary: true,
+            recipe: vec![json!("base64_decode")],
+        };
+        let binary_decoded = Decoded {
+            text: binary_codec.text().map(str::to_owned),
+            recipe: binary_codec.recipe_names(),
+        };
+        assert_eq!(binary_decoded.text, None);
+        assert_eq!(
+            binary_decoded.text.as_deref().unwrap_or("(binary)"),
+            "(binary)"
+        );
+
+        let literal_codec = Codec {
+            data: json!("(binary)"),
+            binary: false,
+            recipe: vec![json!("base64_decode")],
+        };
+        let literal_decoded = Decoded {
+            text: literal_codec.text().map(str::to_owned),
+            recipe: literal_codec.recipe_names(),
+        };
+        assert_eq!(literal_decoded.text.as_deref(), Some("(binary)"));
     }
 }

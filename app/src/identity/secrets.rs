@@ -48,6 +48,40 @@ struct SecretRow {
     updated: Value,
 }
 
+/// Uniquely identifies a vault secret (matching `UNIQUE(account_id, kind, label)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SecretKey {
+    account: String,
+    label: String,
+    kind: String,
+}
+
+impl SecretKey {
+    fn of(account: &str, row: &SecretRow) -> Self {
+        Self {
+            account: account.to_owned(),
+            label: row.label.clone(),
+            kind: row.kind.clone(),
+        }
+    }
+
+    fn matches(&self, account: &str, row: &SecretRow) -> bool {
+        self.account == account && self.label == row.label && self.kind == row.kind
+    }
+}
+
+/// Builds `secret.get` / `secret.rm` arguments for `key`, including `kind` and optional `account`.
+fn secret_args(key: &SecretKey, mut args: Value) -> Value {
+    if !key.account.is_empty() {
+        args["account"] = json!(key.account);
+    }
+    args["label"] = json!(key.label);
+    if !key.kind.is_empty() {
+        args["kind"] = json!(key.kind);
+    }
+    args
+}
+
 /// A `vault.audit` item.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -83,8 +117,8 @@ pub(in crate::desktop) struct SecretsPanel {
     audit: Vec<AuditRow>,
     table: Entity<TableState<Grid>>,
     audit_table: Entity<TableState<Grid>>,
-    /// The selected secret's label.
-    selected: Option<String>,
+    /// The selected secret's identity (account, label, kind).
+    selected: Option<SecretKey>,
     /// The account whose secrets are listed; empty for the global ones.
     account: String,
     filter: Entity<InputState>,
@@ -97,9 +131,9 @@ pub(in crate::desktop) struct SecretsPanel {
     action_task: Option<Task<()>>,
     error: Option<String>,
     list_error: Option<String>,
-    confirm_delete: Option<String>,
-    /// The selected secret's revealed value (`secret.get reveal`), by label.
-    revealed: Option<(String, String)>,
+    confirm_delete: Option<SecretKey>,
+    /// The selected secret's revealed value (`secret.get reveal`), by key.
+    revealed: Option<(SecretKey, String)>,
     /// The key file `vault.seal` reported.
     key_file: Option<String>,
     debounce: Debounce,
@@ -138,12 +172,9 @@ impl SecretsPanel {
                 if let TableEvent::SelectRow(ix) = e
                     && let Some(key) = table.read(cx).delegate().key(*ix)
                     && let Some(s) = view.secrets.get(key)
-                    && view.selected.as_ref() != Some(&s.label)
                 {
-                    view.selected = Some(s.label.clone());
-                    view.form = false;
-                    view.confirm_delete = None;
-                    cx.notify();
+                    let next = SecretKey::of(&view.account, s);
+                    view.select_row(next, cx);
                 }
             }),
             cx.subscribe_in(&filter, window, |view, _, e: &InputEvent, window, cx| {
@@ -211,6 +242,7 @@ impl SecretsPanel {
         self.audit.clear();
         self.selected = None;
         self.revealed = None;
+        self.key_file = None;
         self.account.clear();
         self.form = false;
         self.list_task = None;
@@ -223,6 +255,69 @@ impl SecretsPanel {
             fill(f, "", window, cx);
         }
         self.rebuild_tables(cx);
+    }
+
+    fn select_row(&mut self, next: SecretKey, cx: &mut Context<Self>) {
+        if self.selected.as_ref() != Some(&next) {
+            self.selected = Some(next);
+            self.form = false;
+            self.confirm_delete = None;
+            self.revealed = None;
+            cx.notify();
+        }
+    }
+
+    fn apply_loaded(&mut self, account: String, loaded: Loaded, cx: &mut Context<Self>) {
+        self.list_error = None;
+        if self.account != account {
+            self.selected = None;
+            self.confirm_delete = None;
+            self.revealed = None;
+        }
+        self.account = account;
+        self.status = Some(loaded.status);
+        self.secrets = loaded.secrets;
+        self.audit = loaded.audit;
+        self.rebuild_tables(cx);
+    }
+
+    fn apply_created(
+        &mut self,
+        account: String,
+        label: String,
+        fallback_kind: String,
+        reply: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let saved_kind = reply["kind"]
+            .as_str()
+            .filter(|k| !k.is_empty())
+            .map_or(fallback_kind, str::to_owned);
+        self.form = false;
+        self.revealed = None;
+        self.selected = Some(SecretKey {
+            account,
+            label: label.clone(),
+            kind: saved_kind,
+        });
+        cx.emit(ToolEvent::Info(format!("Saved secret {label}")));
+    }
+
+    fn apply_deleted(&mut self, label: &str, cx: &mut Context<Self>) {
+        self.revealed = None;
+        cx.emit(ToolEvent::Info(format!("Deleted secret {label}")));
+    }
+
+    fn apply_toggle_seal(&mut self, reply: &Value) {
+        self.revealed = None;
+        self.key_file = reply["key_file"].as_str().map(str::to_owned);
+    }
+
+    fn revealed_value(&self, key: &SecretKey) -> Option<&str> {
+        self.revealed
+            .as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, value)| value.as_str())
     }
 
     /// Reloads the status, the secrets of the account in the filter and the audit log.
@@ -254,18 +349,7 @@ impl SecretsPanel {
             move |view: &mut Self, result: Result<Loaded, String>, _, cx| {
                 view.list_task = None;
                 match result {
-                    Ok(loaded) => {
-                        view.list_error = None;
-                        if view.account != account {
-                            view.selected = None;
-                            view.confirm_delete = None;
-                        }
-                        view.account = account;
-                        view.status = Some(loaded.status);
-                        view.secrets = loaded.secrets;
-                        view.audit = loaded.audit;
-                        view.rebuild_tables(cx);
-                    }
+                    Ok(loaded) => view.apply_loaded(account, loaded, cx),
                     Err(e) => view.list_error = Some(e),
                 }
             },
@@ -292,10 +376,21 @@ impl SecretsPanel {
         let key = self
             .selected
             .as_ref()
-            .and_then(|l| self.secrets.iter().position(|s| &s.label == l))
+            .and_then(|sel| {
+                self.secrets
+                    .iter()
+                    .position(|s| sel.matches(&self.account, s))
+            })
             .or_else(|| (!self.secrets.is_empty()).then_some(0));
         // Set before the table selects, so its SelectRow event is a no-op.
-        self.selected = key.map(|k| self.secrets[k].label.clone());
+        self.selected = key.map(|k| SecretKey::of(&self.account, &self.secrets[k]));
+        if self
+            .revealed
+            .as_ref()
+            .is_some_and(|(k, _)| self.selected.as_ref() != Some(k))
+        {
+            self.revealed = None;
+        }
         self.table.update(cx, |t, cx| {
             t.delegate_mut().set_rows(rows);
             match key.and_then(|key| t.delegate().index_of(key)) {
@@ -340,7 +435,7 @@ impl SecretsPanel {
         &mut self,
         f: &'static str,
         args: Value,
-        ok: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        ok: impl FnOnce(&mut Self, Value, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -354,8 +449,8 @@ impl SecretsPanel {
             move |view: &mut Self, result: Result<Value, String>, window, cx| {
                 view.action_task = None;
                 match result {
-                    Ok(_) => {
-                        ok(view, cx);
+                    Ok(v) => {
+                        ok(view, v, cx);
                         view.refresh(window, cx);
                     }
                     Err(e) => {
@@ -395,6 +490,16 @@ impl SecretsPanel {
             cx.notify();
             return;
         }
+        let account = self.account.clone();
+        let fallback_kind = if kind.is_empty() {
+            if label.contains('.') {
+                "tool".to_owned()
+            } else {
+                "token".to_owned()
+            }
+        } else {
+            kind.clone()
+        };
         let mut args = self.account_arg(json!({"label": label, "value": value}));
         if !kind.is_empty() {
             args["kind"] = json!(kind);
@@ -402,19 +507,15 @@ impl SecretsPanel {
         self.action(
             "secret.set",
             args,
-            move |view, cx| {
-                view.form = false;
-                view.selected = Some(label.clone());
-                cx.emit(ToolEvent::Info(format!("Saved secret {label}")));
-            },
+            move |view, reply, cx| view.apply_created(account, label, fallback_kind, &reply, cx),
             window,
             cx,
         );
     }
 
     /// Reveal (audited) or Copy: `secret.get reveal`; `copy` puts it on the clipboard instead.
-    fn reveal(&mut self, label: String, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let args = self.account_arg(json!({"label": label, "reveal": true}));
+    fn reveal(&mut self, key: SecretKey, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let args = secret_args(&key, json!({"reveal": true}));
         self.error = None;
         self.action_task = Some(shared::request(
             window,
@@ -429,9 +530,9 @@ impl SecretsPanel {
                         let value = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
                         if copy {
                             cx.write_to_clipboard(ClipboardItem::new_string(value));
-                            cx.emit(ToolEvent::Info(format!("Copied secret {label}")));
-                        } else {
-                            view.revealed = Some((label.clone(), value));
+                            cx.emit(ToolEvent::Info(format!("Copied secret {}", key.label)));
+                        } else if view.selected.as_ref() == Some(&key) {
+                            view.revealed = Some((key, value));
                         }
                     }
                     // `reveal_denied` and the rest: the daemon's message.
@@ -458,7 +559,7 @@ impl SecretsPanel {
                 view.action_task = None;
                 match result {
                     Ok(v) => {
-                        view.key_file = v["key_file"].as_str().map(str::to_owned);
+                        view.apply_toggle_seal(&v);
                         view.refresh(window, cx);
                     }
                     Err(e) => view.error = Some(e),
@@ -469,13 +570,14 @@ impl SecretsPanel {
         cx.notify();
     }
 
-    fn delete(&mut self, label: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete(&mut self, key: SecretKey, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_delete = None;
-        let args = self.account_arg(json!({"label": label}));
+        let args = secret_args(&key, json!({}));
+        let label = key.label.clone();
         self.action(
             "secret.rm",
             args,
-            move |_, cx| cx.emit(ToolEvent::Info(format!("Deleted secret {label}"))),
+            move |view, _, cx| view.apply_deleted(&label, cx),
             window,
             cx,
         );
@@ -576,11 +678,11 @@ impl SecretsPanel {
 
     fn detail(&self, s: &SecretRow, cx: &Context<Self>) -> Div {
         let busy = self.action_task.is_some();
-        let label = s.label.clone();
-        let confirm = (self.confirm_delete.as_ref() == Some(&s.label)).then(|| {
-            let rm = label.clone();
+        let key = SecretKey::of(&self.account, s);
+        let confirm = (self.confirm_delete.as_ref() == Some(&key)).then(|| {
+            let rm = key.clone();
             confirm_box(
-                format!("Delete secret \u{201c}{}\u{201d}?", s.label),
+                format!("Delete secret \u{201c}{}\u{201d} ({})?", s.label, s.kind),
                 "Scripts and templates using it stop resolving.",
                 widgets::button("secret-delete-cancel", "Cancel", cx).on_click(cx.listener(
                     |view, _, _, cx| {
@@ -597,6 +699,9 @@ impl SecretsPanel {
                 cx,
             )
         });
+        let reveal_key = key.clone();
+        let copy_key = key.clone();
+        let delete_key = key.clone();
         v_flex()
             .gap_4()
             .child(
@@ -616,33 +721,30 @@ impl SecretsPanel {
                         cx,
                     )),
             )
-            .when_some(
-                self.revealed.as_ref().filter(|(l, _)| *l == s.label),
-                |el, (_, value)| el.child(widgets::prop("Revealed", value.clone(), cx)),
-            )
+            .when_some(self.revealed_value(&key), |el, value| {
+                el.child(widgets::prop("Revealed", value.to_owned(), cx))
+            })
             .child(
                 h_flex()
                     .gap_2()
-                    .child({
-                        let label = s.label.clone();
+                    .child(
                         widgets::button("secret-reveal", "Reveal", cx)
                             .ghost()
                             .tooltip("Show the value (audited)")
                             .disabled(busy)
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.reveal(label.clone(), false, window, cx)
-                            }))
-                    })
-                    .child({
-                        let label = s.label.clone();
+                                view.reveal(reveal_key.clone(), false, window, cx)
+                            })),
+                    )
+                    .child(
                         widgets::button("secret-copy", "Copy", cx)
                             .ghost()
                             .tooltip("Copy the value (audited)")
                             .disabled(busy)
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.reveal(label.clone(), true, window, cx)
-                            }))
-                    }),
+                                view.reveal(copy_key.clone(), true, window, cx)
+                            })),
+                    ),
             )
             .child(
                 h_flex().child(
@@ -651,7 +753,7 @@ impl SecretsPanel {
                         .icon(IconName::Delete)
                         .disabled(busy)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            view.confirm_delete = Some(label.clone());
+                            view.confirm_delete = Some(delete_key.clone());
                             cx.notify();
                         })),
                 ),
@@ -667,7 +769,7 @@ impl Render for SecretsPanel {
         let selected = self
             .selected
             .as_ref()
-            .and_then(|l| self.secrets.iter().find(|s| &s.label == l));
+            .and_then(|sel| self.secrets.iter().find(|s| sel.matches(&self.account, s)));
         let side_content = match (self.form, selected) {
             (true, _) => self.form(cx),
             (false, Some(s)) => self.detail(s, cx),
@@ -769,5 +871,194 @@ mod tests {
         }))
         .unwrap();
         assert!(a.revealed);
+    }
+
+    #[test]
+    fn secret_keys_distinguish_kinds_and_accounts_and_include_kind_in_args() {
+        let token = SecretRow {
+            label: "api".into(),
+            kind: "token".into(),
+            value: "‹token›".into(),
+            updated: Value::Null,
+        };
+        let cookie = SecretRow {
+            label: "api".into(),
+            kind: "cookie".into(),
+            value: "‹cookie›".into(),
+            updated: Value::Null,
+        };
+        let global_token = SecretKey::of("", &token);
+        let global_cookie = SecretKey::of("", &cookie);
+        let alice_token = SecretKey::of("alice", &token);
+        assert_ne!(global_token, global_cookie);
+        assert_ne!(global_token, alice_token);
+        assert!(global_cookie.matches("", &cookie));
+        assert!(!global_cookie.matches("", &token));
+        assert!(!global_token.matches("alice", &token));
+
+        assert_eq!(
+            secret_args(&global_cookie, json!({"reveal": true})),
+            json!({"label": "api", "kind": "cookie", "reveal": true})
+        );
+        assert_eq!(
+            secret_args(&alice_token, json!({})),
+            json!({"account": "alice", "label": "api", "kind": "token"})
+        );
+    }
+
+    fn row(label: &str, kind: &str) -> SecretRow {
+        SecretRow {
+            label: label.into(),
+            kind: kind.into(),
+            value: "‹masked›".into(),
+            updated: Value::Null,
+        }
+    }
+
+    fn loaded(secrets: Vec<SecretRow>) -> Loaded {
+        Loaded {
+            status: Status::default(),
+            secrets,
+            audit: Vec::new(),
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn reset_and_transitions_clear_revealed_and_key_file(cx: &mut gpui_kit::TestAppContext) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let prefs = crate::desktop::preferences::Preferences::default();
+            let metrics = crate::desktop::theme::apply(&prefs, None, &[], cx);
+            cx.set_global(shared::Shared {
+                runtime: handle,
+                api: None,
+                generation: 0,
+                data: None,
+                metrics,
+                ui_size: prefs.ui_size,
+            });
+        });
+        let (window, panel) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| SecretsPanel::new(window, cx))
+                })
+            })
+            .await
+            .unwrap();
+
+        let api_token = row("api_key", "token");
+        let api_cookie = row("api_key", "cookie");
+        let other = row("other", "token");
+        let global_token = SecretKey::of("", &api_token);
+        let global_cookie = SecretKey::of("", &api_cookie);
+        let alice_token = SecretKey::of("alice", &api_token);
+        let global_other = SecretKey::of("", &other);
+
+        // Initial load + reveal: revealed_value matches strictly by (account, kind, label).
+        cx.update_window(window, |_, _, cx| {
+            panel.update(cx, |p, cx| {
+                p.apply_loaded(
+                    String::new(),
+                    loaded(vec![api_token.clone(), api_cookie.clone(), other.clone()]),
+                    cx,
+                );
+                p.revealed = Some((global_token.clone(), "plain-global".into()));
+                assert_eq!(p.revealed_value(&global_token), Some("plain-global"));
+                assert_eq!(p.revealed_value(&global_cookie), None);
+                assert_eq!(p.revealed_value(&alice_token), None);
+                assert_eq!(p.revealed_value(&global_other), None);
+
+                // Refreshing the same account with the revealed secret still present keeps it
+                // (e.g., vault-reveal audit refresh).
+                p.apply_loaded(
+                    String::new(),
+                    loaded(vec![api_token.clone(), api_cookie.clone(), other.clone()]),
+                    cx,
+                );
+                assert_eq!(p.revealed_value(&global_token), Some("plain-global"));
+
+                // Re-selecting the same row is a no-op; switching rows via TableEvent::SelectRow
+                // clears `revealed`.
+                p.select_row(global_token.clone(), cx);
+                assert_eq!(p.revealed_value(&global_token), Some("plain-global"));
+                p.table.update(cx, |t, cx| t.set_selected_row(2, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window, |_, _, cx| {
+            panel.update(cx, |p, cx| {
+                assert_eq!(p.selected.as_ref(), Some(&global_other));
+                assert!(p.revealed.is_none());
+
+                // Account-filter change clears `revealed`, `selected`, and `confirm_delete`.
+                p.revealed = Some((global_other.clone(), "plain-other".into()));
+                p.confirm_delete = Some(global_other.clone());
+                p.apply_loaded("alice".into(), loaded(vec![api_token.clone()]), cx);
+                assert!(p.revealed.is_none());
+                assert!(p.confirm_delete.is_none());
+                assert_eq!(p.selected.as_ref(), Some(&alice_token));
+
+                // Overwriting via `create` success clears stale revealed plaintext.
+                p.revealed = Some((alice_token.clone(), "old-plain".into()));
+                p.apply_created(
+                    "alice".into(),
+                    "api_key".into(),
+                    "token".into(),
+                    &json!({"kind": "token"}),
+                    cx,
+                );
+                assert!(p.revealed.is_none());
+                assert_eq!(p.selected.as_ref(), Some(&alice_token));
+
+                // Deleting clears `revealed`.
+                p.revealed = Some((alice_token.clone(), "old-plain".into()));
+                p.apply_deleted("api_key", cx);
+                assert!(p.revealed.is_none());
+
+                // Sealing clears `revealed` and records `key_file`; unsealing clears both.
+                p.revealed = Some((alice_token.clone(), "old-plain".into()));
+                p.apply_toggle_seal(&json!({"key_file": "/proj-a/vault.key"}));
+                assert!(p.revealed.is_none());
+                assert_eq!(p.key_file.as_deref(), Some("/proj-a/vault.key"));
+
+                // Same-account refresh where revealed secret disappeared clears `revealed`.
+                p.revealed = Some((alice_token.clone(), "vanished".into()));
+                p.apply_loaded("alice".into(), loaded(vec![other.clone()]), cx);
+                assert!(p.revealed.is_none());
+
+                // Re-populate `revealed` and `key_file` to verify project switch `reset()`.
+                p.revealed = Some((SecretKey::of("alice", &other), "proj-a-secret".into()));
+                p.key_file = Some("/proj-a/vault.key".into());
+            });
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |p, cx| {
+                p.reset(window, cx);
+                assert!(p.revealed.is_none());
+                assert!(p.key_file.is_none());
+                assert!(p.selected.is_none());
+                assert!(p.account.is_empty());
+            });
+        })
+        .unwrap();
+
+        // Unsealing clears `key_file` when reply omits it.
+        cx.update_window(window, |_, _, cx| {
+            panel.update(cx, |p, _| {
+                p.key_file = Some("/proj-b/vault.key".into());
+                p.revealed = Some((global_token.clone(), "plain".into()));
+                p.apply_toggle_seal(&json!({}));
+                assert!(p.revealed.is_none());
+                assert!(p.key_file.is_none());
+            });
+        })
+        .unwrap();
     }
 }

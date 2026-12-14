@@ -212,6 +212,49 @@ fn list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Adds the matcher fields of `m` valid for `phase` to `args`. When `update` is true, empty
+/// and inapplicable matchers are included so `hook.set` clears them.
+fn add_matchers(args: &mut Value, phase: &str, m: &MatcherArgs, update: bool) {
+    let text = |args: &mut Value, key: &str, v: &str| {
+        if update || !v.is_empty() {
+            args[key] = json!(v);
+        }
+    };
+    let many = |args: &mut Value, key: &str, v: &[String], applies: bool| {
+        if applies && (update || !v.is_empty()) {
+            args[key] = json!(v);
+        } else if update {
+            // A hook moved to a phase without this matcher drops it.
+            args[key] = json!([]);
+        }
+    };
+    text(args, "host", &m.host);
+    many(args, "methods", &m.methods, true);
+    text(args, "url_regex", &m.url_regex);
+    many(args, "status", &m.status, phase == "response");
+    many(args, "header", &m.headers, true);
+    // WebSocket hooks match the handshake only: no body.
+    text(
+        args,
+        "body_regex",
+        if phase == "ws_message" {
+            ""
+        } else {
+            &m.body_regex
+        },
+    );
+    many(args, "resp_header", &m.resp_header, phase == "response");
+    text(
+        args,
+        "resp_body_regex",
+        if phase == "response" {
+            &m.resp_body_regex
+        } else {
+            ""
+        },
+    );
+}
+
 /// `hook.add` / `hook.set` arguments of the editor. `update` sends every matcher (an empty
 /// one clears it); a new hook leaves empty ones out.
 #[allow(clippy::too_many_arguments)]
@@ -233,49 +276,33 @@ fn hook_args(
         "disabled": !enabled,
         "note": note,
     });
-    let text = |args: &mut Value, key: &str, v: &str| {
-        if update || !v.is_empty() {
-            args[key] = json!(v);
+    add_matchers(&mut args, phase, m, update);
+    args
+}
+
+/// `hook.test` arguments of the editor, including all phase-applicable matchers.
+fn hook_test_args(
+    from: &str,
+    phase: &str,
+    source: &str,
+    m: &MatcherArgs,
+    ws: Option<(Option<i64>, String, bool)>,
+) -> Value {
+    let mut args = json!({
+        "from": from,
+        "phase": phase,
+        "source": source,
+    });
+    add_matchers(&mut args, phase, m, false);
+    if phase == "ws_message"
+        && let Some((seq, message, from_server)) = ws
+    {
+        match seq {
+            Some(n) => args["seq"] = json!(n),
+            None => args["message"] = json!(message),
         }
-    };
-    let many = |args: &mut Value, key: &str, v: &[String], applies: bool| {
-        if applies && (update || !v.is_empty()) {
-            args[key] = json!(v);
-        } else if update {
-            // A hook moved to a phase without this matcher drops it.
-            args[key] = json!([]);
-        }
-    };
-    text(&mut args, "host", &m.host);
-    many(&mut args, "methods", &m.methods, true);
-    text(&mut args, "url_regex", &m.url_regex);
-    many(&mut args, "status", &m.status, phase == "response");
-    many(&mut args, "header", &m.headers, true);
-    // WebSocket hooks match the handshake only: no body.
-    text(
-        &mut args,
-        "body_regex",
-        if phase == "ws_message" {
-            ""
-        } else {
-            &m.body_regex
-        },
-    );
-    many(
-        &mut args,
-        "resp_header",
-        &m.resp_header,
-        phase == "response",
-    );
-    text(
-        &mut args,
-        "resp_body_regex",
-        if phase == "response" {
-            &m.resp_body_regex
-        } else {
-            ""
-        },
-    );
+        args["from_server"] = json!(from_server);
+    }
     args
 }
 
@@ -476,6 +503,21 @@ impl HooksView {
         self.test_task = None;
         self.taps_debounce.cancel();
         self.error = None;
+        self.local_rpc = None;
+        self.test_summary = None;
+        self.test_from_server = false;
+        for input in [
+            &self.test_exchange,
+            &self.test_seq,
+            &self.test_message,
+            &self.tap_name,
+        ] {
+            fill(input, "", window, cx);
+        }
+        self.test_result
+            .update(cx, |e, cx| e.set_value("", window, cx));
+        self.tap_filter
+            .update(cx, |e, cx| e.set_value("", window, cx));
         self.new_hook(window, cx);
         self.update_tables(cx);
     }
@@ -709,6 +751,26 @@ impl HooksView {
         cx.notify();
     }
 
+    /// The editor's current matcher fields.
+    fn matcher_args(&self, cx: &App) -> MatcherArgs {
+        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let methods: Vec<String> = list(&text(&self.methods))
+            .into_iter()
+            .map(|m| m.to_ascii_uppercase())
+            .collect();
+        let status = list(&text(&self.status));
+        MatcherArgs {
+            host: text(&self.host),
+            methods,
+            url_regex: text(&self.url_regex),
+            status,
+            headers: widgets::field_lines(&self.req_headers, cx),
+            body_regex: text(&self.body_regex),
+            resp_header: widgets::field_lines(&self.resp_headers, cx),
+            resp_body_regex: text(&self.resp_body_regex),
+        }
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
         let priority = match text(&self.priority) {
@@ -726,22 +788,8 @@ impl HooksView {
         if name.is_empty() {
             name = format!("{} hook", self.phase_value());
         }
-        let methods: Vec<String> = list(&text(&self.methods))
-            .into_iter()
-            .map(|m| m.to_ascii_uppercase())
-            .collect();
-        let status = list(&text(&self.status));
         let source = self.source.read(cx).value().to_string();
-        let matchers = MatcherArgs {
-            host: text(&self.host),
-            methods,
-            url_regex: text(&self.url_regex),
-            status,
-            headers: widgets::field_lines(&self.req_headers, cx),
-            body_regex: text(&self.body_regex),
-            resp_header: widgets::field_lines(&self.resp_headers, cx),
-            resp_body_regex: text(&self.resp_body_regex),
-        };
+        let matchers = self.matcher_args(cx);
         let mut args = hook_args(
             &name,
             self.phase_value(),
@@ -776,25 +824,33 @@ impl HooksView {
             return;
         }
         let phase = self.phase_value();
-        let mut args = json!({
-            "from": from,
-            "phase": phase,
-            "source": self.source.read(cx).value().to_string(),
-        });
-        if phase == "ws_message" {
-            match self.test_seq.read(cx).value().trim() {
-                "" => args["message"] = json!(self.test_message.read(cx).value().to_string()),
+        let ws = if phase == "ws_message" {
+            let seq = match self.test_seq.read(cx).value().trim() {
+                "" => None,
                 seq => match seq.parse::<i64>() {
-                    Ok(n) => args["seq"] = json!(n),
+                    Ok(n) => Some(n),
                     Err(_) => {
                         self.error = Some("Seq must be a whole number".into());
                         cx.notify();
                         return;
                     }
                 },
-            }
-            args["from_server"] = json!(self.test_from_server);
-        }
+            };
+            Some((
+                seq,
+                self.test_message.read(cx).value().to_string(),
+                self.test_from_server,
+            ))
+        } else {
+            None
+        };
+        let args = hook_test_args(
+            &from,
+            phase,
+            self.source.read(cx).value().as_ref(),
+            &self.matcher_args(cx),
+            ws,
+        );
         self.test_summary = None;
         self.error = None;
         self.test_result
@@ -1271,5 +1327,38 @@ mod tests {
             "Changed · message dropped · message: hi"
         );
         assert!(template("ws_message").starts_with("fn on_ws_message(req, msg)"));
+
+        // `hook_test_args` forwards all phase-applicable matchers to `hook.test`.
+        let req_test = hook_test_args("1-2", "request", "src", &m, None);
+        assert_eq!(req_test["from"], "1-2");
+        assert_eq!(req_test["host"], "a.test");
+        assert_eq!(req_test["methods"], json!(["GET"]));
+        assert_eq!(
+            req_test["header"],
+            json!(["Authorization", "X-Role: admin"])
+        );
+        assert_eq!(req_test["body_regex"], "tok");
+        assert!(req_test.get("status").is_none());
+        assert!(req_test.get("resp_header").is_none());
+        assert!(req_test.get("resp_body_regex").is_none());
+
+        let resp_test = hook_test_args("1-2", "response", "src", &m, None);
+        assert_eq!(resp_test["status"], json!(["5xx"]));
+        assert_eq!(resp_test["resp_header"], json!(["Content-Type: json"]));
+        assert_eq!(resp_test["resp_body_regex"], "err");
+        assert_eq!(resp_test["body_regex"], "tok");
+
+        let ws_test = hook_test_args(
+            "1-2",
+            "ws_message",
+            "src",
+            &m,
+            Some((Some(7), "ignored".into(), true)),
+        );
+        assert_eq!(ws_test["host"], "a.test");
+        assert_eq!(ws_test["header"], json!(["Authorization", "X-Role: admin"]));
+        assert!(ws_test.get("body_regex").is_none());
+        assert_eq!(ws_test["seq"], 7);
+        assert_eq!(ws_test["from_server"], true);
     }
 }

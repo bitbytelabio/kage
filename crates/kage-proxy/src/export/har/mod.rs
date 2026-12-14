@@ -4,9 +4,9 @@ mod export;
 mod import;
 
 pub(crate) use export::{find_header_value, parse_stored_response_head};
-pub(crate) use import::{ParsedHarExchange, har_exchange_id};
+pub(crate) use import::{ParsedHarExchange, har_exchange_id, sanitize_har_proto, without_userinfo};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const HAR_VERSION: &str = "1.2";
 pub const DEFAULT_HAR_MAX_IMPORT_ENTRIES: usize = 2000;
@@ -22,29 +22,40 @@ pub struct Har {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarLog {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub creator: HarCreator,
     #[serde(default)]
     pub entries: Option<Vec<HarEntry>>,
-    #[serde(rename = "_truncated", default, skip_serializing_if = "is_false")]
+    #[serde(
+        rename = "_truncated",
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "is_false"
+    )]
     pub truncated: bool,
     #[serde(
         rename = "_truncatedReason",
         default,
+        deserialize_with = "null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub truncated_reason: String,
-    #[serde(rename = "_totalMatched", default, skip_serializing_if = "is_zero_i32")]
+    #[serde(
+        rename = "_totalMatched",
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "is_zero_i32"
+    )]
     pub total_matched: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarCreator {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub version: String,
 }
 
@@ -53,31 +64,36 @@ pub struct HarCache {}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarTimings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub send: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub wait: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub receive: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarEntry {
-    #[serde(rename = "startedDateTime", default)]
+    #[serde(
+        rename = "startedDateTime",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub started_date_time: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub time: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub request: HarRequest,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub response: HarResponse,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub cache: HarCache,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub timings: HarTimings,
     #[serde(
         rename = "_fujinExchangeId",
         default,
+        deserialize_with = "null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub fujin_exchange_id: String,
@@ -85,49 +101,72 @@ pub struct HarEntry {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub method: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub url: String,
-    #[serde(rename = "httpVersion", default)]
+    #[serde(rename = "httpVersion", default, deserialize_with = "null_as_default")]
     pub http_version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub cookies: Vec<HarCookie>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub headers: Vec<HarHeader>,
-    #[serde(rename = "queryString", default)]
+    #[serde(rename = "queryString", default, deserialize_with = "null_as_default")]
     pub query_string: Vec<HarParam>,
     #[serde(rename = "postData", default, skip_serializing_if = "Option::is_none")]
     pub post_data: Option<HarPostData>,
-    #[serde(rename = "headersSize", default)]
+    #[serde(rename = "headersSize", default, deserialize_with = "null_as_default")]
     pub headers_size: i32,
-    #[serde(rename = "bodySize", default)]
+    #[serde(rename = "bodySize", default, deserialize_with = "null_as_default")]
     pub body_size: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarPostData {
-    #[serde(rename = "mimeType", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "mimeType",
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub mime_type: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub params: Vec<HarParam>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub text: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub encoding: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarParam {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub value: String,
-    #[serde(rename = "fileName", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "fileName",
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub file_name: String,
     #[serde(
         rename = "contentType",
         default,
+        deserialize_with = "null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub content_type: String,
@@ -135,61 +174,90 @@ pub struct HarParam {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarCookie {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub value: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub path: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub domain: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub expires: String,
-    #[serde(rename = "httpOnly", default, skip_serializing_if = "is_false")]
+    #[serde(
+        rename = "httpOnly",
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "is_false"
+    )]
     pub http_only: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "is_false"
+    )]
     pub secure: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub status: i32,
-    #[serde(rename = "statusText", default)]
+    #[serde(rename = "statusText", default, deserialize_with = "null_as_default")]
     pub status_text: String,
-    #[serde(rename = "httpVersion", default)]
+    #[serde(rename = "httpVersion", default, deserialize_with = "null_as_default")]
     pub http_version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub cookies: Vec<HarCookie>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub headers: Vec<HarHeader>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub content: HarContent,
-    #[serde(rename = "redirectURL", default)]
+    #[serde(rename = "redirectURL", default, deserialize_with = "null_as_default")]
     pub redirect_url: String,
-    #[serde(rename = "headersSize", default)]
+    #[serde(rename = "headersSize", default, deserialize_with = "null_as_default")]
     pub headers_size: i32,
-    #[serde(rename = "bodySize", default)]
+    #[serde(rename = "bodySize", default, deserialize_with = "null_as_default")]
     pub body_size: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarContent {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub size: i32,
-    #[serde(rename = "mimeType", default)]
+    #[serde(rename = "mimeType", default, deserialize_with = "null_as_default")]
     pub mime_type: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub text: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub encoding: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarHeader {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub value: String,
 }
 
@@ -236,6 +304,14 @@ pub struct HarExportMeta {
     pub total_bytes: i64,
     pub truncated: bool,
     pub truncated_reason: String,
+}
+
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 fn is_false(b: &bool) -> bool {

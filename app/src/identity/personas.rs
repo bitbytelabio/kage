@@ -183,6 +183,29 @@ fn macro_label(p: &Persona) -> String {
     }
 }
 
+/// Remaps a 0-based selection index into `old` by name into `new` (0 when absent).
+fn remap_index(old: &[String], ix: usize, new: &[String]) -> usize {
+    old.get(ix)
+        .and_then(|name| new.iter().position(|x| x == name))
+        .unwrap_or(0)
+}
+
+/// Remaps a 1-based optional selection index (`0` = None, `i + 1` = `old[i]`) by name into `new`.
+fn remap_optional_index(old: &[String], ix: usize, new: &[String]) -> usize {
+    ix.checked_sub(1)
+        .and_then(|i| old.get(i))
+        .and_then(|name| new.iter().position(|x| x == name))
+        .map_or(0, |i| i + 1)
+}
+
+/// Dropdown index (`0` = None, `i + 1` = `profile-<profiles[i]>`) for a persona's bound tag.
+fn tag_index(tag: Option<&str>, profiles: &[String]) -> usize {
+    let Some(name) = tag.and_then(|t| t.strip_prefix("profile-")) else {
+        return 0;
+    };
+    profiles.iter().position(|p| p == name).map_or(0, |i| i + 1)
+}
+
 /// The `persona.set` arguments of the New persona form; empty optional values are left out.
 fn set_args(
     key: &str,
@@ -408,18 +431,15 @@ impl PersonasPanel {
                 match result {
                     Ok(lists) => {
                         view.list_error = None;
+                        view.login_account =
+                            remap_index(&view.accounts, view.login_account, &lists.accounts);
+                        if let Some(f) = &mut view.form {
+                            f.tag = remap_optional_index(&view.profiles, f.tag, &lists.profiles);
+                        }
                         view.personas = lists.personas;
                         view.accounts = lists.accounts;
                         view.profiles = lists.profiles;
                         view.revealed = None;
-                        if view.login_account >= view.accounts.len() {
-                            view.login_account = 0;
-                        }
-                        if let Some(f) = &mut view.form
-                            && f.tag > view.profiles.len()
-                        {
-                            f.tag = 0;
-                        }
                         view.rebuild_table(cx);
                     }
                     Err(e) => view.list_error = Some(e),
@@ -703,8 +723,9 @@ impl PersonasPanel {
                         fill(&input, value, window, cx);
                     }
                 }
+                let tag = tag_index(v["tag"].as_str(), &view.profiles);
                 view.form = Some(Form {
-                    tag: 0,
+                    tag,
                     edit: Some(key),
                     jar: v.get("jar").cloned(),
                     browser_login: m.get("browser_login").cloned(),
@@ -1283,5 +1304,42 @@ mod tests {
         assert_eq!(p.headers, [("Authorization".to_owned(), "Bea…".to_owned())]);
         assert_eq!(p.cookies[0].domain, "t.com");
         assert!(p.logged_out.is_some());
+    }
+
+    #[test]
+    fn dropdown_remapping_preserves_selection_by_name() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let old_accts = s(&["alice", "bob", "carol"]);
+        // Inserting an earlier account shifts "bob" from 1 -> 2.
+        assert_eq!(
+            remap_index(&old_accts, 1, &s(&["aardvark", "alice", "bob", "carol"])),
+            2
+        );
+        // Deleting an earlier account shifts "bob" from 1 -> 0.
+        assert_eq!(remap_index(&old_accts, 1, &s(&["bob", "carol"])), 0);
+        // Deleting the selected account falls back to 0.
+        assert_eq!(remap_index(&old_accts, 1, &s(&["alice", "carol"])), 0);
+
+        let old_profiles = s(&["desktop", "mobile"]);
+        // 0 ("None") stays 0 even when profiles change.
+        assert_eq!(
+            remap_optional_index(&old_profiles, 0, &s(&["alpha", "desktop", "mobile"])),
+            0
+        );
+        // 2 ("profile-mobile") follows "mobile" to index 3 after insertion.
+        assert_eq!(
+            remap_optional_index(&old_profiles, 2, &s(&["alpha", "desktop", "mobile"])),
+            3
+        );
+        // Removed profile resets to 0 ("None").
+        assert_eq!(remap_optional_index(&old_profiles, 2, &s(&["desktop"])), 0);
+
+        // `persona.show` tag matching against `profile-<name>`.
+        let profiles = s(&["desktop", "mobile"]);
+        assert_eq!(tag_index(Some("profile-mobile"), &profiles), 2);
+        assert_eq!(tag_index(Some("profile-desktop"), &profiles), 1);
+        assert_eq!(tag_index(Some("profile-gone"), &profiles), 0);
+        assert_eq!(tag_index(Some("custom-tag"), &profiles), 0);
+        assert_eq!(tag_index(None, &profiles), 0);
     }
 }

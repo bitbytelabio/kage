@@ -91,22 +91,32 @@ pub fn steam(key: &[u8], t: i64) -> String {
     out
 }
 
-/// Decodes base32 leniently: case-insensitive, spaces, dashes and `=` padding ignored.
+/// Decodes base32 leniently: case-insensitive, spaces, dashes, whitespace and `=` padding
+/// ignored; returns `None` if any remaining character is outside `[A-Z2-7]` or no full byte
+/// is produced.
 pub fn base32_decode(s: &str) -> Option<Vec<u8>> {
-    let clean: String = s
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '=' | '\t' | '\n'))
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if clean.is_empty() {
-        return None;
+    let mut out = Vec::with_capacity(s.len() * 5 / 8);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for ch in s.chars() {
+        if matches!(ch, ' ' | '-' | '=' | '\t' | '\n' | '\r') {
+            continue;
+        }
+        let val: u32 = match ch {
+            'A'..='Z' => (ch as u32) - ('A' as u32),
+            'a'..='z' => (ch as u32) - ('a' as u32),
+            '2'..='7' => (ch as u32) - ('2' as u32) + 26,
+            _ => return None,
+        };
+        acc = (acc << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+            acc &= (1 << bits) - 1;
+        }
     }
-    // Trailing bits that do not fill a byte are dropped, as most authenticator apps do.
-    let usable = match clean.len() % 8 {
-        1 | 3 | 6 => clean.len() - 1,
-        _ => clean.len(),
-    };
-    BASE32_NOPAD.decode(&clean.as_bytes()[..usable]).ok()
+    (!out.is_empty()).then_some(out)
 }
 
 /// Unpadded uppercase base32.
@@ -179,6 +189,28 @@ mod tests {
         assert_eq!(key, RFC_SEED20);
         assert_eq!(base32_decode(&base32_encode(b"xyz")).unwrap(), b"xyz");
         assert!(base32_decode("!!").is_none());
+    }
+
+    #[test]
+    fn base32_rejects_garbage_and_accepts_non_canonical_trailing_bits_and_crlf() {
+        // Invalid single-char and trailing garbage must be rejected, never silently truncated.
+        assert!(base32_decode("!").is_none());
+        assert!(base32_decode("AA!").is_none());
+        assert!(base32_decode("AAAAAA!").is_none());
+        assert!(base32_decode("JBSW0Y3DP").is_none());
+        assert!(base32_decode("JBSW1Y3DP").is_none());
+        assert!(base32_decode("JBSW8Y3DP").is_none());
+        assert!(base32_decode("JBSW\u{00e9}Y3DP").is_none());
+        // Too short to produce any full byte (or empty after stripping whitespace/padding).
+        assert!(base32_decode("").is_none());
+        assert!(base32_decode("A").is_none());
+        assert!(base32_decode("==== \t\r\n-").is_none());
+        // Non-canonical leftover trailing bits are leniently dropped.
+        assert_eq!(base32_decode("AB"), Some(vec![0x00]));
+        assert_eq!(base32_decode("AF"), Some(vec![0x01]));
+        // CRLF and mixed padding/dashes/lowercase are accepted.
+        assert_eq!(base32_decode("JBSW\r\nY3DP"), Some(b"Hello".to_vec()));
+        assert_eq!(base32_decode("jbsw-y3dp\r\n===="), Some(b"Hello".to_vec()));
     }
 
     #[test]

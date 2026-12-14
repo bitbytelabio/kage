@@ -52,6 +52,19 @@ fn dom_without_browser(all: bool, chosen: &BTreeSet<String>, browser: &str) -> b
     browser.is_empty() && (all || DOM_CHECKS.iter().any(|c| chosen.contains(*c)))
 }
 
+/// Parses an optional RPS input: blank means unset, otherwise a finite number above 0.
+fn parse_rps(raw: &str) -> Result<Option<f64>, &'static str> {
+    let rps = raw.trim();
+    if rps.is_empty() {
+        return Ok(None);
+    }
+    rps.parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(Some)
+        .ok_or("RPS: enter a number above 0.")
+}
+
 /// What a scan is launched on.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct ScanTarget {
@@ -264,13 +277,7 @@ impl ScanLauncher {
         if !browser.is_empty() {
             args["browser"] = json!(browser);
         }
-        let rps = self.rps.read(cx).value().trim().to_owned();
-        if !rps.is_empty() {
-            let n: f64 = rps
-                .parse()
-                .ok()
-                .filter(|n: &f64| *n > 0.0)
-                .ok_or("RPS: enter a number above 0.")?;
+        if let Some(n) = parse_rps(&self.rps.read(cx).value())? {
             args["rps"] = json!(n);
         }
         for (key, input) in [("pool", &self.pool), ("label", &self.label)] {
@@ -557,5 +564,14 @@ mod tests {
         assert!(!dom_without_browser(false, &sqli, ""));
         let dom: BTreeSet<String> = ["sqli".to_owned(), "postmessage".to_owned()].into();
         assert!(dom_without_browser(false, &dom, ""));
+    }
+
+    #[test]
+    fn parse_rps_rejects_non_finite() {
+        assert_eq!(parse_rps(""), Ok(None));
+        assert_eq!(parse_rps("5"), Ok(Some(5.0)));
+        for bad in ["0", "-2", "inf", "Infinity", "NaN"] {
+            assert!(parse_rps(bad).is_err(), "expected error for {bad:?}");
+        }
     }
 }

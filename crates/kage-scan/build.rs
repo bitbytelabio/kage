@@ -193,8 +193,7 @@ struct Vector {
     url: String,
     content_type: String,
     version: String,
-    since: u32,
-    until: u32,
+    ranges: Vec<(u32, u32)>,
     kind: String,
     csp: bool,
     setup: String,
@@ -241,17 +240,20 @@ fn xss_cheatsheet(dir: &Path) {
                 v.hash.clone(),
                 v.context.clone(),
                 v.tag.clone(),
+                v.event.clone(),
+                v.content_type.clone(),
                 v.version.clone(),
                 v.kind.clone(),
+                v.csp,
             );
             if !seen.insert(key) {
                 continue;
             }
             writeln!(
                 vectors,
-                "    Vector {{ category: {slug:?}, description: {:?}, code: {:?}, browsers: {}, interaction: {}, tag: {:?}, event: {:?}, context: {:?}, hash: {:?}, url: {:?}, content_type: {:?}, version: {:?}, since: {}, until: {}, kind: {:?}, csp: {}, setup: {:?} }},",
+                "    Vector {{ category: {slug:?}, description: {:?}, code: {:?}, browsers: {}, interaction: {}, tag: {:?}, event: {:?}, context: {:?}, hash: {:?}, url: {:?}, content_type: {:?}, version: {:?}, ranges: &{:?}, kind: {:?}, csp: {}, setup: {:?} }},",
                 v.description, v.code, v.browsers, v.interaction, v.tag, v.event, v.context, v.hash,
-                v.url, v.content_type, v.version, v.since, v.until, v.kind, v.csp, v.setup
+                v.url, v.content_type, v.version, v.ranges, v.kind, v.csp, v.setup
             )
             .expect("String writes are infallible");
         }
@@ -360,7 +362,7 @@ fn xss_vectors(slug: &str, file: &str, path: &Path) -> Vec<Vector> {
             .iter()
             .map(|v| {
                 let range = string(v, "versionRange");
-                let (since, until) = angular_range(&range);
+                let ranges = angular_ranges(&range);
                 Vector {
                     description: format!("AngularJS {range}"),
                     code: string(v, "vector"),
@@ -368,8 +370,7 @@ fn xss_vectors(slug: &str, file: &str, path: &Path) -> Vec<Vector> {
                     interaction: flag(v, "interaction"),
                     hash: string(v, "hash"),
                     version: range,
-                    since,
-                    until,
+                    ranges,
                     kind: string(v, "type"),
                     csp: flag(v, "csp"),
                     ..Vector::default()
@@ -392,8 +393,7 @@ fn xss_vectors(slug: &str, file: &str, path: &Path) -> Vec<Vector> {
                     browsers: browsers(v),
                     hash: string(v, "hash"),
                     version: major.to_string(),
-                    since,
-                    until: since + 999_999,
+                    ranges: vec![(since, since + 999_999)],
                     kind: string(v, "type"),
                     csp: flag(v, "csp"),
                     ..Vector::default()
@@ -474,29 +474,30 @@ fn leading_version(s: &str) -> Option<u32> {
     pack(s[..end].trim_end_matches('.'))
 }
 
-/// The packed `(lowest, highest)` versions an AngularJS `versionRange` covers, e.g.
-/// `"1.2.27-1.2.29/1.3.0-1.3.20"` → `(1_002_027, 1_003_020)`.
+/// The packed `(lowest, highest)` inclusive intervals an AngularJS `versionRange` covers, e.g.
+/// `"1.2.27-1.2.29/1.3.0-1.3.20"` → `[(1_002_027, 1_002_029), (1_003_000, 1_003_020)]`.
 ///
 /// # Panics
 /// The range has none of the known shapes.
-fn angular_range(s: &str) -> (u32, u32) {
+fn angular_ranges(s: &str) -> Vec<(u32, u32)> {
     if s.starts_with("All versions") {
-        return (0, u32::MAX);
+        return vec![(0, u32::MAX)];
     }
     if let Some(rest) = s.strip_prefix(">=") {
         let lo = leading_version(rest.trim())
             .unwrap_or_else(|| panic!("angularjs.json: bad versionRange {s:?}"));
-        return (lo, u32::MAX);
+        return vec![(lo, u32::MAX)];
     }
-    let mut range: Option<(u32, u32)> = None;
+    let mut ranges = Vec::new();
     for part in s.split('/') {
         let (a, b) = part.split_once('-').unwrap_or((part, part));
         let (Some(lo), Some(hi)) = (leading_version(a.trim()), leading_version(b.trim())) else {
             panic!("angularjs.json: bad versionRange {s:?}");
         };
-        range = Some(range.map_or((lo, hi), |(l, h)| (l.min(lo), h.max(hi))));
+        ranges.push((lo, hi));
     }
-    range.unwrap_or_else(|| panic!("angularjs.json: bad versionRange {s:?}"))
+    assert!(!ranges.is_empty(), "angularjs.json: bad versionRange {s:?}");
+    ranges
 }
 
 /// Replaces `\uXXXX` escapes of unpaired UTF-16 surrogates with `\uFFFD` (what a browser's

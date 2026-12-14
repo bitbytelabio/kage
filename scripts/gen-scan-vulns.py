@@ -479,6 +479,12 @@ def gen_js(repo: dict, source: str, solo: bool) -> tuple[str, dict[str, int]]:
                 if p is None:
                     print(f"skip {lib} {kind} {why}")
                     continue
+                if kind == "filename":
+                    if p.startswith("/") and "/" not in p[1:]:
+                        p = "^" + p[1:]
+                    elif "/" in p:
+                        by_kind["uri"].append((lib, p))
+                        continue
                 by_kind[kind].append((lib, p))
     parts = [JS_HEAD.format(source=source), COMMON]
     counts = {}

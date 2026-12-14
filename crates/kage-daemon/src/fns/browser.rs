@@ -140,7 +140,7 @@ fn allowed_rps(d: &Daemon, account: &str) -> Option<Vec<String>> {
     }
     let mut rps: Vec<String> = d
         .vault
-        .passkey_ls(Some(account), None)
+        .passkey_ls_meta(Some(account), None)
         .unwrap_or_default()
         .into_iter()
         .map(|p| p.rp_id)
@@ -236,6 +236,7 @@ enum BridgeWork {
     Presence {
         target: String,
         url: String,
+        ctx_id: String,
     },
     Destroyed(String),
     Sync(VaultSync),
@@ -325,8 +326,16 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
                             url,
                             ctx_id,
                         } => arm(target, url, ctx_id, &mut armed).await,
-                        BridgeWork::Presence { target, url } => {
-                            presence(&target, &url, &armed).await;
+                        BridgeWork::Presence {
+                            target,
+                            url,
+                            ctx_id,
+                        } => {
+                            if armed.contains(&target) {
+                                presence(&target, &url, &armed).await;
+                            } else {
+                                arm(target, url, ctx_id, &mut armed).await;
+                            }
                         }
                         BridgeWork::Destroyed(target) => {
                             armed.remove(&target);
@@ -384,7 +393,11 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
                     ctx_id,
                 }),
                 "Target.targetInfoChanged" if info["type"] == "page" => {
-                    Some(BridgeWork::Presence { target, url })
+                    Some(BridgeWork::Presence {
+                        target,
+                        url,
+                        ctx_id,
+                    })
                 }
                 "Target.targetDestroyed" => Some(BridgeWork::Destroyed(
                     e.params["targetId"].as_str().unwrap_or_default().to_owned(),
@@ -419,14 +432,47 @@ fn spawn_bridge(d: &Arc<Daemon>, name: &str, account: &str, run: &Arc<Running>) 
     });
 }
 
+/// Rejects requests for a visible (`headed: true`) window when `name` is already running
+/// headless so callers (notably `browser.start` and `browser.record_start`) never silently
+/// attach to a hidden browser.
+pub(super) fn check_headed_conflict(
+    d: &Daemon,
+    name: &str,
+    headed: Option<bool>,
+) -> Result<(), CallError> {
+    if headed == Some(true)
+        && let Some(r) = running(d, name)
+        && r.headless
+    {
+        return Err(CallError::usage(format!(
+            "browser profile {name} is already running headless"
+        ))
+        .with_hint(format!("stop it first: kage browser stop {name}")));
+    }
+    Ok(())
+}
+
 /// Starts a profile (no-op when it runs). `geo_auto` `None` looks the egress IP up unless
 /// `scope.enforce` is on; a headed browser opens on Kage's `http://kage/` status page.
+/// `widevine: false` defers to `config.browser.widevine`; `true` forces Widevine on.
 pub(crate) async fn start(
     cx: &Cx,
     name: &str,
     headed: Option<bool>,
     geo_auto: Option<bool>,
     widevine: bool,
+) -> Result<Arc<Running>, CallError> {
+    start_with_widevine(cx, name, headed, geo_auto, widevine.then_some(true)).await
+}
+
+/// Like [`start`], with an explicit tri-state `widevine` (`None` falls back to
+/// `config.browser.widevine`).
+pub(crate) async fn start_with_widevine(
+    cx: &Cx,
+    name: &str,
+    headed: Option<bool>,
+    geo_auto: Option<bool>,
+    widevine: Option<bool>,
 ) -> Result<Arc<Running>, CallError> {
     if geo_auto == Some(true) && crate::egress::enforced(&cx.d, &cx.s) {
         return Err(CallError::new(
@@ -436,6 +482,7 @@ pub(crate) async fn start(
         )
         .with_hint("start without geo_auto while scope.enforce is on"));
     }
+    check_headed_conflict(&cx.d, name, headed)?;
     if let Some(r) = running(&cx.d, name) {
         return Ok(r);
     }
@@ -449,12 +496,14 @@ pub(crate) async fn start(
         )
         .with_hint("start without geo_auto while scope.enforce is on"));
     }
+    check_headed_conflict(&cx.d, name, headed)?;
     if let Some(r) = running(&cx.d, name) {
         return Ok(r);
     }
     let p = profile_of(&cx.d, name)?;
     let enforced = crate::egress::enforced(&cx.d, &cx.s);
     let geo_auto = geo_auto.unwrap_or(!enforced);
+    let widevine = widevine.unwrap_or_else(|| cx.d.config.get().browser.widevine);
     let headless = headed.map_or(p.headless, |h| !h);
     // Each profile is a whole browser (~200-300 MB): a session may cap how many run.
     if let Some(max) =
@@ -571,8 +620,24 @@ fn need_running(cx: &Cx, a: &Args<'_>) -> Result<(String, Arc<Running>), CallErr
 
 async fn need(cx: &Cx, a: &Args<'_>) -> Result<(String, Arc<Running>), CallError> {
     let name = a.req_str("name")?;
-    let r = start(cx, &name, None, None, false).await?;
+    let r = start_with_widevine(cx, &name, None, None, None).await?;
     Ok((name, r))
+}
+
+fn should_show_browser_secrets(cx: &Cx, reveal_arg: bool) -> bool {
+    !cx.s.reveal_never() && (reveal_arg || cx.s.reveal_always())
+}
+
+fn normalize_cookie_domain(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn cookie_domain_matches(cookie_domain: &str, filter: &str) -> bool {
+    let d = normalize_cookie_domain(cookie_domain);
+    !d.is_empty() && (d == filter || d.ends_with(&format!(".{filter}")))
 }
 
 /// Stops every running profile (daemon shutdown).
@@ -637,31 +702,66 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("browser.new", &v);
             let name = a.req_str("name")?;
             valid_name(&name)?;
+            let headed = a.bool("headed")?;
+            let template = a.str("template");
+            let platform = a.str("platform");
+            let account = a.str_or("account", "");
             if profile_of(&cx.d, &name).is_ok() {
                 return Err(CallError::new("exists", format!("profile {name} exists"), 2));
             }
-            let template = a.str("template");
-            let created = engine_for(&cx)
-                .await?
-                .create(template.as_deref(), a.str("platform").as_deref())
-                .await
-                .map_err(browser_err)?;
-            let account = a.str_or("account", "");
-            let tag = format!("profile-{name}");
-            cx.d.state
-                .conn()
-                .execute(
-                    "INSERT INTO profiles(name,shardx_id,account,tag,headless,template,created) VALUES(?,?,?,?,?,?,?)",
-                    params![name, created.id, account, tag, i64::from(!a.bool("headed")?), created.template, now()],
-                )
-                .map_err(db_err)?;
             if !account.is_empty() {
                 let vault = Arc::clone(&cx.d.vault);
-                let (acc, n) = (account.clone(), name.clone());
-                tokio::task::spawn_blocking(move || vault.account_set(&acc, &kage_vault::AccountPatch { browser_profile: Some(n), ..kage_vault::AccountPatch::default() }))
+                let acc = account.clone();
+                tokio::task::spawn_blocking(move || vault.account_get(&acc))
                     .await
                     .map_err(|e| CallError::runtime(e.to_string()))?
                     .map_err(super::vault::vault_err)?;
+            }
+            let eng = engine_for(&cx).await?;
+            let created = eng
+                .create(template.as_deref(), platform.as_deref())
+                .await
+                .map_err(browser_err)?;
+            let tag = format!("profile-{name}");
+            let insert_res = cx.d.state.conn().execute(
+                "INSERT INTO profiles(name,shardx_id,account,tag,headless,template,created) VALUES(?,?,?,?,?,?,?)",
+                params![name, created.id, account, tag, i64::from(!headed), created.template, now()],
+            );
+            if let Err(e) = insert_res {
+                let _ = eng.delete(&created.id);
+                if matches!(
+                    e,
+                    rusqlite::Error::SqliteFailure(err, _)
+                        if err.code == rusqlite::ErrorCode::ConstraintViolation
+                ) {
+                    return Err(CallError::new("exists", format!("profile {name} exists"), 2));
+                }
+                return Err(db_err(e));
+            }
+            if !account.is_empty() {
+                let vault = Arc::clone(&cx.d.vault);
+                let (acc, n) = (account.clone(), name.clone());
+                let link_res = tokio::task::spawn_blocking(move || {
+                    vault.account_set(
+                        &acc,
+                        &kage_vault::AccountPatch {
+                            browser_profile: Some(n),
+                            ..kage_vault::AccountPatch::default()
+                        },
+                    )
+                })
+                .await
+                .map_err(|e| CallError::runtime(e.to_string()))
+                .and_then(|r| r.map_err(super::vault::vault_err));
+                if let Err(e) = link_res {
+                    let _ = cx
+                        .d
+                        .state
+                        .conn()
+                        .execute("DELETE FROM profiles WHERE name=?", params![name]);
+                    let _ = eng.delete(&created.id);
+                    return Err(e);
+                }
             }
             Ok(json!({"name": name, "h": format!("kage://profile/{name}"), "tag": tag, "account": account, "shardx_id": created.id, "template": created.template}))
         },
@@ -723,7 +823,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let name = a.req_str("name")?;
             let headed = a.get("headed").map(|_| a.bool("headed")).transpose()?;
             let geo_auto = a.get("geo_auto").map(|_| a.bool("geo_auto")).transpose()?;
-            let r = start(&cx, &name, headed, geo_auto, a.bool("widevine")?).await?;
+            let widevine = a.get("widevine").map(|_| a.bool("widevine")).transpose()?;
+            let r = start_with_widevine(&cx, &name, headed, geo_auto, widevine).await?;
             let trust = trust_mode(&r);
             let mut out = json!({"name": name, "state": "running", "pid": r.pid, "trust": trust});
             let hint = if trust != "spki" {
@@ -809,12 +910,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[("wait", "int", "seconds to wait for load (default 30)")]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.open", &v);
-            let wait = Duration::from_secs(u64::try_from(a.i64_or("wait", 30)?.clamp(1, 120)).unwrap_or(30));
+            let name = a.req_str("name")?;
             let url = a.req_str("url")?;
-            // Checked and paid for before the profile (and Chrome) starts.
+            let wait = Duration::from_secs(u64::try_from(a.i64_or("wait", 30)?.clamp(1, 120)).unwrap_or(30));
+            // Validate profile and egress BEFORE spending budget or launching Chrome.
+            profile_of(&cx.d, &name)?;
             crate::egress::check(&cx, &url).await?;
             super::http::spend_async(&cx, 1).await?;
-            let (_, r) = need(&cx, &a).await?;
+            let r = start_with_widevine(&cx, &name, None, None, None).await?;
             r.goto(&url, wait).await.map_err(browser_err)
         },
     );
@@ -826,9 +929,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("any"),
         |cx: Cx, v| async move {
             let a = Args::new("browser.eval", &v);
+            let name = a.req_str("name")?;
+            let js = a.req_str("js")?;
+            profile_of(&cx.d, &name)?;
             super::http::spend_async(&cx, 1).await?;
-            let (_, r) = need(&cx, &a).await?;
-            let out = r.eval(&a.req_str("js")?).await.map_err(browser_err)?;
+            let r = start_with_widevine(&cx, &name, None, None, None).await?;
+            let out = r.eval(&js).await.map_err(browser_err)?;
             Ok(json!({"value": out}))
         },
     );
@@ -878,21 +984,27 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("browser.cookies", &v);
-            let reveal = a.bool("reveal")?;
+            let show = should_show_browser_secrets(&cx, a.bool("reveal")?);
+            let dom_filter = if let Some(raw_dom) = a.str("domain") {
+                let dom = normalize_cookie_domain(&raw_dom);
+                if dom.is_empty() {
+                    return Err(CallError::usage("domain must not be empty"));
+                }
+                Some(dom)
+            } else {
+                None
+            };
             let (name, r) = need_running(&cx, &a)?;
             let mut all = r.cookies().await.map_err(browser_err)?;
-            if let (Some(dom), Some(arr)) = (a.str("domain"), all.as_array_mut()) {
-                let dom = dom.trim_start_matches('.').to_ascii_lowercase();
+            if let (Some(dom), Some(arr)) = (&dom_filter, all.as_array_mut()) {
                 arr.retain(|c| {
-                    c["domain"].as_str().is_some_and(|d| {
-                        d.trim_start_matches('.')
-                            .to_ascii_lowercase()
-                            .ends_with(&dom)
-                    })
+                    c["domain"]
+                        .as_str()
+                        .is_some_and(|d| cookie_domain_matches(d, dom))
                 });
             }
             if !cx.exec || cx.s.reveal_never() {
-                if reveal {
+                if show {
                     super::vault::audit_reveal(&cx, &format!("browser:{name}/cookies"));
                 } else if let Some(arr) = all.as_array_mut() {
                     for c in arr {
@@ -931,12 +1043,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("browser.storage", &v);
-            let reveal = a.bool("reveal")?;
+            let show = should_show_browser_secrets(&cx, a.bool("reveal")?);
             let (name, r) = need_running(&cx, &a)?;
             let origin = a.req_str("origin")?;
             let mut v = r.storage(&origin).await.map_err(browser_err)?;
             if !cx.exec || cx.s.reveal_never() {
-                if reveal {
+                if show {
                     super::vault::audit_reveal(&cx, &format!("browser:{name}/storage/{origin}"));
                 } else {
                     redact_leaves(&mut v);
@@ -958,12 +1070,25 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.cdp", &v);
+            let name = a.req_str("name")?;
             let method = a.req_str("method")?;
+            let recording = a.bool("recording")?;
+            let page = a.bool("page")?;
+            profile_of(&cx.d, &name)?;
+            let rec_sid = if recording {
+                Some(
+                    super::browser_login::recording_session(&cx.d, &name).ok_or_else(|| {
+                        CallError::not_found(format!("profile {name} is not recording"))
+                    })?,
+                )
+            } else {
+                None
+            };
             super::http::spend_async(&cx, 1).await?;
-            let (name, r) = need(&cx, &a).await?;
-            let sid = if a.bool("recording")? {
-                Some(super::browser_login::recording_session(&cx.d, &name).ok_or_else(|| CallError::not_found(format!("profile {name} is not recording")))?)
-            } else if a.bool("page")? {
+            let r = start_with_widevine(&cx, &name, None, None, None).await?;
+            let sid = if let Some(s) = rec_sid {
+                Some(s)
+            } else if page {
                 Some(r.page().await.map_err(browser_err)?)
             } else {
                 None
@@ -1047,8 +1172,163 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 )
                 .with_hint("install the browser engine before enabling scope.enforce"));
             }
-            let info = engine(&cx.d).await?.install(a.bool("force")?, a.bool("widevine")?).await.map_err(browser_err)?;
+            let widevine = a
+                .get("widevine")
+                .map(|_| a.bool("widevine"))
+                .transpose()?
+                .unwrap_or_else(|| cx.d.config.get().browser.widevine);
+            let info = engine(&cx.d).await?.install(a.bool("force")?, widevine).await.map_err(browser_err)?;
             serde_json::to_value(info).map_err(|e| CallError::runtime(e.to_string()))
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::persona::tests::TestEnv;
+    use super::*;
+
+    #[test]
+    fn cookie_domain_matching_enforces_dot_boundary() {
+        assert!(cookie_domain_matches("example.com", "example.com"));
+        assert!(cookie_domain_matches(".example.com", "example.com"));
+        assert!(cookie_domain_matches("sub.example.com", "example.com"));
+        assert!(cookie_domain_matches(".SUB.EXAMPLE.COM.", "example.com"));
+        assert!(!cookie_domain_matches("notexample.com", "example.com"));
+        assert!(!cookie_domain_matches(".notexample.com", "example.com"));
+        assert!(!cookie_domain_matches("", "example.com"));
+        assert_eq!(normalize_cookie_domain(" .Example.COM. "), "example.com");
+        assert!(normalize_cookie_domain("...").is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_validation_precedes_budget_and_creation() {
+        let env = TestEnv::new("browser-validation");
+        // browser.new validates account before creating a profile or touching DB.
+        let err = env
+            .call("browser.new", json!({"name": "p1", "account": "missing"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+        assert!(profile_of(&env.d, "p1").is_err());
+
+        // browser.open on unknown profile burns 0 budget.
+        let err = env
+            .call(
+                "browser.open",
+                json!({"name": "missing", "url": "https://example.com"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+        assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+
+        // Insert a stopped profile to test eval and cdp validation ordering.
+        env.d
+            .state
+            .conn()
+            .execute(
+                "INSERT INTO profiles(name,shardx_id,account,tag,headless,template,created) VALUES('p1','sx1','','profile-p1',1,'',1)",
+                [],
+            )
+            .unwrap();
+        // browser.eval with empty js burns 0 budget.
+        let err = env
+            .call("browser.eval", json!({"name": "p1", "js": ""}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+
+        // browser.cdp with recording=true on non-recording profile burns 0 budget.
+        let err = env
+            .call(
+                "browser.cdp",
+                json!({"name": "p1", "method": "Page.reload", "recording": true}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+        assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+
+        // browser.cookies rejects empty/dot-only domain upfront.
+        let err = env
+            .call("browser.cookies", json!({"name": "p1", "domain": "..."}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "usage");
+    }
+
+    #[tokio::test]
+    async fn allowed_rps_reads_sealed_vault_metadata_without_key() {
+        let env = TestEnv::new("browser-sealed-rps");
+        env.call(
+            "account.new",
+            json!({"name": "alice", "target": "https://app.example.com/login"}),
+        )
+        .await
+        .unwrap();
+        env.call(
+            "passkey.new",
+            json!({"account": "alice", "rp": "auth.example.com"}),
+        )
+        .await
+        .unwrap();
+        let key_file = env.d.vault.seal().unwrap().unwrap();
+        std::fs::remove_file(&key_file).unwrap();
+        let sealed = kage_vault::Vault::open(&env.dir.join("_vault")).unwrap();
+        let rps: Vec<String> = sealed
+            .passkey_ls_meta(Some("alice"), None)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.rp_id)
+            .collect();
+        assert_eq!(rps, vec!["auth.example.com".to_owned()]);
+        // Also exercise allowed_rps directly on the unsealed daemon vault.
+        assert_eq!(
+            allowed_rps(&env.d, "alice").unwrap(),
+            vec!["app.example.com".to_owned(), "auth.example.com".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn widevine_config_default_is_read() {
+        let env = TestEnv::new("browser-widevine-cfg");
+        assert!(!env.d.config.get().browser.widevine);
+        env.d.config.set("browser.widevine", "true").unwrap();
+        assert!(env.d.config.get().browser.widevine);
+        // Explicitly passing widevine=false overrides config; omitting falls back to config.
+        let v_omit = json!({"name": "p1"});
+        let a_omit = Args::new("browser.start", &v_omit);
+        let opt_omit = a_omit
+            .get("widevine")
+            .map(|_| a_omit.bool("widevine"))
+            .transpose()
+            .unwrap();
+        assert!(opt_omit.unwrap_or_else(|| env.d.config.get().browser.widevine));
+        let v_false = json!({"name": "p1", "widevine": false});
+        let a_false = Args::new("browser.start", &v_false);
+        let opt_false = a_false
+            .get("widevine")
+            .map(|_| a_false.bool("widevine"))
+            .transpose()
+            .unwrap();
+        assert!(!opt_false.unwrap_or_else(|| env.d.config.get().browser.widevine));
+    }
+
+    #[tokio::test]
+    async fn browser_reveal_policy_honors_always_and_never() {
+        let env = TestEnv::new("browser-reveal-policy");
+        // Default session: requires explicit reveal=true.
+        assert!(!should_show_browser_secrets(&env.cx, false));
+        assert!(should_show_browser_secrets(&env.cx, true));
+        // vault.reveal=always shows values even when reveal arg is false.
+        env.set_setting("vault.reveal", "always");
+        assert!(should_show_browser_secrets(&env.cx, false));
+        assert!(should_show_browser_secrets(&env.cx, true));
+        // vault.reveal=never suppresses reveal even when reveal arg is true.
+        env.set_setting("vault.reveal", "never");
+        assert!(!should_show_browser_secrets(&env.cx, false));
+        assert!(!should_show_browser_secrets(&env.cx, true));
+    }
 }

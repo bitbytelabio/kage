@@ -92,15 +92,16 @@ impl Traffic {
     }
 
     fn backlog(&mut self, batch: Vec<Row>, older: Option<String>, total: u64) {
-        if self.rows.is_empty() {
-            self.next_n = total.max(batch.len() as u64) - batch.len() as u64;
-            self.add(batch);
-            self.older = older;
-        } else {
-            // A reconnect to the same project: the rows here stay as numbered.
-            self.add(batch);
-        }
+        self.rows.clear();
+        self.index.clear();
+        self.hosts.clear();
+        self.next_n = total.max(batch.len() as u64) - batch.len() as u64;
+        self.older = older;
         self.total = total;
+        self.add(batch);
+        // Force a full refilter (`Shown::appended` sees a non-append revision jump)
+        // without emitting `Removal::All`.
+        self.revision += 1;
     }
 
     /// Inserts `page` (newest first), the rows before cursor `cursor`, in front; `next` is
@@ -442,6 +443,50 @@ mod tests {
         assert_eq!(t.total, 6000);
         assert_eq!(t.older.as_deref(), Some("1000:r1000"));
         contiguous(&t);
+    }
+
+    #[test]
+    fn backlog_replaces_stale_rows_updates_older_and_bumps_revision() {
+        let mut t = Traffic::default();
+        t.backlog(page(10, 15), Some("10:r10".into()), 15);
+        let rev_before = t.revision;
+        let removed_before = t.removed;
+
+        // Reconnect / RefreshLive / .kpack import: r12 was deleted on daemon, r5..r10 were
+        // imported, and total/older changed.
+        let mut fresh = page(13, 16);
+        fresh.push(timed("r11", 11));
+        fresh.extend(page(5, 11));
+        t.backlog(fresh, Some("5:r5".into()), 25);
+
+        assert_eq!(
+            t.removed, removed_before,
+            "backlog must not emit Removal::All"
+        );
+        assert!(t.find("r12").is_none(), "deleted daemon row must not stay");
+        assert_eq!(t.older.as_deref(), Some("5:r5"));
+        assert_eq!(t.total, 25);
+        // Chronological order: older imported rows come BEFORE newer rows, never at the tail.
+        let ids: Vec<&str> = t.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r13", "r14", "r15"
+            ]
+        );
+        contiguous(&t);
+        assert_eq!(t.rows.last().map(|r| r.n), Some(25));
+        // Revision jumped by more than newly appended count so `Shown::appended` triggers full refilter.
+        assert!(t.revision > rev_before + t.rows.len() as u64);
+
+        // Even an empty backlog clears existing rows and bumps revision.
+        let rev_nonempty = t.revision;
+        t.backlog(Vec::new(), None, 0);
+        assert!(t.rows.is_empty());
+        assert!(t.hosts().is_empty());
+        assert!(t.older.is_none());
+        assert_eq!(t.total, 0);
+        assert!(t.revision > rev_nonempty);
     }
 
     #[test]

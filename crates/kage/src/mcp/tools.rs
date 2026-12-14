@@ -514,20 +514,22 @@ async fn run(
                 return Err(not_owned("session", &session));
             }
             let name = a["name"].as_str().unwrap_or_default().to_owned();
-            let ro = a["ro"].as_bool().unwrap_or(false) || crate::client::read_only();
+            let req_ro = a["ro"].as_bool().unwrap_or(false);
             let parent = match a["parent"].as_str().filter(|p| !p.trim().is_empty()) {
                 Some(p) if !sh.owns_session(p) => return Err(not_owned("parent", p)),
                 Some(p) => Some(sh.canonical_session(p)),
                 None => None,
             };
-            let explicit = !name.is_empty() || parent.is_some() || ro;
+            let explicit = !name.is_empty() || parent.is_some() || req_ro;
+            let read_only = crate::client::read_only();
+            let ro = req_ro || read_only;
             let mut c = connect(&sh.data, session.clone(), true).await?;
             // By default a new session is a child of the one this call runs as, opened first
             // when this is the client's first call (read-only: the view `connect` opened).
             let parent = match parent {
                 Some(p) => p,
                 None if !explicit => String::new(),
-                None if crate::client::read_only() => c.session.clone(),
+                None if read_only => c.session.clone(),
                 None => {
                     c.open_session(OpenSessionReq {
                         key: session.clone(),
@@ -538,18 +540,8 @@ async fn run(
                     .handle
                 }
             };
-            let s = c
-                .open_session(OpenSessionReq {
-                    key: if explicit { String::new() } else { session },
-                    // A new session is always a child: it inherits the parent's settings and
-                    // spends from its budget.
-                    parent,
-                    name,
-                    ro,
-                    reuse: !explicit,
-                    ..OpenSessionReq::default()
-                })
-                .await?;
+            let req = open_session_req(session, &c.session, name, parent, explicit, ro, read_only);
+            let s = c.open_session(req).await?;
             sh.record_owned_session(&s.handle, &s.id);
             Ok(text(
                 json!({"session": s.handle, "tag": s.tag, "scope": s.scope}).to_string(),
@@ -604,6 +596,35 @@ async fn run(
             }
         }
         other => Ok(text(format!("unknown tool {other}"), true)),
+    }
+}
+
+fn open_session_req(
+    session: String,
+    conn_session: &str,
+    name: String,
+    parent: String,
+    explicit: bool,
+    ro: bool,
+    read_only: bool,
+) -> OpenSessionReq {
+    if !explicit && read_only {
+        return OpenSessionReq {
+            key: conn_session.to_owned(),
+            ro: true,
+            reuse: true,
+            ..OpenSessionReq::default()
+        };
+    }
+    OpenSessionReq {
+        key: if explicit { String::new() } else { session },
+        // A new session is always a child: it inherits the parent's settings and
+        // spends from its budget.
+        parent,
+        name,
+        ro,
+        reuse: !explicit,
+        ..OpenSessionReq::default()
     }
 }
 
@@ -782,5 +803,54 @@ mod tests {
         let close = hints(find("session_close"));
         assert_eq!(close.destructive_hint, Some(true));
         assert_eq!(find("history_ls").title.as_deref(), Some("history.ls"));
+    }
+
+    #[test]
+    fn read_only_implicit_session_open_reuses_conn_session() {
+        // Under `--project` (read_only=true), `session_open {}` or `session_open {"session": ...}`
+        // reuses `c.session` directly without spawning a new child session.
+        let req = open_session_req(
+            "mcp:123".to_owned(),
+            "kage://s/ro1",
+            String::new(),
+            String::new(),
+            false,
+            true,
+            true,
+        );
+        assert_eq!(req.key, "kage://s/ro1");
+        assert!(req.ro);
+        assert!(req.reuse);
+        assert!(req.parent.is_empty());
+
+        // Explicit `session_open {"name": "sub"}` under `--project` opens a ro child of `c.session`.
+        let req = open_session_req(
+            "mcp:123".to_owned(),
+            "kage://s/ro1",
+            "sub".to_owned(),
+            "kage://s/ro1".to_owned(),
+            true,
+            true,
+            true,
+        );
+        assert!(req.key.is_empty());
+        assert_eq!(req.parent, "kage://s/ro1");
+        assert_eq!(req.name, "sub");
+        assert!(req.ro);
+        assert!(!req.reuse);
+
+        // Normal (non-read-only) `session_open {}` reuses `session` directly.
+        let req = open_session_req(
+            "mcp:123".to_owned(),
+            "mcp:123",
+            String::new(),
+            String::new(),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(req.key, "mcp:123");
+        assert!(!req.ro);
+        assert!(req.reuse);
     }
 }

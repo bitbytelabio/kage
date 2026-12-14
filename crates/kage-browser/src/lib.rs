@@ -224,7 +224,7 @@ impl Engine {
         if let Some(url) = &o.proxy {
             let p = kage_shardx::parse_proxy(url).map_err(engine_err)?;
             if !p.username.is_empty() || !p.password.is_empty() {
-                let up = tokio::net::lookup_host((p.host.as_str(), p.port))
+                let up = tokio::net::lookup_host((p.connect_host(), p.port))
                     .await
                     .map_err(|e| Error::Engine(format!("proxy {}: {e}", p.host)))?
                     .next()
@@ -282,6 +282,7 @@ impl Engine {
         Ok(Running {
             _forwarder: forwarder,
             pid: session.pid,
+            headless: o.headless,
             ca_by_spki: o.ca_pem.is_some(),
             session: Mutex::new(Some(session)),
             cdp,
@@ -297,6 +298,8 @@ pub struct Running {
     /// Lives as long as the browser.
     _forwarder: Option<forward::TagForwarder>,
     pub pid: u32,
+    /// Started without a visible window (`StartOptions::headless`).
+    pub headless: bool,
     /// Kage's CA is trusted by the SPKI flag (`StartOptions::ca_pem` was set).
     pub ca_by_spki: bool,
     session: Mutex<Option<BrowserSession>>,
@@ -437,34 +440,51 @@ impl Running {
         if let Some(e) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
             return Err(Error::Page(format!("navigate {url}: {e}")));
         }
-        let (start, p0) = (tokio::time::Instant::now(), paused());
-        let loaded = loop {
-            let now = tokio::time::Instant::now();
-            let end = start + wait + paused().saturating_sub(p0);
-            // Checked here, not only on a timeout: unrelated events may never let one fire.
-            if now >= end {
-                break false;
-            }
-            // A paused job moves `end` as fast as the clock: wait at least PAUSED_POLL, then
-            // re-read it.
-            match tokio::time::timeout_at(end.max(now + cdp::PAUSED_POLL), ev.recv()).await {
-                Ok(Ok(e))
-                    if e.method == "Page.loadEventFired"
-                        && e.session_id.as_deref() == Some(sid) =>
-                {
-                    break true;
+        let is_download = nav.get("isDownload").and_then(Value::as_bool) == Some(true);
+        let loaded = if is_download {
+            false
+        } else if nav.get("loaderId").and_then(Value::as_str).is_none()
+            && self
+                .eval_session(sid, "document.readyState")
+                .await
+                .ok()
+                .as_ref()
+                .and_then(Value::as_str)
+                == Some("complete")
+        {
+            true
+        } else {
+            let (start, p0) = (tokio::time::Instant::now(), paused());
+            loop {
+                let now = tokio::time::Instant::now();
+                let end = start + wait + paused().saturating_sub(p0);
+                // Checked here, not only on a timeout: unrelated events may never let one fire.
+                if now >= end {
+                    break false;
                 }
-                Ok(Ok(_)) => {}
-                // A busy page overflowed the event buffer, maybe past the load event: ask.
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                    let state = self.eval_session(sid, "document.readyState").await.ok();
-                    if state.as_ref().and_then(Value::as_str) == Some("complete") {
+                // A paused job moves `end` as fast as the clock: wait at least PAUSED_POLL, then
+                // re-read it.
+                match tokio::time::timeout_at(end.max(now + cdp::PAUSED_POLL), ev.recv()).await {
+                    Ok(Ok(e))
+                        if matches!(
+                            e.method.as_str(),
+                            "Page.loadEventFired" | "Page.navigatedWithinDocument"
+                        ) && e.session_id.as_deref() == Some(sid) =>
+                    {
                         break true;
                     }
+                    Ok(Ok(_)) => {}
+                    // A busy page overflowed the event buffer, maybe past the load event: ask.
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                        let state = self.eval_session(sid, "document.readyState").await.ok();
+                        if state.as_ref().and_then(Value::as_str) == Some("complete") {
+                            break true;
+                        }
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break false,
+                    // Timed out: the loop head decides (a pause meanwhile moved `end`).
+                    Err(_) => {}
                 }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break false,
-                // Timed out: the loop head decides (a pause meanwhile moved `end`).
-                Err(_) => {}
             }
         };
         let href = self
@@ -475,7 +495,12 @@ impl Running {
             .eval_session(sid, "document.title")
             .await
             .unwrap_or(Value::Null);
-        Ok(json!({"url": href, "title": title, "loaded": loaded, "frame": nav["frameId"]}))
+        let mut out =
+            json!({"url": href, "title": title, "loaded": loaded, "frame": nav["frameId"]});
+        if is_download {
+            out["download"] = json!(true);
+        }
+        Ok(out)
     }
 
     /// Evaluates JS in the driven page (promises awaited, value returned by value).
@@ -641,7 +666,7 @@ mod tests {
                                 .await
                                 .expect("send");
                         }
-                        json!({"frameId": "F"})
+                        json!({"frameId": "F", "loaderId": "L1"})
                     }
                     "Runtime.evaluate" => json!({"result": {"value": "complete"}}),
                     _ => json!({}),
@@ -710,6 +735,7 @@ mod tests {
         Running {
             _forwarder: None,
             pid: 0,
+            headless: false,
             ca_by_spki: false,
             session: Mutex::new(None),
             cdp: Arc::new(cdp),
@@ -767,5 +793,144 @@ mod tests {
             Fingerprint::of(&phone).mobile,
             "client_hints.mobile is true"
         );
+    }
+
+    #[cfg(unix)]
+    async fn pipe_running<F>(headless: bool, mut handle: F) -> Running
+    where
+        F: FnMut(&Value) -> (Value, Vec<Value>) + Send + 'static,
+    {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        use tokio::net::unix::pipe;
+
+        let (to_r, to_w) = std::io::pipe().expect("pipe");
+        let (from_r, from_w) = std::io::pipe().expect("pipe");
+        let cdp = CdpClient::from_pipe(to_w.into(), from_r.into()).expect("cdp");
+        let mut rx =
+            tokio::io::BufReader::new(pipe::Receiver::from_owned_fd(to_r.into()).expect("rx"));
+        let mut tx = pipe::Sender::from_owned_fd(from_w.into()).expect("tx");
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match rx.read_until(0, &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if buf.last() == Some(&0) {
+                            buf.pop();
+                        }
+                        let req: Value = serde_json::from_slice(&buf).expect("req json");
+                        let (reply, events) = handle(&req);
+                        if tx.write_all(reply.to_string().as_bytes()).await.is_err()
+                            || tx.write_all(&[0]).await.is_err()
+                        {
+                            break;
+                        }
+                        for ev in events {
+                            if tx.write_all(ev.to_string().as_bytes()).await.is_err()
+                                || tx.write_all(&[0]).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Running {
+            _forwarder: None,
+            pid: 0,
+            headless,
+            ca_by_spki: false,
+            session: Mutex::new(None),
+            cdp: Arc::new(cdp),
+            page: Mutex::new(None),
+            sessions: Mutex::new(HashMap::new()),
+            authenticators: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn goto_returns_promptly_on_download_navigation() {
+        let r = pipe_running(true, |req| {
+            let res = match req["method"].as_str().unwrap_or_default() {
+                "Page.navigate" => json!({"frameId": "F", "isDownload": true}),
+                "Runtime.evaluate" => match req["params"]["expression"].as_str() {
+                    Some("location.href") => json!({"result": {"value": "https://t.test/prev"}}),
+                    Some("document.title") => json!({"result": {"value": "Prev"}}),
+                    _ => json!({"result": {"value": "complete"}}),
+                },
+                _ => json!({}),
+            };
+            (json!({"id": req["id"], "result": res}), vec![])
+        })
+        .await;
+        assert!(r.headless);
+        let started = tokio::time::Instant::now();
+        let out = r
+            .goto_session("S2", "https://t.test/file.zip", Duration::from_secs(5))
+            .await
+            .expect("goto");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(out["loaded"], false, "{out}");
+        assert_eq!(out["download"], true, "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn goto_skips_wait_for_same_document_navigation_when_complete() {
+        let r = pipe_running(false, |req| {
+            let res = match req["method"].as_str().unwrap_or_default() {
+                // Same-document hash navigation: no loaderId, no Page.loadEventFired.
+                "Page.navigate" => json!({"frameId": "F"}),
+                "Runtime.evaluate" => match req["params"]["expression"].as_str() {
+                    Some("document.readyState") => json!({"result": {"value": "complete"}}),
+                    Some("location.href") => json!({"result": {"value": "https://t.test/#/p2"}}),
+                    Some("document.title") => json!({"result": {"value": "SPA"}}),
+                    _ => json!({"result": {"value": Value::Null}}),
+                },
+                _ => json!({}),
+            };
+            (json!({"id": req["id"], "result": res}), vec![])
+        })
+        .await;
+        assert!(!r.headless);
+        let started = tokio::time::Instant::now();
+        let out = r
+            .goto_session("S2", "https://t.test/#/p2", Duration::from_secs(5))
+            .await
+            .expect("goto");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(out["loaded"], true, "{out}");
+        assert!(out.get("download").is_none(), "{out}");
+        assert_eq!(out["url"], "https://t.test/#/p2");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn goto_completes_on_navigated_within_document_event() {
+        let r = pipe_running(false, |req| match req["method"].as_str().unwrap_or_default() {
+            "Page.navigate" => (
+                json!({"id": req["id"], "result": {"frameId": "F", "loaderId": "L1"}}),
+                vec![
+                    json!({"method": "Page.navigatedWithinDocument", "params": {"url": "https://other/"}, "sessionId": "S-other"}),
+                    json!({"method": "Page.navigatedWithinDocument", "params": {"url": "https://t.test/#/next"}, "sessionId": "S2"}),
+                ],
+            ),
+            "Runtime.evaluate" => (
+                json!({"id": req["id"], "result": {"result": {"value": "https://t.test/#/next"}}}),
+                vec![],
+            ),
+            _ => (json!({"id": req["id"], "result": {}}), vec![]),
+        })
+        .await;
+        let started = tokio::time::Instant::now();
+        let out = r
+            .goto_session("S2", "https://t.test/#/next", Duration::from_secs(5))
+            .await
+            .expect("goto");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(out["loaded"], true, "{out}");
     }
 }

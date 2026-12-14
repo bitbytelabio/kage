@@ -29,7 +29,7 @@ use super::{
     grid::{self, Grid, GridRow},
     history::{
         filter::{self, FilterSettings, STATUSES},
-        table::{Col, HistoryPane, RhaiStatus, sender},
+        table::{Col, HistoryPane, RhaiStatus, ServerQuery, sender},
     },
     httpx,
     live::ScopeInfo,
@@ -53,6 +53,10 @@ const TABS: [&str; 4] = [
 const MAX_TIMEOUT_SECS: u64 = 365 * 86_400;
 /// `ws.messages` rows per request (kaged's maximum); scrolling loads the next page.
 const WS_ROWS_PER_REQUEST: usize = 1000;
+/// Filtered `ws.messages` pages fetched automatically per trigger (manual "Load more" resets).
+const WS_AUTO_PAGES: u8 = 10;
+/// Stop auto-paging filtered `ws.messages` once this many matching rows are shown.
+const WS_MIN_FILTERED_ROWS: usize = 50;
 /// `ws.ls --all` sockets per page.
 const WS_SOCKETS_PER_PAGE: usize = 200;
 const HELD_TIME_COL: usize = 1;
@@ -295,11 +299,28 @@ fn rules_summary(p: &InterceptPrefs) -> String {
     }
     if p.ws_rules.is_some() {
         parts.push("ws: custom".to_owned());
+    } else if !p.ws_dir.is_empty() {
+        parts.push(format!("ws: {}", p.ws_dir));
     }
     if parts.is_empty() {
         "Rules: none".to_owned()
     } else {
         format!("Rules: {}", parts.join(" · "))
+    }
+}
+
+/// Resets the selected Intercept rules tab (`0` requests, `1` responses, `2` WebSockets).
+fn clear_rules_tab(p: &mut InterceptPrefs, tab: usize) {
+    match tab {
+        1 => p.response_rules = None,
+        2 => {
+            p.ws_rules = None;
+            p.ws_dir.clear();
+        }
+        _ => {
+            p.set_request_rules(InterceptRules::default());
+            p.timeout_secs = 0;
+        }
     }
 }
 
@@ -547,6 +568,42 @@ fn merge_sockets(old: Vec<Socket>, fresh: Vec<Socket>) -> Vec<Socket> {
     out
 }
 
+/// Whether `refresh_sockets` may merge the new first page with previously loaded older pages.
+fn should_merge_sockets(
+    loaded_args: Option<&Value>,
+    args: &Value,
+    live_only: bool,
+    loaded_len: usize,
+) -> bool {
+    loaded_args == Some(args) && !live_only && loaded_len > WS_SOCKETS_PER_PAGE
+}
+
+/// Whether `load_messages` should automatically fetch the next `ws.messages` page.
+fn should_auto_page_ws(more: bool, filtered: bool, shown: usize, auto_calls: u8) -> bool {
+    more && filtered && shown < WS_MIN_FILTERED_ROWS && auto_calls < WS_AUTO_PAGES
+}
+
+/// The Repeater handoff for a socket row: HTTP exchange for SSE streams, WebSocket otherwise.
+fn socket_handoff(id: &str, url: &str, kind: &str) -> Handoff {
+    if kind == "sse" {
+        Handoff::Exchange {
+            id: id.to_owned(),
+            url: url.to_owned(),
+        }
+    } else {
+        Handoff::WebSocket(WsHandoff {
+            id: id.to_owned(),
+            url: url.to_owned(),
+            seq: None,
+        })
+    }
+}
+
+/// Whether a message row may be handed off to WebSocket Repeater / Intruder.
+fn msg_allows_ws_handoff(socket_kind: Option<&str>, msg: &WsMsg) -> bool {
+    socket_kind != Some("sse") && msg.dir != "meta" && msg.kind != "event"
+}
+
 /// The recording-limit note of a `meta` row (`{dropped_messages, dropped_bytes}`).
 fn meta_note(data: &str) -> Option<String> {
     let v: Value = serde_json::from_str(data).ok()?;
@@ -617,8 +674,6 @@ pub(super) struct ProxyView {
     icpt_debounce: Debounce,
     /// Intercept calls waiting for the one in flight (`icpt_task`), run in order.
     icpt_queue: VecDeque<(&'static str, Value)>,
-    /// A queued call forwarded or dropped an item: the next held item shows afterwards.
-    icpt_released: bool,
     /// The `icpt.on` sources Intercept holds (tags, `profile-*`, `""` for untagged).
     icpt_sources: BTreeSet<String>,
     default_browser: String,
@@ -631,6 +686,8 @@ pub(super) struct ProxyView {
     ws_sockets: Vec<Socket>,
     /// The `ws.ls` cursor of the sockets not loaded yet.
     ws_socket_next: Option<String>,
+    /// The `ws.ls` first-page filter args `ws_sockets` was loaded with.
+    ws_sockets_args: Option<Value>,
     ws_sockets_more_task: Option<Task<()>>,
     ws_filter_debounce: Debounce,
     ws_table: Entity<TableState<Grid>>,
@@ -646,6 +703,10 @@ pub(super) struct ProxyView {
     ws_loaded: i64,
     /// kaged had rows past `ws_loaded` when the last page came back.
     ws_more: bool,
+    /// Filtered `ws.messages` pages fetched automatically without user paging.
+    ws_auto_calls: u8,
+    /// Cumulative Rhai filter runtime/timeout errors across loaded `ws.messages` pages.
+    ws_filter_errors: u32,
     /// The message grid may load its next page (scrolled to the end).
     ws_more_flag: Rc<std::cell::Cell<bool>>,
     ws_msg_table: Entity<TableState<Grid>>,
@@ -831,23 +892,24 @@ impl ProxyView {
                 let Some(socket) = view.ws_sockets.get(key) else {
                     return menu;
                 };
-                let (id, url, live) = (socket.id().to_owned(), socket.url.clone(), socket.live);
-                let handoff = WsHandoff {
-                    id: id.clone(),
-                    url: url.clone(),
-                    seq: None,
-                };
+                let (id, url, live, sse) = (
+                    socket.id().to_owned(),
+                    socket.url.clone(),
+                    socket.live,
+                    socket.kind == "sse",
+                );
+                let handoff = socket_handoff(&id, &url, &socket.kind);
                 let weak = ws_view.clone();
                 let close = ws_view.clone();
                 let menu = menu.item(PopupMenuItem::new("Send to Repeater").on_click(
                     move |_, _, cx| {
-                        let handoff = Handoff::WebSocket(handoff.clone());
+                        let handoff = handoff.clone();
                         let _ = weak.update(cx, |_, cx| {
                             cx.emit(ToolEvent::SendTo(Tool::Repeater, handoff))
                         });
                     },
                 ));
-                let menu = if live {
+                let menu = if live && !sse {
                     menu.item(PopupMenuItem::new("Close connection").on_click(
                         move |_, window, cx| {
                             let id = id.clone();
@@ -885,37 +947,39 @@ impl ProxyView {
                 let (Some(m), Some(id)) = (view.ws_msgs.get(key), view.ws_selected.clone()) else {
                     return menu;
                 };
-                let url = view
-                    .ws_sockets
-                    .iter()
-                    .find(|s| s.id() == id)
-                    .map(|s| s.url.clone())
-                    .unwrap_or_default();
-                let handoff = WsHandoff {
-                    id,
-                    url,
-                    seq: Some(m.seq),
-                };
+                let socket = view.ws_sockets.iter().find(|s| s.id() == id);
+                let url = socket.map(|s| s.url.clone()).unwrap_or_default();
+                let can_ws_handoff = msg_allows_ws_handoff(socket.map(|s| s.kind.as_str()), m);
                 let data = m.data.clone();
-                let send = |tool: Tool, label: &'static str| {
-                    let (weak, handoff) = (msg_view.clone(), handoff.clone());
-                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                        let handoff = Handoff::WebSocket(handoff.clone());
-                        let _ = weak.update(cx, |_, cx| cx.emit(ToolEvent::SendTo(tool, handoff)));
-                    })
-                };
-                menu.item(send(Tool::Repeater, "Send to Repeater"))
-                    .item(send(Tool::Intruder, "Send to Intruder"))
-                    .item(
-                        PopupMenuItem::new(if m.clipped {
-                            "Copy message preview"
-                        } else {
-                            "Copy message"
+                let mut menu = menu;
+                if can_ws_handoff {
+                    let handoff = WsHandoff {
+                        id,
+                        url,
+                        seq: Some(m.seq),
+                    };
+                    let send = |tool: Tool, label: &'static str| {
+                        let (weak, handoff) = (msg_view.clone(), handoff.clone());
+                        PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            let handoff = Handoff::WebSocket(handoff.clone());
+                            let _ =
+                                weak.update(cx, |_, cx| cx.emit(ToolEvent::SendTo(tool, handoff)));
                         })
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(data.clone()))
-                        }),
-                    )
+                    };
+                    menu = menu
+                        .item(send(Tool::Repeater, "Send to Repeater"))
+                        .item(send(Tool::Intruder, "Send to Intruder"));
+                }
+                menu.item(
+                    PopupMenuItem::new(if m.clipped {
+                        "Copy message preview"
+                    } else {
+                        "Copy message"
+                    })
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(data.clone()))
+                    }),
+                )
             })),
             window,
             cx,
@@ -925,7 +989,10 @@ impl ProxyView {
             *t.delegate_mut() = d.paged(
                 ws_more_flag.clone(),
                 Rc::new(move |window, cx| {
-                    let _ = more_view.update(cx, |v, cx| v.load_messages(window, cx));
+                    let _ = more_view.update(cx, |v, cx| {
+                        v.ws_auto_calls = 0;
+                        v.load_messages(window, cx);
+                    });
                 }),
             );
         });
@@ -1017,7 +1084,10 @@ impl ProxyView {
                             window,
                             cx,
                             300,
-                            |view: &mut Self, window, cx| view.refresh_sockets(window, cx),
+                            |view: &mut Self, window, cx| {
+                                view.reset_sockets();
+                                view.refresh_sockets(window, cx);
+                            },
                         );
                     }
                 },
@@ -1095,7 +1165,7 @@ impl ProxyView {
                     {
                         let id = held.id;
                         if view.held_item.as_ref().map(|i| i.id) != Some(id) {
-                            view.select_held(id, window, cx);
+                            view.select_held(id, true, window, cx);
                         }
                     }
                 },
@@ -1168,7 +1238,6 @@ impl ProxyView {
             icpt_error: None,
             icpt_debounce: Debounce::default(),
             icpt_queue: VecDeque::new(),
-            icpt_released: false,
             icpt_sources,
             default_browser,
             profiles: Vec::new(),
@@ -1176,6 +1245,7 @@ impl ProxyView {
             profiles_debounce: Debounce::default(),
             ws_sockets: Vec::new(),
             ws_socket_next: None,
+            ws_sockets_args: None,
             ws_sockets_more_task: None,
             ws_filter_debounce: Debounce::default(),
             ws_table,
@@ -1188,6 +1258,8 @@ impl ProxyView {
             ws_msgs: Vec::new(),
             ws_loaded: 0,
             ws_more: false,
+            ws_auto_calls: 0,
+            ws_filter_errors: 0,
             ws_more_flag,
             ws_msg_table,
             ws_dir: 0,
@@ -1223,20 +1295,16 @@ impl ProxyView {
             Ok(f) => {
                 self.filter_error = None;
                 // kaged's search matches what this window lists: proxy traffic only.
-                let server = self.all_history.then(|| {
-                    (
-                        filter::combine(
-                            &format!("{} origin:proxy", self.settings.query()),
-                            &needle,
-                        ),
-                        self.settings.text_opts(),
-                        self.settings.in_scope,
-                        if self.settings.in_scope {
-                            self.scope_rev
-                        } else {
-                            0
-                        },
-                    )
+                let server = self.all_history.then(|| ServerQuery {
+                    q: filter::combine(&format!("{} origin:proxy", self.settings.query()), &needle),
+                    opts: self.settings.text_opts(),
+                    scope_in: self.settings.in_scope,
+                    scope_rev: if self.settings.in_scope {
+                        self.scope_rev
+                    } else {
+                        0
+                    },
+                    since: None,
                 });
                 self.pane.update(cx, |p, cx| {
                     p.set_filter(f.and_gate(|r| r.o == "proxy"), cx);
@@ -1467,6 +1535,12 @@ impl ProxyView {
         cx: &mut Context<Self>,
     ) {
         self.ws_kind = 1;
+        self.ws_live_only = false;
+        fill(&self.ws_socket_filter, "", window, cx);
+        self.ws_filter_debounce.cancel();
+        self.ws_dir = 0;
+        self.ws_type = 0;
+        self.reset_sockets();
         self.show_tab(WEBSOCKETS, window, cx);
         self.select_socket(id.to_owned(), window, cx);
     }
@@ -1495,6 +1569,7 @@ impl ProxyView {
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The filter settings are global; only the search text goes.
         fill(&self.filter, "", window, cx);
+        self.filter_debounce.cancel();
         self.filter_open = false;
         self.scope = None;
         // "All history" belongs to the project it searched.
@@ -1511,9 +1586,9 @@ impl ProxyView {
         self.held.clear();
         self.held_item = None;
         self.held_original.clear();
+        fill(&self.held_note, "", window, cx);
         self.icpt_task = None;
         self.icpt_queue.clear();
-        self.icpt_released = false;
         self.held_list_task = None;
         self.held_load = None;
         self.held_send = None;
@@ -1525,9 +1600,8 @@ impl ProxyView {
         self.held_editor
             .update(cx, |e, cx| e.set_text("", window, cx));
         self.update_held_table(cx);
-        self.ws_sockets.clear();
-        self.ws_socket_next = None;
-        self.ws_sockets_more_task = None;
+        self.ws_filter_debounce.cancel();
+        self.reset_sockets();
         self.ws_selected = None;
         self.ws_task = None;
         self.ws_detail_task = None;
@@ -1589,10 +1663,12 @@ impl ProxyView {
                             view.held_item = None;
                             view.held_original.clear();
                             match view.held.first().map(|h| h.id) {
-                                Some(id) => view.select_held(id, window, cx),
-                                None => view
-                                    .held_editor
-                                    .update(cx, |e, cx| e.set_text("", window, cx)),
+                                Some(id) => view.select_held(id, false, window, cx),
+                                None => {
+                                    fill(&view.held_note, "", window, cx);
+                                    view.held_editor
+                                        .update(cx, |e, cx| e.set_text("", window, cx));
+                                }
                             }
                         }
                     }
@@ -1806,14 +1882,7 @@ impl ProxyView {
     /// The rules panel's Reset: the selected tab's default rules (Responses and WebSockets
     /// follow the request rules again).
     fn reset_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.rules_tab {
-            1 => self.intercept.response_rules = None,
-            2 => self.intercept.ws_rules = None,
-            _ => {
-                self.intercept.set_request_rules(InterceptRules::default());
-                self.intercept.timeout_secs = 0;
-            }
-        }
+        clear_rules_tab(&mut self.intercept, self.rules_tab);
         self.icpt_error = None;
         self.fill_rules(window, cx);
         self.apply_settings(None, window, cx);
@@ -1862,7 +1931,13 @@ impl ProxyView {
         });
     }
 
-    fn select_held(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_held(
+        &mut self,
+        id: u64,
+        clear_error: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.held_item = Some(HeldItem {
             id,
             ..HeldItem::default()
@@ -1905,7 +1980,9 @@ impl ProxyView {
                         view.held_original = text;
                         fill(&view.held_note, item.note.clone(), window, cx);
                         view.held_item = Some(item);
-                        view.icpt_error = None;
+                        if clear_error {
+                            view.icpt_error = None;
+                        }
                     }
                     Err(e) => {
                         // No placeholder: selecting the row again retries.
@@ -2167,7 +2244,7 @@ impl ProxyView {
     /// Selects held item `id` and puts the cursor in its note.
     fn edit_held_note(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.held_item.as_ref().map(|i| i.id) != Some(id) {
-            self.select_held(id, window, cx);
+            self.select_held(id, true, window, cx);
         }
         self.held_note.update(cx, |s, cx| s.focus(window, cx));
     }
@@ -2187,16 +2264,9 @@ impl ProxyView {
 
     fn icpt_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((f, args)) = self.icpt_queue.pop_front() else {
-            if std::mem::take(&mut self.icpt_released) {
-                self.held_item = None;
-            }
             self.refresh_held(window, cx);
             return;
         };
-        self.icpt_released |= matches!(
-            f,
-            "icpt.fwd" | "icpt.drop" | "icpt.fwd_all" | "icpt.drop_all"
-        );
         self.icpt_error = None;
         self.icpt_task = Some(shared::request(
             window,
@@ -2210,9 +2280,6 @@ impl ProxyView {
                     Ok(_) => view.icpt_next(window, cx),
                     Err(e) => {
                         view.icpt_queue.clear();
-                        if std::mem::take(&mut view.icpt_released) {
-                            view.held_item = None;
-                        }
                         view.icpt_error = Some(e);
                         view.refresh_held(window, cx);
                     }
@@ -2961,7 +3028,15 @@ impl ProxyView {
         args
     }
 
-    /// Reads the newest page of sockets again (older pages loaded stay).
+    /// Drops loaded socket pages when socket-list filters or project change.
+    fn reset_sockets(&mut self) {
+        self.ws_sockets.clear();
+        self.ws_socket_next = None;
+        self.ws_sockets_more_task = None;
+        self.ws_sockets_args = None;
+    }
+
+    /// Reads the newest page of sockets again (older pages loaded stay when filters match).
     fn refresh_sockets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let args = self.socket_args(None, cx);
         self.ws_task = Some(shared::request(
@@ -2978,14 +3053,20 @@ impl ProxyView {
                 }
                 match result {
                     Ok(page) => {
-                        let older_loaded = view.ws_sockets.len() > WS_SOCKETS_PER_PAGE;
+                        let merge = should_merge_sockets(
+                            view.ws_sockets_args.as_ref(),
+                            &args,
+                            view.ws_live_only,
+                            view.ws_sockets.len(),
+                        );
                         let old = std::mem::take(&mut view.ws_sockets);
-                        view.ws_sockets = if older_loaded {
+                        view.ws_sockets = if merge {
                             merge_sockets(old, page.items)
                         } else {
                             view.ws_socket_next = page.meta.next;
                             page.items
                         };
+                        view.ws_sockets_args = Some(args);
                         view.ws_error = None;
                     }
                     Err(e) => view.ws_error = Some(e),
@@ -3120,6 +3201,8 @@ impl ProxyView {
         self.ws_msgs.clear();
         self.ws_loaded = 0;
         self.ws_more = false;
+        self.ws_auto_calls = 0;
+        self.ws_filter_errors = 0;
         self.ws_more_flag.set(false);
         self.ws_msg_selected = None;
         self.ws_msgs_task = None;
@@ -3181,7 +3264,7 @@ impl ProxyView {
             false,
             "ws.messages",
             args,
-            move |view: &mut Self, result: Result<WsPage, String>, _, cx| {
+            move |view: &mut Self, result: Result<WsPage, String>, window, cx| {
                 if view.ws_selected.as_ref() != Some(&id) || view.ws_loaded != offset {
                     return;
                 }
@@ -3191,21 +3274,37 @@ impl ProxyView {
                         // `next` is a row offset: filtered pages may hold fewer items.
                         let next = page.meta.next.filter(|&n| n > offset);
                         view.ws_more = next.is_some();
+                        view.ws_more_flag.set(view.ws_more);
                         let read = if page.meta.scanned > 0 {
                             page.meta.scanned
                         } else {
                             i64::try_from(page.items.len()).unwrap_or(0)
                         };
                         view.ws_loaded = next.unwrap_or(offset + read);
+                        view.ws_filter_errors =
+                            view.ws_filter_errors.saturating_add(page.meta.errors);
                         view.ws_msgs.extend(page.items);
                         view.ws_error = None;
                         view.rebuild_messages(cx);
+                        if should_auto_page_ws(
+                            view.ws_more,
+                            view.ws_filtered(cx),
+                            view.ws_msgs.len(),
+                            view.ws_auto_calls,
+                        ) {
+                            view.ws_auto_calls = view.ws_auto_calls.saturating_add(1);
+                            view.load_messages(window, cx);
+                        }
                     }
-                    Err(e) => view.ws_error = Some(e),
+                    Err(e) => {
+                        view.ws_error = Some(e);
+                        view.ws_more_flag.set(view.ws_more);
+                        cx.notify();
+                    }
                 }
-                view.ws_more_flag.set(view.ws_more);
             },
         ));
+        cx.notify();
     }
 
     /// The messages grid over `ws_msgs` (keys index `ws_msgs`); kaged applied the filters.
@@ -3366,10 +3465,35 @@ impl ProxyView {
                             })),
                     )
                     .child(div().flex_1())
-                    .child(widgets::label(count, cx)),
+                    .child(widgets::label(count, cx))
+                    .when(self.ws_more, |el| {
+                        el.child(
+                            widgets::button("ws-more-msgs", "Load more", cx)
+                                .ghost()
+                                .disabled(self.ws_msgs_task.is_some())
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.ws_auto_calls = 0;
+                                    view.load_messages(window, cx);
+                                })),
+                        )
+                    }),
             )
             .when_some(self.ws_error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
+            })
+            .when(self.ws_filter_errors > 0, |el| {
+                el.child(widgets::banner(
+                    format!(
+                        "Rhai filter errored or timed out on {} {}",
+                        self.ws_filter_errors,
+                        if self.ws_filter_errors == 1 {
+                            "message"
+                        } else {
+                            "messages"
+                        },
+                    ),
+                    t.warning,
+                ))
             })
             .child(
                 div()
@@ -3382,10 +3506,21 @@ impl ProxyView {
                             cx,
                         )
                         .into_any_element()
-                    } else if self.ws_msgs.is_empty() && self.ws_msgs_task.is_none() {
+                    } else if self.ws_msgs.is_empty()
+                        && self.ws_msgs_task.is_none()
+                        && !self.ws_more
+                    {
                         widgets::empty(
                             "No messages recorded",
                             "Messages of this WebSocket appear here as the proxy relays them.",
+                            cx,
+                        )
+                        .into_any_element()
+                    } else if self.ws_msgs.is_empty() && self.ws_msgs_task.is_none() && self.ws_more
+                    {
+                        widgets::empty(
+                            "No matches yet",
+                            "Click Load more to search later messages.",
                             cx,
                         )
                         .into_any_element()
@@ -3509,6 +3644,7 @@ impl ProxyView {
                                                 cx,
                                                 |view, i, window, cx| {
                                                     view.ws_kind = i;
+                                                    view.reset_sockets();
                                                     view.refresh_sockets(window, cx);
                                                 },
                                             ))
@@ -3519,6 +3655,7 @@ impl ProxyView {
                                                     .on_click(cx.listener(
                                                         |view, on: &bool, window, cx| {
                                                             view.ws_live_only = *on;
+                                                            view.reset_sockets();
                                                             view.refresh_sockets(window, cx);
                                                         },
                                                     )),
@@ -3947,5 +4084,122 @@ mod tests {
             hold_sources(&listed, "work"),
             BTreeSet::from(["x".to_owned()])
         );
+    }
+
+    #[test]
+    fn ws_rules_reset_clears_ws_dir_and_summary_displays_it() {
+        let mut p = InterceptPrefs {
+            ws_dir: "c2s".into(),
+            ..InterceptPrefs::default()
+        };
+        assert_eq!(rules_summary(&p), "Rules: ws: c2s");
+        clear_rules_tab(&mut p, 2);
+        assert!(p.ws_dir.is_empty());
+        assert!(p.ws_rules.is_none());
+        assert_eq!(rules_summary(&p), "Rules: none");
+
+        let mut custom = InterceptPrefs {
+            ws_dir: "s2c".into(),
+            ws_rules: Some(InterceptRules {
+                hosts: vec!["a.test".into()],
+                ws_dir: "c2s".into(),
+                ..InterceptRules::default()
+            }),
+            ..InterceptPrefs::default()
+        };
+        assert_eq!(rules_summary(&custom), "Rules: ws: custom");
+        clear_rules_tab(&mut custom, 2);
+        assert!(custom.ws_rules.is_none());
+        assert!(custom.ws_dir.is_empty());
+        assert_eq!(rules_summary(&custom), "Rules: none");
+    }
+
+    #[test]
+    fn ws_socket_merge_requires_same_args_not_live_only_and_extra_pages() {
+        let a = json!({"all": true, "limit": 200, "kind": "ws"});
+        let b = json!({"all": true, "limit": 200, "kind": "sse"});
+        assert!(should_merge_sockets(
+            Some(&a),
+            &a,
+            false,
+            WS_SOCKETS_PER_PAGE + 1
+        ));
+        assert!(!should_merge_sockets(
+            None,
+            &a,
+            false,
+            WS_SOCKETS_PER_PAGE + 1
+        ));
+        assert!(!should_merge_sockets(
+            Some(&a),
+            &b,
+            false,
+            WS_SOCKETS_PER_PAGE + 1
+        ));
+        assert!(!should_merge_sockets(
+            Some(&a),
+            &a,
+            true,
+            WS_SOCKETS_PER_PAGE + 1
+        ));
+        assert!(!should_merge_sockets(
+            Some(&a),
+            &a,
+            false,
+            WS_SOCKETS_PER_PAGE
+        ));
+    }
+
+    #[test]
+    fn ws_auto_paging_respects_filter_rows_and_page_budget() {
+        assert!(should_auto_page_ws(true, true, 0, 0));
+        assert!(should_auto_page_ws(
+            true,
+            true,
+            WS_MIN_FILTERED_ROWS - 1,
+            WS_AUTO_PAGES - 1
+        ));
+        assert!(!should_auto_page_ws(false, true, 0, 0));
+        assert!(!should_auto_page_ws(true, false, 0, 0));
+        assert!(!should_auto_page_ws(true, true, WS_MIN_FILTERED_ROWS, 0));
+        assert!(!should_auto_page_ws(true, true, 0, WS_AUTO_PAGES));
+    }
+
+    #[test]
+    fn sse_and_meta_rows_never_emit_ws_handoffs() {
+        assert_eq!(
+            socket_handoff("1-2", "https://a.test/events", "sse"),
+            Handoff::Exchange {
+                id: "1-2".into(),
+                url: "https://a.test/events".into(),
+            }
+        );
+        assert_eq!(
+            socket_handoff("1-3", "wss://a.test/ws", "ws"),
+            Handoff::WebSocket(WsHandoff {
+                id: "1-3".into(),
+                url: "wss://a.test/ws".into(),
+                seq: None,
+            })
+        );
+        let ws_text = WsMsg {
+            dir: "c2s".into(),
+            kind: "text".into(),
+            ..WsMsg::default()
+        };
+        let meta = WsMsg {
+            dir: "meta".into(),
+            kind: "meta".into(),
+            ..WsMsg::default()
+        };
+        let sse_event = WsMsg {
+            dir: "s2c".into(),
+            kind: "event".into(),
+            ..WsMsg::default()
+        };
+        assert!(msg_allows_ws_handoff(Some("ws"), &ws_text));
+        assert!(!msg_allows_ws_handoff(Some("sse"), &ws_text));
+        assert!(!msg_allows_ws_handoff(Some("ws"), &meta));
+        assert!(!msg_allows_ws_handoff(None, &sse_event));
     }
 }

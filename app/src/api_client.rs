@@ -450,6 +450,7 @@ impl GrpcClient {
                         .expanded(true)
                 })
                 .collect();
+            view.tree_pick = None;
             view.tree.update(cx, |t, cx| t.set_items(items, cx));
             view.summary = Some(format!(
                 "{} services · {} methods{}",
@@ -559,6 +560,10 @@ impl GrpcClient {
             cx,
             "Use",
             |view: &mut Self, path, window, cx| {
+                view.stage_task = None;
+                let Some(path) = path else {
+                    return;
+                };
                 let shared = cx.global::<shared::Shared>();
                 let Some(data) = shared.data.clone() else {
                     view.error = Some("Open a project first.".into());
@@ -1250,6 +1255,10 @@ impl GraphqlClient {
             window,
             cx,
             |view, v, window, cx| {
+                view.error = v["error"]
+                    .as_str()
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_owned);
                 view.show_sdl(v["sdl"].as_str().unwrap_or_default().to_owned(), window, cx);
                 view.summary = Some(format!(
                     "{} fields · {} requests · complete={}",
@@ -1283,6 +1292,10 @@ impl GraphqlClient {
             cx,
             "Use",
             |view: &mut Self, path, window, cx| {
+                view.stage_task = None;
+                let Some(path) = path else {
+                    return;
+                };
                 let shared = cx.global::<shared::Shared>();
                 let Some(data) = shared.data.clone() else {
                     view.error = Some("Open a project first.".into());

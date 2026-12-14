@@ -29,17 +29,59 @@ use super::{
     widgets,
 };
 
-/// The arguments of `rewrite.test`: the rule, the exchange it runs on, and for a
-/// `ws_message` rule `(seq, message, from_server)`: a recorded message, else the typed one.
+/// Whether `rule`'s actions still hold a `rewrite.ls` redacted placeholder (`<sensitive>` or
+/// a `respond` action's `<N bytes>`).
+fn has_placeholder(rule: &Value) -> bool {
+    rule["actions"].as_array().is_some_and(|actions| {
+        actions.iter().any(|a| {
+            let Some(value) = a["value"].as_str() else {
+                return false;
+            };
+            value == "<sensitive>"
+                || (a["type"].as_str() == Some("respond")
+                    && value
+                        .strip_prefix('<')
+                        .and_then(|v| v.strip_suffix(" bytes>"))
+                        .is_some_and(|n| n.parse::<usize>().is_ok()))
+        })
+    })
+}
+
+/// Parses the optional WebSocket `Seq` input: empty → `Ok(None)`, integer → `Ok(Some(n))`,
+/// non-numeric → `Err`.
+fn parse_test_seq(raw: &str) -> Result<Option<i64>, String> {
+    match raw.trim() {
+        "" => Ok(None),
+        seq => seq
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| "Seq must be a whole number".into()),
+    }
+}
+
+/// The arguments of `rewrite.test`: the stored `id` when `rule` holds a redacted placeholder,
+/// else the inline `rule`; the exchange it runs on; and for a `ws_message` rule
+/// `(seq, message, from_server)`: a recorded message, else the typed one.
 fn test_args(
     rule: Value,
+    stored_id: Option<&Value>,
     from: &str,
     ws: Option<(Option<i64>, String, bool)>,
 ) -> Result<Value, String> {
     if from.trim().is_empty() {
         return Err("Enter the exchange to test on".into());
     }
-    let mut args = json!({"from": from.trim(), "rule": rule});
+    let mut args = if has_placeholder(&rule) {
+        let Some(id) = stored_id.filter(|id| !id.is_null()) else {
+            return Err(
+                "Replace <sensitive> or <N bytes> placeholders with actual values to test an unsaved rule"
+                    .into(),
+            );
+        };
+        json!({"from": from.trim(), "id": id})
+    } else {
+        json!({"from": from.trim(), "rule": rule})
+    };
     match ws {
         None => {}
         Some((Some(seq), _, _)) => args["seq"] = json!(seq),
@@ -673,14 +715,30 @@ impl MatchReplaceView {
         }
     }
 
+    /// The stored rule's id when the form or JSON editor is editing an existing rule.
+    fn test_stored_id(&self) -> Option<&Value> {
+        match &self.json {
+            Some((id, _)) => (!id.is_null()).then_some(id),
+            None => self.editing.as_ref().filter(|id| !id.is_null()),
+        }
+    }
+
     fn run_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stored_id = self.test_stored_id().cloned();
         let args = self.test_rule(cx).and_then(|rule| {
-            let ws = (rule["phase"] == "ws_message").then(|| {
-                let seq = self.test_seq.read(cx).value().trim().parse::<i64>().ok();
+            let ws = if rule["phase"] == "ws_message" {
+                let seq = parse_test_seq(&self.test_seq.read(cx).value())?;
                 let message = self.test_message.read(cx).value().to_string();
-                (seq, message, self.test_from_server)
-            });
-            test_args(rule, &self.test_exchange.read(cx).value(), ws)
+                Some((seq, message, self.test_from_server))
+            } else {
+                None
+            };
+            test_args(
+                rule,
+                stored_id.as_ref(),
+                &self.test_exchange.read(cx).value(),
+                ws,
+            )
         });
         let args = match args {
             Ok(a) => a,
@@ -846,8 +904,24 @@ impl MatchReplaceView {
         self.rules.clear();
         self.task = None;
         self.queue.clear();
+        self.closes = false;
         self.error = None;
         self.json = None;
+        self.file_task = None;
+        self.test_task = None;
+        self.test_from_server = false;
+        self.test_changed = None;
+        self.test_error = None;
+        for input in [&self.test_exchange, &self.test_seq, &self.test_message] {
+            fill(input, "", window, cx);
+        }
+        self.test_json
+            .update(cx, |e, cx| e.set_value("", window, cx));
+        self.trace_table.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(Vec::new());
+            cx.notify();
+        });
+        self.phase = 0;
         self.clear_form(window, cx);
         cx.notify();
     }
@@ -1029,6 +1103,10 @@ impl MatchReplaceView {
             cx,
             "Choose",
             |view: &mut Self, path, _, cx| {
+                view.file_task = None;
+                let Some(path) = path else {
+                    return;
+                };
                 match std::fs::read(&path) {
                     Ok(bytes) if bytes.len() <= 10 << 20 => {
                         use base64::Engine as _;
@@ -1705,24 +1783,67 @@ mod tests {
     fn test_args_carry_the_rule_and_ws_fields() {
         let rule = json!({"name": "r", "phase": "request"});
         assert_eq!(
-            test_args(rule.clone(), " 1-2 ", None).expect("args"),
+            test_args(rule.clone(), None, " 1-2 ", None).expect("args"),
             json!({"from": "1-2", "rule": rule})
         );
         assert_eq!(
-            test_args(rule.clone(), "", None).expect_err("no exchange"),
+            test_args(rule.clone(), None, "", None).expect_err("no exchange"),
             "Enter the exchange to test on"
         );
         let ws = json!({"name": "w", "phase": "ws_message"});
-        let recorded =
-            test_args(ws.clone(), "1-2", Some((Some(4), "ignored".into(), true))).expect("seq");
+        let recorded = test_args(
+            ws.clone(),
+            None,
+            "1-2",
+            Some((Some(4), "ignored".into(), true)),
+        )
+        .expect("seq");
         assert_eq!(recorded["seq"], 4);
         assert_eq!(recorded["message"], Value::Null, "a recorded message wins");
-        let typed = test_args(ws.clone(), "1-2", Some((None, "{}".into(), true))).expect("typed");
+        let typed =
+            test_args(ws.clone(), None, "1-2", Some((None, "{}".into(), true))).expect("typed");
         assert_eq!(
             (typed["message"].clone(), typed["from_server"].clone()),
             (json!("{}"), json!(true))
         );
-        assert!(test_args(ws, "1-2", Some((None, String::new(), false))).is_err());
+        assert!(test_args(ws, None, "1-2", Some((None, String::new(), false))).is_err());
+
+        // Sensitive and >1 KiB respond placeholders use the stored rule id.
+        let sensitive = json!({
+            "phase": "request",
+            "actions": [{"type": "set_header", "name": "Authorization", "value": "<sensitive>", "sensitive": true}]
+        });
+        assert!(has_placeholder(&sensitive));
+        let id = json!(42);
+        assert_eq!(
+            test_args(sensitive.clone(), Some(&id), "1-2", None).expect("stored sensitive"),
+            json!({"from": "1-2", "id": 42})
+        );
+        assert!(test_args(sensitive, None, "1-2", None).is_err());
+
+        let big_respond = json!({
+            "phase": "request",
+            "actions": [{"type": "respond", "value": "<4096 bytes>"}]
+        });
+        assert!(has_placeholder(&big_respond));
+        assert_eq!(
+            test_args(big_respond, Some(&id), "1-2", None).expect("stored respond"),
+            json!({"from": "1-2", "id": 42})
+        );
+
+        // Non-respond rule whose value happens to look like `<4096 bytes>` is not a respond placeholder.
+        let non_respond = json!({
+            "phase": "request",
+            "actions": [{"type": "set_header", "name": "X-Note", "value": "<4096 bytes>"}]
+        });
+        assert!(!has_placeholder(&non_respond));
+
+        // Strict WS seq parsing rejects non-integers instead of silently dropping them.
+        assert_eq!(parse_test_seq("").unwrap(), None);
+        assert_eq!(parse_test_seq("  ").unwrap(), None);
+        assert_eq!(parse_test_seq(" 12 ").unwrap(), Some(12));
+        assert!(parse_test_seq("abc").is_err());
+        assert!(parse_test_seq("1.5").is_err());
     }
 
     fn action(kind: &str, name: &str, regex: &str, value: &str, literal: bool) -> RuleAction {

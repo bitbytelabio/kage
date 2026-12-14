@@ -672,7 +672,10 @@ fn decode_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp..];
-        let Some(semi) = tail[..tail.len().min(12)].find(';') else {
+        let Some(semi) = tail.as_bytes()[..tail.len().min(12)]
+            .iter()
+            .position(|&b| b == b';')
+        else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -858,6 +861,23 @@ mod html_text_tests {
         assert_eq!(
             html_text("a &lt;b&gt; &#65;&#x42; &bogus; &"),
             "a <b> AB &bogus; &"
+        );
+    }
+
+    #[test]
+    fn decode_entities_handles_multibyte_utf8_across_window_boundary() {
+        // Multi-byte UTF-8 characters straddling byte 12 after '&' must not panic.
+        assert_eq!(decode_entities("&1234567890—"), "&1234567890—");
+        assert_eq!(decode_entities("&param=café&amp;ok"), "&param=café&ok");
+        assert_eq!(decode_entities("&param1=café&amp;ok"), "&param1=café&ok");
+        assert_eq!(html_text("<p>&1234567890—</p>"), "&1234567890—");
+        assert_eq!(
+            html_text(r#"<a href="/?a=1&param=café&amp;ok">x</a>"#),
+            "x\n\nLinks:\n[1] /?a=1&param=café&ok\n"
+        );
+        assert_eq!(
+            html_text(r#"<a href="/?a=1&param1=café&amp;ok">x</a>"#),
+            "x\n\nLinks:\n[1] /?a=1&param1=café&ok\n"
         );
     }
 }

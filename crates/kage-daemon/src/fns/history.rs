@@ -261,6 +261,171 @@ fn annotate_row(r: &mut Value, hl: &str, note: &str) {
     }
 }
 
+/// Annotation note filter evaluated directly against each row's `note` without `q` string
+/// interpolation.
+enum NoteFilter {
+    /// Non-empty note (`note: "any"`).
+    Any,
+    /// Empty / absent note (`note: "none"`).
+    None,
+    /// Case-insensitive literal substring (from `note_contains`, or `note` other than `"any"`/`"none"`).
+    Contains(String),
+    /// Case-insensitive Rust regex (from `note_regex`).
+    Regex(regex::Regex),
+}
+
+impl NoteFilter {
+    fn matches(&self, note: &str) -> bool {
+        match self {
+            Self::Any => !note.is_empty(),
+            Self::None => note.is_empty(),
+            Self::Contains(needle) => !note.is_empty() && find_ci(note, needle).is_some(),
+            Self::Regex(re) => !note.is_empty() && re.is_match(note),
+        }
+    }
+
+    fn requires_note(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Zero or more note predicates from `note`, `note_contains`, and `note_regex`, AND-ed together.
+#[derive(Default)]
+struct NoteFilters(Vec<NoteFilter>);
+
+impl NoteFilters {
+    fn parse(a: &Args<'_>) -> Result<Self, CallError> {
+        let mut filters = Vec::new();
+        if let Some(n) = a.str("note") {
+            filters.push(match n.as_str() {
+                "any" => NoteFilter::Any,
+                "none" => NoteFilter::None,
+                _ => NoteFilter::Contains(n),
+            });
+        }
+        if let Some(sub) = a.str("note_contains") {
+            filters.push(NoteFilter::Contains(sub));
+        }
+        if let Some(pat) = a.str("note_regex") {
+            let re = regex::RegexBuilder::new(&pat)
+                .case_insensitive(true)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| CallError::usage(format!("note_regex: {e}")))?;
+            filters.push(NoteFilter::Regex(re));
+        }
+        Ok(Self(filters))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn requires_note(&self) -> bool {
+        self.0.iter().any(NoteFilter::requires_note)
+    }
+
+    fn matches(&self, note: &str) -> bool {
+        self.0.iter().all(|f| f.matches(note))
+    }
+}
+
+/// Compiles `history.ls`'s optional Rhai `filter` argument, matching `history.match`.
+fn filter_opt(a: &Args<'_>) -> Result<Option<Filter>, CallError> {
+    a.str("filter")
+        .map(|src| {
+            Filter::compile(&src).map_err(|e| {
+                CallError::usage(format!("filter: {e}")).with_hint(
+                    "a Rhai expression over `f`, e.g. f.status >= 500 && f.path.starts_with(\"/api/\")",
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Per-call Rhai filter evaluator shared by `history.ls --filter` and `history.match`.
+struct RhaiState<'a> {
+    filter: &'a Filter,
+    reads_bodies: bool,
+    redact: bool,
+    pairs: Option<&'a [(String, String)]>,
+    errors: usize,
+    error: Option<String>,
+}
+
+impl<'a> RhaiState<'a> {
+    fn new(filter: &'a Filter, redact: bool, pairs: Option<&'a [(String, String)]>) -> Self {
+        Self {
+            filter,
+            reads_bodies: filter.reads_bodies(),
+            redact,
+            pairs,
+            errors: 0,
+            error: None,
+        }
+    }
+
+    fn matches_parts(&mut self, traffic: &Traffic, parts: &kage_proxy::ExchangeParts) -> bool {
+        let head = |h: &str| {
+            let h = if self.redact {
+                kage_view::redact_head(h)
+            } else {
+                h.to_owned()
+            };
+            super::tap::pairs(&mask_cow(&h, self.pairs))
+        };
+        let (req_headers, resp_headers) = (head(&parts.req_head), head(&parts.resp_head));
+        let m = &parts.meta;
+        let body = |side| {
+            if !self.reads_bodies {
+                return Vec::new();
+            }
+            let data = traffic
+                .read_body(&m.id, side, true, 0, MATCH_BODY)
+                .map(|b| b.data)
+                .unwrap_or_default();
+            match self.pairs {
+                Some(p) if !p.is_empty() => crate::daemon::mask_bytes(&data, p),
+                _ => data,
+            }
+        };
+        let (req_body, resp_body) = (body(BodySide::Req), body(BodySide::Resp));
+        let url = mask_cow(&m.url, self.pairs);
+        let input = FilterInput {
+            phase: "response",
+            tag: &m.tag,
+            origin: &m.origin,
+            method: &m.method,
+            url: &url,
+            req_headers: &req_headers,
+            req_body: &req_body,
+            status: i64::from(m.status),
+            resp_headers: &resp_headers,
+            resp_body: &resp_body,
+            ws: None,
+        };
+        match self
+            .filter
+            .matches(&input, Some(Instant::now() + MATCH_BUDGET))
+        {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(e) => {
+                self.errors += 1;
+                self.error.get_or_insert_with(|| e.to_string());
+                false
+            }
+        }
+    }
+
+    fn matches(&mut self, traffic: &Traffic, id: &str) -> bool {
+        let Ok(parts) = traffic.exchange_parts(id) else {
+            return false;
+        };
+        self.matches_parts(traffic, &parts)
+    }
+}
+
 /// Ids carrying highlight `hl` (a colour, or `any`) and, with `note_any`, a note; at most
 /// [`ANNOTATED_IDS`] + 1, so a caller can tell when there are too many to list.
 fn annotated_ids(
@@ -280,6 +445,38 @@ fn annotated_ids(
     .map_err(db_err)?
     .collect::<Result<_, _>>()
     .map_err(db_err)
+}
+
+/// Ids whose annotations satisfy `hl`, `note_any`, and `notes` (when `notes.requires_note()`),
+/// capped at [`ANNOTATED_IDS`] + 1.
+fn matching_annotated_ids(
+    c: &Connection,
+    hl: Option<&str>,
+    note_any: bool,
+    notes: &NoteFilters,
+) -> Result<Vec<String>, CallError> {
+    if !notes.requires_note() {
+        return annotated_ids(c, hl, note_any);
+    }
+    let mut stmt = c
+        .prepare(
+            "SELECT id, note FROM annotations WHERE (?1 IS NULL OR (?1='any' AND hl<>'') OR hl=?1) \
+             AND note<>''",
+        )
+        .map_err(db_err)?;
+    let mut rows = stmt.query(params![hl]).map_err(db_err)?;
+    let mut ids = Vec::new();
+    while let Some(r) = rows.next().map_err(db_err)? {
+        let id: String = r.get(0).map_err(db_err)?;
+        let note: String = r.get(1).map_err(db_err)?;
+        if notes.matches(&note) {
+            ids.push(id);
+            if ids.len() > ANNOTATED_IDS {
+                break;
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// The most hosts one `history.rm` takes.
@@ -734,7 +931,8 @@ fn mask_cow<'a>(s: &'a str, pairs: Option<&[(String, String)]>) -> std::borrow::
     }
 }
 
-/// `exec` script without `vault.reveal=never`).
+/// `exec` script without `vault.reveal=never`). When `body_only` is true, URL and header
+/// blocks are skipped so `history.ls --body` never matches URLs or headers.
 fn regex_match(
     cx: &Cx,
     m: &ExchangeMeta,
@@ -742,32 +940,35 @@ fn regex_match(
     side: Side,
     reveal: bool,
     pairs: Option<&[(String, String)]>,
+    body_only: bool,
 ) -> Option<String> {
-    let redact = !reveal && (!cx.exec || cx.s.reveal_never());
-    if side.req()
-        && let Some(s) = regex_snippet(&mask_cow(&m.url, pairs), re)
-    {
-        return Some(s);
-    }
-    let parts = cx.d.traffic.exchange_parts(&m.id).ok()?;
-    if side.req() {
-        let head = if redact {
-            kage_view::redact_head(&parts.req_head)
-        } else {
-            parts.req_head
-        };
-        if let Some(s) = regex_snippet(&mask_cow(&head, pairs), re) {
+    if !body_only {
+        let redact = !reveal && (!cx.exec || cx.s.reveal_never());
+        if side.req()
+            && let Some(s) = regex_snippet(&mask_cow(&m.url, pairs), re)
+        {
             return Some(s);
         }
-    }
-    if side.res() {
-        let head = if redact {
-            kage_view::redact_head(&parts.resp_head)
-        } else {
-            parts.resp_head
-        };
-        if let Some(s) = regex_snippet(&mask_cow(&head, pairs), re) {
-            return Some(s);
+        let parts = cx.d.traffic.exchange_parts(&m.id).ok()?;
+        if side.req() {
+            let head = if redact {
+                kage_view::redact_head(&parts.req_head)
+            } else {
+                parts.req_head
+            };
+            if let Some(s) = regex_snippet(&mask_cow(&head, pairs), re) {
+                return Some(s);
+            }
+        }
+        if side.res() {
+            let head = if redact {
+                kage_view::redact_head(&parts.resp_head)
+            } else {
+                parts.resp_head
+            };
+            if let Some(s) = regex_snippet(&mask_cow(&head, pairs), re) {
+                return Some(s);
+            }
         }
     }
     let bodies = [(side.req(), BodySide::Req), (side.res(), BodySide::Resp)];
@@ -789,10 +990,11 @@ fn regex_match(
     None
 }
 
-/// Rows of `q` whose URL, heads or bodies match `re`, newest first, with a snippet each.
-/// Stops after `limit` matches or [`MAX_REGEX_SCAN`] rows; returns the matches, the cursor
-/// after the last row examined (`None` once the history is exhausted) and the rows scanned.
-#[allow(clippy::type_complexity)]
+/// Rows of `q` whose URL, heads or bodies (or bodies only when `body_only`) match `re`, newest
+/// first, with a snippet each. Stops after `limit` matches or [`MAX_REGEX_SCAN`] rows; returns
+/// the matches, the cursor after the last row examined (`None` once the history is exhausted)
+/// and the rows scanned.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn regex_scan(
     cx: &Cx,
     q: &PageQuery,
@@ -801,23 +1003,60 @@ fn regex_scan(
     reveal: bool,
     mut cursor: Option<String>,
     limit: usize,
+    body_only: bool,
+    note_filters: &NoteFilters,
+    mut rhai: Option<&mut RhaiState<'_>>,
 ) -> Result<(Vec<(ExchangeMeta, String)>, Option<String>, usize), CallError> {
     // Vault values are masked for every caller (scripts included) unless revealed; credential
     // headers only for direct calls (see `regex_match`).
     let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+    let mut base = q.clone();
+    if note_filters.requires_note() {
+        let marked = matching_annotated_ids(&cx.d.state.conn(), None, false, note_filters)?;
+        if marked.is_empty() {
+            return Ok((Vec::new(), None, 0));
+        }
+        if marked.len() <= ANNOTATED_IDS {
+            base.ids = if base.ids.is_empty() {
+                marked
+            } else {
+                let marked: HashSet<String> = marked.into_iter().collect();
+                base.ids
+                    .into_iter()
+                    .filter(|i| marked.contains(i))
+                    .collect()
+            };
+            if base.ids.is_empty() {
+                return Ok((Vec::new(), None, 0));
+            }
+        }
+    }
     let mut found = Vec::new();
     let mut scanned = 0usize;
     loop {
         // Rows only: the page totals would cost COUNT queries per page.
         let (rows, next) =
             cx.d.traffic
-                .list_rows(q, cursor.as_deref(), 200)
+                .list_rows(&base, cursor.as_deref(), 200)
                 .map_err(proxy_err)?;
+        let notes = if !note_filters.is_empty() {
+            let ids: Vec<&str> = rows.iter().map(|m| m.id.as_str()).collect();
+            annotations_of(&cx.d.state.conn(), &ids)?
+        } else {
+            HashMap::new()
+        };
         let n = rows.len();
         for (i, m) in rows.into_iter().enumerate() {
             scanned += 1;
             let at = format!("{}:{}", m.ts, m.id);
-            if let Some(s) = regex_match(cx, &m, re, side, reveal, pairs.as_deref()) {
+            let note_ok = note_filters.is_empty()
+                || note_filters.matches(notes.get(&m.id).map_or("", |(_, n)| n.as_str()));
+            if note_ok
+                && let Some(s) = regex_match(cx, &m, re, side, reveal, pairs.as_deref(), body_only)
+                && rhai
+                    .as_deref_mut()
+                    .is_none_or(|r| r.matches(&cx.d.traffic, &m.id))
+            {
                 found.push((m, s));
             }
             if found.len() >= limit || scanned >= MAX_REGEX_SCAN {
@@ -846,7 +1085,18 @@ pub(super) fn regex_ids(
     // HAR export is `Effect::Mutates` and exports full traffic, so match against raw traffic
     // unless the session enforces `vault.reveal=never`.
     let reveal = !cx.s.reveal_never();
-    let (found, next, _) = regex_scan(cx, q, re, side, reveal, cursor, limit)?;
+    let (found, next, _) = regex_scan(
+        cx,
+        q,
+        re,
+        side,
+        reveal,
+        cursor,
+        limit,
+        false,
+        &NoteFilters::default(),
+        None,
+    )?;
     Ok((found.into_iter().map(|(m, _)| m.id).collect(), next))
 }
 
@@ -859,12 +1109,16 @@ fn literal_regex(text: &str) -> Result<regex::Regex, CallError> {
         .map_err(|e| CallError::usage(format!("text: {e}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn regex_page(
     cx: &Cx,
     a: &Args<'_>,
     q: &PageQuery,
     re: &regex::Regex,
     limit: usize,
+    body_only: bool,
+    note_filters: &NoteFilters,
+    rhai_filter: Option<&Filter>,
 ) -> Result<Value, CallError> {
     let side = Side::parse(a)?;
     let reveal = a.bool("reveal")?;
@@ -877,7 +1131,21 @@ fn regex_page(
     if reveal && !cx.exec {
         super::vault::audit_reveal(cx, a.func);
     }
-    let (found, next, scanned) = regex_scan(cx, q, re, side, reveal, a.str("cursor"), limit)?;
+    let redact = !reveal && (!cx.exec || cx.s.reveal_never());
+    let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+    let mut rhai = rhai_filter.map(|f| RhaiState::new(f, redact, pairs.as_deref()));
+    let (found, next, scanned) = regex_scan(
+        cx,
+        q,
+        re,
+        side,
+        reveal,
+        a.str("cursor"),
+        limit,
+        body_only,
+        note_filters,
+        rhai.as_mut(),
+    )?;
     let mut items: Vec<Value> = found
         .iter()
         .map(|(m, s)| {
@@ -892,7 +1160,12 @@ fn regex_page(
         })
         .collect();
     with_annotations(&cx.d.state.conn(), &mut items)?;
-    Ok(json!({"items": items, "meta": {"scanned": scanned, "matched": found.len(), "next": next}}))
+    let mut meta = json!({"scanned": scanned, "matched": found.len(), "next": next});
+    if let Some(r) = rhai {
+        meta["rhai_errors"] = json!(r.errors);
+        meta["rhai_error"] = json!(r.error);
+    }
+    Ok(json!({"items": items, "meta": meta}))
 }
 
 /// Rows one `history.ls --q` page examines at most when the query reads only metadata.
@@ -1011,32 +1284,22 @@ fn deep_hit(
     false
 }
 
-/// The query of a `history.ls` call: `q` plus the `hl`/`note` shortcuts, `None` without any.
-/// `q` replaces the text, body and regex filters.
+/// The query of a `history.ls` call: `q` plus the `hl` shortcut, `None` without either.
+/// `q` replaces the text, body and regex filters. (`note`, `note_contains`, `note_regex` are
+/// evaluated directly via [`NoteFilters`] without string-splicing into `q`.)
 fn query_text(a: &Args<'_>) -> Result<Option<String>, CallError> {
     let q = a.get("q").map(|_| a.str_or("q", ""));
-    let (hl, note) = (a.str("hl"), a.str("note"));
-    let text = if hl.is_none() && note.is_none() {
-        q
-    } else {
-        let mut s = match q {
-            Some(t) if !t.trim().is_empty() => format!("({t})"),
-            _ => String::new(),
-        };
-        if let Some(h) = hl {
+    let hl = a.str("hl");
+    let text = match hl {
+        None => q,
+        Some(h) => {
+            let mut s = match q {
+                Some(t) if !t.trim().is_empty() => format!("({t})"),
+                _ => String::new(),
+            };
             s.push_str(&format!(" hl:{h}"));
+            Some(s)
         }
-        if let Some(n) = note {
-            if n.contains('"') {
-                return Err(CallError::usage("note may not contain a double quote"));
-            }
-            if n == "any" || n == "none" {
-                s.push_str(&format!(" note:{n}"));
-            } else {
-                s.push_str(&format!(" note:\"{n}\""));
-            }
-        }
-        Some(s)
     };
     if text.is_some()
         && (a.get("regex").is_some() || a.str("text").is_some() || a.str("body").is_some())
@@ -1095,19 +1358,23 @@ struct QueryScan {
     scanned: usize,
 }
 
-/// Rows of `base` that `query` matches, newest first, from `cursor`: stops after `limit`
-/// matches or [`MAX_QUERY_SCAN`] ([`MAX_DEEP_SCAN`] when it reads bodies) rows. `deep` answers
-/// header and body leaves.
+/// Rows of `base` that `query` (plus optional `note_filters` and Rhai `rhai` filter) match,
+/// newest first, from `cursor`: stops after `limit` matches or [`MAX_QUERY_SCAN`]
+/// ([`MAX_DEEP_SCAN`] when reading bodies or running Rhai) rows. `deep` answers header and
+/// body leaves.
+#[allow(clippy::too_many_arguments)]
 fn query_scan(
     traffic: &Traffic,
     state: &StateDb,
     base: &PageQuery,
     query: &kage_query::Query,
+    note_filters: &NoteFilters,
+    mut rhai: Option<&mut RhaiState<'_>>,
     mut cursor: Option<String>,
     limit: usize,
     deep: &mut dyn FnMut(&ExchangeMeta, &kage_query::Deep) -> bool,
 ) -> Result<QueryScan, CallError> {
-    let cap = if query.deep().is_empty() {
+    let cap = if query.deep().is_empty() && rhai.is_none() {
         MAX_QUERY_SCAN
     } else {
         MAX_DEEP_SCAN
@@ -1135,8 +1402,13 @@ fn query_scan(
         base.origin = o;
     }
     base.ids = hints.ids;
-    if hints.hl.is_some() || hints.note_any {
-        let marked = annotated_ids(&state.conn(), hints.hl.as_deref(), hints.note_any)?;
+    if hints.hl.is_some() || hints.note_any || note_filters.requires_note() {
+        let marked = matching_annotated_ids(
+            &state.conn(),
+            hints.hl.as_deref(),
+            hints.note_any,
+            note_filters,
+        )?;
         if marked.is_empty() {
             return Ok(empty);
         }
@@ -1172,7 +1444,12 @@ fn query_scan(
                 .get(&m.id)
                 .map_or(("", ""), |(h, n)| (h.as_str(), n.as_str()));
             let x = QRow { m, hl, note };
-            if query.eval(&x, &mut |d| Some(deep(m, &query.deep()[d]))) == kage_query::Tri::Yes {
+            if note_filters.matches(note)
+                && query.eval(&x, &mut |d| Some(deep(m, &query.deep()[d]))) == kage_query::Tri::Yes
+                && rhai
+                    .as_deref_mut()
+                    .is_none_or(|r| r.matches(traffic, &m.id))
+            {
                 let mut r = row(m);
                 annotate_row(&mut r, hl, note);
                 items.push(r);
@@ -1199,34 +1476,48 @@ fn query_scan(
     }
 }
 
-/// A `history.ls --q` page as `{items, meta: {scanned, matched, next}}`.
+/// A `history.ls` filtered scan page as `{items, meta: {scanned, matched, next, ...}}`.
 fn query_page(
     cx: &Cx,
     a: &Args<'_>,
     base: &PageQuery,
     query: &kage_query::Query,
+    note_filters: &NoteFilters,
+    rhai_filter: Option<&Filter>,
     limit: usize,
 ) -> Result<Value, CallError> {
     let reveal = a.bool("reveal")?;
-    if reveal && !query.deep().is_empty() && !cx.exec {
+    if reveal
+        && (!query.deep().is_empty()
+            || rhai_filter.is_some()
+            || !base.body.is_empty()
+            || !base.query.is_empty())
+        && !cx.exec
+    {
         super::vault::audit_reveal(cx, a.func);
     }
     let redact = !reveal && (!cx.exec || cx.s.reveal_never());
     let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+    let mut rhai = rhai_filter.map(|f| RhaiState::new(f, redact, pairs.as_deref()));
     let traffic = &cx.d.traffic;
     let scan = query_scan(
         traffic,
         &cx.d.state,
         base,
         query,
+        note_filters,
+        rhai.as_mut(),
         a.str("cursor"),
         limit,
         &mut |m, d| deep_hit(traffic, m, d, redact, pairs.as_deref()),
     )?;
     let matched = scan.items.len();
-    Ok(
-        json!({"items": scan.items, "meta": {"scanned": scan.scanned, "matched": matched, "next": scan.next}}),
-    )
+    let mut meta = json!({"scanned": scan.scanned, "matched": matched, "next": scan.next});
+    if let Some(r) = rhai {
+        meta["rhai_errors"] = json!(r.errors);
+        meta["rhai_error"] = json!(r.error);
+    }
+    Ok(json!({"items": scan.items, "meta": meta}))
 }
 
 /// Which of `ids` `query` matches (`Yes`), and how many were not found.
@@ -1286,6 +1577,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("q_opts", "map", "{regex, case, negative, deep}: how bare words in q match"),
                 ("hl", "string", "highlight: a color, any or none"),
                 ("note", "string", "note contains (any, none)"),
+                ("note_contains", "string", "literal case-insensitive substring on annotation note (supports \", \\, any, none)"),
+                ("note_regex", "string", "case-insensitive Rust regex on annotation note"),
+                ("filter", "string", "Rhai flow filter expression or fn filter(f), as history.match"),
                 ("count", "bool", "false: skip totals (faster paging)"),
             ])
             .enum_values("in", SIDES)
@@ -1296,25 +1590,34 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("history.ls", &v);
                 let q = page_query(&cx, &a)?;
                 let limit = usize::try_from(a.i64_or("limit", 20)?.clamp(1, 500)).unwrap_or(20);
+                let note_filters = NoteFilters::parse(&a)?;
+                let rhai_filter = filter_opt(&a)?;
                 if let Some(text) = query_text(&a)? {
                     let query = parse_query(&a, &text)?;
-                    return query_page(&cx, &a, &q, &query, limit);
+                    return query_page(&cx, &a, &q, &query, &note_filters, rhai_filter.as_ref(), limit);
                 }
                 if let Some(re) = regex_opt(&a)? {
-                    return regex_page(&cx, &a, &q, &re, limit);
+                    return regex_page(&cx, &a, &q, &re, limit, false, &note_filters, rhai_filter.as_ref());
                 }
+                let reveal = a.bool("reveal")?;
                 // Text filters read the unredacted index (see history.search): without `reveal`
                 // they scan the newest rows' view instead.
-                if (!q.body.is_empty() || !q.query.is_empty()) && !a.bool("reveal")? {
+                if (!q.body.is_empty() || !q.query.is_empty()) && !reveal {
                     if !q.body.is_empty() && !q.query.is_empty() {
                         return Err(CallError::usage("pass text or body, not both (or reveal)"));
                     }
-                    let lit = if q.body.is_empty() { &q.query } else { &q.body };
+                    let body_only = !q.body.is_empty();
+                    let lit = if body_only { &q.body } else { &q.query };
                     let re = literal_regex(lit)?;
                     let q = PageQuery { body: String::new(), query: String::new(), ..q };
-                    return regex_page(&cx, &a, &q, &re, limit);
+                    return regex_page(&cx, &a, &q, &re, limit, body_only, &note_filters, rhai_filter.as_ref());
                 }
-                if a.bool("reveal")? && (!q.body.is_empty() || !q.query.is_empty()) && !cx.exec {
+                if !note_filters.is_empty() || rhai_filter.is_some() {
+                    let empty_query = kage_query::Query::parse("", kage_query::TextOpts::default())
+                        .map_err(CallError::usage)?;
+                    return query_page(&cx, &a, &q, &empty_query, &note_filters, rhai_filter.as_ref(), limit);
+                }
+                if reveal && (!q.body.is_empty() || !q.query.is_empty()) && !cx.exec {
                     super::vault::audit_reveal(&cx, "history.ls");
                 }
                 if a.get("count").is_some() && !a.bool("count")? {
@@ -1490,17 +1793,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         BodySide::Resp => parts.resp_head.clone(),
                     };
                     if views && has_view(&body.content_type) {
-                        // The view decodes from offset 0 (up to `MESSAGE_BODY` bytes); `range`
-                        // then pages its text. `body` stays as read, for the raw fallback.
-                        let want = body.total.min(MESSAGE_BODY);
-                        let reread = body.offset != 0 || (body.data.len() as u64) < want;
-                        let full_owned;
-                        let full = if reread {
-                            full_owned = cx.d.traffic.read_body(&h.id, side, decode, 0, MESSAGE_BODY).map_err(proxy_err)?;
-                            &full_owned
-                        } else {
-                            &body
-                        };
+                        // Always read the raw unmasked body from offset 0 (up to `MESSAGE_BODY`
+                        // bytes): byte-wise masking on binary gRPC/protobuf/msgpack corrupts
+                        // wire framing and length checks. The decoded text is masked whole below
+                        // before `range` pages it; `body` stays as read for the raw fallback.
+                        let full = cx
+                            .d
+                            .traffic
+                            .read_body(&h.id, side, decode, 0, MESSAGE_BODY)
+                            .map_err(proxy_err)?;
                         let complete = full.offset == 0 && full.data.len() as u64 == full.total;
                         let type_name = pool.as_ref().and_then(|p| schema_type(p, &parts.meta.url, &full.content_type, side, message.as_deref()));
                         let schema = pool.as_ref().zip(type_name.as_deref());
@@ -1646,7 +1947,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     Ok(text) => out["body"] = script_text(&cx, text),
                     Err(e) => {
                         use base64::Engine as _;
-                        out["body"] = json!(base64::engine::general_purpose::STANDARD.encode(e.as_bytes()));
+                        let bytes = if cx.s.reveal_always() {
+                            e.into_bytes()
+                        } else {
+                            let pairs = cx.d.mask_pairs(&cx.s);
+                            if pairs.is_empty() {
+                                e.into_bytes()
+                            } else {
+                                crate::daemon::mask_bytes(e.as_bytes(), &pairs)
+                            }
+                        };
+                        out["body"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
                         out["body_base64"] = json!(true);
                     }
                 }
@@ -1718,8 +2029,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     ..PageQuery::default()
                 };
                 let limit = usize::try_from(a.i64_or("limit", 20)?.clamp(1, 200)).unwrap_or(20);
+                let empty_notes = NoteFilters::default();
                 if let Some(re) = re {
-                    return regex_page(&cx, &a, &q, &re, limit);
+                    return regex_page(&cx, &a, &q, &re, limit, false, &empty_notes, None);
                 }
                 let reveal = a.bool("reveal")?;
                 if !reveal {
@@ -1729,44 +2041,45 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     // redacted for direct calls, vault values masked for everyone).
                     let re = literal_regex(&text)?;
                     let q = PageQuery { body: String::new(), ..q };
-                    return regex_page(&cx, &a, &q, &re, limit);
+                    return regex_page(&cx, &a, &q, &re, limit, false, &empty_notes, None);
+                }
+                let side = Side::parse(&a)?;
+                if side != Side::Any {
+                    // FTS indexes both sides together; verify the requested side over the FTS
+                    // candidates so opposite-side-only hits are excluded and `"res"`/`"resp"`
+                    // match identically.
+                    let re = literal_regex(&text)?;
+                    return regex_page(&cx, &a, &q, &re, limit, false, &empty_notes, None);
                 }
                 if reveal && !cx.exec {
                     super::vault::audit_reveal(&cx, "history.search");
                 }
-                // `reveal` (audited; refused under vault.reveal=never): the index answers.
-                let where_ = a.str_or("in", "any");
-                let sides: &[BodySide] = match where_.as_str() {
-                    "req" => &[BodySide::Req],
-                    "resp" => &[BodySide::Resp],
-                    _ => &[BodySide::Resp, BodySide::Req],
-                };
+                // `reveal` (audited; refused under vault.reveal=never) with `in: "any"`: the index answers.
+                let sides: &[BodySide] = &[BodySide::Resp, BodySide::Req];
                 let page = cx.d.traffic.list(&q, a.str("cursor").as_deref(), limit).map_err(proxy_err)?;
                 let mut items = Vec::with_capacity(page.rows.len());
                 for m in &page.rows {
                     let mut r = row(m);
                     let mut found = None;
-                    for side in sides {
-                        if let Ok(b) = cx.d.traffic.read_body(&m.id, *side, true, 0, MESSAGE_BODY)
-                            && let Some(s) = snippet(&String::from_utf8_lossy(&b.data), &text)
+                    for s in sides {
+                        if let Ok(b) = cx.d.traffic.read_body(&m.id, *s, true, 0, MESSAGE_BODY)
+                            && let Some(snip) = snippet(&String::from_utf8_lossy(&b.data), &text)
                         {
-                            found = Some((side, s));
+                            found = Some((s, snip));
                             break;
                         }
                     }
                     if found.is_none()
                         && let Ok(p) = cx.d.traffic.exchange_parts(&m.id)
                     {
-                        if where_ != "resp" {
-                            found = snippet(&p.req_head, &text).map(|s| (&BodySide::Req, s));
-                        }
-                        if found.is_none() && where_ != "req" {
+                        found = snippet(&p.req_head, &text).map(|s| (&BodySide::Req, s));
+                        if found.is_none() {
                             found = snippet(&p.resp_head, &text).map(|s| (&BodySide::Resp, s));
                         }
                     }
-                    if let Some((side, s)) = found {
-                        r["in"] = json!(if *side == BodySide::Req { "req" } else { "resp" });
-                        r["snip"] = json!(kage_view::one_line(&s, 400));
+                    if let Some((s, snip)) = found {
+                        r["in"] = json!(if *s == BodySide::Req { "req" } else { "resp" });
+                        r["snip"] = json!(kage_view::one_line(&snip, 400));
                     }
                     items.push(r);
                 }
@@ -1840,9 +2153,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 }
                 let redact = !cx.exec || cx.s.reveal_never();
                 let pairs = (!cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
-                let pairs = pairs.as_deref();
-                let bodies = filter.reads_bodies();
-                let (mut items, mut missing, mut errors, mut error) = (Vec::new(), 0usize, 0usize, None);
+                let mut rhai = RhaiState::new(&filter, redact, pairs.as_deref());
+                let (mut items, mut missing) = (Vec::new(), 0usize);
                 for raw in &ids {
                     let id = Handle::id_of(raw, Kind::Exchange)
                         .map_err(|e| CallError::usage(e.to_string()))?
@@ -1851,52 +2163,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         missing += 1;
                         continue;
                     };
-                    let head = |h: &str| {
-                        let h = if redact { kage_view::redact_head(h) } else { h.to_owned() };
-                        super::tap::pairs(&mask_cow(&h, pairs))
-                    };
-                    let (req_headers, resp_headers) = (head(&parts.req_head), head(&parts.resp_head));
-                    let body = |side| {
-                        if !bodies {
-                            return Vec::new();
-                        }
-                        let data = cx
-                            .d
-                            .traffic
-                            .read_body(&id, side, true, 0, MATCH_BODY)
-                            .map(|b| b.data)
-                            .unwrap_or_default();
-                        match pairs {
-                            Some(p) if !p.is_empty() => crate::daemon::mask_bytes(&data, p),
-                            _ => data,
-                        }
-                    };
-                    let (req_body, resp_body) = (body(BodySide::Req), body(BodySide::Resp));
-                    let m = &parts.meta;
-                    let url = mask_cow(&m.url, pairs);
-                    let input = FilterInput {
-                        phase: "response",
-                        tag: &m.tag,
-                        origin: &m.origin,
-                        method: &m.method,
-                        url: &url,
-                        req_headers: &req_headers,
-                        req_body: &req_body,
-                        status: i64::from(m.status),
-                        resp_headers: &resp_headers,
-                        resp_body: &resp_body,
-                        ws: None,
-                    };
-                    match filter.matches(&input, Some(Instant::now() + MATCH_BUDGET)) {
-                        Ok(true) => items.push(id),
-                        Ok(false) => {}
-                        Err(e) => {
-                            errors += 1;
-                            error.get_or_insert_with(|| e.to_string());
-                        }
+                    if rhai.matches_parts(&cx.d.traffic, &parts) {
+                        items.push(id);
                     }
                 }
-                Ok(json!({"items": items, "meta": {"checked": ids.len() - missing, "missing": missing, "errors": errors, "error": error}}))
+                Ok(json!({"items": items, "meta": {"checked": ids.len() - missing, "missing": missing, "errors": rhai.errors, "error": rhai.error}}))
             })
         },
     );
@@ -1987,7 +2258,25 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 };
                 let off = usize::try_from(off).unwrap_or(usize::MAX).min(text.len());
                 let end = if len == 0 { text.len() } else { off.saturating_add(usize::try_from(len).unwrap_or(usize::MAX)).min(text.len()) };
-                Ok(json!({"text": String::from_utf8_lossy(&text[off..end]), "offset": off, "total": text.len()}))
+                let slice = if cx.s.reveal_always() {
+                    text[off..end].to_vec()
+                } else {
+                    let pairs = cx.d.mask_pairs(&cx.s);
+                    if pairs.is_empty() {
+                        text[off..end].to_vec()
+                    } else {
+                        let margin = crate::daemon::mask_margin(&pairs);
+                        let ext_lo = off.saturating_sub(margin);
+                        let ext_hi = end.saturating_add(margin).min(text.len());
+                        crate::daemon::mask_window(
+                            &text[ext_lo..ext_hi],
+                            off - ext_lo,
+                            end - ext_lo,
+                            &pairs,
+                        )
+                    }
+                };
+                Ok(json!({"text": String::from_utf8_lossy(&slice), "offset": off, "total": text.len()}))
             })
         },
     );
@@ -2351,11 +2640,11 @@ mod tests {
                 &json!({"q": "a OR b", "hl": "red", "note": "any"})
             ))
             .expect("valid"),
-            Some("(a OR b) hl:red note:any".to_owned())
+            Some("(a OR b) hl:red".to_owned())
         );
         assert_eq!(
             query_text(&args_of(&json!({"note": "to do"}))).expect("valid"),
-            Some(" note:\"to do\"".to_owned())
+            None
         );
         assert_eq!(
             query_text(&args_of(&json!({"q": ""}))).expect("valid"),
@@ -2365,7 +2654,10 @@ mod tests {
             query_text(&args_of(&json!({"text": "x"}))).expect("valid"),
             None
         );
-        assert!(usage_of(query_text(&args_of(&json!({"note": "a\"b"})))).contains("double quote"));
+        // `note` accepts double quotes directly without string-splicing into `q`.
+        let nf = NoteFilters::parse(&args_of(&json!({"note": "a\"b"}))).expect("quote in note");
+        assert!(nf.matches("prefix a\"b suffix"));
+        assert!(!nf.matches("prefix ab suffix"));
         assert!(usage_of(text_opts(&args_of(&json!({"q_opts": "x"})))).contains("q_opts"));
         let o =
             text_opts(&args_of(&json!({"q_opts": {"regex": true, "deep": "yes"}}))).expect("opts");
@@ -2401,6 +2693,8 @@ mod tests {
             s,
             &PageQuery::default(),
             &query,
+            &NoteFilters::default(),
+            None,
             None,
             50,
             &mut |m, d| deep_hit(tr, m, d, true, None),
@@ -2449,6 +2743,8 @@ mod tests {
             &s,
             &PageQuery::default(),
             &query,
+            &NoteFilters::default(),
+            None,
             None,
             1,
             &mut |_, _| false,
@@ -2598,5 +2894,422 @@ mod tests {
         assert!(structured_view("application/msgpack", &[0x92, 0x01], true, None, None).is_none());
         assert!(structured_view("application/msgpack", &[0x81, 0xa1], false, None, None).is_none());
         assert!(structured_view("text/html", b"<p>", true, None, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn history_show_decodes_binary_structured_view_before_masking() {
+        let td = super::super::http::test_support::TestDaemon::new("history-show-msgpack-mask");
+        let secret = "superSecretValue99";
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "secret", "tok", secret.as_bytes(), &json!({}))
+            .expect("set secret");
+        // Encode msgpack map {"token": "superSecretValue99"} (well under 2048 bytes).
+        let mut mp = Vec::new();
+        rmpv::encode::write_value(
+            &mut mp,
+            &rmpv::Value::Map(vec![(
+                rmpv::Value::String("token".into()),
+                rmpv::Value::String(secret.into()),
+            )]),
+        )
+        .expect("encode msgpack");
+        let id = td
+            .cx
+            .d
+            .traffic
+            .record_raw(RawExchange {
+                method: "POST".into(),
+                url: "https://api.test/rpc".into(),
+                status: 200,
+                response_headers: vec![("Content-Type".into(), "application/msgpack".into())],
+                response_body: mp,
+                ..RawExchange::default()
+            })
+            .expect("record");
+
+        let shown = td
+            .call("history.show", json!({"id": id, "part": "resp"}))
+            .await
+            .expect("history.show");
+        let text = shown["text"].as_str().expect("text");
+        assert!(
+            text.contains("[view: msgpack]"),
+            "must decode msgpack cleanly without wire corruption: {text}"
+        );
+        assert!(text.contains("\"token\""), "{text}");
+        assert!(
+            !text.contains(secret),
+            "secret must be masked in view: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_body_filter_skips_url_headers_and_search_reveal_respects_res_side() {
+        let td = super::super::http::test_support::TestDaemon::new("history-body-and-search");
+        let url_only = td
+            .cx
+            .d
+            .traffic
+            .record_raw(RawExchange {
+                method: "GET".into(),
+                url: "https://t.test/admin-panel".into(),
+                request_headers: vec![("X-Role".into(), "admin-header".into())],
+                request_body: b"plain req".to_vec(),
+                status: 200,
+                response_headers: vec![
+                    ("Content-Type".into(), "text/plain".into()),
+                    ("X-Server".into(), "admin-srv".into()),
+                ],
+                response_body: b"nothing here".to_vec(),
+                ..RawExchange::default()
+            })
+            .expect("record url_only");
+        let body_hit = td
+            .cx
+            .d
+            .traffic
+            .record_raw(RawExchange {
+                method: "GET".into(),
+                url: "https://t.test/page".into(),
+                request_body: b"normal".to_vec(),
+                status: 200,
+                response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                response_body: b"welcome admin user".to_vec(),
+                ..RawExchange::default()
+            })
+            .expect("record body_hit");
+        let req_only = td
+            .cx
+            .d
+            .traffic
+            .record_raw(RawExchange {
+                method: "POST".into(),
+                url: "https://t.test/submit".into(),
+                request_headers: vec![("Content-Type".into(), "text/plain".into())],
+                request_body: b"only_in_req_token".to_vec(),
+                status: 200,
+                response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                response_body: b"ok".to_vec(),
+                ..RawExchange::default()
+            })
+            .expect("record req_only");
+        let resp_only = td
+            .cx
+            .d
+            .traffic
+            .record_raw(RawExchange {
+                method: "POST".into(),
+                url: "https://t.test/check".into(),
+                request_headers: vec![("Content-Type".into(), "text/plain".into())],
+                request_body: b"ok".to_vec(),
+                status: 200,
+                response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                response_body: b"only_in_req_token".to_vec(),
+                ..RawExchange::default()
+            })
+            .expect("record resp_only");
+
+        // 10_daemon_fns_traffic-17 (half 1): `history.ls --body` without reveal only matches bodies.
+        let ls = td
+            .call("history.ls", json!({"body": "admin", "scope": "all"}))
+            .await
+            .expect("history.ls body");
+        let ids: Vec<&str> = ls["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|v| v["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![body_hit.as_str()],
+            "url/header-only {url_only} must not match"
+        );
+
+        // 10_daemon_fns_traffic-17 (half 2): `history.search --reveal` with `in: "res"` matches
+        // `in: "resp"` identically and excludes request-only FTS hits.
+        let res_in = td
+            .call(
+                "history.search",
+                json!({"text": "only_in_req_token", "reveal": true, "in": "res", "scope": "all"}),
+            )
+            .await
+            .expect("search res");
+        let resp_in = td
+            .call(
+                "history.search",
+                json!({"text": "only_in_req_token", "reveal": true, "in": "resp", "scope": "all"}),
+            )
+            .await
+            .expect("search resp");
+        let ids_of = |v: &Value| -> Vec<String> {
+            v["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(ids_of(&res_in), vec![resp_only.clone()]);
+        assert_eq!(ids_of(&resp_in), vec![resp_only]);
+        assert!(!ids_of(&res_in).contains(&req_only));
+    }
+
+    #[tokio::test]
+    async fn history_ls_supports_note_contains_note_regex_quotes_and_rhai_filter() {
+        let td = super::super::http::test_support::TestDaemon::new("history-notes-and-rhai");
+        let rec = |url: &str, status: i32| {
+            td.cx
+                .d
+                .traffic
+                .record_raw(RawExchange {
+                    method: "GET".into(),
+                    url: url.into(),
+                    status,
+                    response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                    response_body: b"ok".to_vec(),
+                    ..RawExchange::default()
+                })
+                .expect("record")
+        };
+        let a = rec("https://a.test/1", 200);
+        let b = rec("https://b.test/2", 404);
+        let c = rec("https://c.test/3", 500);
+        annotate(json!({"ids": [a.clone()], "note": r#"path C:\temp "quoted" any"#}))
+            .expect("ann a")
+            .write(&td.cx.d.state.conn(), 1)
+            .expect("write a");
+        annotate(json!({"ids": [b.clone()], "note": "User_42 token=99 none"}))
+            .expect("ann b")
+            .write(&td.cx.d.state.conn(), 1)
+            .expect("write b");
+
+        let ids_of = |v: &Value| -> Vec<String> {
+            v["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        // `note` accepts double quotes directly (no `q` interpolation error).
+        let r = td
+            .call("history.ls", json!({"note": "\"quoted\"", "scope": "all"}))
+            .await
+            .expect("note with quote");
+        assert_eq!(ids_of(&r), vec![a.clone()]);
+
+        // `note_contains` matches backslash, quotes, and literal "any"/"none" (case-insensitive).
+        let r_bs = td
+            .call(
+                "history.ls",
+                json!({"note_contains": r#"c:\temp "QUOTED""#, "scope": "all"}),
+            )
+            .await
+            .expect("note_contains backslash+quote");
+        assert_eq!(ids_of(&r_bs), vec![a.clone()]);
+        let r_lit_any = td
+            .call(
+                "history.ls",
+                json!({"note_contains": "any", "scope": "all"}),
+            )
+            .await
+            .expect("note_contains literal any");
+        assert_eq!(ids_of(&r_lit_any), vec![a.clone()]);
+        let r_lit_none = td
+            .call(
+                "history.ls",
+                json!({"note_contains": "none", "scope": "all"}),
+            )
+            .await
+            .expect("note_contains literal none");
+        assert_eq!(ids_of(&r_lit_none), vec![b.clone()]);
+
+        // `note_regex` matches case-insensitively and ignores unannotated rows.
+        let r_re = td
+            .call(
+                "history.ls",
+                json!({"note_regex": "user_[0-9]+", "scope": "all"}),
+            )
+            .await
+            .expect("note_regex");
+        assert_eq!(ids_of(&r_re), vec![b.clone()]);
+        let r_star = td
+            .call("history.ls", json!({"note_regex": ".*", "scope": "all"}))
+            .await
+            .expect("note_regex .*");
+        assert!(
+            !ids_of(&r_star).contains(&c),
+            "unannotated row must not match note_regex"
+        );
+        let bad_re = td
+            .call(
+                "history.ls",
+                json!({"note_regex": "[unclosed", "scope": "all"}),
+            )
+            .await
+            .expect_err("bad note_regex");
+        assert_eq!(bad_re.code, "usage");
+
+        // `filter` Rhai script evaluates per row (standalone and combined with `q`).
+        let r_rhai = td
+            .call(
+                "history.ls",
+                json!({"filter": "f.status >= 404", "scope": "all"}),
+            )
+            .await
+            .expect("rhai filter");
+        let mut got = ids_of(&r_rhai);
+        got.sort();
+        let mut want = vec![b.clone(), c.clone()];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(r_rhai["meta"]["rhai_errors"], json!(0));
+        assert_eq!(r_rhai["meta"]["rhai_error"], Value::Null);
+
+        let r_combo = td
+            .call(
+                "history.ls",
+                json!({"q": "status:404 OR status:500", "filter": "f.host == \"c.test\"", "scope": "all"}),
+            )
+            .await
+            .expect("q + rhai filter");
+        assert_eq!(ids_of(&r_combo), vec![c.clone()]);
+
+        // Compile error returns usage.
+        let bad_rhai = td
+            .call(
+                "history.ls",
+                json!({"filter": "f.status >= (", "scope": "all"}),
+            )
+            .await
+            .expect_err("bad rhai");
+        assert_eq!(bad_rhai.code, "usage");
+
+        // Runtime error reports rhai_errors / rhai_error in meta.
+        let rt_err = td
+            .call(
+                "history.ls",
+                json!({"filter": "throw \"boom\"", "scope": "all"}),
+            )
+            .await
+            .expect("runtime error handled");
+        assert_eq!(ids_of(&rt_err), Vec::<String>::new());
+        assert_eq!(rt_err["meta"]["rhai_errors"], json!(3));
+        assert!(
+            rt_err["meta"]["rhai_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("boom")),
+            "{rt_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn out_read_masks_sliding_four_byte_windows_and_history_request_masks_binary_bodies() {
+        use base64::Engine as _;
+
+        let td = super::super::http::test_support::TestDaemon::new("history-out-and-bin-mask");
+        let secret = "hunter2secret99";
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "token", "tok", secret.as_bytes(), &json!({}))
+            .expect("secret");
+
+        // 1) out.read sliding 4-byte window must leak zero substrings of a vault secret.
+        let out_dir = td.cx.d.paths.dir.join("out");
+        std::fs::create_dir_all(&out_dir).expect("mkdir out");
+        let payload = format!("prefix={secret}&suffix=ok");
+        std::fs::write(out_dir.join("12345.owner"), format!("{}\n", td.cx.s.id)).expect("owner");
+        std::fs::write(out_dir.join("12345.json"), payload.as_bytes()).expect("json");
+
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "never".into());
+        for off in 0..payload.len() {
+            let end = (off + 4).min(payload.len());
+            let r = td
+                .call(
+                    "out.read",
+                    json!({"id": "kage://out/12345", "range": format!("{off}:{end}")}),
+                )
+                .await
+                .expect("out.read");
+            let text = r["text"].as_str().expect("text");
+            for part in ["hunt", "nter", "2sec", "ecre", "et99"] {
+                assert!(
+                    !text.contains(part),
+                    "range {off}:{end} leaked {part}: {text}"
+                );
+            }
+        }
+
+        // 2) history.request masks non-UTF-8 binary request bodies before base64 encoding.
+        let mut raw_body = vec![0xff, 0xfe, 0x00];
+        raw_body.extend_from_slice(secret.as_bytes());
+        raw_body.extend_from_slice(&[0x00, 0x80]);
+        let ex_id = td
+            .cx
+            .d
+            .traffic
+            .record_raw(RawExchange {
+                method: "POST".into(),
+                url: "https://bin.test/upload".into(),
+                request_headers: vec![("Host".into(), "bin.test".into())],
+                request_body: raw_body,
+                status: 200,
+                ..RawExchange::default()
+            })
+            .expect("record raw");
+
+        let req = td
+            .call("history.request", json!({"id": ex_id}))
+            .await
+            .expect("history.request");
+        assert_eq!(req["body_base64"], true);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(req["body"].as_str().expect("b64"))
+            .expect("valid base64");
+        assert!(
+            !decoded
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "history.request binary body leaked secret"
+        );
+        assert!(
+            decoded.windows("‹".len()).any(|w| w == "‹".as_bytes()),
+            "history.request binary body missing mask"
+        );
+
+        // Under vault.reveal=always, both out.read and history.request return unmasked bytes.
+        td.cx
+            .s
+            .settings
+            .lock()
+            .unwrap()
+            .insert("vault.reveal".into(), "always".into());
+        let r_all = td
+            .call("out.read", json!({"id": "kage://out/12345"}))
+            .await
+            .expect("out.read revealed");
+        assert!(r_all["text"].as_str().unwrap().contains(secret));
+        let req_rev = td
+            .call("history.request", json!({"id": ex_id}))
+            .await
+            .expect("history.request revealed");
+        let decoded_rev = base64::engine::general_purpose::STANDARD
+            .decode(req_rev["body"].as_str().expect("b64"))
+            .expect("valid base64");
+        assert!(
+            decoded_rev
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes())
+        );
     }
 }

@@ -154,7 +154,13 @@ impl ClientSpec {
                 }
             } else if !matches!(
                 ty,
-                super::frame::GOAWAY
+                super::frame::SETTINGS
+                    | super::frame::DATA
+                    | super::frame::HEADERS
+                    | super::frame::PUSH_PROMISE
+                    | super::frame::GOAWAY
+                    | super::frame::MAX_PUSH_ID
+                    | super::frame::CANCEL_PUSH
                     | super::frame::PRIORITY_UPDATE_REQUEST
                     | super::frame::PRIORITY_UPDATE_PUSH
             ) {
@@ -164,28 +170,32 @@ impl ClientSpec {
                 });
             }
         }
-        let uni_order = c
-            .uni_types
-            .iter()
-            .filter_map(|t| match *t {
-                0x00 => Some(UniKind::Control),
-                0x02 => Some(UniKind::QpackEncoder),
-                0x03 => Some(UniKind::QpackDecoder),
-                t if is_grease_id(t) => Some(UniKind::Grease),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let mut uni_order = Vec::new();
+        for &t in &c.uni_types {
+            let kind = match t {
+                super::frame::STREAM_CONTROL => UniKind::Control,
+                super::frame::STREAM_QPACK_ENCODER => UniKind::QpackEncoder,
+                super::frame::STREAM_QPACK_DECODER => UniKind::QpackDecoder,
+                t if is_grease_id(t) => UniKind::Grease,
+                _ => continue,
+            };
+            if kind == UniKind::Grease || !uni_order.contains(&kind) {
+                uni_order.push(kind);
+            }
+        }
         let uni_order = if uni_order.contains(&UniKind::Control) {
             uni_order
         } else {
             Self::raw().uni_order
         };
-        let pseudo_order: Vec<String> = c
-            .first_fields
-            .iter()
-            .filter(|f| f.starts_with(':'))
-            .cloned()
-            .collect();
+        let mut pseudo_order = Vec::new();
+        for f in &c.first_fields {
+            if matches!(f.as_str(), ":method" | ":scheme" | ":authority" | ":path")
+                && !pseudo_order.contains(f)
+            {
+                pseudo_order.push(f.clone());
+            }
+        }
         Some(Self {
             settings,
             uni_order,
@@ -333,5 +343,97 @@ mod tests {
         );
         assert!(spec.huffman);
         assert_eq!(cap.settings_text(), "1=65536,6=262144,7=100,GREASE=7");
+    }
+
+    #[test]
+    fn from_capture_filters_control_frames_and_deduplicates() {
+        use super::super::frame;
+
+        let g1 = 0x21u64;
+        let g2 = 0x21 + 0x1f;
+        assert!(is_grease_id(g1) && is_grease_id(g2));
+
+        let mut control = vec![frame::STREAM_CONTROL as u8];
+        // Valid SETTINGS (empty).
+        control.extend_from_slice(&frame::frame(frame::SETTINGS, &[]));
+        // Frames that MUST be excluded from control_extra.
+        control.extend_from_slice(&frame::frame(frame::MAX_PUSH_ID, &[0x05]));
+        control.extend_from_slice(&frame::frame(frame::CANCEL_PUSH, &[0x01]));
+        control.extend_from_slice(&frame::frame(frame::GOAWAY, &[0x00]));
+        control.extend_from_slice(&frame::frame(frame::PRIORITY_UPDATE_PUSH, b"\x00u=3"));
+        control.extend_from_slice(&frame::frame(frame::SETTINGS, &[]));
+        control.extend_from_slice(&frame::frame(frame::DATA, b"bad"));
+        control.extend_from_slice(&frame::frame(frame::HEADERS, b"bad"));
+        control.extend_from_slice(&frame::frame(frame::PUSH_PROMISE, b"bad"));
+        // First PRIORITY_UPDATE_REQUEST is captured as priority_update; second ignored.
+        control.extend_from_slice(&frame::frame(frame::PRIORITY_UPDATE_REQUEST, b"\x00u=1"));
+        control.extend_from_slice(&frame::frame(frame::PRIORITY_UPDATE_REQUEST, b"\x04u=5"));
+        // Allowed extra frames: GREASE and unknown non-forbidden extension frame.
+        control.extend_from_slice(&frame::frame(g1, &[1, 2, 3]));
+        control.extend_from_slice(&frame::frame(0x42, &[0xde, 0xad]));
+
+        let cap = ClientH3Capture {
+            control,
+            uni_types: vec![
+                frame::STREAM_CONTROL,
+                frame::STREAM_QPACK_ENCODER,
+                frame::STREAM_CONTROL, // duplicate critical
+                frame::STREAM_PUSH,    // forbidden client push
+                g1,
+                frame::STREAM_QPACK_DECODER,
+                frame::STREAM_QPACK_ENCODER, // duplicate critical
+                frame::STREAM_QPACK_DECODER, // duplicate critical
+                g2,                          // second GREASE must be kept
+            ],
+            first_fields: [
+                ":method",
+                ":authority",
+                ":method", // duplicate
+                ":status", // invalid for request
+                ":custom", // invalid pseudo
+                ":scheme",
+                ":path",
+                ":path", // duplicate
+                "user-agent",
+            ]
+            .map(String::from)
+            .to_vec(),
+            literal_huffman: false,
+        };
+
+        let spec = ClientSpec::from_capture(&cap).expect("parses");
+        assert_eq!(
+            spec.control_extra,
+            vec![
+                ExtraFrame::Grease { len: 3 },
+                ExtraFrame::Raw {
+                    ty: 0x42,
+                    payload: vec![0xde, 0xad],
+                },
+            ]
+        );
+        assert_eq!(spec.priority_update.as_deref(), Some("u=1"));
+        assert_eq!(
+            spec.uni_order,
+            vec![
+                UniKind::Control,
+                UniKind::QpackEncoder,
+                UniKind::Grease,
+                UniKind::QpackDecoder,
+                UniKind::Grease,
+            ]
+        );
+        assert_eq!(
+            spec.pseudo_order,
+            vec![":method", ":authority", ":scheme", ":path"]
+        );
+
+        // Only invalid pseudo-headers -> falls back to ClientSpec::raw().pseudo_order.
+        let bad_pseudo_cap = ClientH3Capture {
+            first_fields: [":status", ":bogus", "host"].map(String::from).to_vec(),
+            ..cap
+        };
+        let spec2 = ClientSpec::from_capture(&bad_pseudo_cap).expect("parses");
+        assert_eq!(spec2.pseudo_order, ClientSpec::raw().pseudo_order);
     }
 }

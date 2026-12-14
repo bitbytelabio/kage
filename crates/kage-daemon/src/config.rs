@@ -263,62 +263,78 @@ fn env(k: &str) -> Option<String> {
 }
 
 impl Config {
-    /// With environment overrides applied.
-    pub(crate) fn effective(&self) -> Self {
+    /// With default values filled in, without environment overrides.
+    pub(crate) fn with_defaults(&self) -> Self {
         let mut c = self.clone();
-        if let Some(v) = env("KAGE_OAST_SERVER").or_else(|| env("INTERACTSH_SERVER")) {
+        c.apply_defaults();
+        c
+    }
+
+    /// With environment overrides and defaults applied.
+    pub(crate) fn effective(&self) -> Self {
+        self.effective_with(env)
+    }
+
+    fn effective_with(&self, get_env: impl Fn(&str) -> Option<String>) -> Self {
+        let mut c = self.clone();
+        if let Some(v) = get_env("KAGE_OAST_SERVER").or_else(|| get_env("INTERACTSH_SERVER")) {
             c.oast.server = v;
         }
-        if let Some(v) = env("KAGE_FUMI_URL") {
+        if let Some(v) = get_env("KAGE_FUMI_URL") {
             c.fumi.url = v;
         }
-        if let Some(v) = env("KAGE_FUMI_DOMAIN") {
+        if let Some(v) = get_env("KAGE_FUMI_DOMAIN") {
             c.fumi.domain = v;
         }
-        if let Some(v) = env("KAGE_CAPTCHA_API") {
+        if let Some(v) = get_env("KAGE_CAPTCHA_API") {
             c.captcha.api = v;
         }
-        if c.oast.poll_secs == 0 {
-            c.oast.poll_secs = 5;
+        c.apply_defaults();
+        c
+    }
+
+    fn apply_defaults(&mut self) {
+        if self.oast.poll_secs == 0 {
+            self.oast.poll_secs = 5;
         }
         // A hand-edited kage.toml may hold any float: an invalid rate falls back to the default.
-        if c.pacer
+        if self
+            .pacer
             .rps
             .is_some_and(|v| crate::pacer::check_rps(v).is_err())
         {
-            c.pacer.rps = Some(10.0);
+            self.pacer.rps = Some(10.0);
         }
-        if c.fumi.url.is_empty() {
-            c.fumi.url = "https://fumi.bitbytelab.dev".to_owned();
+        if self.fumi.url.is_empty() {
+            self.fumi.url = "https://fumi.bitbytelab.dev".to_owned();
         }
-        if c.fumi.domain.is_empty() {
-            c.fumi.domain = "bitbytelab.dev".to_owned();
+        if self.fumi.domain.is_empty() {
+            self.fumi.domain = "bitbytelab.dev".to_owned();
         }
-        if c.browser.engine.is_empty() {
-            c.browser.engine = "shardx-cdn".to_owned();
+        if self.browser.engine.is_empty() {
+            self.browser.engine = "shardx-cdn".to_owned();
         }
-        if c.captcha.cap == 0 {
-            c.captcha.cap = 50;
+        if self.captcha.cap == 0 {
+            self.captcha.cap = 50;
         }
-        if c.pacer.rps.is_none() {
-            c.pacer.rps = Some(10.0);
+        if self.pacer.rps.is_none() {
+            self.pacer.rps = Some(10.0);
         }
-        if c.captcha.api.is_empty() {
-            c.captcha.api = "https://api.2captcha.com".to_owned();
+        if self.captcha.api.is_empty() {
+            self.captcha.api = "https://api.2captcha.com".to_owned();
         }
-        if c.scan.strength.is_empty() {
-            c.scan.strength = "medium".to_owned();
+        if self.scan.strength.is_empty() {
+            self.scan.strength = "medium".to_owned();
         }
-        if c.scan.threshold.is_empty() {
-            c.scan.threshold = "tentative".to_owned();
+        if self.scan.threshold.is_empty() {
+            self.scan.threshold = "tentative".to_owned();
         }
-        c.scan.passive.get_or_insert(true);
-        if c.scan.passive_scope.is_empty() {
-            c.scan.passive_scope = "all".to_owned();
+        self.scan.passive.get_or_insert(true);
+        if self.scan.passive_scope.is_empty() {
+            self.scan.passive_scope = "all".to_owned();
         }
-        c.proxy.capture.get_or_insert(true);
-        c.pools.entry("default".to_owned()).or_default();
-        c
+        self.proxy.capture.get_or_insert(true);
+        self.pools.entry("default".to_owned()).or_default();
     }
 }
 
@@ -449,8 +465,8 @@ fn merged(global: &toml::Table, project: &toml::Table) -> Result<Config, String>
     to_config(&t)
 }
 
-fn to_table(c: &Config) -> toml::Table {
-    toml::Table::try_from(c).expect("Config serialises")
+fn to_table(c: &Config) -> Result<toml::Table, CallError> {
+    toml::Table::try_from(c).map_err(|e| CallError::usage(format!("invalid config value: {e}")))
 }
 
 /// Writes into `dst` the keys whose value differs from `before` to `after`, and removes the
@@ -654,19 +670,20 @@ impl ConfigFile {
 
     /// Global ⊕ project file settings, without environment or defaults.
     pub(crate) fn raw(&self) -> Config {
-        self.lock().merged.clone()
+        self.lock_fresh().merged.clone()
     }
 
-    /// What a project without its own value sees: the global layer and the environment.
+    /// What a project without its own value sees from the global layer (defaults applied,
+    /// without environment overrides).
     pub(crate) fn inherited(&self) -> Config {
-        to_config(&self.lock().global)
+        to_config(&self.lock_fresh().global)
             .unwrap_or_default()
-            .effective()
+            .with_defaults()
     }
 
     /// (global, project) files as written.
     pub(crate) fn tables(&self) -> (toml::Table, toml::Table) {
-        let l = self.lock();
+        let l = self.lock_fresh();
         (l.global.clone(), l.project.clone())
     }
 
@@ -724,7 +741,7 @@ impl ConfigFile {
             }
         };
         if let Some(next) = &next {
-            write_diff(&mut table, &to_table(&base), &to_table(next));
+            write_diff(&mut table, &to_table(&base)?, &to_table(next)?);
         }
         let new_merged = match layer {
             Layer::Global => merged(&table, &l.project),
@@ -755,6 +772,23 @@ impl ConfigFile {
 
     /// Applies `edit` to the layer's file; returns the new merge.
     pub(crate) fn commit(&self, layer: Layer, key: &str, edit: &Edit) -> Result<Config, CallError> {
+        let _global_lock = if layer == Layer::Global {
+            let path = self.global_path.as_deref().ok_or_else(|| {
+                CallError::runtime("no per-user config directory (set HOME or KAGE_CONFIG_DIR)")
+            })?;
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                kage_rpc::paths::create_dir_0700(dir)
+                    .map_err(|e| CallError::runtime(format!("create {}: {e}", dir.display())))?;
+            }
+            let lock_path = path.with_file_name("config.lock");
+            let f = kage_rpc::paths::open_lock(&lock_path)
+                .map_err(|e| CallError::runtime(format!("open {}: {e}", lock_path.display())))?;
+            f.lock()
+                .map_err(|e| CallError::runtime(format!("lock {}: {e}", lock_path.display())))?;
+            Some(f)
+        } else {
+            None
+        };
         let mut l = self.lock_fresh();
         let (table, merged) = self.plan(&l, layer, key, edit)?;
         match layer {
@@ -762,11 +796,6 @@ impl ConfigFile {
                 let path = self.global_path.as_deref().ok_or_else(|| {
                     CallError::runtime("no per-user config directory (set HOME or KAGE_CONFIG_DIR)")
                 })?;
-                if let Some(dir) = path.parent() {
-                    kage_rpc::paths::create_dir_0700(dir).map_err(|e| {
-                        CallError::runtime(format!("create {}: {e}", dir.display()))
-                    })?;
-                }
                 Self::write(path, &table)?;
                 l.global = table;
             }
@@ -798,9 +827,16 @@ impl ConfigFile {
             "oast.server" => c.oast.server = value.to_owned(),
             "oast.allow_public" => c.oast.allow_public = b(value)?,
             "oast.poll_secs" => {
-                c.oast.poll_secs = value
+                let v: u64 = value
                     .parse()
-                    .map_err(|_| CallError::usage("poll_secs must be an integer"))?
+                    .map_err(|_| CallError::usage("poll_secs must be an integer"))?;
+                if v > i64::MAX as u64 {
+                    return Err(CallError::usage(format!(
+                        "oast.poll_secs must be ≤ {}",
+                        i64::MAX
+                    )));
+                }
+                c.oast.poll_secs = v;
             }
             "fumi.url" => c.fumi.url = value.to_owned(),
             "fumi.domain" => c.fumi.domain = value.to_owned(),
@@ -817,9 +853,16 @@ impl ConfigFile {
             "net.upstream" => value.trim().clone_into(&mut c.net.upstream),
             "net.dns_strip_ech" => c.net.dns_strip_ech = b(value)?,
             "backup.interval_min" => {
-                c.backup.interval_min = value.trim().parse().map_err(|_| {
+                let v: u64 = value.trim().parse().map_err(|_| {
                     CallError::usage("backup.interval_min must be an integer (0 = off)")
                 })?;
+                if v > i64::MAX as u64 {
+                    return Err(CallError::usage(format!(
+                        "backup.interval_min must be ≤ {}",
+                        i64::MAX
+                    )));
+                }
+                c.backup.interval_min = v;
             }
             "backup.keep" => {
                 c.backup.keep = value
@@ -877,12 +920,12 @@ impl ConfigFile {
         &self,
         f: impl FnOnce(&mut Config) -> Result<(), CallError>,
     ) -> Result<Config, CallError> {
-        let mut l = self.lock();
+        let mut l = self.lock_fresh();
         let base = l.merged.clone();
         let mut next = base.clone();
         f(&mut next)?;
         let mut table = l.project.clone();
-        write_diff(&mut table, &to_table(&base), &to_table(&next));
+        write_diff(&mut table, &to_table(&base)?, &to_table(&next)?);
         let new_merged = merged(&l.global, &table).map_err(CallError::usage)?;
         if new_merged != next {
             return Err(CallError::usage(
@@ -1163,5 +1206,79 @@ mod tests {
         }
         assert!(c.commit(Layer::Project, "nope", &Edit::Unset).is_err());
         assert!(Dirs::table(d.project()).is_empty(), "nothing saved");
+    }
+
+    #[test]
+    fn u64_values_above_i64_max_rejected_without_panic() {
+        let d = Dirs::new("u64-bounds");
+        let c = d.load("", "");
+        let too_big = (i64::MAX as u64 + 1).to_string();
+        for key in ["oast.poll_secs", "backup.interval_min"] {
+            let err = c.set(key, &too_big).expect_err(key);
+            assert_eq!(err.code, "usage", "{key}: {err}");
+        }
+        // Large in-range values (e.g. 100_000 used in integration tests) still work.
+        c.set("oast.poll_secs", "100000").unwrap();
+        assert_eq!(c.get().oast.poll_secs, 100_000);
+        // `to_table` itself returns Err rather than panicking if an out-of-range u64 is supplied.
+        let mut bad = Config::default();
+        bad.oast.poll_secs = u64::MAX;
+        assert!(to_table(&bad).is_err());
+    }
+
+    #[test]
+    fn update_and_reads_refresh_global_changes_and_serialize_global_commits() {
+        let d = Dirs::new("update-fresh");
+        let a = d.load("", "");
+        let b = ConfigFile::load(d.0.join("b.toml"), Some(d.global()));
+        a.commit(
+            Layer::Global,
+            "net.passthrough",
+            &Edit::Json(json!(["a.com"])),
+        )
+        .unwrap();
+        // `raw`, `tables`, `inherited`, and `update` on daemon B must see daemon A's global edit.
+        assert_eq!(b.raw().net.passthrough, ["a.com"]);
+        assert!(b.tables().0.contains_key("net"));
+        assert_eq!(b.inherited().net.passthrough, ["a.com"]);
+        b.update(|cfg| {
+            cfg.net.passthrough.push("b.com".into());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(b.get().net.passthrough, ["a.com", "b.com"]);
+
+        // Concurrent global commits from independent ConfigFile handles must not clobber each other.
+        let c1 = ConfigFile::load(d.0.join("p1.toml"), Some(d.global()));
+        let c2 = ConfigFile::load(d.0.join("p2.toml"), Some(d.global()));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                c1.commit(Layer::Global, "scan.strength", &Edit::Set("high".into()))
+                    .unwrap();
+            });
+            s.spawn(|| {
+                c2.commit(Layer::Global, "backup.keep", &Edit::Set("12".into()))
+                    .unwrap();
+            });
+        });
+        let g = Dirs::table(d.global());
+        assert_eq!(g["scan"]["strength"].as_str(), Some("high"));
+        assert_eq!(g["backup"]["keep"].as_integer(), Some(12));
+    }
+
+    #[test]
+    fn with_defaults_excludes_env_overrides() {
+        let base = Config::default();
+        let with_def = base.with_defaults();
+        let with_env = base.effective_with(|k| match k {
+            "KAGE_OAST_SERVER" => Some("https://env.example".to_owned()),
+            "KAGE_FUMI_URL" => Some("https://fumi.env".to_owned()),
+            _ => None,
+        });
+        assert_eq!(with_def.oast.server, "");
+        assert_eq!(with_def.oast.poll_secs, 5);
+        assert_eq!(with_def.fumi.url, "https://fumi.bitbytelab.dev");
+        assert_eq!(with_env.oast.server, "https://env.example");
+        assert_eq!(with_env.fumi.url, "https://fumi.env");
     }
 }

@@ -3,7 +3,7 @@
 
 fn check(ex) {
     let found = [];
-    if ex.m != "GET" {
+    if ex.method != "GET" {
         return found;
     }
     let base = scan.probe(ex.id);

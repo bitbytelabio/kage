@@ -55,7 +55,7 @@ pub mod wire;
 pub mod xss_cheatsheet;
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
@@ -67,7 +67,10 @@ const MAX_EVIDENCE: usize = 200;
 /// Characters of a secret shown in evidence.
 const SECRET_SHOWN: usize = 6;
 /// Largest script source, in bytes.
-const MAX_SOURCE_BYTES: usize = 64 * 1024;
+const MAX_SOURCE_BYTES: usize = 256 * 1024;
+/// Largest request or response body decoded into `ex` (2 MiB so worst-case 3× lossy-UTF-8
+/// expansion stays below `ENGINE`'s 8 MiB string limit).
+const MAX_BODY_BYTES: usize = 2 << 20;
 /// Longest rule id and script id.
 const MAX_ID: usize = 64;
 
@@ -269,6 +272,9 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
         })
         .register_fn("origin_of", |url: &str| {
             normalized_origin(url).unwrap_or_default()
+        })
+        .register_fn("parse_http_date", |s: &str| {
+            parse_http_date(s).map_or(Dynamic::UNIT, Dynamic::from_int)
         })
         .register_fn("pp_gadgets", || PP_GADGETS.clone());
     engine
@@ -615,11 +621,19 @@ fn load_script(path: &Path) -> Result<(String, AST), String> {
         .filter(|s| valid_script_id(s))
         .ok_or_else(|| format!("script names must be 1-{MAX_ID} chars of [a-z0-9_-]"))?
         .to_owned();
-    let source = std::fs::read(path).map_err(|e| e.to_string())?;
-    if source.is_empty() || source.len() > MAX_SOURCE_BYTES {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut source = Vec::new();
+    file.take((MAX_SOURCE_BYTES + 1) as u64)
+        .read_to_end(&mut source)
+        .map_err(|e| e.to_string())?;
+    if source.is_empty() {
         return Err(format!(
-            "{} bytes; scripts must be 1-{MAX_SOURCE_BYTES} bytes",
-            source.len()
+            "0 bytes; scripts must be 1-{MAX_SOURCE_BYTES} bytes"
+        ));
+    }
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "exceeds {MAX_SOURCE_BYTES} bytes; scripts must be 1-{MAX_SOURCE_BYTES} bytes"
         ));
     }
     let source = String::from_utf8(source).map_err(|_| "not UTF-8".to_owned())?;
@@ -655,15 +669,14 @@ fn exchange_map(i: &ScanInput<'_>) -> Map {
     m.insert("scheme".into(), text(&scheme));
     m.insert("host".into(), text(&host));
     m.insert("content_type".into(), text(i.content_type));
+    let req_body = &i.req_body[..i.req_body.len().min(MAX_BODY_BYTES)];
+    let resp_body = &i.resp_body[..i.resp_body.len().min(MAX_BODY_BYTES)];
     m.insert("req_head".into(), text(i.req_head));
-    m.insert(
-        "req_body".into(),
-        text(&String::from_utf8_lossy(i.req_body)),
-    );
+    m.insert("req_body".into(), text(&String::from_utf8_lossy(req_body)));
     m.insert("resp_head".into(), text(i.resp_head));
     m.insert(
         "resp_body".into(),
-        text(&String::from_utf8_lossy(i.resp_body)),
+        text(&String::from_utf8_lossy(resp_body)),
     );
     m
 }
@@ -789,50 +802,237 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     header_values(head, name).into_iter().next()
 }
 
+/// Parses `scheme://[userinfo@]host[:port]` per RFC 3986 with WHATWG `\` authority termination.
+/// Returns `(scheme, host, port, bracketed_ipv6)` with `scheme` and `host` lowercased (`host`
+/// without brackets) and `port = None` when omitted or empty (`host:/`).
+fn parse_authority(url: &str) -> Option<(String, String, Option<u16>, bool)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let first = *scheme.as_bytes().first()?;
+    if !first.is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port_str, bracketed) = if let Some(rest) = hostport.strip_prefix('[') {
+        let (h, after) = rest.split_once(']')?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':')?)
+        };
+        (h, port, true)
+    } else if let Some((h, p)) = hostport.split_once(':') {
+        if p.contains(':') {
+            return None;
+        }
+        (h, Some(p), false)
+    } else {
+        (hostport, None, false)
+    };
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    if bracketed {
+        if host.contains('[') || host.contains(']') || !host.contains(':') {
+            return None;
+        }
+    } else if host.contains('[') || host.contains(']') {
+        return None;
+    }
+    let port = match port_str {
+        None | Some("") => None,
+        Some(p) => {
+            if !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(p.parse::<u16>().ok()?)
+        }
+    };
+    Some((
+        scheme.to_ascii_lowercase(),
+        host.to_ascii_lowercase(),
+        port,
+        bracketed,
+    ))
+}
+
 /// `scheme://host[:port]` parts of a URL: (scheme, host without port), lowercased.
 fn scheme_host(url: &str) -> Option<(String, String)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
-    };
-    Some((scheme.to_ascii_lowercase(), host.to_ascii_lowercase()))
+    let (scheme, host, _, _) = parse_authority(url)?;
+    Some((scheme, host))
 }
 
 /// Normalized `scheme://host:port` origin tuple (with scheme default port filled in) for RFC 6454
 /// same-origin comparison.
 fn normalized_origin(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let (host, port_str) = if let Some(v6) = authority.strip_prefix('[') {
-        let (h, after) = v6.split_once(']')?;
-        (h.to_ascii_lowercase(), after.strip_prefix(':'))
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        (h.to_ascii_lowercase(), Some(p))
-    } else {
-        (authority.to_ascii_lowercase(), None)
-    };
-    if host.is_empty() {
-        return None;
-    }
-    let port: u16 = match port_str {
-        Some(p) => p.parse().ok()?,
+    let (scheme, host, port, bracketed) = parse_authority(url)?;
+    let port = match port {
+        Some(p) => p,
         None => match scheme.as_str() {
             "http" => 80,
             "https" => 443,
             _ => return None,
         },
     };
-    let host_disp = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host
-    };
+    let host_disp = if bracketed { format!("[{host}]") } else { host };
     Some(format!("{scheme}://{host_disp}:{port}"))
+}
+
+/// Parses an HTTP/cookie date (`IMF-fixdate`, RFC 850 including 2-digit years, PHP hyphenated
+/// 4-digit year, or ANSI `asctime()`) into a Unix timestamp (seconds since 1970-01-01 UTC).
+fn parse_http_date(s: &str) -> Option<i64> {
+    fn is_weekday(w: &str) -> bool {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "mon"
+                | "tue"
+                | "wed"
+                | "thu"
+                | "fri"
+                | "sat"
+                | "sun"
+                | "monday"
+                | "tuesday"
+                | "wednesday"
+                | "thursday"
+                | "friday"
+                | "saturday"
+                | "sunday"
+        )
+    }
+    fn parse_month(m: &str) -> Option<u32> {
+        match m.to_ascii_lowercase().as_str() {
+            "jan" => Some(1),
+            "feb" => Some(2),
+            "mar" => Some(3),
+            "apr" => Some(4),
+            "may" => Some(5),
+            "jun" => Some(6),
+            "jul" => Some(7),
+            "aug" => Some(8),
+            "sep" => Some(9),
+            "oct" => Some(10),
+            "nov" => Some(11),
+            "dec" => Some(12),
+            _ => None,
+        }
+    }
+    fn parse_digits(s: &str, min_len: usize, max_len: usize) -> Option<u32> {
+        if !(min_len..=max_len).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+    fn parse_year(s: &str) -> Option<i64> {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: i64 = s.parse().ok()?;
+        match s.len() {
+            // RFC 6265 §5.1.1 two-digit year rule: 70..=99 → 1970..=1999, 0..=69 → 2000..=2069.
+            2 => Some(if n >= 70 { 1900 + n } else { 2000 + n }),
+            4 if n >= 1601 => Some(n),
+            _ => None,
+        }
+    }
+    fn parse_time(s: &str) -> Option<(u32, u32, u32)> {
+        let mut parts = s.split(':');
+        let h = parse_digits(parts.next()?, 1, 2)?;
+        let m = parse_digits(parts.next()?, 1, 2)?;
+        let sec = parse_digits(parts.next()?, 1, 2)?;
+        if parts.next().is_some() || h > 23 || m > 59 || sec > 59 {
+            return None;
+        }
+        Some((h, m, sec))
+    }
+    fn is_utc_tz(tz: &str) -> bool {
+        tz.eq_ignore_ascii_case("gmt")
+            || tz.eq_ignore_ascii_case("utc")
+            || tz == "+0000"
+            || tz == "-0000"
+    }
+    fn days_in_month(y: i64, m: u32) -> u32 {
+        match m {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 0,
+        }
+    }
+    fn parse_dmy_dash(s: &str) -> Option<(u32, u32, i64)> {
+        let mut parts = s.split('-');
+        let d = parse_digits(parts.next()?, 1, 2)?;
+        let m = parse_month(parts.next()?)?;
+        let y = parse_year(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((d, m, y))
+    }
+
+    let s = s.trim();
+    let (day, month, year, time) = if let Some((dow, rest)) = s.split_once(',') {
+        if !is_weekday(dow.trim()) {
+            return None;
+        }
+        let toks: Vec<&str> = rest.split_ascii_whitespace().collect();
+        match toks.as_slice() {
+            [d, m, y, t, tz] if is_utc_tz(tz) => {
+                (parse_digits(d, 1, 2)?, parse_month(m)?, parse_year(y)?, *t)
+            }
+            [dmy, t, tz] if is_utc_tz(tz) => {
+                let (d, m, y) = parse_dmy_dash(dmy)?;
+                (d, m, y, *t)
+            }
+            _ => return None,
+        }
+    } else {
+        let toks: Vec<&str> = s.split_ascii_whitespace().collect();
+        match toks.as_slice() {
+            [dow, m, d, t, y] if is_weekday(dow) => {
+                (parse_digits(d, 1, 2)?, parse_month(m)?, parse_year(y)?, *t)
+            }
+            [dow, m, d, t, tz, y] if is_weekday(dow) && is_utc_tz(tz) => {
+                (parse_digits(d, 1, 2)?, parse_month(m)?, parse_year(y)?, *t)
+            }
+            [d, m, y, t, tz] if is_utc_tz(tz) => {
+                (parse_digits(d, 1, 2)?, parse_month(m)?, parse_year(y)?, *t)
+            }
+            [dmy, t, tz] if is_utc_tz(tz) => {
+                let (d, m, y) = parse_dmy_dash(dmy)?;
+                (d, m, y, *t)
+            }
+            _ => return None,
+        }
+    };
+
+    if day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let (hour, min, sec) = parse_time(time)?;
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))
 }
 
 /// Helpers prepended to every built-in active check.
@@ -2002,6 +2202,39 @@ mod tests {
     }
 
     #[test]
+    fn vulnjs_filename_extractors_match_extjs_without_slashes() {
+        let scripts = builtin_scripts();
+        let chunks = ENGINE
+            .call_fn::<Array>(&mut Scope::new(), &scripts["vulnjs"], "filename_chunks", ())
+            .expect("filename_chunks");
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let map = chunk.cast::<Map>();
+            let re = map
+                .get("re")
+                .and_then(|v| v.clone().into_string().ok())
+                .expect("re");
+            assert!(
+                !re.contains('/'),
+                "filename_chunks[{index}] must not contain '/': {re}"
+            );
+        }
+
+        let ext_all = html(H, b"<script src=\"/static/ext-all-4.2.1.js\"></script>");
+        let h = hit(&ext_all, "vuln.js_library");
+        assert_eq!(h.dedup_key, "ExtJS@4.2.1", "{}", h.title);
+
+        let ext_base = html(H, b"<script src=\"ext-base-3.4.0.js\"></script>");
+        let h = hit(&ext_base, "vuln.js_library");
+        assert_eq!(h.dedup_key, "ExtJS@3.4.0", "{}", h.title);
+
+        let unrelated = html(H, b"<script src=\"/static/my-ext-all-4.2.1.js\"></script>");
+        assert!(
+            !has(&unrelated, "vuln.js_library"),
+            "anchored ^ext-all must not match my-ext-all"
+        );
+    }
+
+    #[test]
     fn vuln_version_order() {
         let scripts = builtin_scripts();
         for (a, b, want) in [
@@ -2389,8 +2622,9 @@ mod tests {
             1,
             &input(HEAD, br#"{"k":"AKIAABCDEFGHIJKLMNOP"}"#),
             &mut buf,
-        );
-        wire::encode_request(2, &input(HEAD, b""), &mut buf);
+        )
+        .expect("encode 1");
+        wire::encode_request(2, &input(HEAD, b""), &mut buf).expect("encode 2");
         let mut out = Vec::new();
         wire::serve(&Scanner::builtin(), Cursor::new(buf), &mut out).expect("serve");
         let mut rest = out.as_slice();
@@ -2611,7 +2845,7 @@ mod tests {
 
     fn ex_map(url: &str, ct: &str) -> rhai::Map {
         let mut ex = rhai::Map::new();
-        for (k, v) in [("id", "1-a"), ("m", "GET"), ("url", url), ("ct", ct)] {
+        for (k, v) in [("id", "1-a"), ("method", "GET"), ("url", url), ("ct", ct)] {
             ex.insert(k.into(), v.into());
         }
         ex
@@ -2867,5 +3101,640 @@ mod tests {
             Some("ssrf-header")
         );
         assert!(blind_rule("nope").is_none(), "unknown labels have no rule");
+    }
+
+    #[test]
+    fn active_checks_only_access_supported_exchange_getters() {
+        // Exact property getters on kage_script's Exchange custom type (excluding the
+        // backward-compat `m` alias, which built-in checks must not depend on).
+        const ALLOWED: &[&str] = &[
+            "id", "url", "method", "status", "len", "tag", "parent", "ts", "ct", "origin", "host",
+            "handle", "req", "resp",
+        ];
+        let re = regex::Regex::new(r"\bex\.([A-Za-z_][A-Za-z0-9_]*)").expect("regex");
+        for (name, src) in std::iter::once(("prelude", ACTIVE_PRELUDE))
+            .chain(ACTIVE_CHECKS.iter().map(|c| (c.name, c.src)))
+        {
+            for cap in re.captures_iter(src) {
+                let prop = &cap[1];
+                assert!(
+                    ALLOWED.contains(&prop),
+                    "{name} accesses unsupported Exchange property `ex.{prop}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn active_checks_run_against_strict_exchange_type() {
+        #[derive(Clone)]
+        struct StrictExchange {
+            id: String,
+            url: String,
+            method: String,
+            ct: String,
+            host: String,
+            origin: String,
+        }
+
+        #[derive(Clone)]
+        struct StubScan;
+
+        #[derive(Clone)]
+        struct StubHistory;
+
+        fn stub_probe_map() -> rhai::Dynamic {
+            let mut m = rhai::Map::new();
+            m.insert("x".into(), "2-a".into());
+            m.insert("status".into(), 200_i64.into());
+            m.insert("len".into(), 15_i64.into());
+            m.insert("ms".into(), 5_i64.into());
+            m.insert("url".into(), "https://a.test/app.php?q=1".into());
+            let ct: rhai::Array = vec!["Content-Type".into(), "text/html".into()];
+            m.insert("headers".into(), vec![rhai::Dynamic::from_array(ct)].into());
+            m.insert("body".into(), "<html>ok</html>".into());
+            rhai::Dynamic::from_map(m)
+        }
+
+        fn stub_headers() -> rhai::Array {
+            vec![
+                rhai::Dynamic::from_array(vec!["Cookie".into(), "sid=1".into()]),
+                rhai::Dynamic::from_array(vec![
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ]),
+            ]
+        }
+
+        let mut engine = rhai::Engine::new();
+        engine.set_max_expr_depths(128, 64);
+        kage_hook::register_stdlib(&mut engine);
+
+        // Strict Exchange custom type: only canonical getters, intentionally NO `m` getter.
+        engine.register_type_with_name::<StrictExchange>("Exchange");
+        engine.register_get("id", |e: &mut StrictExchange| e.id.clone());
+        engine.register_get("url", |e: &mut StrictExchange| e.url.clone());
+        engine.register_get("method", |e: &mut StrictExchange| e.method.clone());
+        engine.register_get("status", |_: &mut StrictExchange| 200_i64);
+        engine.register_get("len", |_: &mut StrictExchange| 15_i64);
+        engine.register_get("tag", |_: &mut StrictExchange| String::new());
+        engine.register_get("parent", |_: &mut StrictExchange| String::new());
+        engine.register_get("ts", |_: &mut StrictExchange| 0_i64);
+        engine.register_get("ct", |e: &mut StrictExchange| e.ct.clone());
+        engine.register_get("origin", |e: &mut StrictExchange| e.origin.clone());
+        engine.register_get("host", |e: &mut StrictExchange| e.host.clone());
+        engine.register_get("handle", |e: &mut StrictExchange| {
+            format!("kage://ex/{}", e.id)
+        });
+        engine.register_get("req", |_: &mut StrictExchange| rhai::Map::new());
+        engine.register_get("resp", |_: &mut StrictExchange| rhai::Map::new());
+
+        engine.register_type::<StubScan>();
+        engine.register_fn("points", |_: &mut StubScan, _id: String| -> rhai::Dynamic {
+            let mut p = rhai::Map::new();
+            for (k, v) in [
+                ("id", "query:q"),
+                ("kind", "query"),
+                ("name", "q"),
+                ("value", "1"),
+            ] {
+                p.insert(k.into(), v.into());
+            }
+            let mut m = rhai::Map::new();
+            m.insert("items".into(), vec![rhai::Dynamic::from_map(p)].into());
+            m.insert("headers".into(), stub_headers().into());
+            rhai::Dynamic::from_map(m)
+        });
+        engine.register_fn("probe", |_: &mut StubScan, _id: String| stub_probe_map());
+        engine.register_fn(
+            "probe",
+            |_: &mut StubScan, _id: String, _p: String, _v: String| stub_probe_map(),
+        );
+        engine.register_fn(
+            "probe",
+            |_: &mut StubScan, _id: String, _p: String, _v: String, _opts: rhai::Map| {
+                stub_probe_map()
+            },
+        );
+        engine.register_fn(
+            "url_bypass",
+            |_: &mut StubScan, _list: String, _opts: rhai::Map| -> rhai::Dynamic {
+                let mut m = rhai::Map::new();
+                m.insert("items".into(), rhai::Array::new().into());
+                rhai::Dynamic::from_map(m)
+            },
+        );
+        engine.register_fn(
+            "xss_cheatsheet",
+            |_: &mut StubScan, _cat: String, _opts: rhai::Map| -> rhai::Dynamic {
+                let mut m = rhai::Map::new();
+                m.insert("items".into(), rhai::Array::new().into());
+                rhai::Dynamic::from_map(m)
+            },
+        );
+
+        engine.register_type::<StubHistory>();
+        engine.register_fn(
+            "ls",
+            |_: &mut StubHistory, _opts: rhai::Map| -> rhai::Dynamic {
+                let mut m = rhai::Map::new();
+                m.insert("items".into(), rhai::Array::new().into());
+                rhai::Dynamic::from_map(m)
+            },
+        );
+        engine.register_fn(
+            "request",
+            |_: &mut StubHistory, _id: String| -> rhai::Dynamic {
+                let mut m = rhai::Map::new();
+                m.insert("method".into(), "POST".into());
+                m.insert("url".into(), "https://a.test/app.php?q=1".into());
+                m.insert("headers".into(), stub_headers().into());
+                m.insert("body".into(), "q=1".into());
+                rhai::Dynamic::from_map(m)
+            },
+        );
+
+        let trace: TraceStub =
+            std::sync::Arc::new(|_, _, _| Err(call_error("browser_unconfigured")));
+        engine.register_type::<Br>();
+        engine.register_fn("trace", |b: &mut Br, url: String, tok: String, pm: bool| {
+            (b.0)(url, tok, pm)
+        });
+        engine.register_fn("diff", |_a: String, _b: String| -> rhai::Dynamic {
+            let mut m = rhai::Map::new();
+            m.insert("similarity".into(), 1.0_f64.into());
+            rhai::Dynamic::from_map(m)
+        });
+
+        #[allow(deprecated)] // volatile upstream, not deprecated: how the namespaces resolve
+        engine.on_var(move |var, _, _| match var {
+            "scan" => Ok(Some(rhai::Dynamic::from(StubScan))),
+            "history" => Ok(Some(rhai::Dynamic::from(StubHistory))),
+            "browser" => Ok(Some(rhai::Dynamic::from(Br(std::sync::Arc::clone(&trace))))),
+            _ => Ok(None),
+        });
+
+        // Prove the stub rejects `ex.m` just like production Exchange without the alias.
+        let probe_ast = engine.compile("fn f(ex) { ex.m }").expect("compile");
+        let sample = StrictExchange {
+            id: "1-a".into(),
+            url: "https://a.test/app.php?q=1".into(),
+            method: "GET".into(),
+            ct: "text/html".into(),
+            host: "a.test".into(),
+            origin: "https://a.test".into(),
+        };
+        assert!(
+            engine
+                .call_fn::<String>(&mut rhai::Scope::new(), &probe_ast, "f", (sample,))
+                .is_err(),
+            "StrictExchange must not expose `m`"
+        );
+
+        for c in ACTIVE_CHECKS {
+            let ast = engine
+                .compile(format!(
+                    "fn kg_strength() {{ \"medium\" }}\n{ACTIVE_PRELUDE}\n{}",
+                    c.src
+                ))
+                .unwrap_or_else(|e| panic!("{} compile: {e}", c.name));
+            for method in ["GET", "POST", "PUT"] {
+                let ex = StrictExchange {
+                    id: "1-a".into(),
+                    url: "https://a.test/app.php?q=1".into(),
+                    method: method.into(),
+                    ct: "text/html".into(),
+                    host: "a.test".into(),
+                    origin: "https://a.test".into(),
+                };
+                engine
+                    .call_fn::<rhai::Array>(&mut rhai::Scope::new(), &ast, "check", (ex,))
+                    .unwrap_or_else(|e| panic!("{} ({method}) failed: {e}", c.name));
+            }
+        }
+    }
+
+    #[test]
+    fn url_authority_validation_and_redirect_cases() {
+        // Relative URL with `://` in query must not parse as absolute URL.
+        assert_eq!(scheme_host("/login?next=https://evil.test/x"), None);
+        assert_eq!(
+            normalized_origin("/login?next=https://evil.test:8443/x"),
+            None
+        );
+        assert_eq!(scheme_host("1http://app.test/"), None);
+
+        // WHATWG backslash terminates authority before `@app.test`.
+        assert_eq!(
+            scheme_host(r"https://evil.test\@app.test/x"),
+            Some(("https".into(), "evil.test".into()))
+        );
+        assert_eq!(
+            normalized_origin(r"https://evil.test\@app.test/x"),
+            Some("https://evil.test:443".into())
+        );
+
+        // Empty port falls back to default port; IPv6 valid/invalid forms.
+        assert_eq!(
+            normalized_origin("https://app.test:/"),
+            Some("https://app.test:443".into())
+        );
+        assert_eq!(
+            normalized_origin("http://app.test:/x"),
+            Some("http://app.test:80".into())
+        );
+        assert_eq!(
+            normalized_origin("https://[::1]:/"),
+            Some("https://[::1]:443".into())
+        );
+        assert_eq!(
+            normalized_origin("https://[::1]:8443/"),
+            Some("https://[::1]:8443".into())
+        );
+        assert_eq!(normalized_origin("https://[::1]garbage/"), None);
+        assert_eq!(normalized_origin("https://app.test:+443/"), None);
+        assert_eq!(normalized_origin("https://::1:443/"), None);
+        assert_eq!(scheme_host("https://"), None);
+        assert_eq!(scheme_host("https://[::1"), None);
+        assert_eq!(scheme_host("https://[]/"), None);
+
+        // End-to-end reflection.rhai: relative redirect carrying a URL query param is NOT open redirect.
+        let mut rel = input("HTTP 302\nLocation: /login?next=https://evil.test/x\n", b"");
+        rel.status = 302;
+        rel.url = "https://app.test/go?next=https://evil.test/x";
+        assert!(!has(&rel, "redirect.user_controlled"));
+
+        // Backslash bypass redirect IS detected as open redirect.
+        let mut bs = input("HTTP 302\nLocation: https://evil.test\\@app.test\n", b"");
+        bs.status = 302;
+        bs.url = "https://app.test/go?next=https://evil.test%5C@app.test";
+        assert!(has(&bs, "redirect.user_controlled"));
+    }
+
+    #[test]
+    fn http_date_parsing_and_cookie_deletion() {
+        // IMF-fixdate, PHP hyphenated, RFC 850 (2-digit year), and ANSI asctime().
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Thu, 01-Jan-1970 00:00:01 GMT"), Some(1));
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_http_date("Thursday, 01-Jan-70 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            parse_http_date("Monday, 01-Jan-00 00:00:00 GMT"),
+            Some(946_684_800)
+        );
+        assert_eq!(
+            parse_http_date("Wednesday, 01-Jan-69 00:00:00 GMT"),
+            Some(3_124_224_000)
+        );
+        assert_eq!(
+            parse_http_date("Sun Nov  6 08:49:37 1994"),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_http_date("Thu Jan  1 00:00:00 1970"), Some(0));
+        assert_eq!(parse_http_date("not-a-date"), None);
+        assert_eq!(parse_http_date("Thu, 30 Feb 1970 00:00:00 GMT"), None);
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 25:00:00 GMT"), None);
+
+        // PHP cookie deletion via past Expires must suppress all active-cookie findings
+        // (only tech.detected for PHPSESSID may fire, zero cookie.* rules).
+        let mut php = input(
+            "HTTP 200\nSet-Cookie: PHPSESSID=deleted; expires=Thu, 01-Jan-1970 00:00:01 GMT; path=/; Domain=.app.test\n",
+            b"",
+        );
+        php.url = "https://www.app.test/logout";
+        let php_cookie_rules: Vec<_> = rules(&php)
+            .into_iter()
+            .filter(|r| r.starts_with("cookie."))
+            .collect();
+        assert!(php_cookie_rules.is_empty(), "{php_cookie_rules:?}");
+
+        // RFC 850 and asctime() past dates also treat cookie as deleted.
+        let rfc850 = input(
+            "HTTP 200\nSet-Cookie: sid=gone; Expires=Sunday, 06-Nov-94 08:49:37 GMT\n",
+            b"",
+        );
+        assert!(rules(&rfc850).is_empty(), "{:?}", rules(&rfc850));
+        let asctime = input(
+            "HTTP 200\nSet-Cookie: sid=gone; Expires=Thu Jan  1 00:00:00 1970\n",
+            b"",
+        );
+        assert!(rules(&asctime).is_empty(), "{:?}", rules(&asctime));
+
+        // Max-Age takes precedence over Expires (RFC 6265 §5.3).
+        let live = input(
+            "HTTP 200\nSet-Cookie: sid=abc; Secure; HttpOnly; SameSite=Lax; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT\n",
+            b"",
+        );
+        assert!(has(&live, "cookie.persistent_session"));
+
+        let killed = input(
+            "HTTP 200\nSet-Cookie: sid=abc; Max-Age=0; Expires=Wed, 01 Jan 2099 00:00:00 GMT\n",
+            b"",
+        );
+        assert!(rules(&killed).is_empty(), "{:?}", rules(&killed));
+
+        // Future Expires is still persistent.
+        let future = input(
+            "HTTP 200\nSet-Cookie: sid=abc; Secure; HttpOnly; SameSite=Lax; Expires=Wed, 01 Jan 2099 00:00:00 GMT\n",
+            b"",
+        );
+        assert!(has(&future, "cookie.persistent_session"));
+
+        // Invalid Max-Age is ignored and falls back to past Expires.
+        let bad_ma = input(
+            "HTTP 200\nSet-Cookie: sid=deleted; Max-Age=abc; Expires=Thu, 01-Jan-1970 00:00:01 GMT\n",
+            b"",
+        );
+        assert!(rules(&bad_ma).is_empty(), "{:?}", rules(&bad_ma));
+
+        // Shiro rememberMe=deleteMe with past Expires still reports Shiro detection (and no other cookie.* rules).
+        let shiro = input(
+            "HTTP 200\nSet-Cookie: rememberMe=deleteMe; Expires=Thu, 01-Jan-1970 00:00:01 GMT\n",
+            b"",
+        );
+        let shiro_cookie_rules: Vec<_> = rules(&shiro)
+            .into_iter()
+            .filter(|r| r.starts_with("cookie."))
+            .collect();
+        assert_eq!(shiro_cookie_rules, ["cookie.shiro_remember_me"]);
+    }
+
+    #[test]
+    fn load_script_limits_and_vulnjs_override() {
+        for (id, src) in BUILTIN {
+            assert!(
+                src.len() <= MAX_SOURCE_BYTES,
+                "built-in {id} ({} bytes) exceeds MAX_SOURCE_BYTES ({MAX_SOURCE_BYTES})",
+                src.len()
+            );
+        }
+        let vulnjs_src = BUILTIN
+            .iter()
+            .find(|(id, _)| *id == "vulnjs")
+            .expect("vulnjs")
+            .1;
+        let too_big = format!(
+            "// {}\nfn scan(ex) {{ [] }}\n",
+            "a".repeat(MAX_SOURCE_BYTES)
+        );
+        let dir = ScriptDir::new(
+            "limits",
+            &[
+                ("vulnjs.rhai", vulnjs_src),
+                ("empty.rhai", ""),
+                ("huge.rhai", &too_big),
+            ],
+        );
+        let (_, warnings) = Scanner::with_dir(&dir.0);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("empty.rhai")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("huge.rhai") && w.contains("exceeds")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn wire_rejects_oversized_request_caps_body_and_recovers_from_oversized_response() {
+        // 1. encode_request validates all 5 fields before mutating `out`.
+        let huge = vec![b'a'; wire::MAX_FRAME + 1];
+        let mut buf = b"prefix".to_vec();
+        let err = wire::encode_request(1, &input(HEAD, &huge), &mut buf)
+            .expect_err("oversized resp_body must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(buf, b"prefix", "out must be untouched on error");
+
+        // 2. exchange_map caps bodies at MAX_BODY_BYTES so worst-case 3x UTF-8 lossy expansion
+        // stays below ENGINE's 8 MiB string limit.
+        let invalid_utf8 = vec![0xFFu8; (3 << 20) + 128];
+        let out = SCANNER.scan(&input(HEAD, &invalid_utf8));
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+
+        // 3. wire::serve replaces an oversized ScanResponse with a bounded ScriptError frame and
+        // continues serving subsequent requests on the same stream. Each script stays under Rhai's
+        // 1,000-entry aggregate map cap (300 × 3 keys = 900) while 9 scripts together serialize
+        // past MAX_FRAME (16 MiB).
+        let noisy_script = r#"
+fn rules() {
+    let pad = "0123456789";
+    for i in 0..8 { pad += pad; }
+    let ref_url = "https://example.test/" + pad;
+    let refs = [ref_url, ref_url, ref_url, ref_url, ref_url, ref_url, ref_url, ref_url];
+    [#{ id: "noisy.item", name: pad, severity: "info", background: pad, remediation: pad, references: refs }]
+}
+fn scan(ex) {
+    if !ex.url.contains("/noisy") { return []; }
+    let item = #{ rule: "noisy.item", severity: "info", title: "item" };
+    let out = [];
+    for i in 0..300 { out.push(item); }
+    out
+}
+"#;
+        let files: Vec<(String, &str)> = (1..=9)
+            .map(|n| (format!("noisy{n}.rhai"), noisy_script))
+            .collect();
+        let file_refs: Vec<(&str, &str)> = files.iter().map(|(f, s)| (f.as_str(), *s)).collect();
+        let dir = ScriptDir::new("noisy-wire", &file_refs);
+        let (scanner, _) = Scanner::with_dir(&dir.0);
+
+        let mut req_stream = Vec::new();
+        let mut noisy_in = input(HEAD, b"");
+        noisy_in.url = "https://app.test/noisy";
+        wire::encode_request(1, &noisy_in, &mut req_stream).expect("encode 1");
+        wire::encode_request(
+            2,
+            &input(HEAD, br#"{"k":"AKIAABCDEFGHIJKLMNOP"}"#),
+            &mut req_stream,
+        )
+        .expect("encode 2");
+
+        let mut resp_stream = Vec::new();
+        wire::serve(&scanner, Cursor::new(req_stream), &mut resp_stream).expect("serve");
+
+        let mut rest = resp_stream.as_slice();
+        let mut frames = Vec::new();
+        while !rest.is_empty() {
+            let len = u32::from_le_bytes(rest[..4].try_into().expect("len")) as usize;
+            assert!(len <= wire::MAX_FRAME);
+            frames.push(wire::decode_response(&rest[4..4 + len]).expect("decode"));
+            rest = &rest[4 + len..];
+        }
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].id, 1);
+        assert!(frames[0].outcome.issues.is_empty());
+        assert_eq!(frames[0].outcome.errors.len(), 1);
+        assert_eq!(frames[0].outcome.errors[0].script, "wire");
+        assert!(
+            frames[0].outcome.errors[0].message.contains("exceeds"),
+            "{:?}",
+            frames[0].outcome.errors[0]
+        );
+        assert_eq!(frames[1].id, 2);
+        assert!(
+            frames[1]
+                .outcome
+                .issues
+                .iter()
+                .any(|x| x.rule_id == "secret.aws_key"),
+            "worker must keep serving request #2 after oversized response #1"
+        );
+    }
+
+    #[test]
+    fn nosqli_json_typing_rewrite_guard_and_occurrence() {
+        let (mut engine, ast) = check_ast("nosqli");
+        kage_hook::register_stdlib(&mut engine);
+
+        let call_json_orig = |val: &str, json_string: Option<bool>| -> String {
+            let mut p = rhai::Map::new();
+            p.insert("value".into(), val.into());
+            if let Some(js) = json_string {
+                p.insert("json_string".into(), js.into());
+            }
+            engine
+                .call_fn::<String>(&mut rhai::Scope::new(), &ast, "json_orig", (p,))
+                .expect("json_orig")
+        };
+
+        // Explicit json_string takes precedence.
+        assert_eq!(call_json_orig("42", Some(true)), "\"42\"");
+        assert_eq!(call_json_orig("01234", Some(true)), "\"01234\"");
+        assert_eq!(call_json_orig("true", Some(true)), "\"true\"");
+        assert_eq!(call_json_orig("42", Some(false)), "42");
+        assert_eq!(call_json_orig("true", Some(false)), "true");
+        assert_eq!(call_json_orig("null", Some(false)), "null");
+
+        // Fallback without json_string rejects leading-zero numbers and keeps valid RFC 8259
+        // numbers/booleans/null unquoted.
+        assert_eq!(call_json_orig("01234", None), "\"01234\"");
+        assert_eq!(call_json_orig("-01", None), "\"-01\"");
+        assert_eq!(call_json_orig("00", None), "\"00\"");
+        assert_eq!(call_json_orig("0", None), "0");
+        assert_eq!(call_json_orig("42", None), "42");
+        assert_eq!(call_json_orig("-3.14e+2", None), "-3.14e+2");
+        assert_eq!(call_json_orig("true", None), "true");
+        assert_eq!(call_json_orig("false", None), "false");
+        assert_eq!(call_json_orig("null", None), "null");
+        assert_eq!(call_json_orig("alice", None), "\"alice\"");
+
+        let call_rewrite = |q: &str, name: &str, occ: i64, suf: &str, val: &str| -> String {
+            engine
+                .call_fn::<String>(
+                    &mut rhai::Scope::new(),
+                    &ast,
+                    "rewrite",
+                    (
+                        q.to_owned(),
+                        name.to_owned(),
+                        occ,
+                        suf.to_owned(),
+                        val.to_owned(),
+                    ),
+                )
+                .expect("rewrite")
+        };
+
+        // Invalid %ZZ escape in unrelated key does not throw and is preserved.
+        assert_eq!(
+            call_rewrite("bad%ZZ=1&a=1&a=2", "a", 2, "%5B%24ne%5D", "tok"),
+            "bad%ZZ=1&a=1&a%5B%24ne%5D=tok"
+        );
+        assert_eq!(
+            call_rewrite("a=1&a=2&a=3", "a", 1, "%5B%24eq%5D", "1"),
+            "a%5B%24eq%5D=1&a=2&a=3"
+        );
+        assert_eq!(
+            call_rewrite("a=1&a=2&a=3", "a", 3, "%5B%24eq%5D", "3"),
+            "a=1&a=2&a%5B%24eq%5D=3"
+        );
+
+        let call_occ = |id: &str, kind: &str, name: &str| -> i64 {
+            let mut p = rhai::Map::new();
+            p.insert("id".into(), id.into());
+            p.insert("kind".into(), kind.into());
+            p.insert("name".into(), name.into());
+            engine
+                .call_fn::<i64>(&mut rhai::Scope::new(), &ast, "point_occ", (p,))
+                .expect("point_occ")
+        };
+        assert_eq!(call_occ("query:a", "query", "a"), 1);
+        assert_eq!(call_occ("query:a#2", "query", "a"), 2);
+        assert_eq!(call_occ("form:tag#3", "form", "tag"), 3);
+        assert_eq!(call_occ("query:a#b#2", "query", "a#b"), 2);
+
+        // End-to-end operator_hit on `query:a#2` proves line 51 accepts repeated query points
+        // and targets only the 2nd occurrence.
+        #[derive(Clone)]
+        struct ProbeLog(std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>);
+        engine.register_type::<ProbeLog>();
+        engine.register_fn(
+            "probe",
+            |log: &mut ProbeLog,
+             _id: String,
+             pt: String,
+             val: String,
+             opts: rhai::Map|
+             -> rhai::Dynamic {
+                let path = opts
+                    .get("path")
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                log.0.lock().unwrap().push((pt, val, path));
+                let mut r = rhai::Map::new();
+                r.insert("x".into(), "2-a".into());
+                r.insert("status".into(), 200_i64.into());
+                r.insert("body".into(), "ok".into());
+                rhai::Dynamic::from_map(r)
+            },
+        );
+        engine.register_fn("diff", |_a: String, _b: String| -> rhai::Dynamic {
+            let mut m = rhai::Map::new();
+            m.insert("similarity".into(), 1.0_f64.into());
+            rhai::Dynamic::from_map(m)
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_ref = std::sync::Arc::clone(&seen);
+        #[allow(deprecated)]
+        engine.on_var(move |var, _, _| match var {
+            "scan" => Ok(Some(rhai::Dynamic::from(ProbeLog(std::sync::Arc::clone(
+                &seen_ref,
+            ))))),
+            _ => Ok(None),
+        });
+        let mut ex = rhai::Map::new();
+        ex.insert("id".into(), "1-a".into());
+        ex.insert("url".into(), "https://app.test/find?a=1&a=2".into());
+        let mut base = rhai::Map::new();
+        base.insert("x".into(), "1-a".into());
+        let mut pt = rhai::Map::new();
+        pt.insert("id".into(), "query:a#2".into());
+        pt.insert("kind".into(), "query".into());
+        pt.insert("name".into(), "a".into());
+        pt.insert("value".into(), "2".into());
+        let _ = engine
+            .call_fn::<rhai::Dynamic>(
+                &mut rhai::Scope::new(),
+                &ast,
+                "operator_hit",
+                (ex, base, pt, "tok".to_owned()),
+            )
+            .expect("operator_hit");
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls[0].2, "/find?a=1&a%5B%24ne%5D=tok");
+        assert_eq!(calls[1].2, "/find?a=1&a%5B%24eq%5D=tokb");
+        assert_eq!(calls[2].2, "/find?a=1&a%5B%24eq%5D=2");
     }
 }

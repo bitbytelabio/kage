@@ -387,13 +387,17 @@ pub(crate) fn valid_library_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
-pub(crate) fn adopt_library_fields(config: &mut Value, fingerprints_dir: &Path) {
-    let key = [config.pointer("/_meta/gpu_preset_id"), config.get("name")]
+/// Library template id carried by a profile config (`_meta.gpu_preset_id`, else `name`).
+pub(crate) fn template_id_of(config: &Value) -> Option<&str> {
+    [config.pointer("/_meta/gpu_preset_id"), config.get("name")]
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str())
         .find(|k| !k.is_empty())
-        .map(str::to_owned);
+}
+
+pub(crate) fn adopt_library_fields(config: &mut Value, fingerprints_dir: &Path) {
+    let key = template_id_of(config).map(str::to_owned);
     let successor = key.as_deref().and_then(retired_successor);
     let src = successor
         .map(str::to_owned)
@@ -785,7 +789,8 @@ pub fn user_data_dir(runtime: &Runtime, profile_id: &str, base: Option<&Path>) -
 
 #[cfg(test)]
 mod library_name_tests {
-    use super::valid_library_name;
+    use super::{template_id_of, valid_library_name};
+    use serde_json::json;
 
     #[test]
     fn library_names_never_leave_the_folder() {
@@ -793,6 +798,30 @@ mod library_name_tests {
             assert!(!valid_library_name(bad), "{bad:?}");
         }
         assert!(valid_library_name("macos-m2_air.15"));
+    }
+
+    #[test]
+    fn template_id_of_prefers_meta_preset_then_name() {
+        assert_eq!(
+            template_id_of(&json!({
+                "_meta": { "gpu_preset_id": "mac-m4-pro-mbp16" },
+                "name": "Profile 1"
+            })),
+            Some("mac-m4-pro-mbp16")
+        );
+        assert_eq!(
+            template_id_of(&json!({
+                "_meta": { "gpu_preset_id": "" },
+                "name": "mac-m2-pro-mbp14"
+            })),
+            Some("mac-m2-pro-mbp14")
+        );
+        assert_eq!(
+            template_id_of(&json!({ "name": "mac-m1-air13" })),
+            Some("mac-m1-air13")
+        );
+        assert_eq!(template_id_of(&json!({ "name": "" })), None);
+        assert_eq!(template_id_of(&json!({})), None);
     }
 }
 

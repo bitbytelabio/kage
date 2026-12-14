@@ -53,6 +53,16 @@ pub(crate) struct LiveWs {
     started: i64,
     data: Arc<WebSocketData>,
     owned: bool,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+impl LiveWs {
+    pub(crate) fn shutdown(self) {
+        self.data.detach_injector();
+        if let Some(abort) = self.abort {
+            abort.abort();
+        }
+    }
 }
 
 /// Why a message could not be injected.
@@ -76,19 +86,62 @@ impl Traffic {
         if exchange_id.is_empty() {
             return;
         }
-        self.ws_live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                exchange_id.to_owned(),
-                LiveWs {
-                    url,
-                    tag,
-                    started: unix_now(),
-                    data,
-                    owned,
-                },
-            );
+        let mut g = self.ws_live.lock().unwrap_or_else(|e| e.into_inner());
+        if self.ws_stop.is_cancelled() {
+            drop(g);
+            data.detach_injector();
+            return;
+        }
+        g.insert(
+            exchange_id.to_owned(),
+            LiveWs {
+                url,
+                tag,
+                started: unix_now(),
+                data,
+                owned,
+                abort: None,
+            },
+        );
+    }
+
+    /// Atomically registers an owned `ws_open` relay task, aborting it immediately if
+    /// [`Traffic::close`] has already cancelled `ws_stop` (or skipping if the relay already ended).
+    pub(crate) fn ws_register_owned(
+        &self,
+        exchange_id: &str,
+        url: String,
+        tag: String,
+        data: Arc<WebSocketData>,
+        abort: tokio::task::AbortHandle,
+    ) -> bool {
+        if exchange_id.is_empty() {
+            data.detach_injector();
+            abort.abort();
+            return false;
+        }
+        let mut g = self.ws_live.lock().unwrap_or_else(|e| e.into_inner());
+        if self.ws_stop.is_cancelled() {
+            drop(g);
+            data.detach_injector();
+            abort.abort();
+            return false;
+        }
+        if !data.is_live() {
+            return false;
+        }
+        g.insert(
+            exchange_id.to_owned(),
+            LiveWs {
+                url,
+                tag,
+                started: unix_now(),
+                data,
+                owned: true,
+                abort: Some(abort),
+            },
+        );
+        true
     }
 
     pub(crate) fn ws_unregister(&self, exchange_id: &str) {

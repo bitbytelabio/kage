@@ -418,9 +418,12 @@ pub(crate) fn request_head(rq: &RequestView, target: &str) -> String {
 }
 
 pub(super) fn request_header_lines_of(header: &Headers, url_host: &str, raw_host: &str) -> String {
+    let header_host = header.get("Host");
     let mut headers = header.clone();
     headers.del("Host");
-    let host = if !raw_host.trim().is_empty() {
+    let host = if !header_host.trim().is_empty() {
+        header_host.as_str()
+    } else if !raw_host.trim().is_empty() {
         raw_host
     } else {
         url_host
@@ -455,4 +458,25 @@ pub(crate) fn valid_header_name(name: &str) -> bool {
     }
     name.bytes()
         .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_header_lines_of_prefers_header_host_over_raw_host() {
+        let mut h = Headers::new();
+        h.set("Host", "edited.test");
+        h.set("X-Test", "1");
+        let lines = request_header_lines_of(&h, "url.test", "stale.test");
+        assert!(lines.starts_with("Host: edited.test\n"), "{lines}");
+        assert!(!lines.contains("stale.test"), "{lines}");
+
+        // Without a Host header (e.g. HTTP/2 :authority), raw_host is still used.
+        let mut h2 = Headers::new();
+        h2.set("X-Test", "1");
+        let lines_h2 = request_header_lines_of(&h2, "url.test", "auth.test");
+        assert!(lines_h2.starts_with("Host: auth.test\n"), "{lines_h2}");
+    }
 }

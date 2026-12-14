@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kage_proxy::{
-    ClientCertRule, Pkcs11Spec, UpstreamRoute, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
-    load_pkcs11_key,
+    ClientCertRule, CompiledNet, Pkcs11Spec, UpstreamRoute, UpstreamTlsPolicy, load_ca_bundle,
+    load_client_cert, load_pkcs11_key,
 };
 use kage_scope::{ScopeFile, ScopeRules};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use crate::config::{ClientCertConfig, NetConfig, Pkcs11Config, RouteConfig};
 use crate::daemon::{Cx, Daemon};
 
-fn path_of(d: &Daemon, p: &str) -> PathBuf {
+/// Resolves an internal data-directory path (exclusively `_kaged/certs/*`) against `d.paths.data`.
+fn data_path(d: &Daemon, p: &str) -> PathBuf {
     let p = PathBuf::from(p);
     if p.is_absolute() {
         p
@@ -29,25 +30,40 @@ fn path_of(d: &Daemon, p: &str) -> PathBuf {
 /// Largest certificate, key or CA file read.
 const MAX_PEM: u64 = 1 << 20;
 
-/// A certificate, key or CA file, relative to the data directory, confined to the project (DR-3).
+/// A certificate, key or CA file, resolved relative to the project root and confined to the
+/// project (DR-3). For legacy data-dir-relative paths in `kage-data/` layouts, falls back to
+/// `d.paths.data.join(p)` (still confined) when the project-root path is not found.
 fn read_confined(d: &Daemon, p: &str, what: &str) -> Result<Vec<u8>, CallError> {
-    let full = path_of(d, p);
-    crate::confine::read_confined(d, &full.to_string_lossy(), MAX_PEM, what)
-        .map(|(_, b)| b)
-        .map_err(|e| {
-            if e.code == "not_found" {
-                CallError::usage(e.message)
-            } else {
-                e
+    let res = match crate::confine::read_confined(d, p, MAX_PEM, what) {
+        Ok((_, b)) => Ok(b),
+        Err(e)
+            if e.code == "not_found"
+                && !std::path::Path::new(p).is_absolute()
+                && d.paths.data != crate::confine::project_root(d) =>
+        {
+            let fallback = d.paths.data.join(p);
+            match crate::confine::read_confined(d, &fallback.to_string_lossy(), MAX_PEM, what) {
+                Ok((_, b)) => Ok(b),
+                Err(fe) if fe.code == "not_found" => Err(e),
+                Err(fe) => Err(fe),
             }
-        })
+        }
+        Err(e) => Err(e),
+    };
+    res.map_err(|e| {
+        if e.code == "not_found" {
+            CallError::usage(e.message)
+        } else {
+            e
+        }
+    })
 }
 
 /// A saved client certificate file: confined to the project (DR-3), or a PEM kaged itself
 /// converted from PKCS#12 into `_kaged/certs/`.
 fn read(d: &Daemon, p: &str, what: &str) -> Result<Vec<u8>, CallError> {
     if imported(p) {
-        let full = path_of(d, p);
+        let full = data_path(d, p);
         return crate::confine::read_owned(&full, MAX_PEM, what).map_err(|e| {
             if e.code == "not_found" {
                 CallError::usage(e.message)
@@ -114,12 +130,64 @@ fn expand_secret(d: &Daemon, v: &str) -> Result<String, CallError> {
     }
 }
 
+/// Validates a `config.set("net.client_certs", ...)` edit against `prev`: rejects newly
+/// introduced `_kaged/certs/*` paths (DR-3 confinement / PKCS#12 ownership) and any plaintext
+/// PKCS#11 PIN.
+pub(super) fn validate_config_client_certs(
+    next: &NetConfig,
+    prev: &NetConfig,
+) -> Result<(), CallError> {
+    for c in &next.client_certs {
+        if !c.key.is_empty() {
+            reject_imported(&c.key, "client key")?;
+        }
+        if c.pkcs11.is_some() {
+            if !c.cert.is_empty() {
+                reject_imported(&c.cert, "client certificate")?;
+            }
+        } else if imported(&c.cert) {
+            let kept = prev
+                .client_certs
+                .iter()
+                .any(|p| p.pkcs11.is_none() && p.host == c.host && p.cert == c.cert);
+            if !kept {
+                reject_imported(&c.cert, "client certificate")?;
+            }
+        }
+        if let Some(p) = &c.pkcs11
+            && !p.pin.is_empty()
+            && secret_label(&p.pin).is_none()
+        {
+            return Err(
+                CallError::usage("pkcs11.pin must be a {{secret:NAME}} placeholder")
+                    .with_hint("store the PIN first: kage secret set NAME PIN"),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Removes any `_kaged/certs/` PEM that `prev` referenced and `saved` no longer references.
+pub(super) fn cleanup_orphaned_imported(d: &Daemon, prev: &NetConfig, saved: &NetConfig) {
+    for x in &prev.client_certs {
+        if imported(&x.cert) && !saved.client_certs.iter().any(|y| y.cert == x.cert) {
+            let _ = std::fs::remove_file(data_path(d, &x.cert));
+        }
+    }
+}
+
 /// The PKCS#11 key of rule `c` (PIN from the vault, optional PEM chain in `cert`).
 fn pkcs11_key(
     d: &Daemon,
     c: &ClientCertConfig,
     p: &Pkcs11Config,
 ) -> Result<Arc<rustls::sign::CertifiedKey>, CallError> {
+    if !p.pin.is_empty() && secret_label(&p.pin).is_none() {
+        return Err(
+            CallError::usage("pkcs11.pin must be a {{secret:NAME}} placeholder")
+                .with_hint("store the PIN first: kage secret set NAME PIN"),
+        );
+    }
     let pin = if p.pin.is_empty() {
         None
     } else {
@@ -151,15 +219,29 @@ fn fatal_cert(prev: Option<&NetConfig>, c: &ClientCertConfig) -> bool {
     prev.is_some_and(|n| !n.client_certs.contains(c))
 }
 
-/// Builds the upstream TLS policy of `n` (reading every file). An entry that cannot load (file
-/// gone, token absent, vault sealed, module not allowed) is skipped with a `net-warning`
-/// event, unless it is new in this edit (`prev`, the config before it): then the edit fails.
+/// A deferred `net-warning` event produced during [`prepare_net`] and emitted on [`commit_net`].
+struct NetWarning {
+    text: String,
+    data: Value,
+}
+
+/// Validated, precompiled `[net]` settings ready to be installed infallibly via [`commit_net`].
+pub(crate) struct PreparedNet {
+    compiled: CompiledNet,
+    warnings: Vec<NetWarning>,
+}
+
+/// Builds the upstream TLS policy of `n` (reading every file) without emitting side effects. An
+/// entry that cannot load (file gone, bad host rule, token absent, vault sealed, module not
+/// allowed) is skipped with a deferred `net-warning`, unless it is new in this edit (`prev`, the
+/// config before it): then the edit fails.
 fn tls_policy(
     d: &Daemon,
     n: &NetConfig,
     prev: Option<&NetConfig>,
-) -> Result<UpstreamTlsPolicy, CallError> {
+) -> Result<(UpstreamTlsPolicy, Vec<NetWarning>), CallError> {
     let mut roots = Vec::new();
+    let mut warnings = Vec::new();
     for p in &n.ca_certs {
         let loaded = read_confined(d, p, "CA bundle").and_then(|b| {
             load_ca_bundle(&b).map_err(|e| CallError::usage(format!("CA bundle {p}: {e}")))
@@ -167,43 +249,43 @@ fn tls_policy(
         match loaded {
             Ok(r) => roots.extend(r),
             Err(e) if fatal_ca(prev, p) => return Err(e),
-            Err(e) => {
-                d.events.emit(
-                    "net-warning",
-                    "",
-                    &format!("CA bundle {p} skipped: {}", e.message),
-                    json!({"ca": p, "error": e.message}),
-                );
-            }
+            Err(e) => warnings.push(NetWarning {
+                text: format!("CA bundle {p} skipped: {}", e.message),
+                data: json!({"ca": p, "error": e.message}),
+            }),
         }
     }
     let mut certs = Vec::new();
     for c in &n.client_certs {
-        let key = if let Some(p) = &c.pkcs11 {
-            pkcs11_key(d, c, p)
-        } else {
-            client_key(d, c)
-        };
-        let key = match key {
-            Ok(k) => k,
+        let loaded = host_matcher(&c.host).and_then(|matches| {
+            let key = if let Some(p) = &c.pkcs11 {
+                pkcs11_key(d, c, p)
+            } else {
+                client_key(d, c)
+            }?;
+            Ok((matches, key))
+        });
+        let (matches, key) = match loaded {
+            Ok(pair) => pair,
             Err(e) if fatal_cert(prev, c) => return Err(e),
             Err(e) => {
-                d.events.emit(
-                    "net-warning",
-                    "",
-                    &format!("client certificate for {} skipped: {}", c.host, e.message),
-                    json!({"host": c.host, "error": e.message}),
-                );
+                warnings.push(NetWarning {
+                    text: format!("client certificate for {} skipped: {}", c.host, e.message),
+                    data: json!({"host": c.host, "error": e.message}),
+                });
                 continue;
             }
         };
         certs.push(ClientCertRule {
             rule: c.host.clone(),
-            matches: host_matcher(&c.host)?,
+            matches,
             key,
         });
     }
-    Ok(UpstreamTlsPolicy::new(n.verify_upstream, roots, certs))
+    Ok((
+        UpstreamTlsPolicy::new(n.verify_upstream, roots, certs),
+        warnings,
+    ))
 }
 
 /// The key of a PEM client certificate rule.
@@ -231,47 +313,60 @@ fn routes(n: &NetConfig) -> Vec<UpstreamRoute> {
         .collect()
 }
 
-/// Applies `n` to the proxy; nothing changes when any part is invalid (see [`tls_policy`] for
-/// `prev`).
-pub(crate) fn apply_net(
+/// Purely validates and compiles `n` without mutating live proxy state or emitting warnings
+/// (see [`tls_policy`] for `prev`). Call [`commit_net`] after persisting config.
+pub(crate) fn prepare_net(
     d: &Daemon,
     n: &NetConfig,
     prev: Option<&NetConfig>,
-) -> Result<(), CallError> {
-    let policy = tls_policy(d, n, prev)?;
+) -> Result<PreparedNet, CallError> {
+    let (policy, warnings) = tls_policy(d, n, prev)?;
     let usage = |e: kage_proxy::Error| CallError::usage(e.to_string());
     let up = if n.upstream.is_empty() {
         d.cli_upstream.as_deref().unwrap_or("")
     } else {
         &n.upstream
     };
-    d.traffic.set_upstream_proxy(up).map_err(usage)?;
     let overrides: Vec<(String, String)> = n
         .dns_overrides
         .iter()
         .map(|o| (o.name.clone(), o.ip.clone()))
         .collect();
-    d.traffic
-        .set_dns_rules(&overrides, n.dns_strip_ech)
+    let compiled = d
+        .traffic
+        .prepare_net(
+            up,
+            &overrides,
+            n.dns_strip_ech,
+            &routes(n),
+            &n.passthrough,
+            &n.intercept_only,
+            policy,
+            n.invisible,
+        )
         .map_err(usage)?;
-    // Validate both lists before touching the proxy.
-    d.traffic.set_upstream_routes(&routes(n)).map_err(usage)?;
-    d.traffic
-        .set_tls_passthrough(&n.passthrough, &n.intercept_only)
-        .map_err(usage)?;
-    d.traffic.set_upstream_tls(policy);
-    d.traffic.set_invisible(n.invisible);
-    Ok(())
+    Ok(PreparedNet { compiled, warnings })
+}
+
+/// Infallibly installs precompiled `[net]` settings into the live proxy and emits any skip
+/// warnings.
+pub(crate) fn commit_net(d: &Daemon, prepared: PreparedNet) {
+    d.traffic.apply_compiled_net(prepared.compiled);
+    for w in prepared.warnings {
+        d.events.emit("net-warning", "", &w.text, w.data);
+    }
 }
 
 /// Applies the project's `[net]` settings (at start and after `vault.unseal`); an entry that
 /// cannot load is skipped with a warning.
 pub(crate) fn apply(d: &Daemon) -> Result<(), CallError> {
     let _g = d.net_lock.lock().unwrap_or_else(|e| e.into_inner());
-    apply_net(d, &d.config.raw().net, None)
+    let prepared = prepare_net(d, &d.config.raw().net, None)?;
+    commit_net(d, prepared);
+    Ok(())
 }
 
-/// Validates and applies an edit of `[net]`, then saves it; edits run one at a time.
+/// Validates and saves an edit of `[net]`, then installs it live; edits run one at a time.
 fn edit(
     cx: &Cx,
     f: impl FnOnce(&mut NetConfig) -> Result<(), CallError>,
@@ -290,11 +385,12 @@ fn edit_then(
     let prev = cx.d.config.raw().net;
     let mut next = prev.clone();
     f(&mut next)?;
-    apply_net(&cx.d, &next, Some(&prev))?;
+    let prepared = prepare_net(&cx.d, &next, Some(&prev))?;
     let saved = cx.d.config.update(|c| {
         c.net = next;
         Ok(())
     })?;
+    commit_net(&cx.d, prepared);
     after(&prev, &saved.net);
     Ok(show(&cx.d, &saved.net))
 }
@@ -671,11 +767,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("net.ca_add", Effect::Mutates)
             .idempotent()
             .doc("Trusts an extra CA bundle (PEM file) when verifying upstream certificates.")
-            .arg(
-                "path",
-                "string",
-                "PEM file (relative to the data directory)",
-            )
+            .arg("path", "string", "PEM file (relative to the project)")
             .returns("map"),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
@@ -732,43 +824,36 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let mut wrote_new = None;
                 if let Some((rel, pem)) = pending_pem {
                     let already_referenced = prev.client_certs.iter().any(|x| x.cert == rel);
-                    kage_rpc::paths::create_dir_0700(&path_of(&cx.d, IMPORTED))
+                    kage_rpc::paths::create_dir_0700(&data_path(&cx.d, IMPORTED))
                         .map_err(|e| CallError::runtime(format!("create {IMPORTED}: {e}")))?;
-                    kage_rpc::paths::write_atomic_0600(&path_of(&cx.d, &rel), &pem)
+                    kage_rpc::paths::write_atomic_0600(&data_path(&cx.d, &rel), &pem)
                         .map_err(|e| CallError::runtime(format!("write {rel}: {e}")))?;
                     if !already_referenced {
                         wrote_new = Some(rel);
                     }
                 }
                 let mut next = prev.clone();
-                let replaced: Vec<String> = next
-                    .client_certs
-                    .iter()
-                    .filter(|x| x.host == host)
-                    .map(|x| x.cert.clone())
-                    .collect();
                 next.client_certs.retain(|x| x.host != host);
                 next.client_certs.push(c);
-                let apply_and_save = apply_net(&cx.d, &next, Some(&prev)).and_then(|()| {
-                    cx.d.config.update(|cfg| {
-                        cfg.net = next.clone();
-                        Ok(())
-                    })
-                });
-                let saved = match apply_and_save {
-                    Ok(saved) => saved,
+                let prepare_and_save =
+                    prepare_net(&cx.d, &next, Some(&prev)).and_then(|prepared| {
+                        let saved = cx.d.config.update(|cfg| {
+                            cfg.net = next.clone();
+                            Ok(())
+                        })?;
+                        Ok((prepared, saved))
+                    });
+                let (prepared, saved) = match prepare_and_save {
+                    Ok(pair) => pair,
                     Err(err) => {
                         if let Some(rel) = wrote_new {
-                            let _ = std::fs::remove_file(path_of(&cx.d, &rel));
+                            let _ = std::fs::remove_file(data_path(&cx.d, &rel));
                         }
                         return Err(err);
                     }
                 };
-                for cert in replaced {
-                    if imported(&cert) && !saved.net.client_certs.iter().any(|x| x.cert == cert) {
-                        let _ = std::fs::remove_file(path_of(&cx.d, &cert));
-                    }
-                }
+                commit_net(&cx.d, prepared);
+                cleanup_orphaned_imported(&cx.d, &prev, &saved.net);
                 Ok(show(&cx.d, &saved.net))
             })
             .await
@@ -799,15 +884,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     },
                     // A PEM converted from PKCS#12 is removed once no rule references it,
                     // before another edit can add a rule using it again.
-                    |prev, saved| {
-                        for x in &prev.client_certs {
-                            if imported(&x.cert)
-                                && !saved.client_certs.iter().any(|y| y.cert == x.cert)
-                            {
-                                let _ = std::fs::remove_file(path_of(&cx.d, &x.cert));
-                            }
-                        }
-                    },
+                    |prev, saved| cleanup_orphaned_imported(&cx.d, prev, saved),
                 )
             })
             .await
@@ -1024,5 +1101,122 @@ mod tests {
         assert!(!m("[2001:db8::1]:443"));
         let any_port = host_matcher("2001:db8::1").expect("rule");
         assert!(any_port("[2001:db8::1]:443"));
+    }
+
+    #[tokio::test]
+    async fn read_confined_resolves_project_root_and_legacy_data_dir() {
+        let td = super::super::http::test_support::TestDaemon::new("net-confine-root");
+        std::fs::write(td.root.join("root-cert.pem"), b"ROOT").expect("root cert");
+        std::fs::write(td.data.join("data-cert.pem"), b"DATA").expect("data cert");
+        std::fs::write(td.data.join("kage.toml"), b"").expect("toml");
+
+        assert_eq!(
+            super::read_confined(&td.cx.d, "root-cert.pem", "cert").expect("root relative"),
+            b"ROOT"
+        );
+        assert_eq!(
+            super::read_confined(&td.cx.d, "kage-data/data-cert.pem", "cert")
+                .expect("project-relative inside kage-data"),
+            b"DATA"
+        );
+        assert_eq!(
+            super::read_confined(&td.cx.d, "data-cert.pem", "cert")
+                .expect("legacy data-dir fallback"),
+            b"DATA"
+        );
+        // Internal kage files remain confined/refused even via fallback!
+        let err = super::read_confined(&td.cx.d, "kage.toml", "cert").expect_err("internal");
+        assert!(err.message.contains("internal"), "{}", err.message);
+        let err = super::read_confined(&td.cx.d, "_kaged/state.sqlite", "cert")
+            .expect_err("internal _kaged");
+        assert!(err.message.contains("internal"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn bad_existing_client_cert_host_skips_with_warning_and_prepare_net_is_atomic() {
+        let td = super::super::http::test_support::TestDaemon::new("net-atomic-skip");
+        let ck = rcgen::generate_simple_self_signed(vec!["good.test".to_owned()]).expect("cert");
+        let pem = format!("{}\n{}", ck.cert.pem(), ck.signing_key.serialize_pem());
+        std::fs::write(td.root.join("good.pem"), pem.as_bytes()).expect("write pem");
+
+        let bad_entry = ClientCertConfig {
+            host: "a.*.bad.test".into(),
+            cert: "good.pem".into(),
+            key: String::new(),
+            pkcs11: None,
+        };
+        let good_entry = ClientCertConfig {
+            host: "good.test".into(),
+            cert: "good.pem".into(),
+            key: String::new(),
+            pkcs11: None,
+        };
+        let cfg = NetConfig {
+            client_certs: vec![bad_entry.clone(), good_entry.clone()],
+            ..NetConfig::default()
+        };
+
+        // On startup/reload (`prev = None`), the bad existing rule is skipped with a deferred
+        // warning while valid entries still load.
+        let prepared = super::prepare_net(&td.cx.d, &cfg, None).expect("reload skips bad entry");
+        assert_eq!(prepared.warnings.len(), 1);
+        assert!(
+            prepared.warnings[0].text.contains("skipped"),
+            "{}",
+            prepared.warnings[0].text
+        );
+        super::commit_net(&td.cx.d, prepared);
+
+        // When added as a NEW rule (`prev = Some(&empty)`), the bad host rule fails the edit.
+        let err = super::prepare_net(&td.cx.d, &cfg, Some(&NetConfig::default()))
+            .err()
+            .expect("new bad host must fail");
+        assert_eq!(err.code, "usage");
+
+        // Invalid later field (`passthrough`) aborts `prepare_net` without mutating `upstream`
+        // or other live proxy state.
+        let bad_later = NetConfig {
+            invisible: true,
+            upstream: "http://127.0.0.1:8080".into(),
+            passthrough: vec!["a.*.bad.test".into()],
+            ..NetConfig::default()
+        };
+        assert!(super::prepare_net(&td.cx.d, &bad_later, Some(&NetConfig::default())).is_err());
+        assert!(
+            td.cx.d.traffic.upstream_for("a.test:443").is_none(),
+            "failed prepare_net must not mutate live proxy state"
+        );
+    }
+
+    #[tokio::test]
+    async fn pkcs11_key_rejects_plaintext_pin_at_load_time() {
+        let td = super::super::http::test_support::TestDaemon::new("net-pkcs11-pin");
+        let p = crate::config::Pkcs11Config {
+            module: "/nonexistent.so".into(),
+            token: String::new(),
+            key: "k1".into(),
+            pin: "plaintext-1234".into(),
+        };
+        let c = ClientCertConfig {
+            host: "hsm.test".into(),
+            cert: String::new(),
+            key: String::new(),
+            pkcs11: Some(p.clone()),
+        };
+        let err = super::pkcs11_key(&td.cx.d, &c, &p).expect_err("plaintext PIN must fail");
+        assert_eq!(err.code, "usage");
+        assert!(err.message.contains("{{secret:NAME}}"), "{}", err.message);
+
+        // validate_config_client_certs also rejects pkcs11 rules with `_kaged/certs/*` cert chain.
+        let mut c_imp = c;
+        c_imp.cert = "_kaged/certs/a.pem".into();
+        c_imp.pkcs11.as_mut().unwrap().pin = "{{secret:pin}}".into();
+        let next = NetConfig {
+            client_certs: vec![c_imp],
+            ..NetConfig::default()
+        };
+        let err = super::validate_config_client_certs(&next, &NetConfig::default())
+            .expect_err("pkcs11 with imported cert must fail");
+        assert!(err.message.contains("internal files"), "{}", err.message);
     }
 }

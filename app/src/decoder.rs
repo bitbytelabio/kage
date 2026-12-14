@@ -18,12 +18,14 @@ use serde_json::{Value, json};
 
 use super::{
     fill, highlight,
-    message::{Message, raw_text},
     preferences::Tool,
     shared::{self, Handoff, Items, ToolEvent},
     theme::{CAPTION, Typeset},
     widgets::{self, Help},
 };
+
+/// Most body bytes read raw when an exchange is handed to Decoder.
+const RAW_MAX: u64 = 4 * 1024 * 1024;
 
 /// What a Decoder script sees and how it runs.
 static DECODER_SCRIPT_HELP: Help = Help {
@@ -124,21 +126,23 @@ fn step_args(text: &str) -> Result<Vec<Value>, String> {
 }
 
 /// A step parameter's value from its field: text for bytes and strings, a number, a switch,
-/// or JSON for a map. `None`: an optional field left empty.
-fn param_value(kind: &str, text: &str, on: bool) -> Result<Option<Value>, String> {
+/// or JSON for a map. `None`: an optional field left empty (or a blank `int`/`map`).
+fn param_value(kind: &str, text: &str, on: bool, required: bool) -> Result<Option<Value>, String> {
     match kind {
         "bool" => Ok(Some(json!(on))),
-        _ if text.trim().is_empty() => Ok(None),
+        "int" if text.trim().is_empty() => Ok(None),
         "int" => text
             .trim()
             .parse::<i64>()
             .map(|n| Some(json!(n)))
             .map_err(|_| format!("{text:?} is not a whole number")),
+        "map" if text.trim().is_empty() => Ok(None),
         "map" => serde_json::from_str::<Value>(text)
             .ok()
             .filter(Value::is_object)
             .map(Some)
             .ok_or_else(|| "a map is a JSON object: {\"k\": \"v\"}".to_owned()),
+        _ if !required && text.is_empty() => Ok(None),
         _ => Ok(Some(json!(text))),
     }
 }
@@ -151,7 +155,7 @@ fn form_args(
 ) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     for (i, (name, kind, text, on)) in fields.iter().enumerate() {
-        match param_value(kind, text, *on).map_err(|e| format!("{name}: {e}"))? {
+        match param_value(kind, text, *on, i < required).map_err(|e| format!("{name}: {e}"))? {
             Some(v) => out.push(v),
             None if i < required => return Err(format!("Fill {name}.")),
             None => break,
@@ -426,7 +430,12 @@ impl DecoderView {
             if panel.hex {
                 // An edited hex dump: the bytes it spells, or where it stops parsing.
                 match widgets::parse_hexdump(&text) {
-                    Ok(bytes) if bytes == panel.data => return,
+                    Ok(bytes) if bytes == panel.data => {
+                        if panel.status.take().is_some() {
+                            cx.notify();
+                        }
+                        return;
+                    }
                     Ok(bytes) => {
                         panel.data = bytes;
                         panel.status = None;
@@ -439,6 +448,7 @@ impl DecoderView {
                 }
             } else {
                 panel.data = text.as_bytes().to_vec();
+                panel.status = None;
             }
             view.panels.truncate(ix + 1);
             // A pending step worked on data that just changed.
@@ -472,29 +482,32 @@ impl DecoderView {
         self.panels.clear();
         match handoff {
             Handoff::WebSocket(_) | Handoff::RepeaterTab(_) => {}
+            Handoff::Bytes(bytes) => {
+                let binary = std::str::from_utf8(&bytes).is_err();
+                self.push(bytes, None, Vec::new(), window, cx);
+                if binary {
+                    self.set_hex(0, true, window, cx);
+                }
+            }
             Handoff::Text(text) | Handoff::Request { text, .. } => {
                 self.push(text.into_bytes(), None, Vec::new(), window, cx)
             }
             Handoff::Exchange { id, .. } => {
                 self.push(Vec::new(), None, Vec::new(), window, cx);
-                self.task = Some(shared::request(
+                self.task = Some(shared::spawn(
                     window,
                     cx,
-                    false,
-                    "history.message",
-                    json!({"id": id, "part": "req"}),
-                    |view: &mut Self, result: Result<Message, String>, window, cx| {
+                    move |api| shared::read_raw_message(api, id, "req", RAW_MAX),
+                    |view: &mut Self, result: Result<Vec<u8>, String>, window, cx| {
                         view.task = None;
                         match result {
-                            Ok(msg) => {
+                            Ok(bytes) => {
+                                let binary = std::str::from_utf8(&bytes).is_err();
                                 view.panels.clear();
-                                view.push(
-                                    raw_text(&msg).into_bytes(),
-                                    None,
-                                    Vec::new(),
-                                    window,
-                                    cx,
-                                );
+                                view.push(bytes, None, Vec::new(), window, cx);
+                                if binary {
+                                    view.set_hex(0, true, window, cx);
+                                }
                             }
                             Err(e) => view.error = Some(e),
                         }
@@ -509,6 +522,7 @@ impl DecoderView {
             return;
         };
         panel.hex = hex;
+        panel.status = None;
         let text = if hex {
             widgets::hexdump(&panel.data)
         } else {
@@ -758,9 +772,15 @@ impl DecoderView {
                                     .tooltip(format!("Send to {name}"))
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         if let Some(panel) = view.panels.get(ix) {
-                                            let text =
-                                                String::from_utf8_lossy(&panel.data).into_owned();
-                                            cx.emit(ToolEvent::SendTo(tool, Handoff::Text(text)));
+                                            let handoff = if tool == Tool::Comparer {
+                                                Handoff::Bytes(panel.data.clone())
+                                            } else {
+                                                Handoff::Text(
+                                                    String::from_utf8_lossy(&panel.data)
+                                                        .into_owned(),
+                                                )
+                                            };
+                                            cx.emit(ToolEvent::SendTo(tool, handoff));
                                         }
                                     }))
                             },
@@ -908,7 +928,7 @@ impl DecoderView {
                     .gap_2()
                     .px_2()
                     .child(widgets::choice_list(
-                        "script-example",
+                        ("script-example", ix),
                         names,
                         0,
                         cx,
@@ -945,7 +965,10 @@ impl DecoderView {
                                 view.run(ix, Step::Script(source), window, cx);
                             })),
                     )
-                    .child(widgets::help("decoder-script-help", &DECODER_SCRIPT_HELP))
+                    .child(widgets::help(
+                        ("decoder-script-help", ix),
+                        &DECODER_SCRIPT_HELP,
+                    ))
                     .when_some(self.examples_error.clone(), |el, e| {
                         el.child(div().typeset(CAPTION).text_color(t.danger).child(e))
                     }),
@@ -1275,9 +1298,68 @@ mod tests {
             .unwrap(),
             [json!("k"), json!(16), json!(true)]
         );
+        // Empty required int and map fail with "Fill <name>.".
         assert_eq!(
-            form_args(&[f("key", "bytes", "", false)], 1).unwrap_err(),
-            "Fill key."
+            form_args(&[f("len", "int", "", false)], 1).unwrap_err(),
+            "Fill len."
+        );
+        assert_eq!(
+            form_args(&[f("payload", "map", "   ", false)], 1).unwrap_err(),
+            "Fill payload."
+        );
+        // Required bytes/string fields allow empty and whitespace-only values (AEAD AAD, HKDF
+        // salt/info, regex_replace_all replacement).
+        assert_eq!(
+            form_args(
+                &[
+                    f("key", "bytes", "0123456789abcdef", false),
+                    f("nonce", "bytes", "0123456789ab", false),
+                    f("aad", "bytes", "", false),
+                ],
+                3
+            )
+            .unwrap(),
+            [json!("0123456789abcdef"), json!("0123456789ab"), json!("")]
+        );
+        assert_eq!(
+            form_args(
+                &[
+                    f("salt", "bytes", "", false),
+                    f("info", "bytes", "", false),
+                    f("len", "int", "16", false),
+                    f("alg", "string", "", false),
+                ],
+                3
+            )
+            .unwrap(),
+            [json!(""), json!(""), json!(16)]
+        );
+        assert_eq!(
+            form_args(
+                &[
+                    f("pattern", "string", "\\d+", false),
+                    f("replacement", "string", "", false),
+                ],
+                2
+            )
+            .unwrap(),
+            [json!("\\d+"), json!("")]
+        );
+        assert_eq!(
+            form_args(
+                &[
+                    f("pattern", "string", "\\d+", false),
+                    f("replacement", "string", " ", false),
+                ],
+                2
+            )
+            .unwrap(),
+            [json!("\\d+"), json!(" ")]
+        );
+        assert_eq!(
+            form_args(&[f("sep", "string", " ", false)], 0).unwrap(),
+            [json!(" ")],
+            "an optional whitespace separator stays preserved"
         );
         assert_eq!(
             form_args(

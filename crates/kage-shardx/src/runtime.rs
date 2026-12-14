@@ -270,6 +270,18 @@ impl Runtime {
         self.engine_version.lock().unwrap().clone()
     }
 
+    /// Chromium version currently installed on disk (from `manifest.json` or the
+    /// on-disk engine bundle), or [`CHROMIUM_VERSION`] when nothing is installed.
+    pub fn installed_chromium_version(&self) -> String {
+        if self.installed() {
+            let local = self.load_manifest();
+            if let Some(v) = self.effective_installed_version(&local) {
+                return v;
+            }
+        }
+        CHROMIUM_VERSION.to_string()
+    }
+
     pub fn manifest_path(&self) -> PathBuf {
         self.root.join("manifest.json")
     }
@@ -437,8 +449,8 @@ impl Runtime {
     }
 
     /// Uses the engine already on disk without asking the CDN for updates: later
-    /// [`Self::install`] calls (without `force`) do not touch the network either. Fails when no
-    /// engine is installed.
+    /// [`Self::install`] calls (without `force`) do not touch the network either
+    /// (explicit [`Self::sync`] still checks the CDN). Fails when no engine is installed.
     pub fn use_installed(&self) -> Result<()> {
         if self.checked.load(Ordering::Relaxed) {
             return Ok(());
@@ -463,6 +475,14 @@ impl Runtime {
             self.adopt_installed();
             return Ok(());
         }
+        self.install_locked(force, &lock).await
+    }
+
+    /// Explicitly checks the CDN manifest and installs/updates the engine and
+    /// fingerprint library, bypassing any prior [`Self::use_installed`] or cached
+    /// check. With `force`, reinstalls even when already up to date.
+    pub async fn sync(&self, force: bool) -> Result<()> {
+        let lock = InstallLock::acquire(&self.root, LOCK_POLL).await?;
         self.install_locked(force, &lock).await
     }
 
@@ -927,7 +947,7 @@ struct RemoteManifest {
 }
 
 /// Dotted-numeric compare; non-numeric parts count as 0.
-fn version_lt(a: &str, b: &str) -> bool {
+pub(crate) fn version_lt(a: &str, b: &str) -> bool {
     let parts = |s: &str| -> Vec<u32> {
         s.split(['.', '-', '+'])
             .map(|p| p.parse::<u32>().unwrap_or(0))
@@ -1755,7 +1775,13 @@ fn check_archive(archive: &Path) -> Result<()> {
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i)?;
+        if f.name_raw().contains(&0) {
+            anyhow::bail!("archive entry contains a NUL byte");
+        }
         let name = f.name()?.into_owned();
+        if name.contains('\0') {
+            anyhow::bail!("archive entry {name:?} contains a NUL byte");
+        }
         // `enclosed_name` quietly makes `/abs` relative; an absolute name is refused outright.
         let rel = match f.enclosed_name() {
             Some(rel) if !name.starts_with(['/', '\\']) => rel,
@@ -1775,7 +1801,11 @@ fn check_archive(archive: &Path) -> Result<()> {
             if buf.len() > 4096 {
                 anyhow::bail!("archive symlink {name:?} has an oversized target");
             }
-            let target = String::from_utf8_lossy(&buf).into_owned();
+            if buf.contains(&0) {
+                anyhow::bail!("archive symlink {name:?} has a NUL byte in its target");
+            }
+            let target = String::from_utf8(buf)
+                .map_err(|_| anyhow!("archive symlink {name:?} has a non-UTF-8 target"))?;
             links.insert(fold_case(&rel), target);
             names.push((rel, name));
         }
@@ -1812,7 +1842,11 @@ fn link_stays_inside(links: &HashMap<PathBuf, String>, entry: &Path, target: &st
         Name(std::ffi::OsString),
     }
     fn steps(p: &str, out: &mut VecDeque<Step>, front: bool) -> bool {
-        if p.is_empty() || Path::new(p).is_absolute() || (cfg!(windows) && p.contains(':')) {
+        if p.is_empty()
+            || p.contains('\0')
+            || Path::new(p).is_absolute()
+            || (cfg!(windows) && p.contains(':'))
+        {
             return false;
         }
         let mut parsed = Vec::new();
@@ -2754,6 +2788,72 @@ mod swap_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sync_after_use_installed_checks_cdn_and_updates_engine() {
+        let r = root();
+        let cdn = cdn(true).await;
+        let Some(a) = runtime(&r.0, &cdn) else {
+            return;
+        };
+        installed(&r.0, &a.spec, "156.0.0.1");
+        let key = a.spec.browser.key.clone();
+        cdn.manifest(&key, "157.0.0.1", serde_json::json!({}));
+        cdn.serve(
+            &key,
+            "e157.0.0.1",
+            zip_of(&entries(&a.spec, "157.0.0.1", 0)),
+        );
+        a.use_installed().unwrap();
+        a.install(false).await.unwrap();
+        assert!(
+            cdn.calls.lock().unwrap().is_empty(),
+            "install stays offline"
+        );
+
+        // Explicit sync (called by ShardXCdn::install) must bypass checked=true and update.
+        let provider = crate::ShardXCdn {
+            runtime: std::sync::Arc::new(a),
+        };
+        crate::EngineProvider::install(&provider, false)
+            .await
+            .unwrap();
+        assert!(cdn.fetched(&key), "explicit sync fetches updated engine");
+        assert_eq!(live_version(&provider.runtime), "157.0.0.1");
+        assert_eq!(provider.runtime.chromium_version(), "157.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn sync_does_not_short_circuit_after_use_installed_when_fingerprints_missing() {
+        let r = root();
+        let mut rt = Runtime::new(Some(r.0.clone()), None, None).unwrap();
+        rt.manifest_url = "http://127.0.0.1:9/manifest.json".into();
+        rt.cdn = "http://127.0.0.1:9".into();
+        let bin = rt.binary_path();
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, "bin").unwrap();
+        fs::write(
+            rt.manifest_path(),
+            serde_json::json!({ "installed_chromium_version": "156.0.0.1" }).to_string(),
+        )
+        .unwrap();
+
+        // use_installed marks checked=true so passive install(false) is a silent offline no-op.
+        rt.use_installed().unwrap();
+        rt.install(false).await.unwrap();
+
+        // Explicit ShardXCdn::install(false) -> Runtime::sync(false) must bypass checked=true
+        // and attempt to install the missing fingerprint library from the CDN (failing offline).
+        let provider = crate::ShardXCdn {
+            runtime: std::sync::Arc::new(rt),
+        };
+        assert!(
+            crate::EngineProvider::install(&provider, false)
+                .await
+                .is_err(),
+            "sync(false) must not short-circuit on checked=true after use_installed()"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_installs_updating_one_cache_at_once_take_turns() {
         let r = root();
         let cdn = cdn(true).await;
@@ -3188,6 +3288,49 @@ mod archive_check_tests {
         });
         let err = check(&chained).unwrap_err();
         assert!(format!("{err:#}").contains("points outside"), "{err:#}");
+    }
+
+    #[test]
+    fn refuses_nul_byte_and_non_utf8_in_symlink_targets_and_entry_names() {
+        // 08_vault_assist_browser_shardx-12 PoC: NUL-byte symlink target truncation bypass.
+        let nul_chain = build(|w| {
+            w.add_symlink("a/esc", "up/..", opts()).unwrap();
+            w.add_symlink("a/up", "../\0/x/y/z", opts()).unwrap();
+        });
+        let err = check(&nul_chain).unwrap_err();
+        assert!(format!("{err:#}").contains("NUL byte"), "{err:#}");
+
+        // Single symlink with embedded NUL.
+        let nul_single = build(|w| {
+            w.add_symlink("a/link", "safe\0/../../etc", opts()).unwrap();
+        });
+        let err = check(&nul_single).unwrap_err();
+        assert!(format!("{err:#}").contains("NUL byte"), "{err:#}");
+
+        // Non-UTF-8 symlink target must be rejected instead of lossily decoded.
+        // `ZipWriter::start_file` writes S_IFREG in the central directory external attributes;
+        // patch the Unix mode upper 16 bits to S_IFLNK (0o120777) while preserving CRC-32.
+        let mut non_utf8_link = build(|w| {
+            w.start_file("a/up", opts().unix_permissions(0o777))
+                .unwrap();
+            w.write_all(b"../\xff/x").unwrap();
+        });
+        let cd = non_utf8_link
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header");
+        non_utf8_link[cd + 40..cd + 42].copy_from_slice(&(0o120777u16).to_le_bytes());
+        let err = check(&non_utf8_link).unwrap_err();
+        assert!(format!("{err:#}").contains("non-UTF-8"), "{err:#}");
+
+        // Archive entry name containing NUL byte.
+        let nul_name = build(|w| file(w, "a\0b.txt", "x"));
+        let err = check(&nul_name).unwrap_err();
+        assert!(format!("{err:#}").contains("NUL byte"), "{err:#}");
+
+        // Defense-in-depth inside link_stays_inside itself.
+        let none = HashMap::new();
+        assert!(!link_stays_inside(&none, Path::new("a/up"), "../\0/x/y/z"));
     }
 
     #[cfg(unix)]

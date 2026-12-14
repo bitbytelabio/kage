@@ -10,7 +10,8 @@ use kage_rewrite as rewrite;
 
 use super::har::{
     DEFAULT_HAR_MAX_IMPORT_BYTES, DEFAULT_HAR_MAX_IMPORT_ENTRIES, HarImportOptions,
-    HarImportResult, ParsedHarExchange, har_exchange_id,
+    HarImportResult, ParsedHarExchange, har_exchange_id, redact_url_userinfo, sanitize_har_proto,
+    without_userinfo,
 };
 use crate::error::{Error, Result};
 use crate::store::{Traffic, valid_header_name};
@@ -53,22 +54,17 @@ struct Side {
 /// `raw` (an HTTP/1 message) split into its first line's fields, headers and body; a chunked
 /// body is de-chunked (left as is when malformed).
 fn parse_message(raw: &[u8]) -> std::result::Result<Side, String> {
-    let (head, body) = match find(raw, b"\r\n\r\n") {
-        Some(i) => (&raw[..i], &raw[i + 4..]),
-        None => match find(raw, b"\n\n") {
-            Some(i) => (&raw[..i], &raw[i + 2..]),
-            None => (raw, &[][..]),
-        },
+    let crlf = find(raw, b"\r\n\r\n");
+    let lf = find(raw, b"\n\n");
+    let (head, body) = match (crlf, lf) {
+        (Some(a), Some(b)) if a <= b => (&raw[..a], &raw[a + 4..]),
+        (Some(a), None) => (&raw[..a], &raw[a + 4..]),
+        (_, Some(b)) => (&raw[..b], &raw[b + 2..]),
+        (None, None) => (raw, &[][..]),
     };
     let head = String::from_utf8_lossy(head);
     let mut lines = head.lines();
     let first = lines.next().unwrap_or_default().trim();
-    let mut parts = first.splitn(3, ' ');
-    let (a, b, c) = (
-        parts.next().unwrap_or_default(),
-        parts.next().unwrap_or_default(),
-        parts.next().unwrap_or_default(),
-    );
     let headers: Vec<(String, String)> = lines
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
@@ -81,18 +77,35 @@ fn parse_message(raw: &[u8]) -> std::result::Result<Side, String> {
     } else {
         body.to_vec()
     };
-    // A request line is `METHOD target VERSION`; a status line `VERSION CODE REASON`.
-    let side = if a.starts_with("HTTP/") {
+    // A status line is `VERSION CODE REASON`; a request line is `METHOD target [VERSION]`.
+    let side = if first
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("HTTP/"))
+    {
+        let mut parts = first.splitn(3, ' ');
+        let proto = parts.next().unwrap_or_default();
+        let status = parts.next().unwrap_or_default();
+        let reason = parts.next().unwrap_or_default();
         Side {
-            first: (b.to_owned(), c.to_owned()),
-            proto: a.to_owned(),
+            first: (status.to_owned(), reason.to_owned()),
+            proto: proto.to_owned(),
             headers,
             body,
         }
     } else {
+        let (method, rest) = match first.split_once(' ') {
+            Some((m, r)) => (m, r.trim_start()),
+            None => (first, ""),
+        };
+        let (target, proto) = match rest.rsplit_once(' ') {
+            Some((t, v)) if v.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("HTTP/")) => {
+                (t.trim_end(), v)
+            }
+            _ => (rest, ""),
+        };
         Side {
-            first: (a.to_owned(), b.to_owned()),
-            proto: c.to_owned(),
+            first: (method.to_owned(), target.to_owned()),
+            proto: proto.to_owned(),
             headers,
             body,
         }
@@ -104,18 +117,31 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Earlier of `\r\n` and `\n` in `b`, returning `(offset, delimiter_len)`.
+fn find_eol(b: &[u8]) -> Option<(usize, usize)> {
+    let lf = b.iter().position(|&c| c == b'\n')?;
+    if lf > 0 && b[lf - 1] == b'\r' {
+        Some((lf - 1, 2))
+    } else {
+        Some((lf, 1))
+    }
+}
+
 fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(b.len());
     loop {
-        let eol = find(b, b"\r\n")?;
+        let (eol, eol_len) = find_eol(b)?;
         let size = std::str::from_utf8(&b[..eol]).ok()?;
         let size = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
-        b = &b[eol + 2..];
+        b = &b[eol + eol_len..];
         if size == 0 {
             return Some(out);
         }
         out.extend_from_slice(b.get(..size)?);
-        b = b.get(size + 2..)?;
+        let after = b.get(size..)?;
+        b = after
+            .strip_prefix(b"\r\n")
+            .or_else(|| after.strip_prefix(b"\n"))?;
     }
 }
 
@@ -162,19 +188,19 @@ fn build(
         .parse::<Uri>()
         .ok()
         .filter(|u| !uri_hostname(u).is_empty() && matches!(u.scheme_str(), Some("http" | "https")))
-        .ok_or_else(|| format!("invalid request url {url:?}"))?;
+        .and_then(without_userinfo)
+        .ok_or_else(|| format!("invalid request url {:?}", redact_url_userinfo(url)))?;
     let (req_hdrs, req_ct) = header_text(&req.headers)?;
-    let proto = |p: &str| {
-        if p.trim().is_empty() {
-            "HTTP/1.1".to_owned()
-        } else {
-            p.trim().to_owned()
+    let validate_proto = |p: &str, kind: &str| -> std::result::Result<String, String> {
+        if p.contains(['\r', '\n', '\0']) {
+            return Err(format!("{kind} protocol contains control characters"));
         }
+        Ok(sanitize_har_proto(p))
     };
+    let req_proto = validate_proto(&req.proto, "request")?;
     let req_head = format!(
-        "{method} {} {}\n{req_hdrs}",
+        "{method} {} {req_proto}\n{req_hdrs}",
         rewrite::request_uri(&u),
-        proto(&req.proto)
     );
     let (status, resp_head, resp_ct, resp_body) = match resp {
         Some(r) => {
@@ -191,10 +217,11 @@ fn build(
             if reason.contains(['\r', '\n', '\0']) {
                 return Err("response reason contains control characters".to_owned());
             }
+            let resp_proto = validate_proto(&r.proto, "response")?;
             let line = if reason.is_empty() {
-                format!("{} {status}", proto(&r.proto))
+                format!("{resp_proto} {status}")
             } else {
-                format!("{} {status} {reason}", proto(&r.proto))
+                format!("{resp_proto} {status} {reason}")
             };
             (status, format!("{line}\n{hdrs}"), ct, r.body.clone())
         }
@@ -227,9 +254,11 @@ fn build(
 }
 
 /// `scheme://host[:port]` plus the request target (kept when already absolute).
+/// Spaces in the target are percent-encoded so space-containing Burp targets parse as `http::Uri`.
 fn absolute_url(scheme: &str, host: &str, port: u16, target: &str) -> String {
+    let target = target.replace(' ', "%20");
     if target.starts_with("http://") || target.starts_with("https://") {
-        return target.to_owned();
+        return target;
     }
     let default = matches!((scheme, port), ("http", 80) | ("https", 443) | (_, 0));
     let host = if host.contains(':') && !host.starts_with('[') {
@@ -238,7 +267,7 @@ fn absolute_url(scheme: &str, host: &str, port: u16, target: &str) -> String {
         host.to_owned()
     };
     let target = if target.starts_with('/') {
-        target.to_owned()
+        target
     } else {
         format!("/{target}")
     };
@@ -307,7 +336,7 @@ fn burp_item(
                 .map(|b| (!b.is_empty()).then_some(b))
                 .map_err(|e| format!("{name}: invalid base64: {e}"))
         } else {
-            Ok((!t.is_empty()).then(|| t.as_bytes().to_vec()))
+            Ok((!t.trim().is_empty()).then(|| t.as_bytes().to_vec()))
         }
     };
     let parsed = (|| {
@@ -494,6 +523,90 @@ fn mitm_flow(f: &TNet) -> (String, std::result::Result<ParsedHarExchange, String
     (url, parsed)
 }
 
+/// Scans the XML 1.0 prolog before the root element start tag and returns `true` iff any
+/// `<!DOCTYPE ...>` declaration in the prolog contains an ASCII case-insensitive `<!ENTITY`.
+fn xml_prolog_has_entity(text: &str) -> bool {
+    let b = text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b'<' {
+            return false;
+        }
+        if b[i..].starts_with(b"<?") {
+            let Some(end) = find(&b[i + 2..], b"?>") else {
+                return false;
+            };
+            i += 2 + end + 2;
+        } else if b[i..].starts_with(b"<!--") {
+            let Some(end) = find(&b[i + 4..], b"-->") else {
+                return false;
+            };
+            i += 4 + end + 3;
+        } else if b[i..].len() >= 9 && b[i..i + 9].eq_ignore_ascii_case(b"<!DOCTYPE") {
+            let start = i;
+            i += 9;
+            let mut quote = 0u8;
+            let mut depth = 0usize;
+            while i < b.len() {
+                if quote != 0 {
+                    if b[i] == quote {
+                        quote = 0;
+                    }
+                    i += 1;
+                } else if b[i..].starts_with(b"<!--") {
+                    match find(&b[i + 4..], b"-->") {
+                        Some(end) => i += 4 + end + 3,
+                        None => {
+                            i = b.len();
+                            break;
+                        }
+                    }
+                } else if b[i..].starts_with(b"<?") {
+                    match find(&b[i + 2..], b"?>") {
+                        Some(end) => i += 2 + end + 2,
+                        None => {
+                            i = b.len();
+                            break;
+                        }
+                    }
+                } else {
+                    match b[i] {
+                        q @ (b'"' | b'\'') => {
+                            quote = q;
+                            i += 1;
+                        }
+                        b'[' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        b']' => {
+                            depth = depth.saturating_sub(1);
+                            i += 1;
+                        }
+                        b'>' if depth == 0 => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            if b[start..i]
+                .windows(8)
+                .any(|w| w.eq_ignore_ascii_case(b"<!ENTITY"))
+            {
+                return true;
+            }
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
 impl Traffic {
     /// Imports a Burp Suite items export (Proxy history or Target "Save selected items"),
     /// request and response raw or base64; ids already recorded are skipped.
@@ -504,8 +617,9 @@ impl Traffic {
         }
         let text = std::str::from_utf8(raw).map_err(|_| invalid("burp: not UTF-8 XML"))?;
         // Burp's DTD declares elements only; entities could expand a small file into
-        // gigabytes.
-        if text.contains("<!ENTITY") {
+        // gigabytes. Scan only the XML 1.0 prolog/DOCTYPE so `<!ENTITY` inside item
+        // payloads, comments, or URLs imports normally.
+        if xml_prolog_has_entity(text) {
             return Err(invalid("burp: entity declarations are not supported"));
         }
         let doc = roxmltree::Document::parse_with_options(
@@ -791,5 +905,116 @@ Location: /home
             .1
             .expect("a request without a response imports");
         assert_eq!(timed_out.status, 0);
+    }
+
+    #[test]
+    fn xml_prolog_entity_scanner_allows_payload_entities_and_blocks_dtd_entities() {
+        assert!(xml_prolog_has_entity(
+            "<?xml version=\"1.0\"?><!DOCTYPE items [<!ENTITY a \"x\">]><items/>"
+        ));
+        assert!(xml_prolog_has_entity(
+            "\u{feff} <!-- harmless --> <!doctype items [<!ATTLIST a b CDATA \"]>\"> <!entity x \"1\">]><items/>"
+        ));
+        assert!(xml_prolog_has_entity(
+            "<!DOCTYPE items [<!-- ]> --><!ENTITY x \"1\">]><items/>"
+        ));
+        assert!(!xml_prolog_has_entity(
+            "<?xml version=\"1.0\"?><!-- note <!ENTITY --><!DOCTYPE items [<!ELEMENT items (item*)>]><items><item><comment>&lt;!ENTITY</comment></item></items>"
+        ));
+        // End-to-end import_burp with `<!ENTITY` in base64="false" CDATA request and comment.
+        let dir = std::env::temp_dir().join(format!("kage-burp-xxe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let xxe_burp = r#"<?xml version="1.0"?>
+<!DOCTYPE items [<!ELEMENT items (item*)>]>
+<items>
+  <item>
+    <url>https://xxe.test/xml</url>
+    <host>xxe.test</host>
+    <port>443</port>
+    <protocol>https</protocol>
+    <comment>tested &lt;!ENTITY xxe</comment>
+    <request base64="false"><![CDATA[POST /xml HTTP/1.1
+Host: xxe.test
+Content-Type: application/xml
+
+<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><a/>]]></request>
+    <response base64="false">
+    </response>
+  </item>
+</items>"#;
+        let res = tr
+            .import_burp(xxe_burp.as_bytes(), HarImportOptions::default())
+            .expect("xxe traffic in payload imports");
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_parser_handles_spaces_lf_crlf_dechunk_proto_and_userinfo() {
+        // Space-containing Burp target + LF headers + CRLF multipart body.
+        let raw_req = b"POST /search?q=1 OR 1=1 HTTP/1.1\nHost: b.test\n\n--b\r\nContent-Disposition: form-data\r\n\r\nval\r\n--b--\r\n";
+        let raw_resp = b"HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n5\nhello\n0\n\n";
+        let ex = from_raw(
+            "https",
+            "b.test",
+            443,
+            Some(1_700_000_000),
+            raw_req,
+            Some(raw_resp),
+            "burp",
+        )
+        .expect("parses space URI, LF headers + CRLF body, LF chunked response");
+        assert_eq!(ex.raw_url, "https://b.test/search?q=1%20OR%201=1");
+        assert!(
+            ex.req_head
+                .starts_with("POST /search?q=1%20OR%201=1 HTTP/1.1\n"),
+            "{}",
+            ex.req_head
+        );
+        assert_eq!(
+            ex.req_body,
+            b"--b\r\nContent-Disposition: form-data\r\n\r\nval\r\n--b--\r\n"
+        );
+        assert_eq!(ex.resp_body, b"hello", "LF chunked response dechunked");
+
+        // Rejects CR/LF/NUL in mitmproxy http_version.
+        let mut bad_flow = flow("/ok");
+        if let TNet::Dict(ref mut top) = bad_flow
+            && let Some((_, TNet::Dict(req_fields))) =
+                top.iter_mut().find(|(k, _)| k.bytes() == Some(b"request"))
+            && let Some((_, v)) = req_fields
+                .iter_mut()
+                .find(|(k, _)| k.bytes() == Some(b"http_version"))
+        {
+            *v = b("HTTP/1.1\r\nX-Injected: 1");
+        }
+        let (_, err) = mitm_flow(&bad_flow);
+        assert!(
+            err.err().is_some_and(|e| e.contains("control characters")),
+            "must reject CR/LF in http_version"
+        );
+
+        // Strips userinfo from valid URLs and redacts userinfo from error messages.
+        let req_ui = b"GET https://alice:secret@b.test/private HTTP/1.1\r\nHost: b.test\r\n\r\n";
+        let ex_ui = from_raw("https", "b.test", 443, Some(1), req_ui, None, "burp")
+            .expect("strips userinfo");
+        assert_eq!(ex_ui.raw_url, "https://b.test/private");
+        assert!(!ex_ui.raw_url.contains("secret"));
+
+        let side = parse_message(b"GET / HTTP/1.1\r\n\r\n").expect("side");
+        let err = build(
+            "burp",
+            Some(1),
+            "GET",
+            "ftp://alice:secret@b.test/bad",
+            &side,
+            None,
+        )
+        .err()
+        .expect("ftp rejected");
+        assert!(!err.contains("secret"), "userinfo redacted: {err}");
+        assert!(err.contains("ftp://b.test/bad"), "{err}");
     }
 }

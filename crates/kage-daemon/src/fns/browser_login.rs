@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::browser::{browser_err, start};
+use super::browser::{browser_err, check_headed_conflict, profile_of, start_with_widevine};
 use crate::daemon::{Cx, Daemon};
 
 /// Default wait of a selector or URL step.
@@ -140,7 +140,41 @@ async fn wait_selector(
     }
 }
 
-/// Waits until the page URL contains `part` (≤ `wait`).
+/// Whether live `href` matches a recorded/configured `part` (`WaitUrl` / `success_url`).
+/// Bare `"/"` requires the exact root path with no non-empty query or fragment so it never
+/// matches `https://host/login` or `https://host/#/login`.
+fn url_matches(href: &str, part: &str) -> bool {
+    if part == "/" {
+        return url::Url::parse(href).is_ok_and(|u| {
+            u.path() == "/"
+                && u.query().is_none_or(str::is_empty)
+                && u.fragment().is_none_or(str::is_empty)
+        });
+    }
+    href.contains(part)
+}
+
+/// The distinguishing URL portion recorded for `WaitUrl` and default `success_url`: keeps
+/// `#fragment` (hash-routed SPAs) and root `?query` while omitting dynamic query params on
+/// non-root paths without fragments.
+fn recorded_url_part(url: &str) -> String {
+    let Ok(u) = url::Url::parse(url) else {
+        return url.to_owned();
+    };
+    let path = u.path();
+    let query = u.query().filter(|q| !q.is_empty());
+    let frag = u.fragment().filter(|f| !f.is_empty());
+    match (path, query, frag) {
+        ("/", Some(q), Some(f)) => format!("/?{q}#{f}"),
+        ("/", Some(q), None) => format!("/?{q}"),
+        ("/", None, Some(f)) => format!("/#{f}"),
+        (p, None, Some(f)) => format!("{p}#{f}"),
+        (_, Some(_), Some(f)) => format!("#{f}"),
+        (p, _, None) => p.to_owned(),
+    }
+}
+
+/// Waits until the page URL matches `part` (≤ `wait`).
 async fn wait_url(
     run: &Running,
     ctx: &BrowserCtx,
@@ -150,11 +184,11 @@ async fn wait_url(
     let until = Instant::now() + wait;
     loop {
         let href = ctx.href(run).await;
-        if href.contains(part) {
+        if url_matches(&href, part) {
             return Ok(());
         }
         if Instant::now() >= until {
-            return Err(format!("URL never contained {part:?} (at {href})"));
+            return Err(format!("URL never matched {part:?} (at {href})"));
         }
         tokio::time::sleep(POLL).await;
     }
@@ -345,7 +379,7 @@ pub(crate) async fn run_login(
         }
     }
     super::http::spend_async(cx, 1).await?;
-    let run = start(cx, &login.profile, None, None, false).await?;
+    let run = start_with_widevine(cx, &login.profile, None, None, None).await?;
     let ctx = BrowserCtx::open(&run).await?;
     // With egress enforced every request the login makes (form posts, redirects, scripts,
     // workers) is checked, not only the goto URLs.
@@ -481,7 +515,18 @@ async fn drive(
         )
         .await
         .map_err(browser_err)?;
-    let cookies = harvest_cookies(&raw["cookies"], &login.cookie_domains, hosts);
+    let mut harvest_hosts = hosts.to_vec();
+    if login.cookie_domains.is_empty() {
+        let final_href = ctx.href(run).await;
+        if let Some(h) = url::Url::parse(&final_href)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            && !harvest_hosts.iter().any(|x| x == &h)
+        {
+            harvest_hosts.push(h);
+        }
+    }
+    let cookies = harvest_cookies(&raw["cookies"], &login.cookie_domains, &harvest_hosts);
     let mut headers = Vec::new();
     if !login.storage.is_empty() {
         let origin = ctx
@@ -536,13 +581,30 @@ async fn drive(
 
 /// The runner the proxy calls when a persona's macro is a browser login.
 pub(crate) fn macro_browser(cx: &Cx) -> MacroBrowser {
+    macro_browser_with_err(cx, None)
+}
+
+/// Like [`macro_browser`], capturing the first typed [`CallError`] (such as `exit::BUDGET`)
+/// in `err` so callers like `persona.refresh` preserve its exit code.
+pub(crate) fn macro_browser_with_err(
+    cx: &Cx,
+    err: Option<super::persona::GateErr>,
+) -> MacroBrowser {
     let cx = cx.clone();
     Arc::new(move |login, deadline| {
         let cx = cx.clone();
+        let err = err.clone();
         Box::pin(async move {
-            run_login(&cx, &login, deadline)
-                .await
-                .map_err(|e| e.message)
+            run_login(&cx, &login, deadline).await.map_err(|e| {
+                let msg = e.message.clone();
+                if let Some(slot) = &err {
+                    let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                }
+                msg
+            })
         })
     })
 }
@@ -736,11 +798,13 @@ fn recorded_step(
 
 /// Follows the recording's page: actions from the binding, and a `wait_url` for each
 /// navigation an action caused.
+#[allow(clippy::too_many_arguments)]
 fn spawn_recorder(
     cx: &Cx,
     run: &Arc<Running>,
     profile: &str,
     sid: &str,
+    initial_main_frame: String,
     account: &str,
     steps: &Arc<Mutex<Vec<BrowserStep>>>,
     last_url: &Arc<Mutex<String>>,
@@ -755,8 +819,9 @@ fn spawn_recorder(
     let (steps, last_url) = (Arc::clone(steps), Arc::clone(last_url));
     tokio::spawn(async move {
         let mut acted = false;
-        // The top frame's id (from its first navigation): in-document navigations name it.
-        let mut main_frame = String::new();
+        // Initialized via Page.getFrameTree so even if CDP broadcast lags during the initial
+        // navigation, Page.navigatedWithinDocument events on the top frame still match.
+        let mut main_frame = initial_main_frame;
         let mut n_secret = 0u32;
         let mut warned_cap = false;
         loop {
@@ -840,13 +905,11 @@ fn record_navigation(
     last_url: &Mutex<String>,
 ) {
     if std::mem::take(acted) {
-        let path = url::Url::parse(&url)
-            .map(|u| u.path().to_owned())
-            .unwrap_or_else(|_| url.clone());
+        let part = recorded_url_part(&url);
         let mut st = lock(steps);
         if st.len() < MAX_RECORDED_STEPS {
             st.push(BrowserStep::WaitUrl {
-                contains: path,
+                contains: part,
                 timeout_ms: STEP_WAIT.as_millis().try_into().unwrap_or(15_000),
             });
         }
@@ -865,9 +928,23 @@ pub(super) fn clear_recording(d: &Daemon, profile: &str) {
     }
 }
 
-/// Ends `profile`'s recording using `d`: aborts tasks, releases any egress guard, closes ctx.
-pub(super) async fn end_recording_daemon(d: &Daemon, profile: &str) -> Option<Recording> {
-    let rec = lock(&d.recordings).remove(profile)?;
+/// Ends `profile`'s recording using `d` when its CDP session matches `expected_sid` (or
+/// unconditionally when `expected_sid` is `None`): aborts tasks, releases any egress guard,
+/// closes ctx.
+pub(super) async fn end_recording_matching(
+    d: &Daemon,
+    profile: &str,
+    expected_sid: Option<&str>,
+) -> Option<Recording> {
+    let rec = {
+        let mut m = lock(&d.recordings);
+        if let Some(sid) = expected_sid
+            && m.get(profile).is_none_or(|r| r.ctx.sid != sid)
+        {
+            return None;
+        }
+        m.remove(profile)?
+    };
     rec.task.abort();
     if let Some(g) = &rec.guard {
         g.abort();
@@ -879,6 +956,11 @@ pub(super) async fn end_recording_daemon(d: &Daemon, profile: &str) -> Option<Re
         rec.ctx.close(&run).await;
     }
     Some(rec)
+}
+
+/// Ends `profile`'s recording using `d`: aborts tasks, releases any egress guard, closes ctx.
+pub(super) async fn end_recording_daemon(d: &Daemon, profile: &str) -> Option<Recording> {
+    end_recording_matching(d, profile, None).await
 }
 
 /// Ends `profile`'s recording: the task, then the context.
@@ -901,13 +983,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("browser.record_start", &v);
             let name = a.req_str("name")?;
             let url = a.req_str("url")?;
-            crate::egress::check(&cx, &url).await?;
-            super::http::spend_async(&cx, 1).await?;
+            let headed = a.get("headed").is_none() || a.bool("headed")?;
+            let account = a.str("account").unwrap_or_default();
+            // Validate profile, recording state, headed conflict, account, and egress BEFORE
+            // spending budget or starting Chrome.
+            profile_of(&cx.d, &name)?;
             if lock(&cx.d.recordings).contains_key(&name) {
                 return Err(CallError::usage(format!("profile {name} is already recording"))
                     .with_hint(format!("kage browser record_stop {name}")));
             }
-            let account = a.str("account").unwrap_or_default();
+            check_headed_conflict(&cx.d, &name, Some(headed))?;
             if !account.is_empty() {
                 let (vault, acct) = (Arc::clone(&cx.d.vault), account.clone());
                 tokio::task::spawn_blocking(move || vault.account_get(&acct))
@@ -915,8 +1000,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .map_err(|e| CallError::runtime(e.to_string()))?
                     .map_err(super::vault::vault_err)?;
             }
-            let headed = a.get("headed").is_none_or(Value::is_null) || a.bool("headed")?;
-            let run = start(&cx, &name, Some(headed), None, false).await?;
+            crate::egress::check(&cx, &url).await?;
+            super::http::spend_async(&cx, 1).await?;
+            let run = start_with_widevine(&cx, &name, Some(headed), None, None).await?;
             let ctx = BrowserCtx::open(&run).await?;
             let (guard, targets) = if crate::egress::EgressGate::for_session(&cx).is_some() {
                 let targets = Arc::new(Mutex::new(super::crawl_browser::Targets::new(
@@ -952,12 +1038,27 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ctx.close(&run).await;
                 return Err(browser_err(e));
             }
+            let initial_main_frame = run
+                .call(Some(&ctx.sid), "Page.getFrameTree", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["frameTree"]["frame"]["id"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| ctx.target.clone());
             let steps = Arc::new(Mutex::new(vec![BrowserStep::Goto { url: url.clone() }]));
             let last_url = Arc::new(Mutex::new(url.clone()));
             // Vault labels of this recording's secrets: unique, so another recording of the
             // profile never overwrites what an earlier macro refers to.
             let labels = format!("{name}-{}", crate::util::now_millis());
-            let task = spawn_recorder(&cx, &run, &labels, &ctx.sid, &account, &steps, &last_url);
+            let task = spawn_recorder(
+                &cx,
+                &run,
+                &labels,
+                &ctx.sid,
+                initial_main_frame,
+                &account,
+                &steps,
+                &last_url,
+            );
             let sid = ctx.sid.clone();
             let raced = lock(&cx.d.recordings).insert(
                 name.clone(),
@@ -975,7 +1076,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 old.ctx.close(&run).await;
             }
             if let Err(e) = run.goto_session(&sid, &url, Duration::from_secs(30)).await {
-                end_recording(&cx, &name).await;
+                end_recording_matching(&cx.d, &name, Some(&sid)).await;
                 return Err(browser_err(e));
             }
             cx.d.events.emit(
@@ -1017,7 +1118,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let name = a.req_str("name")?;
             // Validate before tearing down the recording so a bad `success_url` or argument
             // never destroys a live recording.
-            let (last, steps, account) = {
+            let (last, steps, account, rec_sid) = {
                 let m = lock(&cx.d.recordings);
                 let rec = m.get(&name).ok_or_else(|| {
                     CallError::not_found(format!("profile {name} is not recording"))
@@ -1026,11 +1127,24 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     lock(&rec.last_url).clone(),
                     lock(&rec.steps).clone(),
                     rec.account.clone(),
+                    rec.ctx.sid.clone(),
                 )
             };
-            let success_url = a.str("success_url").unwrap_or_else(|| {
-                url::Url::parse(&last).map(|u| u.path().to_owned()).unwrap_or_default()
-            });
+            let success_url = match a.str("success_url") {
+                Some(s) => s,
+                None => {
+                    let live = if let Some(run) = super::browser::running(&cx.d, &name) {
+                        run.eval_session(&rec_sid, "location.href")
+                            .await
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .filter(|u| !u.is_empty() && u != "about:blank")
+                    } else {
+                        None
+                    };
+                    recorded_url_part(&live.unwrap_or(last))
+                }
+            };
             let login = BrowserLogin {
                 profile: name.clone(),
                 steps,
@@ -1072,6 +1186,7 @@ pub(crate) fn recordings() -> Mutex<HashMap<String, Recording>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::persona::tests::TestEnv;
     use super::*;
 
     #[test]
@@ -1092,5 +1207,126 @@ mod tests {
             st[0]
         );
         assert_eq!(*lock(&last), "https://t/dashboard?x=1");
+    }
+
+    #[test]
+    fn recorded_url_part_and_url_matches_handle_spa_hashes_and_root_landings() {
+        assert_eq!(recorded_url_part("https://t/#/dashboard"), "/#/dashboard");
+        assert_eq!(
+            recorded_url_part("https://t/app#/dashboard"),
+            "/app#/dashboard"
+        );
+        assert_eq!(recorded_url_part("https://t/app?nonce=1#/dash"), "#/dash");
+        assert_eq!(recorded_url_part("https://t/?view=home"), "/?view=home");
+        assert_eq!(
+            recorded_url_part("https://t/?view=home#top"),
+            "/?view=home#top"
+        );
+        assert_eq!(recorded_url_part("https://t/"), "/");
+        assert_eq!(recorded_url_part("https://t/dashboard?x=1"), "/dashboard");
+
+        // Bare "/" only matches exact root path with empty query and fragment.
+        assert!(url_matches("https://t/", "/"));
+        assert!(url_matches("https://t", "/"));
+        assert!(!url_matches("https://t/login", "/"));
+        assert!(!url_matches("https://t/#/login", "/"));
+        assert!(!url_matches("https://t/?step=login", "/"));
+        assert!(url_matches("https://t/#/dashboard", "/#/dashboard"));
+        assert!(!url_matches("https://t/#/login", "/#/dashboard"));
+    }
+
+    #[test]
+    fn harvest_cookies_includes_post_login_host_when_cookie_domains_empty() {
+        let raw = json!([
+            {"name": "sso", "value": "1", "domain": "auth.example.com", "path": "/", "secure": true, "expires": -1},
+            {"name": "app", "value": "2", "domain": "app.example.com", "path": "/", "secure": true, "expires": 1_800_000_000.5},
+            {"name": "evil", "value": "3", "domain": "evil.example.net", "path": "/", "secure": false, "expires": -1},
+        ]);
+        let hosts = vec!["auth.example.com".to_owned(), "app.example.com".to_owned()];
+        let harvested = harvest_cookies(&raw, &[], &hosts);
+        let names: Vec<&str> = harvested.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["sso", "app"]);
+        assert_eq!(harvested[1].expires, Some(1_800_000_000));
+    }
+
+    #[tokio::test]
+    async fn record_start_validates_before_spending_budget_and_end_matching_protects_winner() {
+        let env = TestEnv::new("browser-record-tests");
+        // Unknown profile fails before spending budget.
+        let err = env
+            .call(
+                "browser.record_start",
+                json!({"name": "missing", "url": "https://example.com/login"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+        assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+
+        // Existing profile + unknown account fails before spending budget.
+        env.d
+            .state
+            .conn()
+            .execute(
+                "INSERT INTO profiles(name,shardx_id,account,tag,headless,template,created) VALUES('p1','sx1','','profile-p1',1,'',1)",
+                [],
+            )
+            .unwrap();
+        let err = env
+            .call(
+                "browser.record_start",
+                json!({"name": "p1", "url": "https://example.com/login", "account": "nobody"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+        assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+
+        // Insert a mock active recording for sid-winner and verify:
+        // 1) record_start rejects already-recording without spending budget.
+        // 2) end_recording_matching with mismatched sid-loser does NOT remove sid-winner.
+        // 3) end_recording_matching with sid-winner DOES remove it.
+        let task = tokio::spawn(async {});
+        lock(&env.d.recordings).insert(
+            "p1".to_owned(),
+            Recording {
+                ctx: BrowserCtx {
+                    context: "ctx1".to_owned(),
+                    target: "tgt1".to_owned(),
+                    sid: "sid-winner".to_owned(),
+                },
+                steps: Arc::new(Mutex::new(Vec::new())),
+                last_url: Arc::new(Mutex::new("https://example.com/login".to_owned())),
+                account: String::new(),
+                task,
+                guard: None,
+                targets: None,
+            },
+        );
+        let err = env
+            .call(
+                "browser.record_start",
+                json!({"name": "p1", "url": "https://example.com/login"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert_eq!(env.d.state.budget_sent(&env.cx.s.id), 0);
+
+        assert!(
+            end_recording_matching(&env.d, "p1", Some("sid-loser"))
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            recording_session(&env.d, "p1").as_deref(),
+            Some("sid-winner")
+        );
+        assert!(
+            end_recording_matching(&env.d, "p1", Some("sid-winner"))
+                .await
+                .is_some()
+        );
+        assert!(recording_session(&env.d, "p1").is_none());
     }
 }

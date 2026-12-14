@@ -89,6 +89,7 @@ impl Proxy {
         let (closed_tx, closed) = tokio::sync::watch::channel(false);
         loop {
             if *shutdown.borrow() {
+                let _ = closed_tx.send(true);
                 return Ok(());
             }
             tokio::select! {
@@ -109,9 +110,10 @@ impl Proxy {
                     let core = Arc::clone(&self.core);
                     let target = Arc::clone(&target);
                     let mut closed = closed.clone();
+                    let conn_closed = closed.clone();
                     tokio::spawn(async move {
                         tokio::select! {
-                            () = reverse_conn(core, stream, remote, target) => {}
+                            () = reverse_conn(core, stream, remote, target, conn_closed) => {}
                             _ = closed.wait_for(|&c| c) => {}
                         }
                     });
@@ -126,6 +128,7 @@ async fn reverse_conn(
     stream: TcpStream,
     remote: SocketAddr,
     target: Arc<ReverseTarget>,
+    closed: tokio::sync::watch::Receiver<bool>,
 ) {
     let client_conn = Arc::new(ClientConn::new(Some(remote)));
     let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
@@ -144,7 +147,16 @@ async fn reverse_conn(
         Err(_) => return,
     };
     if !tls {
-        serve(core, conn_ctx, stream, target, true, disconnect_guard).await;
+        serve(
+            core,
+            conn_ctx,
+            stream,
+            target,
+            true,
+            disconnect_guard,
+            closed,
+        )
+        .await;
         return;
     }
     let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
@@ -211,7 +223,7 @@ async fn reverse_conn(
     conn_ctx
         .client_conn
         .set_negotiated_protocol(String::from_utf8_lossy(&proto).into_owned());
-    serve(core, conn_ctx, tls, target, false, disconnect_guard).await;
+    serve(core, conn_ctx, tls, target, false, disconnect_guard, closed).await;
 }
 
 /// Per-connection state of the reverse service.
@@ -228,6 +240,8 @@ struct ReverseConn {
     /// Held by every request and upgraded connection: the client is connected until the last
     /// one ends.
     disconnect_guard: Arc<ClientDisconnectGuard>,
+    /// Signals upgraded h2c and WebSocket tasks to close when the reverse listener stops.
+    closed: tokio::sync::watch::Receiver<bool>,
 }
 
 impl ReverseConn {
@@ -258,6 +272,7 @@ impl ReverseConn {
             target,
             plain,
             disconnect_guard,
+            closed,
         } = self.clone();
         if plain
             && let Some(settings) = crate::h2c::wants_upgrade(&req)
@@ -268,14 +283,27 @@ impl ReverseConn {
                 ..self
             }
             .service();
-            return Ok(crate::h2c::upgrade(req, settings, block, service));
+            return Ok(crate::h2c::upgrade(
+                req,
+                settings,
+                block,
+                service,
+                Some(closed),
+            ));
         }
         let req = retarget(req, &target);
         let tls = target.scheme == "https";
         if is_ws_upgrade(req.headers(), req.version()) {
-            return Ok(
-                upgrade_websocket(core, ctx, &target.authority, tls, disconnect_guard, req).await,
-            );
+            return Ok(upgrade_websocket(
+                core,
+                ctx,
+                &target.authority,
+                tls,
+                disconnect_guard,
+                Some(closed),
+                req,
+            )
+            .await);
         }
         // gRPC needs HTTP/2 end to end (trailers); a plain target gets h2c only for it.
         let wants_h2 = req.version() == Version::HTTP_2 && (tls || is_grpc(req.headers()));
@@ -317,6 +345,7 @@ async fn serve<C>(
     target: Arc<ReverseTarget>,
     plain: bool,
     disconnect_guard: Arc<ClientDisconnectGuard>,
+    closed: tokio::sync::watch::Receiver<bool>,
 ) where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -328,6 +357,7 @@ async fn serve<C>(
         target,
         plain,
         disconnect_guard,
+        closed,
     }
     .service();
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
@@ -443,7 +473,12 @@ fn retarget<B>(mut req: Request<B>, target: &ReverseTarget) -> Request<B> {
         .path_and_query()
         .map_or("/", |p| p.as_str())
         .to_owned();
-    if let Ok(uri) = format!("{}://{}{pq}", target.scheme, target.host_header).parse::<Uri>() {
+    if let Ok(uri) = Uri::builder()
+        .scheme(target.scheme.as_str())
+        .authority(target.host_header.as_str())
+        .path_and_query(pq.as_str())
+        .build()
+    {
         *req.uri_mut() = uri;
     }
     if let Ok(v) = http::HeaderValue::from_str(&target.host_header) {
@@ -483,5 +518,30 @@ mod tests {
         let r = retarget(req, &t);
         assert_eq!(r.uri().to_string(), "https://api.example.com/a/b?c=1");
         assert_eq!(r.headers()["host"], "api.example.com");
+    }
+
+    #[test]
+    fn retargets_options_asterisk_without_corrupting_authority() {
+        let default_port = ReverseTarget::parse("https://api.example.com").expect("https");
+        let explicit_port = ReverseTarget::parse("https://127.0.0.1:8443").expect("https port");
+        let ipv6 = ReverseTarget::parse("http://[::1]:8080").expect("ipv6");
+
+        for (target, scheme, auth) in [
+            (&default_port, "https", "api.example.com"),
+            (&explicit_port, "https", "127.0.0.1:8443"),
+            (&ipv6, "http", "[::1]:8080"),
+        ] {
+            let req = Request::builder()
+                .method("OPTIONS")
+                .uri("*")
+                .header("host", "listener.local:9000")
+                .body(())
+                .expect("request");
+            let r = retarget(req, target);
+            assert_eq!(r.uri().scheme_str(), Some(scheme));
+            assert_eq!(r.uri().authority().map(|a| a.as_str()), Some(auth));
+            assert_eq!(r.uri().path_and_query().map(|p| p.as_str()), Some("*"));
+            assert_eq!(r.headers()[http::header::HOST], auth);
+        }
     }
 }

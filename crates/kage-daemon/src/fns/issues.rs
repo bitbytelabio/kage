@@ -276,14 +276,25 @@ fn edit_scan(
     d: &Daemon,
     f: impl FnOnce(&mut ScanConfig) -> Result<(), CallError>,
 ) -> Result<ScanConfig, CallError> {
-    let mut next = d.config.raw().scan;
-    f(&mut next)?;
-    ScanPolicy::build(&next)?;
-    let saved = d.config.update(|c| {
-        c.scan = next;
+    edit_scan_with(&d.scan_lock, &d.config, &d.passive.policy, f)
+}
+
+fn edit_scan_with(
+    lock: &std::sync::Mutex<()>,
+    config: &crate::config::ConfigFile,
+    policy_slot: &RwLock<Arc<ScanPolicy>>,
+    f: impl FnOnce(&mut ScanConfig) -> Result<(), CallError>,
+) -> Result<ScanConfig, CallError> {
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut policy = None;
+    let saved = config.update(|c| {
+        f(&mut c.scan)?;
+        policy = Some(ScanPolicy::build(&c.scan)?);
         Ok(())
     })?;
-    reload_policy(d)?;
+    if let Some(p) = policy {
+        *policy_slot.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(p);
+    }
     Ok(saved.scan)
 }
 
@@ -397,7 +408,6 @@ fn register_policy(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("scan.filter_rm", Effect::Mutates)
             .destructive()
-            .idempotent()
             .doc("Removes the alert filter at `index` (see scan.filter_ls).")
             .arg("index", "int", "filter index")
             .returns("map"),
@@ -495,7 +505,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("confidence", "string", "certain, firm, tentative"),
                 ("cwe", "string", "CWE id(s), comma-separated"),
                 ("remediation", "string", "how to fix"),
-            ]),
+            ])
+            .enum_values("confidence", CONFIDENCES),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("issue.add", &v);
@@ -503,6 +514,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if !SEVERITIES.contains(&sev.as_str()) {
                     return Err(CallError::usage(format!("severity must be one of {SEVERITIES:?}")));
                 }
+                let confidence = confidence_arg(&a)?.unwrap_or_else(|| "firm".to_owned());
                 let (host, url, x) = match a.str("exchange") {
                     Some(e) => {
                         let h = Handle::id_of(&e, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
@@ -516,7 +528,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     source: "agent".to_owned(),
                     rule: "agent".to_owned(),
                     severity: sev,
-                    confidence: a.str_or("confidence", "firm"),
+                    confidence,
                     dedup: format!("agent|{x}|{title}"),
                     title,
                     host,
@@ -589,7 +601,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 /// Confidences an issue takes.
 const CONFIDENCES: &[&str] = &["certain", "firm", "tentative"];
 
-/// `issue.set`'s `confidence`, lowercased and checked.
+/// `issue.add` / `issue.set`'s `confidence`, lowercased and checked.
 fn confidence_arg(a: &Args<'_>) -> Result<Option<String>, CallError> {
     let Some(c) = a.str("confidence").map(|c| c.trim().to_ascii_lowercase()) else {
         return Ok(None);
@@ -757,5 +769,115 @@ mod tests {
             ..ScanConfig::default()
         });
         assert!(bad_action.is_err());
+    }
+
+    #[test]
+    fn edit_scan_serializes_concurrent_edits_without_losing_updates() {
+        let dir = std::env::temp_dir().join(format!("kage-edit-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = Arc::new(crate::config::ConfigFile::load(dir.join("kage.toml"), None));
+        let lock = Arc::new(std::sync::Mutex::new(()));
+        let policy = Arc::new(RwLock::new(Arc::new(ScanPolicy::default())));
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let (cfg, lock, policy) =
+                    (Arc::clone(&cfg), Arc::clone(&lock), Arc::clone(&policy));
+                std::thread::spawn(move || {
+                    edit_scan_with(&lock, &cfg, &policy, |s| {
+                        s.disabled.push(format!("rule-{i}"));
+                        s.filters.push(filter(&format!("filt-{i}"), "", "low"));
+                        Ok(())
+                    })
+                    .expect("edit_scan");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread");
+        }
+
+        let scan = cfg.get().scan;
+        assert_eq!(
+            scan.disabled.len(),
+            8,
+            "all disabled rules kept: {:?}",
+            scan.disabled
+        );
+        assert_eq!(
+            scan.filters.len(),
+            8,
+            "all filters kept: {:?}",
+            scan.filters
+        );
+        let active = Arc::clone(&policy.read().expect("policy"));
+        for i in 0..8 {
+            assert!(
+                active
+                    .apply(issue(&format!("rule-{i}"), "https://a.test/"), None, false)
+                    .is_none(),
+                "rule-{i} must be disabled in installed policy"
+            );
+            let filtered = active
+                .apply(issue(&format!("filt-{i}"), "https://a.test/"), None, false)
+                .expect("kept");
+            assert_eq!(filtered.severity, "low");
+        }
+
+        // An invalid filter must leave both config and installed policy untouched.
+        let err = edit_scan_with(&lock, &cfg, &policy, |s| {
+            s.disabled.push("rule-bad".to_owned());
+            s.filters.push(filter("*", "(", "drop"));
+            Ok(())
+        })
+        .expect_err("invalid regex");
+        assert_eq!(err.code, "usage");
+        assert!(!cfg.get().scan.disabled.contains(&"rule-bad".to_owned()));
+        assert!(
+            policy
+                .read()
+                .expect("policy")
+                .apply(issue("rule-bad", "https://a.test/"), None, false)
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_add_confidence_validation_and_scan_filter_rm_metadata() {
+        let mut r = Registry::new();
+        register(&mut r);
+
+        let rm = r.get("scan.filter_rm").expect("scan.filter_rm");
+        assert!(rm.destructive);
+        assert!(!rm.idempotent, "positional index removal is not idempotent");
+
+        let add = r.get("issue.add").expect("issue.add");
+        let err = add
+            .check_args(&json!({"title": "xss", "confidence": "bogus"}))
+            .expect_err("invalid confidence rejected by enum_values");
+        assert_eq!(err.code, "usage");
+        assert!(
+            add.check_args(&json!({"title": "xss", "confidence": "Firm"}))
+                .is_ok()
+        );
+        assert!(add.check_args(&json!({"title": "xss"})).is_ok());
+
+        assert_eq!(
+            confidence_arg(&Args::new("issue.add", &json!({}))).expect("default"),
+            None
+        );
+        assert_eq!(
+            confidence_arg(&Args::new("issue.add", &json!({"confidence": " Certain "})))
+                .expect("trimmed + lowercased"),
+            Some("certain".to_owned())
+        );
+        assert_eq!(
+            confidence_arg(&Args::new("issue.add", &json!({"confidence": "high"})))
+                .expect_err("invalid")
+                .code,
+            "usage"
+        );
     }
 }

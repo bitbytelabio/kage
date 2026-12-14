@@ -362,9 +362,13 @@ impl Traffic {
             }
             let mut tx = self.db.begin()?;
             let now = unix_now();
+            let announce = st.announce.load(Ordering::Relaxed);
             let mut verdicts = st.verdicts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut batch_verdicts: HashMap<String, HostVerdict> = HashMap::new();
+            let mut batch_new_hosts: Vec<NewHost> = Vec::new();
+            let mut promoted_prev: Vec<String> = Vec::new();
             for (_, id, host, url) in &rows {
-                let v = match verdicts.get(host) {
+                let v = match verdicts.get(host).or_else(|| batch_verdicts.get(host)) {
                     Some(v) => *v,
                     None => {
                         let v = st.rules.host_verdict(host);
@@ -376,23 +380,24 @@ impl Traffic {
                             "INSERT OR IGNORE INTO hosts_seen(host,first_ts) VALUES(?,?)",
                             params![host, now],
                         )? > 0;
-                        if fresh && st.announce.load(Ordering::Relaxed) {
-                            new_hosts.push(NewHost {
+                        if fresh && announce {
+                            batch_new_hosts.push(NewHost {
                                 host: host.clone(),
                                 in_scope: v == HostVerdict::In,
                             });
                         }
-                        verdicts.insert(host.clone(), v);
+                        batch_verdicts.insert(host.clone(), v);
                         v
                     }
                 };
                 if v == HostVerdict::Mixed {
                     let inside = st.rules.url_in(url);
-                    if !inside
-                        && st.announce.load(Ordering::Relaxed)
-                        && let Some(nh) = new_hosts.iter_mut().find(|n| &n.host == host)
-                    {
-                        nh.in_scope = false;
+                    if inside && announce {
+                        if let Some(nh) = batch_new_hosts.iter_mut().find(|n| &n.host == host) {
+                            nh.in_scope = true;
+                        } else if new_hosts.iter().any(|n| &n.host == host && !n.in_scope) {
+                            promoted_prev.push(host.clone());
+                        }
                     }
                     tx.exec(
                         "INSERT OR REPLACE INTO scope_ex(id,verdict) VALUES(?,?)",
@@ -401,6 +406,14 @@ impl Traffic {
                 }
             }
             tx.commit()?;
+            verdicts.extend(batch_verdicts);
+            drop(verdicts);
+            for host in promoted_prev {
+                if let Some(nh) = new_hosts.iter_mut().find(|n| n.host == host) {
+                    nh.in_scope = true;
+                }
+            }
+            new_hosts.extend(batch_new_hosts);
             st.synced_rowid.store(last, Ordering::Relaxed);
             if (rows.len() as i64) < SYNC_BATCH {
                 break;
@@ -658,7 +671,7 @@ impl Traffic {
             return Ok(BodyRead {
                 data: Vec::new(),
                 offset,
-                total: if decoded { offset } else { stored },
+                total: if decoded { 0 } else { stored },
                 total_exact: !decoded,
                 decoded,
                 content_type,
@@ -666,25 +679,40 @@ impl Traffic {
                 binary: false,
             });
         }
-        io::copy(&mut reader.by_ref().take(offset), &mut io::sink())?;
+        let mut skip_sink = CountingSink(0);
+        let skip_err = match io::copy(&mut reader.by_ref().take(offset), &mut skip_sink) {
+            Ok(_) => false,
+            Err(_) if decoded => true,
+            Err(e) => return Err(e.into()),
+        };
+        let skipped = skip_sink.0;
+
         let mut data = Vec::new();
-        reader
-            .by_ref()
-            .take(want)
-            .read_to_end(&mut data)
-            .or_else(|e| if decoded { Ok(0) } else { Err(e) })?;
+        let read_err = if skip_err || skipped < offset {
+            false
+        } else {
+            match reader.by_ref().take(want).read_to_end(&mut data) {
+                Ok(_) => false,
+                Err(_) if decoded => true,
+                Err(e) => return Err(e.into()),
+            }
+        };
+
         let (total, total_exact) = if !decoded {
             (stored, true)
-        } else if (data.len() as u64) < want {
-            // The read itself reached the end.
-            (offset + data.len() as u64, true)
+        } else if skip_err || read_err {
+            (skipped + data.len() as u64, false)
+        } else if skipped < offset || (data.len() as u64) < want {
+            // The skip or read reached clean EOF.
+            (skipped + data.len() as u64, true)
         } else {
             // Measure the rest, bounded: a decompression bomb costs at most the cap.
-            let rest =
-                io::copy(&mut reader.take(MAX_DECODED_MEASURE), &mut io::sink()).unwrap_or(0);
+            let mut rest_sink = CountingSink(0);
+            let rest_err = io::copy(&mut reader.take(MAX_DECODED_MEASURE), &mut rest_sink).is_err();
+            let rest = rest_sink.0;
             (
-                offset + data.len() as u64 + rest,
-                rest < MAX_DECODED_MEASURE,
+                skipped + data.len() as u64 + rest,
+                !rest_err && rest < MAX_DECODED_MEASURE,
             )
         };
         let binary = is_binary_body(&content_type, &data[..data.len().min(512)]);
@@ -708,6 +736,10 @@ impl Traffic {
             BodySide::Resp => (parts.resp_blob, parts.resp_head),
         };
         let Some(hash) = hash else { return Ok(None) };
+        let hash = hash.trim().to_lowercase();
+        if !super::is_valid_blob_hash(&hash) {
+            return Err(Error::InvalidBlobHash);
+        }
         let bucket = self.dir.join("_blobs").join("sha256").join(&hash[..2]);
         let zst = bucket.join(format!("{hash}.zst"));
         let (path, compression) = if zst.is_file() {
@@ -857,6 +889,8 @@ pub struct IssueRow {
     /// CWE ids, comma-separated.
     pub cwe: String,
     pub remediation: String,
+    #[serde(default)]
+    pub dedup: String,
 }
 
 /// Filters of [`Traffic::issues`].
@@ -885,7 +919,7 @@ pub fn severity_rank(s: &str) -> i64 {
     }
 }
 
-const ISSUE_COLS: &str = "id,ts,updated,source,rule,severity,confidence,title,host,url,exchange,evidence,detail,state,note,session,cwe,remediation";
+const ISSUE_COLS: &str = "id,ts,updated,source,rule,severity,confidence,title,host,url,exchange,evidence,detail,state,note,session,cwe,remediation,dedup";
 const SEVERITY_RANK_SQL: &str = "(CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)";
 
 fn issue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IssueRow> {
@@ -908,6 +942,7 @@ fn issue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IssueRow> {
         session: r.get(15)?,
         cwe: r.get(16)?,
         remediation: r.get(17)?,
+        dedup: r.get(18)?,
     })
 }
 
@@ -948,51 +983,60 @@ impl Traffic {
 
     /// Findings, highest severity first, then newest.
     pub fn issues(&self, q: &IssueQuery) -> Result<Vec<IssueRow>> {
-        if q.in_scope && self.scope_active() {
-            // Hosts captured but not yet written must be classified before findings filter.
-            self.flush();
-            let _ = self.scope_sync()?;
+        let limit = if q.limit == 0 { 50 } else { q.limit };
+        let scope_rules = if q.in_scope {
+            self.scope
+                .load_full()
+                .filter(|s| s.rules.has_includes())
+                .map(|s| s.rules.clone())
+        } else {
+            None
+        };
+        let mut sql = format!("SELECT {ISSUE_COLS} FROM issues WHERE id>?");
+        let mut args: Vec<Box<dyn ToSql>> = vec![Box::new(q.after)];
+        if let Some(host) = &q.host {
+            sql.push_str(" AND host=?");
+            args.push(Box::new(host.clone()));
         }
-        let mut sql = format!("SELECT {ISSUE_COLS} FROM issues WHERE id>?1");
-        if q.host.is_some() {
-            sql.push_str(" AND host=?2");
-        }
-        if q.min_severity.is_some() {
-            sql.push_str(&format!(" AND {SEVERITY_RANK_SQL}>=?3"));
+        if let Some(min_sev) = &q.min_severity {
+            sql.push_str(&format!(" AND {SEVERITY_RANK_SQL}>=?"));
+            args.push(Box::new(severity_rank(min_sev)));
         }
         match q.state.as_deref() {
             // Filter-only value: everything not closed.
             Some("open") => sql.push_str(" AND state NOT IN ('false_positive','fixed')"),
-            Some(_) => sql.push_str(" AND state=?4"),
+            Some(st) => {
+                sql.push_str(" AND state=?");
+                args.push(Box::new(st.to_owned()));
+            }
             None => {}
         }
-        if q.source.is_some() {
-            sql.push_str(" AND source=?5");
+        if let Some(src) = &q.source {
+            sql.push_str(" AND source=?");
+            args.push(Box::new(src.clone()));
         }
-        if q.in_scope && self.scope_active() {
-            sql.push_str(
-                " AND (host='' OR host IN (SELECT host FROM scope_hosts WHERE verdict IN (1,2)))",
-            );
+        sql.push_str(&format!(" ORDER BY {SEVERITY_RANK_SQL} DESC, id DESC"));
+        if scope_rules.is_none() {
+            sql.push_str(" LIMIT ?");
+            args.push(Box::new(limit as i64));
         }
-        sql.push_str(&format!(
-            " ORDER BY {SEVERITY_RANK_SQL} DESC, id DESC LIMIT ?6"
-        ));
-        let limit = if q.limit == 0 { 50 } else { q.limit } as i64;
-        let min = q.min_severity.as_deref().map_or(0, severity_rank);
+        let refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
         self.db
             .with_conn(|c| {
                 let mut stmt = c.prepare(&sql)?;
                 let mut out = Vec::new();
-                let mut rs = stmt.query(params![
-                    q.after,
-                    q.host.clone().unwrap_or_default(),
-                    min,
-                    q.state.clone().unwrap_or_default(),
-                    q.source.clone().unwrap_or_default(),
-                    limit
-                ])?;
+                let mut rs = stmt.query(refs.as_slice())?;
                 while let Some(r) = rs.next()? {
-                    out.push(issue_row(r)?);
+                    let row = issue_row(r)?;
+                    if scope_rules
+                        .as_ref()
+                        .is_none_or(|rules| issue_in_scope(rules, &row))
+                    {
+                        out.push(row);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
                 }
                 Ok(out)
             })
@@ -1029,6 +1073,30 @@ impl Traffic {
             params![id, state, severity, confidence, note, unix_now()],
         )?;
         Ok(n > 0)
+    }
+}
+
+/// Sink that discards bytes while tracking exact count written even if a reader errors midway.
+struct CountingSink(u64);
+
+impl io::Write for CountingSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn issue_in_scope(rules: &ScopeRules, row: &IssueRow) -> bool {
+    if !row.url.trim().is_empty() {
+        rules.url_in(&row.url)
+    } else if row.host.trim().is_empty() {
+        true
+    } else {
+        rules.host_verdict(&row.host) != HostVerdict::Out
     }
 }
 
@@ -1112,6 +1180,317 @@ mod tests {
                 .expect("set"),
             "unknown issue"
         );
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-agent-{name}-{}-{}",
+            std::process::id(),
+            super::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn scope_sync_mixed_host_announcement_and_rollback_safety() {
+        use kage_scope::{ScopeFile, ScopeRules};
+
+        let dir = test_dir("scope-mixed-rollback");
+        let tr = crate::Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let rules = ScopeRules::parse(&ScopeFile {
+            include: vec![
+                "https://mixed-in.test/api/".into(),
+                "https://mixed-out.test/api/".into(),
+                "https://mixed-both.test/api/".into(),
+                "https://fail.test/api/".into(),
+            ],
+            exclude: Vec::new(),
+            locked: false,
+            enforce: false,
+        })
+        .expect("rules");
+        tr.set_scope(Some(rules)).expect("set_scope");
+
+        let rec = |url: &str| {
+            tr.record_raw(crate::RawExchange {
+                method: "GET".into(),
+                url: url.into(),
+                status: 200,
+                ..crate::RawExchange::default()
+            })
+            .expect("record_raw")
+        };
+
+        // 03_proxy_core-02: Mixed host whose first sight is in-scope must report in_scope: true.
+        rec("https://mixed-in.test/api/v1");
+        rec("https://mixed-out.test/other");
+        rec("https://mixed-both.test/other");
+        rec("https://mixed-both.test/api/ok");
+        let hosts = tr.scope_sync().expect("scope_sync");
+        let by_host = |h: &str| hosts.iter().find(|n| n.host == h).map(|n| n.in_scope);
+        assert_eq!(by_host("mixed-in.test"), Some(true));
+        assert_eq!(by_host("mixed-out.test"), Some(false));
+        assert_eq!(by_host("mixed-both.test"), Some(true));
+
+        // 03_proxy_core-03: A rolled-back batch must NOT poison st.verdicts.
+        tr.db()
+            .conn()
+            .expect("conn")
+            .exec_batch(
+                "CREATE TEMP TRIGGER fail_scope_ex BEFORE INSERT ON scope_ex \
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .expect("trigger");
+        let id = rec("https://fail.test/api/v1");
+        // Failing batch must error and leave st.verdicts untouched.
+        assert!(tr.scope_sync().is_err());
+        tr.db()
+            .conn()
+            .expect("conn")
+            .exec_batch("DROP TRIGGER temp.fail_scope_ex;")
+            .expect("drop trigger");
+        // Subsequent sync must still insert fail.test into scope_hosts & scope_ex!
+        let hosts2 = tr.scope_sync().expect("retry scope_sync");
+        assert!(
+            hosts2.iter().any(|n| n.host == "fail.test" && n.in_scope),
+            "expected fail.test in new_hosts after recovery, got {hosts2:?}"
+        );
+        assert_eq!(tr.exchange_in_scope(&id).expect("in_scope"), Some(true));
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_body_past_eof_corrupt_gzip_and_want_zero() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+
+        let dir = test_dir("read-body");
+        let tr = crate::Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"0123456789").expect("gzip write");
+        let gz = enc.finish().expect("gzip finish");
+
+        let valid_id = tr
+            .record_raw(crate::RawExchange {
+                method: "GET".into(),
+                url: "https://a.test/gz".into(),
+                status: 200,
+                response_headers: vec![
+                    ("Content-Type".into(), "text/plain".into()),
+                    ("Content-Encoding".into(), "gzip".into()),
+                ],
+                response_body: gz.clone(),
+                ..crate::RawExchange::default()
+            })
+            .expect("record valid");
+
+        // Offset past EOF must report actual decoded size (10), never bogus offset (500).
+        let past = tr
+            .read_body(&valid_id, crate::BodySide::Resp, true, 500, 100)
+            .expect("past eof");
+        assert!(past.data.is_empty());
+        assert!(past.decoded);
+        assert_eq!(past.total, 10);
+        assert!(past.total_exact);
+
+        // want == 0 (offset == MAX_DECODED_TOTAL) must not fabricate offset as total.
+        let zero_dec = tr
+            .read_body(
+                &valid_id,
+                crate::BodySide::Resp,
+                true,
+                MAX_DECODED_TOTAL,
+                10,
+            )
+            .expect("want 0 decoded");
+        assert_eq!(zero_dec.total, 0);
+        assert!(!zero_dec.total_exact);
+        let zero_raw = tr
+            .read_body(
+                &valid_id,
+                crate::BodySide::Resp,
+                false,
+                MAX_DECODED_TOTAL,
+                10,
+            )
+            .expect("want 0 raw");
+        assert_eq!(zero_raw.total, gz.len() as u64);
+        assert!(zero_raw.total_exact);
+
+        // Corrupt gzip stream at offset == 0 AND offset > 0 must return Ok with total_exact: false.
+        let corrupt_id = tr
+            .record_raw(crate::RawExchange {
+                method: "GET".into(),
+                url: "https://a.test/bad-gz".into(),
+                status: 200,
+                response_headers: vec![
+                    ("Content-Type".into(), "text/plain".into()),
+                    ("Content-Encoding".into(), "gzip".into()),
+                ],
+                response_body: b"not-valid-gzip-data".to_vec(),
+                ..crate::RawExchange::default()
+            })
+            .expect("record corrupt");
+
+        let c0 = tr
+            .read_body(&corrupt_id, crate::BodySide::Resp, true, 0, 100)
+            .expect("corrupt offset 0");
+        assert!(c0.decoded);
+        assert!(!c0.total_exact);
+
+        let c5 = tr
+            .read_body(&corrupt_id, crate::BodySide::Resp, true, 5, 100)
+            .expect("corrupt offset > 0 must not error");
+        assert!(c5.decoded);
+        assert!(!c5.total_exact);
+        assert!(c5.data.is_empty());
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issues_scope_filter_handles_no_exchange_hosts_and_mixed_urls() {
+        use kage_scope::{ScopeFile, ScopeRules};
+
+        let dir = test_dir("issues-scope");
+        let tr = crate::Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let rules = ScopeRules::parse(&ScopeFile {
+            include: vec!["https://mixed.test/api/".into(), "https://noex.test".into()],
+            exclude: vec!["https://mixed.test/api/logout".into()],
+            locked: false,
+            enforce: false,
+        })
+        .expect("rules");
+        tr.set_scope(Some(rules)).expect("set_scope");
+
+        let file = |dedup: &str, sev: &str, host: &str, url: &str| {
+            tr.issue_add(&crate::NewIssue {
+                title: dedup.into(),
+                severity: sev.into(),
+                host: host.into(),
+                url: url.into(),
+                dedup: dedup.into(),
+                ..crate::NewIssue::default()
+            })
+            .expect("issue_add");
+        };
+
+        // Out-of-scope critical issues that would saturate a naive SQL LIMIT.
+        file("out-crit-1", "critical", "evil.test", "https://evil.test/a");
+        file(
+            "mixed-out",
+            "critical",
+            "mixed.test",
+            "https://mixed.test/api/logout",
+        );
+        file(
+            "mixed-other",
+            "critical",
+            "mixed.test",
+            "https://mixed.test/admin",
+        );
+        file("out-host-only", "critical", "evil.test", "");
+
+        // In-scope issues (none of these hosts have any row in `exchanges` / `scope_hosts`).
+        file("noex-in", "high", "noex.test", "https://noex.test/x");
+        file(
+            "mixed-in",
+            "medium",
+            "mixed.test",
+            "https://mixed.test/api/users",
+        );
+        file("hostless", "low", "", "");
+        file("mixed-host-only", "info", "mixed.test", "");
+
+        let all_in = tr
+            .issues(&crate::IssueQuery {
+                in_scope: true,
+                limit: 10,
+                ..crate::IssueQuery::default()
+            })
+            .expect("issues in scope");
+        let titles: Vec<&str> = all_in.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["noex-in", "mixed-in", "hostless", "mixed-host-only"]
+        );
+
+        // Streaming fills `limit` even when higher-severity rows ahead are filtered out.
+        let top2 = tr
+            .issues(&crate::IssueQuery {
+                in_scope: true,
+                limit: 2,
+                ..crate::IssueQuery::default()
+            })
+            .expect("issues top 2");
+        let top2_titles: Vec<&str> = top2.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(top2_titles, vec!["noex-in", "mixed-in"]);
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blob_location_validates_and_normalizes_hash_before_slicing() {
+        let dir = test_dir("blob-loc");
+        let tr = crate::Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        // >256 KiB triggers spilling to a real blob.
+        let big = vec![b'x'; 300 * 1024];
+        let id = tr
+            .record_raw(crate::RawExchange {
+                method: "GET".into(),
+                url: "https://a.test/big".into(),
+                status: 200,
+                response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                response_body: big,
+                ..crate::RawExchange::default()
+            })
+            .expect("record big");
+        let real_hash = tr
+            .exchange_parts(&id)
+            .expect("parts")
+            .resp_blob
+            .expect("spilled");
+
+        // Uppercase hash in DB is normalized to lowercase before building path.
+        tr.db()
+            .exec(
+                "UPDATE exchange_bodies SET resp_blob=? WHERE id=?",
+                rusqlite::params![real_hash.to_uppercase(), id],
+            )
+            .expect("upper");
+        let loc = tr
+            .blob_location(&id, crate::BodySide::Resp)
+            .expect("upper valid")
+            .expect("some");
+        assert_eq!(loc.hash, real_hash);
+        assert!(loc.path.is_file());
+
+        // Short (<4 bytes) and non-ASCII values must return InvalidBlobHash without panicking.
+        for bad in ["ab", "éé", "not-a-valid-hash"] {
+            tr.db()
+                .exec(
+                    "UPDATE exchange_bodies SET resp_blob=? WHERE id=?",
+                    rusqlite::params![bad, id],
+                )
+                .expect("corrupt");
+            let err = tr
+                .blob_location(&id, crate::BodySide::Resp)
+                .expect_err("must reject invalid hash");
+            assert!(
+                matches!(err, crate::Error::InvalidBlobHash),
+                "{bad:?} -> {err:?}"
+            );
+        }
+
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }

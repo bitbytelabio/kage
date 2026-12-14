@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use kage_intruder::{RunConfig, TableRow, TableSink};
-use kage_proxy::{NewIssue, RawExchange, ReplayMode, WsReplayMessage, WsReplayRequest};
+use kage_proxy::{NewIssue, ReplayMode, WsReplayMessage, WsReplayRequest};
 use kage_scan::Confidence;
 use kage_script::engine::{ExecOptions, MAX_OPS_CEILING};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
@@ -137,24 +137,19 @@ fn grep_extract(
 
 /// Records an Intruder row as an exchange of the session with `origin`.
 fn record_row(d: &Daemon, origin: &str, tag: &str, parent: &str, row: &TableRow) -> String {
-    let Some(ex) = row.to_external() else {
+    let Some(mut ex) = row.to_raw() else {
         return String::new();
     };
-    d.traffic
-        .record_raw(RawExchange {
-            method: ex.method,
-            url: ex.url,
-            status: ex.status,
-            request_headers: ex.request_headers.into_iter().collect(),
-            request_body: ex.request_body.into_bytes(),
-            response_headers: ex.response_headers.into_iter().collect(),
-            response_body: ex.response_body.into_bytes(),
-            origin: origin.to_owned(),
-            tag: tag.to_owned(),
-            parent_id: parent.to_owned(),
-            ..RawExchange::default()
-        })
-        .unwrap_or_default()
+    ex.origin = origin.to_owned();
+    ex.tag = tag.to_owned();
+    ex.parent_id = parent.to_owned();
+    match d.traffic.record_raw(ex) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!("[jobs] failed to record {origin} row: {e}");
+            String::new()
+        }
+    }
 }
 
 /// Feeds an Intruder run's responses to its pool: a 429/503 backs the host off for every
@@ -563,6 +558,13 @@ pub(crate) struct PacketResult {
     pub error: String,
 }
 
+fn single_packet_script(engine: &str, n: usize) -> String {
+    let conns = if engine == "threaded" { n } else { 1 };
+    format!(
+        "fn queue_requests(t, w) {{ let e = request_engine(#{{endpoint: t.endpoint, engine: \"{engine}\", concurrent_connections: {conns}}}); let i = 0; for r in t.reqs {{ e.queue(r, [], #{{gate: \"g\", literal: true, label: `${{i}}`}}); i += 1; }} e.open_gate(\"g\"); }}\nfn handle_response(req, interesting) {{ table.add(req); }}"
+    )
+}
+
 /// Sends `requests` (raw HTTP/1 texts, all to `endpoint`) behind one gate released at once:
 /// the last frames of every request in one packet (`engine` http2 or http3) or the last byte
 /// of each on its own connection (`threaded`). Each is recorded with origin `repeater`.
@@ -575,9 +577,7 @@ pub(crate) async fn single_packet(
     timeout: Duration,
 ) -> Result<Vec<PacketResult>, CallError> {
     let n = requests.len();
-    let script = format!(
-        "fn queue_requests(t, w) {{ let e = request_engine(#{{endpoint: t.endpoint, engine: \"{engine}\", concurrent_connections: 1}}); let i = 0; for r in t.reqs {{ e.queue(r, [], #{{gate: \"g\", literal: true, label: `${{i}}`}}); i += 1; }} e.open_gate(\"g\"); }}\nfn handle_response(req, interesting) {{ table.add(req); }}"
-    );
+    let script = single_packet_script(engine, n);
     let results: Arc<std::sync::Mutex<Vec<PacketResult>>> = Arc::default();
     let sink: TableSink = {
         let (d, tag, results) = (Arc::clone(&cx.d), cx.s.tag.clone(), Arc::clone(&results));
@@ -654,6 +654,12 @@ pub(crate) async fn single_packet(
     if let Some(e) = out.script_error {
         return Err(CallError::runtime(format!("single packet: {e}")));
     }
+    if out.timed_out {
+        return Err(CallError::runtime(format!(
+            "single packet: timed out after {}s",
+            timeout.as_secs()
+        )));
+    }
     let mut r = std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
     r.sort_by_key(|p| p.i);
     Ok(r)
@@ -722,8 +728,17 @@ fn combo_tuples(
         }
     }
     let attack = a.str_or("attack", "sniper").to_ascii_lowercase();
+    if matches!(attack.as_str(), "sniper" | "battering_ram" | "ram") && sets.len() != 1 {
+        return Err(CallError::usage(format!(
+            "{attack} takes 1 payload set, got {}",
+            sets.len()
+        )));
+    }
     // Sets follow the positions as given (`positions` checked their count).
-    if sets.len() > 1 {
+    if matches!(attack.as_str(), "pitchfork" | "cluster_bomb" | "cluster")
+        && sets.len() > 1
+        && sets.len() == at.given.len()
+    {
         let mut by_position = std::mem::take(&mut sets);
         sets = at
             .given
@@ -927,9 +942,14 @@ impl WsAttack {
         if ctl.gate().await.is_err() {
             return;
         }
-        tokio::select! {
-            () = cx.d.pacer.acquire(&self.host, self.rate) => {}
-            () = ctl.cancel.cancelled() => return,
+        if cx
+            .d
+            .pacer
+            .acquire_ctl(&self.host, self.rate, Some(&ctl))
+            .await
+            .is_err()
+        {
+            return;
         }
         let Ok(_slot) = self.pool.acquire(&self.host, Some(&ctl)).await else {
             return;
@@ -1051,7 +1071,8 @@ pub(super) fn targets(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
             "pass exchanges: --from ID[,ID…], --ids [...] or --host H",
         ));
     }
-    out.dedup();
+    let mut seen = HashSet::with_capacity(out.len());
+    out.retain(|id| seen.insert(id.clone()));
     Ok(out)
 }
 
@@ -1202,12 +1223,11 @@ impl kage_intruder::SendSlots for PoolSlots {
     > {
         Box::pin(async move {
             if !host.is_empty() {
-                tokio::select! {
-                    () = self.d.pacer.acquire(host, self.rate) => {}
-                    () = self.ctl.cancel.cancelled() => {
-                        return Err(format!("job {} cancelled", self.ctl.id));
-                    }
-                }
+                self.d
+                    .pacer
+                    .acquire_ctl(host, self.rate, Some(&self.ctl))
+                    .await
+                    .map_err(|e| e.message)?;
             }
             self.pool
                 .acquire(host, Some(&self.ctl))
@@ -1374,7 +1394,10 @@ fn issue_of(v: &Value, check: &str, ex: &kage_proxy::ExchangeMeta, session: &str
         } else {
             s("severity").to_ascii_lowercase()
         },
-        confidence: s("confidence"),
+        confidence: Confidence::parse(s("confidence").trim().to_ascii_lowercase().as_str())
+            .unwrap_or(Confidence::Firm)
+            .as_str()
+            .to_owned(),
         host: ex.host.clone(),
         url: if s("url").is_empty() {
             ex.url.clone()
@@ -1393,7 +1416,12 @@ fn issue_of(v: &Value, check: &str, ex: &kage_proxy::ExchangeMeta, session: &str
         session: session.to_owned(),
         // A finding about one URL (host-level checks) is that URL's, whichever exchange led there.
         dedup: if s("url").is_empty() {
-            format!("active|{rule}|{}|{}|{title}", ex.method, ex.url_template)
+            format!(
+                "active|{rule}|{}|{}|{}|{title}",
+                ex.host.to_ascii_lowercase(),
+                ex.method,
+                ex.url_template
+            )
         } else {
             format!("active|{rule}|{}|{title}", s("url"))
         },
@@ -1410,6 +1438,12 @@ fn issue_of(v: &Value, check: &str, ex: &kage_proxy::ExchangeMeta, session: &str
         rule,
         title,
     }
+}
+
+/// Whether `e` is session request-budget exhaustion (as opposed to per-check `max_ops` or
+/// `CHECK_TIMEOUT`, which also use `exit::BUDGET`).
+fn is_request_budget(e: &CallError) -> bool {
+    e.exit == kage_rpc::exit::BUDGET && e.message.starts_with("request budget")
 }
 
 /// Starts a scan job. `origins[i]` is `scheme://host:port` of `ids[i]` ("" when unknown): a
@@ -1472,6 +1506,7 @@ fn start_scan(
         let mut filed = 0;
         let (mut runs, mut errors) = (0u64, 0u64);
         let mut last_err = String::new();
+        let mut budget_err: Option<String> = None;
         'outer: for c in &checks {
             let (name, src) = (&c.name, &c.src);
             let mut seen = HashSet::<&str>::new();
@@ -1515,6 +1550,10 @@ fn start_scan(
                         (n, String::new())
                     }
                     Ok(_) => (0, String::new()),
+                    Err(e) if is_request_budget(&e) => {
+                        budget_err = Some(e.message);
+                        break 'outer;
+                    }
                     Err(e) => (0, e.message),
                 };
                 if !err.is_empty() && live.cancel.is_cancelled() {
@@ -1542,21 +1581,23 @@ fn start_scan(
             }
         }
         // A check that errored did not scan: the job says so instead of claiming `done`.
-        let state = if live.cancel.is_cancelled() {
-            "cancelled"
+        let (state, err_msg) = if let Some(why) = budget_err {
+            ("interrupted", why)
+        } else if live.cancel.is_cancelled() {
+            ("cancelled", last_err)
         } else if runs > 0 && errors == runs {
-            "failed"
+            ("failed", last_err)
         } else if errors > 0 {
-            "partial"
+            ("partial", last_err)
         } else {
-            "done"
+            ("done", last_err)
         };
         finish(
             &d,
             id,
             &cx2.s.id,
             state,
-            &last_err,
+            &err_msg,
             json!({"issues": filed, "errors": errors}),
         );
     });
@@ -1648,30 +1689,48 @@ fn start_script(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, 
     Ok(json!({"job": format!("kage://job/{id}"), "state": "running"}))
 }
 
+/// Deduplicates identities preserving order, keeps `"none"` at index 0 whenever included or
+/// `!no_unauth`, and rejects empty input under both `no_unauth: false` and `true`.
+fn normalize_identities(raw: Vec<String>, no_unauth: bool) -> Result<Vec<String>, CallError> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut has_none = false;
+    for p in raw {
+        let p = p.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if p == "none" {
+            has_none = true;
+            continue;
+        }
+        if seen.insert(p.to_owned()) {
+            out.push(p.to_owned());
+        }
+    }
+    if out.is_empty() && !has_none {
+        return Err(CallError::usage(
+            "pass --personas P1,P2 and/or --accounts A,B (\"none\" = unauthenticated is added)",
+        ));
+    }
+    if has_none || !no_unauth {
+        out.insert(0, "none".to_owned());
+    }
+    Ok(out)
+}
+
 /// An authz identity: a persona key, or `none` (credentials stripped).
 fn identities(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
-    let mut out: Vec<String> = a.strings("personas");
+    let mut raw: Vec<String> = a.strings("personas");
     for acc in a.strings("accounts") {
         let p =
             cx.d.vault
                 .account_get(&acc)
                 .map_err(super::vault::vault_err)?
                 .persona;
-        out.push(if p.is_empty() { acc } else { p });
+        raw.push(if p.is_empty() { acc } else { p });
     }
-    if !a.bool("no_unauth")? && !out.iter().any(|p| p == "none") {
-        out.insert(0, "none".to_owned());
-    }
-    if out.len() < 2
-        && out.first().is_some_and(|p| p == "none")
-        && a.strings("personas").is_empty()
-        && a.strings("accounts").is_empty()
-    {
-        return Err(CallError::usage(
-            "pass --personas P1,P2 and/or --accounts A,B (\"none\" = unauthenticated is added)",
-        ));
-    }
-    Ok(out)
+    normalize_identities(raw, a.bool("no_unauth")?)
 }
 
 const CRED_HEADERS: &[&str] = &[
@@ -1777,19 +1836,19 @@ async fn probe_owner(
                     .unwrap_or(0.0);
                 (i64::from(r.status), r.exchange_id, sim, String::new())
             }
-            Err(e) => {
-                if e.code == "budget" && out.error.is_none() {
-                    out.error = Some(e.clone());
-                }
-                (0, String::new(), 0.0, e.message)
+            Err(e) if e.code == "budget" => {
+                out.error = Some(e);
+                out.stop = true;
+                return out;
             }
+            Err(e) => (0, String::new(), 0.0, e.message),
         };
-        out.sends += 1;
         if !err.is_empty() && live.cancel.is_cancelled() {
             // Cut short by a cancel or shutdown: probed again on resume.
             out.stop = true;
             return out;
         }
+        out.sends += 1;
         let same = (200..300).contains(&status) && sim >= BYPASS_FROM;
         let verdict = match status {
             401 | 403 => "denied",
@@ -1827,7 +1886,12 @@ async fn probe_owner(
                     evidence: format!("similarity {sim:.3} to {} (owner), status {status}", Handle::exchange(ex_id)),
                     detail: "The response as this identity matches the recorded owner's response (similarity ≥ 0.85). Confirm the data really belongs to the owner before reporting.".to_owned(),
                     session: cx.s.id.clone(),
-                    dedup: format!("authz|{ident}|{}|{}", meta.method, meta.url_template),
+                    dedup: format!(
+                        "authz|{ident}|{}|{}|{}",
+                        meta.host.to_ascii_lowercase(),
+                        meta.method,
+                        meta.url_template
+                    ),
                     cwe: "639,285".to_owned(),
                     remediation: "Check on the server, for every object access, that the authenticated principal owns or may act on that object; do not rely on unguessable identifiers.".to_owned(),
                 };
@@ -1854,6 +1918,11 @@ async fn probe_owner(
 fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, CallError> {
     let ids = targets(cx, a)?;
     let who = identities(cx, a)?;
+    for p in who.iter().filter(|p| *p != "none") {
+        if cx.d.traffic.sessions().snapshot(p).is_none() {
+            return Err(CallError::not_found(format!("persona {p}")));
+        }
+    }
     let planned = (ids.len() * who.len()) as i64;
     let job = Resume::or_new(resume, || {
         cx.d.jobs.create(
@@ -1873,14 +1942,21 @@ fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, C
     tokio::spawn(async move {
         let d = Arc::clone(&cx2.d);
         let mut bypasses = 0;
+        let mut budget_err = String::new();
         for ex_id in &ids {
             let o = probe_owner(&cx2, id, &live, ex_id, &who, rate, &done).await;
             bypasses += o.findings;
+            if let Some(e) = o.error {
+                budget_err = e.message;
+                break;
+            }
             if o.stop {
                 break;
             }
         }
-        let state = if live.cancel.is_cancelled() {
+        let state = if !budget_err.is_empty() {
+            "interrupted"
+        } else if live.cancel.is_cancelled() {
             "cancelled"
         } else {
             "done"
@@ -1888,7 +1964,14 @@ fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, C
         let d2 = Arc::clone(&d);
         let sid = cx2.s.id.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            finish(&d2, id, &sid, state, "", json!({"findings": bypasses}))
+            finish(
+                &d2,
+                id,
+                &sid,
+                state,
+                &budget_err,
+                json!({"findings": bypasses}),
+            )
         })
         .await;
     });
@@ -1911,7 +1994,7 @@ struct LiveFilter {
     include_static: bool,
 }
 
-/// The dedupe key (`METHOD url_template`) of an exchange `authz_live` replays: a proxied 2xx
+/// The dedupe key (`METHOD host url_template`) of an exchange `authz_live` replays: a proxied 2xx
 /// answer, in scope, of a wanted host and method, not static (unless asked), not seen yet.
 fn live_wanted(
     ev: &kage_proxy::ExchangeEvent,
@@ -1937,7 +2020,12 @@ fn live_wanted(
     {
         return None;
     }
-    let key = format!("{} {}", ev.method.to_ascii_uppercase(), ev.url_template);
+    let key = format!(
+        "{} {} {}",
+        ev.method.to_ascii_uppercase(),
+        ev.host.to_ascii_lowercase(),
+        ev.url_template
+    );
     (!seen.contains(&key)).then_some(key)
 }
 
@@ -2030,11 +2118,17 @@ fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Val
         let none = HashSet::new();
         let mut ending: (&str, String) = ("cancelled", String::new());
         loop {
+            if live.ctl.gate().await.is_err() {
+                break;
+            }
             let ev = tokio::select! {
                 () = live.cancel.cancelled() => break,
                 ev = rx.recv() => ev,
             };
             let Some(ev) = ev else { break };
+            if live.ctl.gate().await.is_err() {
+                break;
+            }
             let rules = d.scope.rules();
             let in_scope = !rules.has_includes() || rules.url_in(&ev.url);
             let Some(key) = live_wanted(&ev, &filter, in_scope, &seen) else {
@@ -2053,6 +2147,17 @@ fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Val
                     continue;
                 }
             }
+            let o = probe_owner(&cx2, id, &live, &ev.id, &who, rate, &none).await;
+            findings += o.findings;
+            sends += i64::try_from(o.sends).unwrap_or(i64::MAX);
+            if let Some(e) = o.error {
+                ending = ("interrupted", e.message);
+                break;
+            }
+            if o.stop {
+                break;
+            }
+            probed += 1;
             if seen.len() < LIVE_SEEN {
                 seen.insert(key);
                 let (d2, cursor) = (
@@ -2062,17 +2167,6 @@ fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Val
                 let _ =
                     tokio::task::spawn_blocking(move || jobs::set_cursor(&d2.state, id, &cursor))
                         .await;
-            }
-            let o = probe_owner(&cx2, id, &live, &ev.id, &who, rate, &none).await;
-            findings += o.findings;
-            probed += 1;
-            sends += i64::try_from(o.sends).unwrap_or(i64::MAX);
-            if let Some(e) = o.error {
-                ending = ("failed", e.message);
-                break;
-            }
-            if o.stop {
-                break;
             }
             if sends >= max {
                 ending = ("done", format!("stopped at max_requests {max}"));
@@ -2440,6 +2534,22 @@ fn page_start(rows: &[jobs::Ranked], sort: &str, n: i64, key: Option<i64>) -> us
     rows.partition_point(|x| (sort_key(sort, x), x.n) <= (key, n))
 }
 
+/// Parses `min_anomaly` from either a finite JSON number or a numeric string.
+fn parse_min_anomaly(a: &Args<'_>) -> Result<Option<f64>, CallError> {
+    let Some(v) = a.get("min_anomaly") else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let m = v
+        .as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|m| m.is_finite())
+        .ok_or_else(|| CallError::usage("min_anomaly must be a finite number"))?;
+    Ok(Some(m))
+}
+
 fn register_more(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.show", Effect::Reads)
@@ -2498,6 +2608,7 @@ fn register_more(r: &mut Registry<Cx>) {
             if after.is_some() && sort == "anomaly" {
                 return Err(CallError::usage("after needs sort n, status, len or time (anomaly scores change while a job runs); use offset"));
             }
+            let min_anomaly = parse_min_anomaly(&a)?;
             let mut r = ranked_async(&cx, id).await?;
             let total = r.len();
             // The cursor row's key, from the unfiltered rows (it may be filtered away now).
@@ -2508,7 +2619,7 @@ fn register_more(r: &mut Registry<Cx>) {
             if let Some(l) = a.str("label") {
                 r.retain(|x| x.row.label == l);
             }
-            if let Some(m) = a.get("min_anomaly").and_then(Value::as_f64) {
+            if let Some(m) = min_anomaly {
                 r.retain(|x| x.anomaly >= m);
             }
             if sort == "anomaly" {
@@ -2800,14 +2911,21 @@ fn positions(request: &str, a: &Args<'_>, key: &str) -> Result<Positions, CallEr
         }
     };
     let n = p.spans.len();
-    if let Some(Value::Array(s)) = a.get("sets")
-        && s.len() > 1
-        && s.len() != n
-    {
-        return Err(CallError::usage(format!(
-            "{n} {what} need 1 or {n} payload sets, got {}",
-            s.len()
-        )));
+    let attack = a.str_or("attack", "sniper").to_ascii_lowercase();
+    if let Some(Value::Array(s)) = a.get("sets") {
+        if matches!(attack.as_str(), "sniper" | "battering_ram" | "ram") {
+            if s.len() != 1 {
+                return Err(CallError::usage(format!(
+                    "{attack} takes 1 payload set, got {}",
+                    s.len()
+                )));
+            }
+        } else if s.len() > 1 && s.len() != n {
+            return Err(CallError::usage(format!(
+                "{n} {what} need 1 or {n} payload sets, got {}",
+                s.len()
+            )));
+        }
     }
     Ok(p)
 }
@@ -2901,8 +3019,166 @@ fn marker_positions(request: &str, markers: &[String]) -> Result<Vec<(usize, usi
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(crate) struct TestDaemon {
+        pub dir: std::path::PathBuf,
+        pub d: Arc<Daemon>,
+        pub cx: Cx,
+    }
+
+    impl TestDaemon {
+        pub(crate) fn new(name: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("kage-stage62b-{}-{n}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let data = dir.join("kage-data");
+            let paths = kage_rpc::paths::DaemonPaths::new(&data);
+            paths.ensure_dirs().expect("dirs");
+            let config = Arc::new(crate::config::ConfigFile::load(dir.join("kage.toml"), None));
+            let traffic =
+                kage_proxy::Traffic::open(&data, kage_proxy::TrafficOptions::new("127.0.0.1:0"))
+                    .expect("traffic");
+            let scope = crate::scope::ScopeMgr::load(data.join("scope.toml"), Arc::clone(&traffic));
+            let events = crate::events::EventBus::new(Arc::clone(&traffic));
+            let sessions = crate::sessions::Sessions::load(
+                paths.dir.join("sessions.json"),
+                Duration::from_secs(3600),
+            );
+            let registry = Arc::new(crate::fns::build());
+            let vault = Arc::new(kage_vault::Vault::open(&data.join("_vault")).expect("vault"));
+            let state = Arc::new(
+                crate::state::StateDb::open(&paths.dir.join("state.sqlite")).expect("state"),
+            );
+            let oast =
+                crate::oast::Oast::new(Arc::clone(&state), Arc::clone(&config), Arc::clone(&vault));
+            let (passive, _) = crate::fns::issues::Passive::load(&data, &config.get().scan);
+            let engine =
+                kage_script::engine::Engine::new(registry, tokio::runtime::Handle::current());
+            let d = Arc::new(Daemon {
+                traffic: Arc::clone(&traffic),
+                paths,
+                managed: false,
+                started_at: crate::util::now(),
+                sessions,
+                events,
+                scope,
+                engine,
+                last_traffic: AtomicI64::new(crate::util::now()),
+                execs: std::sync::atomic::AtomicUsize::new(0),
+                shutdown: kage_intruder::CancellationToken::new(),
+                idle_exit: Duration::from_secs(3600),
+                out_seq: AtomicI64::new(0),
+                protocol: kage_rpc::PROTOCOL,
+                vault,
+                state,
+                config,
+                oast,
+                icpt: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                rewrite_errors: Arc::default(),
+                rewrite_reload: std::sync::Mutex::new(()),
+                taps: crate::fns::tap::Taps::default(),
+                ws_owned: std::sync::Mutex::default(),
+                jobs: crate::jobs::Jobs::default(),
+                pacer: crate::pacer::Pacer::default(),
+                pools: crate::pools::Pools::default(),
+                passive,
+                browser: tokio::sync::OnceCell::new(),
+                browsers: std::sync::Mutex::new(std::collections::HashMap::new()),
+                browser_start: tokio::sync::Mutex::new(()),
+                recordings: crate::fns::browser_login::recordings(),
+                control: std::sync::Mutex::new(None),
+                idem_inflight: std::sync::Mutex::default(),
+                pkcs11_modules: Vec::new(),
+                cli_upstream: None,
+                listeners: tokio::sync::Mutex::new(Vec::new()),
+                next_listener: std::sync::atomic::AtomicU64::new(1),
+                net_lock: std::sync::Mutex::new(()),
+                scan_lock: std::sync::Mutex::new(()),
+                backup_lock: std::sync::Mutex::new(()),
+                captcha_inflight: std::sync::Mutex::default(),
+                masks: std::sync::Mutex::new((
+                    u64::MAX,
+                    std::time::Instant::now(),
+                    Arc::new(Vec::new()),
+                )),
+            });
+            d.pools.sync(&d.config.get().pools);
+            let (s, _) = d
+                .sessions
+                .open(crate::sessions::OpenReq {
+                    key: "test".to_owned(),
+                    parent: String::new(),
+                    name: "test".to_owned(),
+                    scope: String::new(),
+                    ro: false,
+                    reuse: true,
+                })
+                .expect("session");
+            let cx = Cx {
+                d: Arc::clone(&d),
+                s,
+                exec: false,
+                persona: None,
+                job: None,
+                rps: None,
+                scan_threshold: None,
+                browser: None,
+            };
+            Self { dir, d, cx }
+        }
+
+        pub(crate) fn set_budget(&self, cap: &str) {
+            self.cx
+                .s
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert("budget.requests".to_owned(), cap.to_owned());
+            super::super::http::budget_set_cap(&self.d, &self.cx.s).expect("budget_set_cap");
+        }
+
+        pub(crate) fn record_exchange(&self, method: &str, url: &str, origin: &str) -> String {
+            self.d
+                .traffic
+                .record_raw(kage_proxy::RawExchange {
+                    method: method.to_owned(),
+                    url: url.to_owned(),
+                    status: 200,
+                    request_headers: vec![("Cookie".to_owned(), "sid=owner".to_owned())],
+                    response_headers: vec![(
+                        "Content-Type".to_owned(),
+                        "application/json".to_owned(),
+                    )],
+                    response_body: b"{\"ok\":true}".to_vec(),
+                    origin: origin.to_owned(),
+                    ..kage_proxy::RawExchange::default()
+                })
+                .expect("record exchange")
+        }
+
+        pub(crate) async fn wait_job(&self, id: i64) -> Value {
+            if let Some(mut live) = self.d.jobs.live(id) {
+                tokio::time::timeout(Duration::from_secs(5), live.done.wait_for(|done| *done))
+                    .await
+                    .expect("job finishes in time")
+                    .expect("watch");
+            }
+            jobs::get(&self.d.state, id)
+                .expect("get job")
+                .expect("job row")
+        }
+    }
+
+    impl Drop for TestDaemon {
+        fn drop(&mut self) {
+            let _ = self.d.traffic.close();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 
     #[test]
     fn live_authz_replays_new_proxied_endpoints_once() {
@@ -2932,7 +3208,7 @@ mod tests {
         );
         assert_eq!(
             live_wanted(&api, &f, true, &none).as_deref(),
-            Some("GET /api/items/{id}")
+            Some("GET a.test /api/items/{id}")
         );
         assert_eq!(live_wanted(&api, &f, false, &none), None, "out of scope");
         assert_eq!(
@@ -2991,7 +3267,7 @@ mod tests {
             None,
             "method filter"
         );
-        let seen: HashSet<String> = ["GET /api/items/{id}".to_owned()].into();
+        let seen: HashSet<String> = ["GET a.test /api/items/{id}".to_owned()].into();
         let other_id = ev(
             "proxy",
             "GET",
@@ -3002,7 +3278,22 @@ mod tests {
         assert_eq!(
             live_wanted(&other_id, &f, true, &seen),
             None,
-            "same method and template"
+            "same host, method and template"
+        );
+        let mut other_host = other_id.clone();
+        other_host.host = "b.test".into();
+        other_host.url = "https://b.test/api/items/2".into();
+        assert_eq!(
+            live_wanted(&other_host, &f, true, &seen).as_deref(),
+            Some("GET b.test /api/items/{id}"),
+            "distinct host with same method and template is not suppressed"
+        );
+        let mut upper_host = other_id;
+        upper_host.host = "A.TEST".into();
+        assert_eq!(
+            live_wanted(&upper_host, &f, true, &seen),
+            None,
+            "host matching is case-insensitive"
         );
         let hosts = LiveFilter {
             hosts: vec!["b.test".into()],
@@ -3182,18 +3473,26 @@ mod tests {
         let two = json!([[8, 9], [12, 14]]);
         let msg = usage(pos(
             RAW,
-            json!({"raw": RAW, "offsets": two, "sets": [[], [], []]}),
+            json!({"raw": RAW, "offsets": two, "attack": "pitchfork", "sets": [[], [], []]}),
         ));
         assert_eq!(msg, "2 offsets need 1 or 2 payload sets, got 3");
         for sets in [json!([[]]), json!([[], []])] {
-            pos(RAW, json!({"raw": RAW, "offsets": two, "sets": sets})).expect("1 or 2 sets");
+            pos(
+                RAW,
+                json!({"raw": RAW, "offsets": two, "attack": "pitchfork", "sets": sets}),
+            )
+            .expect("1 or 2 sets");
         }
         let msg = usage(pos(
             RAW,
-            json!({"markers": ["b", "a"], "sets": [[], [], []]}),
+            json!({"markers": ["b", "a"], "attack": "pitchfork", "sets": [[], [], []]}),
         ));
         assert_eq!(msg, "2 markers need 1 or 2 payload sets, got 3");
-        let p = pos(RAW, json!({"markers": ["b", "a"], "sets": [[], []]})).expect("markers");
+        let p = pos(
+            RAW,
+            json!({"markers": ["b", "a"], "attack": "pitchfork", "sets": [[], []]}),
+        )
+        .expect("markers");
         assert_eq!(p.given, [1, 0], "sets follow the markers as given");
     }
 
@@ -3223,5 +3522,317 @@ mod tests {
         assert_eq!(shown[start].n, 4, "resumes after the cursor's place");
         assert_eq!(page_start(&shown, "status", 3, Some(200)), 2);
         assert_eq!(page_start(&shown, "status", 9, None), shown.len());
+    }
+
+    #[test]
+    fn single_packet_script_scales_connections_for_threaded_only() {
+        let h1 = single_packet_script("threaded", 5);
+        assert!(h1.contains("engine: \"threaded\""), "{h1}");
+        assert!(h1.contains("concurrent_connections: 5"), "{h1}");
+        for eng in ["http2", "http3"] {
+            let s = single_packet_script(eng, 5);
+            assert!(s.contains(&format!("engine: \"{eng}\"")), "{s}");
+            assert!(s.contains("concurrent_connections: 1"), "{s}");
+        }
+    }
+
+    #[test]
+    fn normalize_identities_dedups_keeps_none_first_and_rejects_empty() {
+        assert!(normalize_identities(vec![], false).is_err());
+        assert!(normalize_identities(vec![], true).is_err());
+        assert!(normalize_identities(vec![" ".into(), "".into()], true).is_err());
+        assert_eq!(
+            normalize_identities(
+                vec![
+                    "bob".into(),
+                    "none".into(),
+                    "alice".into(),
+                    "bob".into(),
+                    "none".into()
+                ],
+                true
+            )
+            .expect("explicit none moves to front"),
+            vec!["none", "bob", "alice"]
+        );
+        assert_eq!(
+            normalize_identities(vec!["bob".into(), "alice".into(), "bob".into()], false)
+                .expect("default adds none at index 0"),
+            vec!["none", "bob", "alice"]
+        );
+        assert_eq!(
+            normalize_identities(vec!["bob".into(), "bob".into()], true)
+                .expect("no_unauth keeps deduplicated personas"),
+            vec!["bob"]
+        );
+        assert_eq!(
+            normalize_identities(vec!["none".into()], true).expect("explicit none only"),
+            vec!["none"]
+        );
+    }
+
+    #[test]
+    fn sniper_and_battering_ram_require_single_set_and_do_not_reorder() {
+        for attack in ["sniper", "battering_ram", "ram"] {
+            for bad in [json!([]), json!([["a"], ["b"]])] {
+                let msg = usage(pos(
+                    RAW,
+                    json!({"markers": ["b", "a"], "attack": attack, "sets": bad}),
+                ));
+                assert!(msg.contains("takes 1 payload set"), "{attack} {bad}: {msg}");
+            }
+            pos(
+                RAW,
+                json!({"markers": ["b", "a"], "attack": attack, "sets": [["x"]]}),
+            )
+            .expect("single set accepted");
+        }
+    }
+
+    #[test]
+    fn issue_of_includes_lowercase_host_and_normalizes_confidence() {
+        let mut ex_a = kage_proxy::ExchangeMeta {
+            id: "1-1".into(),
+            host: "API.Example".into(),
+            method: "GET".into(),
+            url: "https://api.example/items/1".into(),
+            url_template: "/items/{id}".into(),
+            ..kage_proxy::ExchangeMeta::default()
+        };
+        let mut ex_b = ex_a.clone();
+        ex_b.host = "admin.example".into();
+        ex_b.url = "https://admin.example/items/1".into();
+
+        let ia = issue_of(&json!({"title": "SQLi"}), "sqli", &ex_a, "s1");
+        let ib = issue_of(&json!({"title": "SQLi"}), "sqli", &ex_b, "s1");
+        assert_eq!(ia.confidence, "firm", "omitted confidence defaults to firm");
+        assert_eq!(ia.dedup, "active|sqli|api.example|GET|/items/{id}|SQLi");
+        assert_eq!(ib.dedup, "active|sqli|admin.example|GET|/items/{id}|SQLi");
+        assert_ne!(ia.dedup, ib.dedup);
+
+        ex_a.host = "api.example".into();
+        let ia_lower = issue_of(
+            &json!({"title": "SQLi", "confidence": "TENTATIVE"}),
+            "sqli",
+            &ex_a,
+            "s1",
+        );
+        assert_eq!(ia_lower.dedup, ia.dedup);
+        assert_eq!(ia_lower.confidence, "tentative");
+    }
+
+    #[test]
+    fn parse_min_anomaly_accepts_numbers_and_numeric_strings() {
+        let p = |v: Value| parse_min_anomaly(&Args::new("job.rows", &v));
+        assert_eq!(p(json!({})).unwrap(), None);
+        assert_eq!(p(json!({"min_anomaly": null})).unwrap(), None);
+        assert_eq!(p(json!({"min_anomaly": 1.5})).unwrap(), Some(1.5));
+        assert_eq!(p(json!({"min_anomaly": " 2.25 "})).unwrap(), Some(2.25));
+        for bad in [json!("NaN"), json!("inf"), json!("abc"), json!(true)] {
+            assert!(p(json!({"min_anomaly": bad})).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn is_request_budget_distinguishes_session_budget_from_check_limits() {
+        assert!(is_request_budget(&CallError::budget(
+            "request budget exhausted (1/1)"
+        )));
+        assert!(is_request_budget(&CallError::budget(
+            "request budget of parent session p1 exhausted (2/2)"
+        )));
+        assert!(!is_request_budget(&CallError::budget(
+            "script timed out after 600s"
+        )));
+        assert!(!is_request_budget(&CallError::budget(
+            "script exceeded 50000000 operations"
+        )));
+        assert!(!is_request_budget(&CallError::runtime(
+            "request budget check failed: db busy"
+        )));
+    }
+
+    #[tokio::test]
+    async fn record_row_preserves_raw_head_malformed_headers_and_binary_body() {
+        let td = TestDaemon::new("record-row");
+        let req_bytes =
+            b"\t /bad<script> HTTP/1.1\r\nHost: shop.test\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n";
+        let mut resp_bytes =
+            b"HTTP/1.1 200 OK\r\nBad Header: val\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n"
+                .to_vec();
+        let bin = [0x89u8, 0x50, 0x4e, 0x47, 0xff, 0x00, 0xfe];
+        resp_bytes.extend_from_slice(&bin);
+        let row = TableRow {
+            id: 1,
+            words: vec!["x".into()],
+            label: "0".into(),
+            status: 200,
+            word_count: 1,
+            line_count: 1,
+            length: bin.len() as i64,
+            ttfb_us: 100,
+            ttlb_us: 200,
+            connection_id: String::new(),
+            interesting: false,
+            error: None,
+            endpoint: "https://shop.test:443".into(),
+            request: req_bytes.iter().map(|&b| char::from(b)).collect(),
+            response: Some(resp_bytes.iter().map(|&b| char::from(b)).collect()),
+            hops: Vec::new(),
+        };
+        let id = record_row(&td.d, kage_proxy::origin::INTRUDER, "t", "", &row);
+        assert!(!id.is_empty(), "malformed intruder row must be recorded");
+        let body =
+            td.d.traffic
+                .read_body(&id, kage_proxy::BodySide::Resp, false, 0, 1024)
+                .expect("read body");
+        assert_eq!(body.data, bin);
+    }
+
+    #[tokio::test]
+    async fn targets_dedups_non_adjacent_ids_preserving_order() {
+        let td = TestDaemon::new("targets-dedup");
+        let v = json!({"from": "1-1,1-2,1-1,1-3,1-2"});
+        let got = targets(&td.cx, &Args::new("job.start", &v)).expect("targets");
+        assert_eq!(got, vec!["1-1", "1-2", "1-3"]);
+    }
+
+    #[tokio::test]
+    async fn start_authz_validates_persona_upfront_and_stops_interrupted_on_budget() {
+        let td = TestDaemon::new("authz-budget");
+        let ex1 = td.record_exchange("GET", "https://api.test/items/1", kage_proxy::origin::PROXY);
+        let ex2 = td.record_exchange("GET", "https://api.test/items/2", kage_proxy::origin::PROXY);
+
+        // Unknown persona rejected upfront before creating a job row.
+        let bad = json!({"ids": [&ex1], "personas": ["missing"], "no_unauth": true});
+        let err =
+            start_authz(&td.cx, &Args::new("job.start", &bad), None).expect_err("unknown persona");
+        assert_eq!(err.code, "not_found");
+        assert_eq!(jobs::list(&td.d.state, 10).unwrap().len(), 0);
+
+        // With budget exhausted, start_authz stops immediately as interrupted with 0 bogus rows.
+        td.set_budget("0");
+        let ok = json!({"ids": [&ex1, &ex2], "personas": ["none"], "no_unauth": true});
+        let started = start_authz(&td.cx, &Args::new("job.start", &ok), None).expect("start");
+        let id = job_id(started["job"].as_str().unwrap()).unwrap();
+        let finished = td.wait_job(id).await;
+        assert_eq!(finished["state"], json!("interrupted"));
+        assert!(
+            finished["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("request budget"),
+            "{finished}"
+        );
+        assert_eq!(jobs::ranked(&td.d.state, id).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn start_scan_stops_interrupted_on_request_budget_without_bogus_rows() {
+        let td = TestDaemon::new("scan-budget");
+        let ex1 = td.record_exchange("GET", "https://api.test/a", kage_proxy::origin::PROXY);
+        let ex2 = td.record_exchange("GET", "https://api.test/b", kage_proxy::origin::PROXY);
+        td.set_budget("0");
+        let v = json!({"ids": [&ex1, &ex2], "source": "fn check(ex) { http.send(#{url: ex.url}); [] }"});
+        let a = Args::new("job.start", &v);
+        let checks = check_scripts(&td.cx, &a, "low").expect("checks");
+        let started = start_scan(
+            &td.cx,
+            &a,
+            vec![ex1, ex2],
+            vec!["https://api.test".into(), "https://api.test".into()],
+            checks,
+            Confidence::Firm,
+            None,
+            None,
+        )
+        .expect("start_scan");
+        let id = job_id(started["job"].as_str().unwrap()).unwrap();
+        let finished = td.wait_job(id).await;
+        assert_eq!(finished["state"], json!("interrupted"), "{finished}");
+        assert!(
+            finished["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("request budget"),
+            "{finished}"
+        );
+        assert_eq!(jobs::ranked(&td.d.state, id).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn start_authz_live_does_not_commit_seen_cursor_on_budget_interrupt() {
+        let td = TestDaemon::new("authz-live-budget");
+        td.set_budget("0");
+        let v = json!({"personas": ["none"], "no_unauth": true});
+        let started =
+            start_authz_live(&td.cx, &Args::new("job.start", &v), None).expect("start_authz_live");
+        let id = job_id(started["job"].as_str().unwrap()).unwrap();
+        // Let the spawned subscriber attach, then record a proxied 2xx exchange.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ex = td.record_exchange(
+            "GET",
+            "https://api.test/orders/42",
+            kage_proxy::origin::PROXY,
+        );
+        let finished = td.wait_job(id).await;
+        assert_eq!(finished["state"], json!("interrupted"), "{finished}");
+        assert!(
+            finished["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("request budget"),
+            "{finished}"
+        );
+        assert!(
+            jobs::cursor(&td.d.state, id).is_none(),
+            "interrupted endpoint must NOT be committed to seen cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn combo_tuples_reorders_only_for_multi_set_attacks() {
+        let td = TestDaemon::new("combo-tuples");
+        let raw = "GET /?a=1&b=2 HTTP/1.1\r\n\r\n";
+        // Markers given out of request order: "2" (after) before "1" (earlier).
+        let v_pf = json!({
+            "markers": ["2", "1"],
+            "attack": "pitchfork",
+            "sets": [["for_b"], ["for_a"]]
+        });
+        let a_pf = Args::new("job.start", &v_pf);
+        let at_pf = positions(raw, &a_pf, "raw").expect("pitchfork positions");
+        assert_eq!(at_pf.given, [1, 0]);
+        let mut req_pf = raw.to_owned();
+        let (orig_pf, fixed_pf) = at_pf.template(&mut req_pf);
+        let (atk, tuples) =
+            combo_tuples(&td.cx, &a_pf, &at_pf, &orig_pf, &fixed_pf, &[], 10).expect("pitchfork");
+        assert_eq!(atk, "pitchfork");
+        // Request order is pos 0 ("1") then pos 1 ("2"): pos 0 gets "for_a", pos 1 gets "for_b".
+        assert_eq!(tuples, vec![vec!["for_a", "for_b"]]);
+
+        // Sniper with 2 sets is rejected by both positions() and combo_tuples().
+        let v_sn_bad = json!({
+            "markers": ["2", "1"],
+            "attack": "sniper",
+            "sets": [["s1"], ["s2"]]
+        });
+        let a_sn_bad = Args::new("job.start", &v_sn_bad);
+        assert!(positions(raw, &a_sn_bad, "raw").is_err());
+        assert!(combo_tuples(&td.cx, &a_sn_bad, &at_pf, &orig_pf, &fixed_pf, &[], 10).is_err());
+
+        // Sniper with 1 set succeeds with out-of-order markers and uses that single set.
+        let v_sn_ok = json!({
+            "markers": ["2", "1"],
+            "attack": "sniper",
+            "sets": [["X"]]
+        });
+        let a_sn_ok = Args::new("job.start", &v_sn_ok);
+        let at_sn = positions(raw, &a_sn_ok, "raw").expect("sniper positions");
+        let mut req_sn = raw.to_owned();
+        let (orig_sn, fixed_sn) = at_sn.template(&mut req_sn);
+        let (_, tuples) =
+            combo_tuples(&td.cx, &a_sn_ok, &at_sn, &orig_sn, &fixed_sn, &[], 10).expect("sniper");
+        assert_eq!(tuples, vec![vec!["X", "2"], vec!["1", "X"]]);
     }
 }

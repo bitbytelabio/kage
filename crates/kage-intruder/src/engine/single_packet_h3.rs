@@ -14,6 +14,7 @@ use bytes::Bytes;
 use futures_util::FutureExt as _;
 use kage_quic::h3;
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 
 use super::http3::{complete, headers_frame, open, translate};
 use super::{EngineCore, Job};
@@ -138,7 +139,7 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
 
     // Phase 2: per delay group, every final piece in one synchronous pass.
     let conn = sender.connection().clone();
-    let mut readers = Vec::new();
+    let mut readers = JoinSet::new();
     let start = Instant::now();
     for (delay, group) in groups {
         if delay > 0 {
@@ -196,16 +197,11 @@ async fn run(core: Arc<EngineCore>, mut jobs: Vec<Job>) {
         ));
         for p in sent_ok {
             core.sent.fetch_add(1, Ordering::Relaxed);
-            readers.push((p.job, p.recv, sent));
+            let core = Arc::clone(&core);
+            let conn_id = conn_id.clone();
+            readers.spawn(async move { complete(&core, &conn_id, p.recv, p.job, sent).await });
         }
     }
-    let core_ref = &core;
-    let conn_id = &conn_id;
-    futures_util::future::join_all(
-        readers
-            .into_iter()
-            .map(|(job, recv, sent)| complete(core_ref, conn_id, recv, job, sent)),
-    )
-    .await;
+    while readers.join_next().await.is_some() {}
     drop(sender);
 }

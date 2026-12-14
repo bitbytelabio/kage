@@ -1,6 +1,8 @@
 //! Global search (⌘⇧F): recorded exchanges (`history.search`), issues, Organizer items and
 //! exchange notes in one list.
 
+use std::rc::Rc;
+
 use gpui::{
     component::{
         ActiveTheme, Disableable, Sizable,
@@ -13,12 +15,14 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_scope::{HostVerdict, ScopeFile, ScopeRules};
+use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
     field, fill,
-    live::Issue,
+    live::{Issue, ScopeInfo},
     preferences::Tool,
     shared::{self, Debounce, Handoff, ToolEvent},
     widgets,
@@ -72,45 +76,87 @@ pub(super) enum SearchEvent {
     ShowOrganizer,
 }
 
-/// Whether `needle` (lowercase) is in any of `fields`, case-insensitively.
-fn contains_any<'a>(needle: &str, fields: impl IntoIterator<Item = &'a str>) -> bool {
-    fields
-        .into_iter()
-        .any(|f| f.to_lowercase().contains(needle))
+/// Case-insensitive literal substring or regex matcher shared across local sections.
+enum TextMatch {
+    Sub(String),
+    Regex(Regex),
 }
 
-/// The issues whose title, host, rule or CWE contain `text` (case-insensitive).
-fn matching_issues<'a>(issues: &'a [Issue], text: &str) -> Vec<&'a Issue> {
-    let needle = text.to_lowercase();
+impl TextMatch {
+    fn build(text: &str, regex: bool) -> Result<Self, String> {
+        if regex {
+            RegexBuilder::new(text)
+                .case_insensitive(true)
+                .build()
+                .map(Self::Regex)
+                .map_err(|e| format!("Invalid regex: {e}"))
+        } else {
+            Ok(Self::Sub(text.to_lowercase()))
+        }
+    }
+
+    fn any<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> bool {
+        match self {
+            Self::Sub(needle) => fields
+                .into_iter()
+                .any(|f| f.to_lowercase().contains(needle)),
+            Self::Regex(re) => fields.into_iter().any(|f| re.is_match(f)),
+        }
+    }
+}
+
+/// Builds the `history.ls` arguments for the Notes section (`note_contains` or `note_regex`).
+fn note_args(text: &str, regex: bool, in_scope: bool) -> Value {
+    let mut args = json!({
+        "scope": if in_scope { "in" } else { "all" },
+        "limit": LIMIT,
+    });
+    if regex {
+        args["note_regex"] = json!(text);
+    } else {
+        args["note_contains"] = json!(text);
+    }
+    args
+}
+
+/// The issues whose title, host, rule or CWE match `matcher` (and are in `scope` when set).
+fn matching_issues<'a>(
+    issues: &'a [Issue],
+    matcher: &TextMatch,
+    scope: Option<&ScopeRules>,
+) -> Vec<&'a Issue> {
+    let scope = scope.filter(|r| r.has_includes());
     issues
         .iter()
         .filter(|i| {
-            contains_any(
-                &needle,
-                [
+            scope.is_none_or(|r| r.host_verdict(&i.host) != HostVerdict::Out)
+                && matcher.any([
                     i.title.as_str(),
                     i.host.as_str(),
                     i.rule.as_str(),
                     i.cwe.as_deref().unwrap_or_default(),
-                ],
-            )
+                ])
         })
         .take(LIMIT)
         .collect()
 }
 
-/// The Organizer items whose URL, note or tags contain `text` (case-insensitive).
-fn matching_items<'a>(items: &'a [OrgItem], text: &str) -> Vec<&'a OrgItem> {
-    let needle = text.to_lowercase();
+/// The Organizer items whose URL, note or tags match `matcher` (and are in `scope` when set).
+fn matching_items<'a>(
+    items: &'a [OrgItem],
+    matcher: &TextMatch,
+    scope: Option<&ScopeRules>,
+) -> Vec<&'a OrgItem> {
+    let scope = scope.filter(|r| r.has_includes());
     items
         .iter()
         .filter(|i| {
-            contains_any(
-                &needle,
-                [i.url.as_str(), i.note.as_str()]
-                    .into_iter()
-                    .chain(i.tags.iter().map(String::as_str)),
-            )
+            scope.is_none_or(|r| r.url_in(&i.url))
+                && matcher.any(
+                    [i.url.as_str(), i.note.as_str()]
+                        .into_iter()
+                        .chain(i.tags.iter().map(String::as_str)),
+                )
         })
         .take(LIMIT)
         .collect()
@@ -121,9 +167,11 @@ pub(super) struct GlobalSearch {
     regex: bool,
     side: usize,
     in_scope: bool,
+    scope: Option<Rc<ScopeRules>>,
     issues: Vec<Issue>,
-    /// The text the results are for.
+    /// The text the results are for, and its compiled matcher.
     searched: String,
+    matcher: Option<TextMatch>,
     exchanges: Vec<Hit>,
     next: Option<String>,
     items: Vec<OrgItem>,
@@ -161,8 +209,10 @@ impl GlobalSearch {
             regex: false,
             side: 0,
             in_scope: false,
+            scope: None,
             issues: Vec::new(),
             searched: String::new(),
+            matcher: None,
             exchanges: Vec::new(),
             next: None,
             items: Vec::new(),
@@ -179,8 +229,10 @@ impl GlobalSearch {
     /// Forgets the previous project's query and results.
     pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         fill(&self.query, "", window, cx);
+        self.scope = None;
         self.issues.clear();
         self.searched.clear();
+        self.matcher = None;
         self.exchanges.clear();
         self.next = None;
         self.items.clear();
@@ -193,9 +245,32 @@ impl GlobalSearch {
         cx.notify();
     }
 
-    /// Opens with the current issue list, the query focused.
-    pub(super) fn open(&mut self, issues: Vec<Issue>, window: &mut Window, cx: &mut Context<Self>) {
+    fn parse_scope(scope: &ScopeInfo) -> Option<Rc<ScopeRules>> {
+        ScopeRules::parse(&ScopeFile {
+            include: scope.include.clone(),
+            exclude: scope.exclude.clone(),
+            ..ScopeFile::default()
+        })
+        .ok()
+        .map(Rc::new)
+    }
+
+    /// Updates the compiled scope rules used by In-scope filtering.
+    pub(super) fn set_scope(&mut self, scope: &ScopeInfo, cx: &mut Context<Self>) {
+        self.scope = Self::parse_scope(scope);
+        cx.notify();
+    }
+
+    /// Opens with the current issue list and scope, the query focused.
+    pub(super) fn open(
+        &mut self,
+        issues: Vec<Issue>,
+        scope: Option<&ScopeInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.issues = issues;
+        self.scope = scope.and_then(Self::parse_scope);
         self.query.update(cx, |q, cx| q.focus(window, cx));
         cx.notify();
     }
@@ -218,8 +293,10 @@ impl GlobalSearch {
     }
 
     fn search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.debounce.cancel();
         let text = self.query.read(cx).value().trim().to_owned();
         self.searched = text.clone();
+        self.matcher = None;
         self.exchanges.clear();
         self.notes.clear();
         self.items.clear();
@@ -231,6 +308,17 @@ impl GlobalSearch {
             self.note_task = None;
             cx.notify();
             return;
+        }
+        match TextMatch::build(&text, self.regex) {
+            Ok(m) => self.matcher = Some(m),
+            Err(e) => {
+                self.exchange_task = None;
+                self.item_task = None;
+                self.note_task = None;
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
         }
         if self.regex || text.chars().count() >= 3 {
             self.load_exchanges(None, window, cx);
@@ -259,16 +347,13 @@ impl GlobalSearch {
             },
         ));
         let wanted = text.clone();
+        let notes_args = note_args(&text, self.regex, self.in_scope);
         self.note_task = Some(shared::request(
             window,
             cx,
             false,
             "history.ls",
-            json!({
-                "q": format!("note:{text:?}"),
-                "scope": if self.in_scope { "in" } else { "all" },
-                "limit": LIMIT,
-            }),
+            notes_args,
             move |view: &mut Self, result: Result<HitPage, String>, _, cx| {
                 view.note_task = None;
                 if view.searched != wanted {
@@ -410,6 +495,7 @@ impl Render for GlobalSearch {
         let t = cx.theme();
         let text = self.searched.clone();
         let searched = !text.is_empty();
+        let scope = self.in_scope.then_some(self.scope.as_deref()).flatten();
         let exchanges: Vec<AnyElement> = self
             .exchanges
             .iter()
@@ -419,8 +505,8 @@ impl Render for GlobalSearch {
                     .into_any_element()
             })
             .collect();
-        let issues: Vec<AnyElement> = if searched {
-            matching_issues(&self.issues, &text)
+        let issues: Vec<AnyElement> = match &self.matcher {
+            Some(matcher) if searched => matching_issues(&self.issues, matcher, scope)
                 .into_iter()
                 .map(|issue| {
                     let id = issue.id;
@@ -445,36 +531,37 @@ impl Render for GlobalSearch {
                         )
                         .into_any_element()
                 })
-                .collect()
-        } else {
-            Vec::new()
+                .collect(),
+            _ => Vec::new(),
         };
-        let items: Vec<AnyElement> = matching_items(&self.items, &text)
-            .into_iter()
-            .filter(|_| searched)
-            .map(|item| {
-                let tags = item.tags.join(", ");
-                h_flex()
-                    .id(("gs-item", item.id as u64))
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .child(div().w(px(90.)).child(item.status.clone()))
-                    .child(div().flex_1().min_w_0().truncate().child(item.url.clone()))
-                    .child(widgets::label(
-                        [item.note.as_str(), tags.as_str()]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" · "),
-                        cx,
-                    ))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SearchEvent::ShowOrganizer)))
-                    .into_any_element()
-            })
-            .collect();
+        let items: Vec<AnyElement> = match &self.matcher {
+            Some(matcher) if searched => matching_items(&self.items, matcher, scope)
+                .into_iter()
+                .map(|item| {
+                    let tags = item.tags.join(", ");
+                    h_flex()
+                        .id(("gs-item", item.id as u64))
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .child(div().w(px(90.)).child(item.status.clone()))
+                        .child(div().flex_1().min_w_0().truncate().child(item.url.clone()))
+                        .child(widgets::label(
+                            [item.note.as_str(), tags.as_str()]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" · "),
+                            cx,
+                        ))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SearchEvent::ShowOrganizer)))
+                        .into_any_element()
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let notes: Vec<AnyElement> = self
             .notes
             .iter()
@@ -603,7 +690,8 @@ mod tests {
             },
         ];
         let ids = |text| -> Vec<i64> {
-            matching_issues(&issues, text)
+            let m = TextMatch::build(text, false).unwrap();
+            matching_issues(&issues, &m, None)
                 .iter()
                 .map(|i| i.id)
                 .collect()
@@ -611,13 +699,53 @@ mod tests {
         assert_eq!(ids("xss"), [1]);
         assert_eq!(ids("cwe-601"), [2]);
         assert_eq!(ids(".TEST"), [1, 2]);
-        let items = vec![OrgItem {
-            id: 7,
-            url: "https://c.test/login".into(),
-            tags: vec!["Auth".into()],
-            ..OrgItem::default()
-        }];
-        assert_eq!(matching_items(&items, "auth").len(), 1);
-        assert!(matching_items(&items, "nope").is_empty());
+        let items = vec![
+            OrgItem {
+                id: 7,
+                url: "https://a.test/login".into(),
+                tags: vec!["Auth".into()],
+                ..OrgItem::default()
+            },
+            OrgItem {
+                id: 8,
+                url: "https://b.test/user_42".into(),
+                note: "user_42 auth".into(),
+                ..OrgItem::default()
+            },
+        ];
+        assert_eq!(
+            matching_items(&items, &TextMatch::build("auth", false).unwrap(), None).len(),
+            2
+        );
+        assert!(matching_items(&items, &TextMatch::build("nope", false).unwrap(), None).is_empty());
+
+        // Regex + In-scope filtering on Issues and Organizer items.
+        let rules = ScopeRules::parse(&ScopeFile {
+            include: vec!["a.test".into()],
+            ..ScopeFile::default()
+        })
+        .unwrap();
+        let re_test = TextMatch::build(r"\.test$", true).unwrap();
+        assert_eq!(
+            matching_issues(&issues, &re_test, Some(&rules))
+                .iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        let re_user = TextMatch::build("user_[0-9]+", true).unwrap();
+        assert_eq!(matching_items(&items, &re_user, None).len(), 1);
+        assert!(matching_items(&items, &re_user, Some(&rules)).is_empty());
+        assert!(TextMatch::build("[unclosed", true).is_err());
+
+        // Notes RPC arguments use note_contains / note_regex without Debug escaping.
+        assert_eq!(
+            note_args(r#"C:\temp "tok""#, false, true),
+            json!({"scope": "in", "limit": LIMIT, "note_contains": r#"C:\temp "tok""#})
+        );
+        assert_eq!(
+            note_args("user_[0-9]+", true, false),
+            json!({"scope": "all", "limit": LIMIT, "note_regex": "user_[0-9]+"})
+        );
     }
 }

@@ -129,9 +129,11 @@ pub(crate) enum PackOut {
 
 /// What a pack holds.
 pub(crate) struct ExportSpec {
+    pub all: bool,
     pub hosts: Vec<String>,
     pub ids: Vec<String>,
     pub issues: bool,
+    pub all_issues: bool,
     pub issue_ids: Vec<i64>,
     pub accounts: Vec<String>,
     /// The passphrase the account secrets are sealed to; `None` leaves them out.
@@ -172,10 +174,13 @@ fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
             "--include-secrets needs --passphrase (e.g. --passphrase @file or @-)",
         ));
     }
+    let all = a.bool("all")?;
     let spec = ExportSpec {
-        hosts: a.strings("hosts"),
+        all,
+        hosts: if all { Vec::new() } else { a.strings("hosts") },
         ids,
         issues: a.bool("issues")?,
+        all_issues: all,
         issue_ids,
         accounts: a.strings("accounts"),
         secrets: if secrets { passphrase } else { None },
@@ -202,17 +207,24 @@ pub(crate) fn export_to(
     let tmp = temp_dir(d, "pack")?;
     let result = (|| -> Result<Value, CallError> {
         let mut exchanges = 0;
-        if !hosts.is_empty() {
+        if spec.all {
             exchanges += d
                 .traffic
-                .export_hosts(hosts, &tmp.join("traffic"))
+                .export_all(&tmp.join("traffic"))
                 .map_err(proxy_err)?;
-        }
-        if !ids.is_empty() {
-            exchanges += d
-                .traffic
-                .export_ids(ids, &tmp.join("traffic-ids"))
-                .map_err(proxy_err)?;
+        } else {
+            if !hosts.is_empty() {
+                exchanges += d
+                    .traffic
+                    .export_hosts(hosts, &tmp.join("traffic"))
+                    .map_err(proxy_err)?;
+            }
+            if !ids.is_empty() {
+                exchanges += d
+                    .traffic
+                    .export_ids(ids, &tmp.join("traffic-ids"))
+                    .map_err(proxy_err)?;
+            }
         }
         let issues = if spec.issues || !spec.issue_ids.is_empty() {
             let all = d
@@ -223,9 +235,12 @@ pub(crate) fn export_to(
                 })
                 .map_err(proxy_err)?;
             all.into_iter()
-                .filter(|i| spec.issue_ids.is_empty() || spec.issue_ids.contains(&i.id))
                 .filter(|i| {
-                    hosts.is_empty() || hosts.iter().any(|h| h.eq_ignore_ascii_case(&i.host))
+                    spec.issue_ids.contains(&i.id)
+                        || (spec.issues
+                            && (spec.all_issues
+                                || hosts.is_empty()
+                                || hosts.iter().any(|h| h.eq_ignore_ascii_case(&i.host))))
                 })
                 .collect()
         } else {
@@ -295,7 +310,15 @@ pub(crate) fn export_to(
                     .mode(0o600)
                     .open(p)
                     .map_err(io)?;
-                to_file(p.clone(), f)?
+                // Only remove the file we just created if writing fails; never unlink an
+                // existing file when `create_new` failed.
+                match to_file(p.clone(), f) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(p);
+                        return Err(e);
+                    }
+                }
             }
             PackOut::Inline => {
                 let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -347,6 +370,7 @@ pub(crate) fn prune_backups(dir: &Path, keep: usize) -> std::io::Result<usize> {
 /// secrets) to `<project>/backups/kage-<unix>.kpack`, keeps the newest `backup.keep` and emits
 /// a `backup` event.
 pub(crate) fn backup_now(d: &Daemon) -> Result<PathBuf, CallError> {
+    let _backup_guard = d.backup_lock.lock().unwrap_or_else(|e| e.into_inner());
     let res = (|| -> Result<(PathBuf, Value), CallError> {
         let dir = crate::confine::project_root(d).join("backups");
         kage_rpc::paths::create_dir_0700(&dir).map_err(io)?;
@@ -371,29 +395,23 @@ pub(crate) fn backup_now(d: &Daemon) -> Result<PathBuf, CallError> {
             .find(|p| !p.exists())
             .unwrap_or_else(|| dir.join(format!("kage-{stamp}.kpack")));
         let spec = ExportSpec {
-            hosts: d
-                .traffic
-                .hosts()
-                .map_err(proxy_err)?
-                .into_iter()
-                .map(|h| h.host)
-                .collect(),
+            all: true,
+            hosts: Vec::new(),
             ids: Vec::new(),
             issues: true,
+            all_issues: true,
             issue_ids: Vec::new(),
             accounts: Vec::new(),
             secrets: None,
             scope: true,
             label: "auto-backup".to_owned(),
         };
-        let out = export_to(d, "", &spec, &PackOut::Path(path.clone())).inspect_err(|_| {
-            // A partial pack would count as the newest backup when pruning.
-            let _ = std::fs::remove_file(&path);
-        })?;
+        let out = export_to(d, "", &spec, &PackOut::Path(path.clone()))?;
         let keep = usize::try_from(d.config.get().backup.keep.max(1)).unwrap_or(7);
         prune_backups(&dir, keep).map_err(io)?;
         Ok((path, out["manifest"]["exchanges"].clone()))
     })();
+    drop(_backup_guard);
     match &res {
         Ok((path, n)) => d.events.emit(
             "backup",
@@ -556,6 +574,18 @@ fn import_from<R: Read + Seek>(
         let mut n = 0;
         for r in rows {
             let s = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
+            let raw_dedup = s("dedup");
+            let dedup = if raw_dedup.is_empty() {
+                format!(
+                    "pack|{}|{}|{}|{}",
+                    s("rule"),
+                    s("host"),
+                    s("title"),
+                    s("exchange")
+                )
+            } else {
+                raw_dedup
+            };
             let ni = NewIssue {
                 source: s("source"),
                 rule: s("rule"),
@@ -570,17 +600,26 @@ fn import_from<R: Read + Seek>(
                     .trim()
                     .to_owned(),
                 session: cx.s.id.clone(),
-                dedup: format!(
-                    "pack|{}|{}|{}|{}",
-                    s("rule"),
-                    s("host"),
-                    s("title"),
-                    s("exchange")
-                ),
+                dedup,
                 cwe: s("cwe"),
                 remediation: s("remediation"),
             };
-            if let Ok(Some(_)) = super::issues::file(d, ni) {
+            // Imported packs restore backed-up findings directly without target ScanPolicy drops.
+            if let Some(id) = d.traffic.issue_add(&ni).map_err(proxy_err)? {
+                let state = s("state").trim().to_ascii_lowercase();
+                let state_opt = matches!(
+                    state.as_str(),
+                    "confirmed" | "false_positive" | "fixed" | "reported"
+                )
+                .then_some(state.as_str());
+                let note = s("note");
+                let note_opt = (!note.is_empty()).then_some(note.as_str());
+                if state_opt.is_some() || note_opt.is_some() {
+                    d.traffic
+                        .issue_set(id, state_opt, None, None, note_opt)
+                        .map_err(proxy_err)?;
+                }
+                super::issues::announce(d, id);
                 n += 1;
             }
         }
@@ -651,6 +690,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("map")
             .opts(&[
                 ("inline", "bool", "return the pack as base64 `data` instead of writing a file (≤ 16 MiB)"),
+                ("all", "bool", "every recorded exchange"),
                 ("hosts", "array", "exchanges of these hosts"),
                 ("exchanges", "array", "exchange ids"),
                 ("issues", "bool", "all issues (of `hosts` when given)"),
@@ -737,5 +777,175 @@ mod tests {
         left.sort();
         assert_eq!(left, ["kage-2.kpack", "kage-3.kpack", "notes.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_all_and_backup_keep_every_exchange_and_hostless_issues() {
+        let td = super::super::jobs::tests::TestDaemon::new("pack-export");
+        td.record_exchange("GET", "https://a.test/1", kage_proxy::origin::PROXY);
+        td.record_exchange("GET", "https://b.test/2", kage_proxy::origin::PROXY);
+
+        // Manual hostless finding + finding on host without exchanges + triaged finding.
+        let manual_id =
+            td.d.traffic
+                .issue_add(&NewIssue {
+                    source: "agent".into(),
+                    rule: "agent".into(),
+                    severity: "medium".into(),
+                    confidence: "firm".into(),
+                    title: "Manual finding".into(),
+                    dedup: "agent||Manual finding".into(),
+                    ..NewIssue::default()
+                })
+                .expect("add manual")
+                .expect("id");
+        let _orphan_host =
+            td.d.traffic
+                .issue_add(&NewIssue {
+                    source: "active".into(),
+                    rule: "sqli".into(),
+                    severity: "high".into(),
+                    confidence: "firm".into(),
+                    title: "Orphan host issue".into(),
+                    host: "c.test".into(),
+                    dedup: "active|sqli|c.test|GET|/x|Orphan host issue".into(),
+                    ..NewIssue::default()
+                })
+                .expect("add orphan")
+                .expect("id");
+        let triaged_id =
+            td.d.traffic
+                .issue_add(&NewIssue {
+                    source: "active".into(),
+                    rule: "sqli".into(),
+                    severity: "high".into(),
+                    confidence: "firm".into(),
+                    title: "SQLi".into(),
+                    host: "a.test".into(),
+                    dedup: "active|sqli|a.test|GET|/1|SQLi".into(),
+                    ..NewIssue::default()
+                })
+                .expect("add triaged")
+                .expect("id");
+        td.d.traffic
+            .issue_set(triaged_id, Some("confirmed"), None, None, Some("verified"))
+            .expect("triage");
+
+        // pack.export with all=true exports every exchange and every issue.
+        let out = export(
+            &td.cx,
+            &Args::new(
+                "pack.export",
+                &json!({"inline": true, "all": true, "issues": true}),
+            ),
+        )
+        .expect("export all");
+        assert_eq!(out["manifest"]["exchanges"], json!(2));
+        assert_eq!(out["manifest"]["issues"], json!(3));
+
+        // pack.export with hosts + explicit issue_ids keeps requested hostless issue_id.
+        let out_ids = export(
+            &td.cx,
+            &Args::new(
+                "pack.export",
+                &json!({"inline": true, "hosts": ["a.test"], "issue_ids": [manual_id.to_string()]}),
+            ),
+        )
+        .expect("export explicit issue_id");
+        assert_eq!(out_ids["manifest"]["exchanges"], json!(1));
+        assert_eq!(out_ids["manifest"]["issues"], json!(1));
+
+        // backup_now packs every exchange and every issue (including hostless and orphan host).
+        let backup_path = backup_now(&td.d).expect("backup_now");
+        let (_, manifest) =
+            open_pack(std::fs::File::open(&backup_path).expect("open")).expect("pack");
+        assert_eq!(manifest["exchanges"], json!(2));
+        assert_eq!(manifest["issues"], json!(3));
+    }
+
+    #[tokio::test]
+    async fn pack_import_preserves_dedup_state_note_announces_and_bypasses_policy() {
+        let src = super::super::jobs::tests::TestDaemon::new("pack-src");
+        let id = src
+            .d
+            .traffic
+            .issue_add(&NewIssue {
+                source: "active".into(),
+                rule: "sqli".into(),
+                severity: "high".into(),
+                confidence: "firm".into(),
+                title: "SQLi".into(),
+                host: "a.test".into(),
+                url: "https://a.test/1".into(),
+                dedup: "active|sqli|a.test|GET|/1|SQLi".into(),
+                ..NewIssue::default()
+            })
+            .expect("add")
+            .expect("id");
+        src.d
+            .traffic
+            .issue_set(id, Some("confirmed"), None, None, Some("triage note"))
+            .expect("triage");
+        let exported = export(
+            &src.cx,
+            &Args::new("pack.export", &json!({"inline": true, "issues": true})),
+        )
+        .expect("export");
+        let data = exported["data"].as_str().expect("data").to_owned();
+
+        // Re-importing into the same project must NOT duplicate the existing issue.
+        let dup_rep =
+            import(&src.cx, &Args::new("pack.import", &json!({"data": &data}))).expect("re-import");
+        assert_eq!(dup_rep["issues"], json!(0));
+        assert_eq!(
+            src.d.traffic.issues(&IssueQuery::default()).unwrap().len(),
+            1
+        );
+
+        // Importing into a target with `sqli` disabled still restores the finding, its dedup key,
+        // triage state/note, and announces an `issue` event.
+        let dst = super::super::jobs::tests::TestDaemon::new("pack-dst");
+        let mut cfg = dst.d.config.get().scan;
+        cfg.disabled.push("sqli".to_owned());
+        *dst.d.passive.policy.write().unwrap() =
+            std::sync::Arc::new(super::super::issues::ScanPolicy::build(&cfg).unwrap());
+        let mut rx = dst.d.events.subscribe();
+
+        let rep = import(&dst.cx, &Args::new("pack.import", &json!({"data": &data})))
+            .expect("import dst");
+        assert_eq!(rep["issues"], json!(1));
+        let rows = dst.d.traffic.issues(&IssueQuery::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].dedup, "active|sqli|a.test|GET|/1|SQLi");
+        assert_eq!(rows[0].state, "confirmed");
+        assert_eq!(rows[0].note, "triage note");
+        let ev = rx.try_recv().expect("issue event announced");
+        assert_eq!(ev.kind, "issue");
+    }
+
+    #[tokio::test]
+    async fn pack_out_path_never_deletes_existing_file_on_create_new_failure() {
+        let td = super::super::jobs::tests::TestDaemon::new("pack-no-unlink");
+        let existing = td.dir.join("existing.kpack");
+        std::fs::write(&existing, b"keep-existing").expect("write sentinel");
+        let spec = ExportSpec {
+            all: true,
+            hosts: Vec::new(),
+            ids: Vec::new(),
+            issues: true,
+            all_issues: true,
+            issue_ids: Vec::new(),
+            accounts: Vec::new(),
+            secrets: None,
+            scope: false,
+            label: "test".into(),
+        };
+        let err = export_to(&td.d, "", &spec, &PackOut::Path(existing.clone()))
+            .expect_err("create_new must fail on existing file");
+        assert!(err.message.contains("pack:"), "{}", err.message);
+        assert_eq!(
+            std::fs::read(&existing).expect("existing file must remain untouched"),
+            b"keep-existing"
+        );
     }
 }

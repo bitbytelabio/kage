@@ -21,8 +21,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    Desktop, Overlay, events::Level, live, message::downloads_dir, preferences::Tool, project,
-    widgets,
+    Desktop, Overlay, events::Level, fill, live, message::downloads_dir, preferences::Tool,
+    project, widgets,
 };
 
 /// Entries Export HAR writes at most.
@@ -181,6 +181,16 @@ impl SpecDialog {
             error: None,
         }
     }
+
+    /// Forgets the previous project's dialog state and cancels any pending picker/import.
+    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        self.file = None;
+        fill(&self.base_url, "", window, cx);
+        self.choosing = None;
+        self.task = None;
+        self.result.clear();
+        self.error = None;
+    }
 }
 
 impl Desktop {
@@ -220,11 +230,22 @@ impl Desktop {
             prompt: Some("Import".into()),
         });
         let runtime = self.runtime.clone();
+        let generation = self.connection.generation;
         self.har_import_task = Some(cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = choice.await else {
+                let _ = this.update(cx, |app, _| {
+                    if app.connection.generation == generation {
+                        app.har_import_task = None;
+                    }
+                });
                 return;
             };
             let Some(src) = paths.into_iter().next() else {
+                let _ = this.update(cx, |app, _| {
+                    if app.connection.generation == generation {
+                        app.har_import_task = None;
+                    }
+                });
                 return;
             };
             let name = src
@@ -245,6 +266,10 @@ impl Desktop {
             });
             let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, |app, cx| {
+                if app.connection.generation != generation {
+                    return;
+                }
+                app.har_import_task = None;
                 let events = &mut app.connection.events;
                 match result {
                     Ok(r) => {
@@ -292,12 +317,16 @@ impl Desktop {
             multiple: false,
             prompt: Some("Choose".into()),
         });
+        let generation = self.connection.generation;
         self.import_spec.choosing = Some(cx.spawn_in(window, async move |this, cx| {
             let file = match choice.await {
                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
                 _ => None,
             };
             let _ = this.update(cx, |app, cx| {
+                if app.connection.generation != generation {
+                    return;
+                }
                 app.import_spec.choosing = None;
                 if file.is_some() {
                     app.import_spec.file = file;
@@ -317,6 +346,7 @@ impl Desktop {
         };
         let base = self.import_spec.base_url.read(cx).value().trim().to_owned();
         let runtime = self.runtime.clone();
+        let generation = self.connection.generation;
         self.import_spec.error = None;
         self.import_spec.result = vec!["Importing…".into()];
         self.import_spec.task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -338,6 +368,9 @@ impl Desktop {
             });
             let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, |app, cx| {
+                if app.connection.generation != generation {
+                    return;
+                }
                 app.import_spec.task = None;
                 match result {
                     Ok(r) => {
@@ -386,8 +419,14 @@ impl Desktop {
         name.push_str(".har");
         let choice = cx.prompt_for_new_path(&downloads_dir(), Some(&name));
         let runtime = self.runtime.clone();
+        let generation = self.connection.generation;
         self.har_export_task = Some(cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(target))) = choice.await else {
+                let _ = this.update(cx, |app, _| {
+                    if app.connection.generation == generation {
+                        app.har_export_task = None;
+                    }
+                });
                 return;
             };
             let dest = target.clone();
@@ -427,6 +466,10 @@ impl Desktop {
             });
             let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, |app, cx| {
+                if app.connection.generation != generation {
+                    return;
+                }
+                app.har_export_task = None;
                 let line = match result {
                     Ok(r) => {
                         let mut line =

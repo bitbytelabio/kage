@@ -51,6 +51,14 @@ fn verdict_tone(verdict: &str) -> Option<Tone> {
     }
 }
 
+/// Parses a positive, finite requests-per-second value.
+fn parse_rps(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|r| r.is_finite() && *r > 0.0)
+}
+
 /// An authz row's string field from `extra`.
 fn extra_str<'row>(row: &'row JobRow, key: &str) -> &'row str {
     row.extra[key].as_str().unwrap_or_default()
@@ -241,6 +249,15 @@ impl AuthzPanel {
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.personas.clear();
         self.checked.clear();
+        self.accounts.clear();
+        self.checked_accounts.clear();
+        self.next_after = None;
+        self.matrix = false;
+        self.diff = None;
+        self.diff_task = None;
+        self.live_job = None;
+        self.live_task = None;
+        self.include_static = false;
         self.include_none = true;
         self.mode = 0;
         self.jobs.clear();
@@ -257,7 +274,13 @@ impl AuthzPanel {
         self.list_error = None;
         self.debounce.cancel();
         self.list_debounce.cancel();
-        for f in [&self.host, &self.ids, &self.rps] {
+        for f in [
+            &self.host,
+            &self.ids,
+            &self.rps,
+            &self.live_methods,
+            &self.live_q,
+        ] {
             fill(f, "", window, cx);
         }
         fill(&self.limit, "100", window, cx);
@@ -369,7 +392,9 @@ impl AuthzPanel {
         self.job = Some(id);
         self.rows.clear();
         self.selected = None;
+        self.next_after = None;
         self.diff = None;
+        self.diff_task = None;
         self.update_table(cx);
         self.load_rows(window, cx);
     }
@@ -418,7 +443,12 @@ impl AuthzPanel {
     fn cell_diff(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(row);
         self.diff = None;
-        let Some(r) = self.rows.get(row) else { return };
+        self.diff_task = None;
+        let job = self.job;
+        let Some(r) = self.rows.get(row) else {
+            cx.notify();
+            return;
+        };
         let (owner, x) = (extra_str(r, "owner").to_owned(), r.x.clone());
         if owner.is_empty() || x.is_empty() {
             cx.notify();
@@ -430,8 +460,11 @@ impl AuthzPanel {
             false,
             "diff",
             json!({"a": owner, "b": x, "side": "res", "text_diff": "line", "context": 3}),
-            |view: &mut Self, result: Result<Value, String>, _, cx| {
+            move |view: &mut Self, result: Result<Value, String>, _, cx| {
                 view.diff_task = None;
+                if view.job != job || view.selected != Some(row) {
+                    return;
+                }
                 match result {
                     Ok(v) => view.diff = Some(diff_view(&v)),
                     Err(e) => view.error = Some(e),
@@ -445,6 +478,9 @@ impl AuthzPanel {
     /// Live on: an `authz_live` job replays new exchanges as the chosen identities; off: it
     /// is cancelled.
     fn toggle_live(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live_task.is_some() {
+            return;
+        }
         if !on {
             let Some(id) = self.live_job else { return };
             self.live_task = Some(shared::request(
@@ -627,9 +663,9 @@ impl AuthzPanel {
         };
         let rps = value(&self.rps);
         if !rps.is_empty() {
-            match rps.parse::<f64>() {
-                Ok(r) if r > 0.0 => args["rps"] = json!(r),
-                _ => return self.fail("Rate is a number of requests per second above 0.", cx),
+            match parse_rps(&rps) {
+                Some(r) => args["rps"] = json!(r),
+                None => return self.fail("Rate is a number of requests per second above 0.", cx),
             }
         }
         args["label"] = json!(label);
@@ -772,6 +808,7 @@ impl AuthzPanel {
             .child(
                 widgets::toggle("authz-live", self.live_job.is_some(), cx)
                     .label("Live")
+                    .disabled(self.live_task.is_some())
                     .tooltip("Replay new matching exchanges as the chosen identities while on")
                     .on_click(
                         cx.listener(|view, on: &bool, window, cx| {
@@ -1162,5 +1199,14 @@ mod tests {
         .unwrap();
         assert_eq!(row.extra["identity"], "bob");
         assert_eq!(extra_str(&row, "owner"), "e1");
+    }
+
+    #[test]
+    fn rps_rejects_non_finite_and_non_positive() {
+        assert_eq!(parse_rps("2.5"), Some(2.5));
+        assert_eq!(parse_rps(" 10 "), Some(10.0));
+        for bad in ["0", "-1", "inf", "Infinity", "-inf", "NaN", "abc"] {
+            assert_eq!(parse_rps(bad), None, "{bad:?}");
+        }
     }
 }

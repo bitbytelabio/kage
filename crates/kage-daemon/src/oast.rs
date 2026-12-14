@@ -25,9 +25,11 @@ pub(crate) const PROBE_TTL: i64 = 24 * 3600;
 /// Vault label (kind `tool`) of the persisted session: it holds the session's private key.
 const SAVED: &str = "oast.session";
 
-/// A registered session, the server it is on and the addresses it dials (pinned when vetted).
+/// A registered session, the server it is on, the token it used, and the addresses it dials
+/// (pinned when vetted).
 struct Live {
     server: String,
+    token: Option<String>,
     s: Arc<Session>,
     addrs: Vec<SocketAddr>,
 }
@@ -271,9 +273,10 @@ impl Oast {
             return Ok(None);
         };
         // The server may have forgotten us (restart, expiry): register again.
-        let _ = s.register_again().await;
+        s.register_again().await.map_err(oast_err)?;
         Ok(Some(Live {
             server,
+            token: cfg.token.clone(),
             s: Arc::new(s),
             addrs,
         }))
@@ -291,13 +294,17 @@ impl Oast {
         let cands = self.candidates(token)?;
         let mut g = self.session.lock().await;
         if let Some(l) = g.as_ref() {
-            if cands.iter().any(|c| c.server == l.server) {
+            if cands
+                .iter()
+                .any(|c| c.server == l.server && c.token == l.token)
+            {
                 if let Some(r) = rules {
                     crate::egress::infra_addrs_ok(r, &l.s.endpoint().host, &l.addrs)?;
                 }
                 return Ok(Arc::clone(&l.s));
             }
-            // The configuration moved on (e.g. a self-hosted server replaced the pool).
+            // The configuration or token moved on (e.g. a self-hosted server replaced the pool,
+            // or `oast.token` was updated).
             *g = None;
         }
         if let Ok(Some(l)) = self.restore(&cands, rules).await {
@@ -321,6 +328,7 @@ impl Oast {
                     let s = Arc::new(s);
                     *g = Some(Live {
                         server: cfg.server.clone(),
+                        token: cfg.token.clone(),
                         s: Arc::clone(&s),
                         addrs,
                     });
@@ -348,9 +356,14 @@ impl Oast {
     ) -> Result<bool, CallError> {
         let cands = self.candidates(token)?;
         let mut g = self.session.lock().await;
-        if g.is_some() {
+        if g.as_ref().is_some_and(|l| {
+            cands
+                .iter()
+                .any(|c| c.server == l.server && c.token == l.token)
+        }) {
             return Ok(true);
         }
+        *g = None;
         let Some(l) = self.restore(&cands, rules).await? else {
             return Ok(false);
         };
@@ -439,8 +452,17 @@ impl Oast {
         let batch = match s.poll().await {
             Ok(b) => b,
             Err(e) => {
-                // The server may have moved: the next resume resolves and pins it again.
-                if matches!(e, kage_oast::Error::Http(_)) {
+                // Evict the cached session on transport failure, auth rejection, or server 5xx
+                // so the next call re-resolves, picks up a rotated token, or fails over.
+                if matches!(
+                    e,
+                    kage_oast::Error::Http(_)
+                        | kage_oast::Error::Unauthorized
+                        | kage_oast::Error::Status {
+                            status: 500..=599,
+                            ..
+                        }
+                ) {
                     let mut g = self.session.lock().await;
                     if g.as_ref().is_some_and(|l| Arc::ptr_eq(&l.s, &s)) {
                         *g = None;
@@ -787,5 +809,87 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].server, "oast.example.com");
         assert_eq!(one[0].token.as_deref(), Some("tok"));
+    }
+
+    #[tokio::test]
+    async fn restore_propagates_register_error_and_does_not_cache_dead_server() {
+        let mock = MockServer::start(None).await.expect("mock");
+        let f = Fixture::new("dead-restore");
+        f.config.set("oast.server", &mock.url()).expect("server");
+        f.oast().session(None, None).await.expect("register");
+        drop(mock);
+
+        let o = f.oast();
+        assert!(o.resume(None, None).await.is_err());
+        assert!(!o.active().await, "unreachable server must not be cached");
+        assert!(o.session(None, None).await.is_err());
+        assert!(!o.active().await);
+    }
+
+    #[tokio::test]
+    async fn session_invalidates_cache_when_token_changes() {
+        let mock = MockServer::start(Some("tok1")).await.expect("mock");
+        let f = Fixture::new("token-rotate");
+        f.config.set("oast.server", &mock.url()).expect("server");
+        let o = f.oast();
+        o.session(Some("tok1".into()), None)
+            .await
+            .expect("register with tok1");
+        let after_first = mock.request_count();
+        // Same token reuses cached session without hitting the server.
+        o.session(Some("tok1".into()), None)
+            .await
+            .expect("reuse with tok1");
+        assert_eq!(mock.request_count(), after_first);
+        // Different token invalidates cached session and contacts server (which rejects tok2).
+        assert!(o.session(Some("tok2".into()), None).await.is_err());
+        assert!(mock.request_count() > after_first);
+        assert!(!o.active().await);
+    }
+
+    #[tokio::test]
+    async fn poll_evicts_session_on_unauthorized_and_server_5xx() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (name, poll_status) in [
+            ("401", "401 Unauthorized"),
+            ("503", "503 Service Unavailable"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                for resp in [
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        .to_owned(),
+                    format!(
+                        "HTTP/1.1 {poll_status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                    ),
+                ] {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                }
+            });
+
+            let f = Fixture::new(&format!("evict-{name}"));
+            f.config
+                .set("oast.server", &format!("http://{addr}"))
+                .expect("server");
+            let o = f.oast();
+            o.session(None, None).await.expect("register");
+            assert!(o.active().await);
+            assert!(o.poll(None, |_| String::new()).await.is_err());
+            assert!(
+                !o.active().await,
+                "poll HTTP {name} must evict cached session"
+            );
+            server.abort();
+        }
     }
 }

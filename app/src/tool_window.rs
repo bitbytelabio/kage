@@ -136,7 +136,7 @@ impl Desktop {
             }
             // The main window pushes these only when they change.
             if let Some(scope) = &scope {
-                view.scope(scope, cx);
+                view.scope(scope, window, cx);
             }
             view.jobs(&jobs, window, cx);
             if let Some(h) = pending.take() {

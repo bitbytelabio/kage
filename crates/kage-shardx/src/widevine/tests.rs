@@ -453,3 +453,130 @@ async fn widevine_live_fetch_puts_a_signed_cdm_in_place() {
     assert_eq!(again, None, "the same version again is current");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn direct_install_propagates_errors_and_handles_cached_and_empty_offers() {
+    let root = temp("direct");
+    let cache = root.join("widevine-cdm");
+    let stamp = root.join("widevine-cdm.checked");
+
+    let fail_fetch: Fetcher = Arc::new(|_, _, _, _, _| {
+        Box::pin(async { Err(anyhow!("offline: cannot reach update server")) })
+    });
+    let err = install_widevine_direct_with(&cache, "158.0.8127.36", None, fail_fetch.clone())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("offline"), "{err}");
+    assert!(!stamp.exists());
+
+    // Empty offer when nothing is cached must error rather than silently succeed.
+    let calls: Calls = Arc::default();
+    let empty_fetch = stand_in(&calls, None, Duration::ZERO);
+    let err = install_widevine_direct_with(&cache, "158.0.8127.36", None, empty_fetch.clone())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no Widevine CDM offered"), "{err}");
+    assert!(!stamp.exists());
+
+    // Successful direct install runs synchronously (background=false), installs CDM, writes stamp.
+    let ok_fetch = stand_in(&calls, Some("4.10.3112.0"), Duration::from_millis(10));
+    let got = install_widevine_direct_with(&cache, "158.0.8127.36", None, ok_fetch)
+        .await
+        .unwrap();
+    assert_eq!(got.as_deref(), Some("4.10.3112.0"));
+    assert_eq!(cdm_version_of(&cache).as_deref(), Some("4.10.3112.0"));
+    assert!(stamp.exists());
+    assert_eq!(calls.lock().unwrap().last(), Some(&(None, false)));
+
+    // Already cached + noupdate succeeds with Ok(None).
+    let got = install_widevine_direct_with(&cache, "158.0.8127.36", None, empty_fetch)
+        .await
+        .unwrap();
+    assert_eq!(got, None);
+    assert_eq!(
+        calls.lock().unwrap().last(),
+        Some(&(Some("4.10.3112.0".to_string()), false))
+    );
+
+    // Already cached + fetch error STILL propagates synchronously (not detached in background).
+    let err = install_widevine_direct_with(&cache, "158.0.8127.36", None, fail_fetch)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("offline"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn replace_cache_restores_previous_cache_if_swap_fails() {
+    let root = temp("rollback");
+    let cache = root.join("widevine-cdm");
+    fake_cdm(&cache, "4.10.3112.0");
+
+    let missing_staging = root.join("nonexistent-staging");
+    {
+        let _guard = lock_cache();
+        assert!(replace_cache(&cache, &missing_staging).is_err());
+    }
+    assert_eq!(cdm_version_of(&cache).as_deref(), Some("4.10.3112.0"));
+    let names: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("widevine-cdm")]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn concurrent_package_harvest_and_profile_install_never_collide() {
+    let root = temp("race");
+    let cache = root.join("widevine-cdm");
+    let all = Arc::new(fixture("signed_rsa_p256_p384"));
+    let offset = verify_crx(&all, &Expect::default()).unwrap().archive_offset;
+    install_package(&all, offset, "4.10.3112.0", &cache).unwrap();
+
+    // A profile containing a newer CDM for harvest_widevine.
+    let harvest_udd = root.join("harvest-udd");
+    fake_cdm(&harvest_udd.join("WidevineCdm/4.10.3113.0"), "4.10.3113.0");
+
+    let mut handles = Vec::new();
+    for t in 0..8usize {
+        let cache = cache.clone();
+        let all = Arc::clone(&all);
+        let harvest_udd = harvest_udd.clone();
+        let root = root.clone();
+        handles.push(std::thread::spawn(move || {
+            for iter in 0..15 {
+                match (t + iter) % 3 {
+                    0 => install_package(&all, offset, "4.10.3112.0", &cache).unwrap(),
+                    1 => {
+                        harvest_widevine(&cache, &harvest_udd).unwrap();
+                    }
+                    _ => {
+                        let udd = root.join(format!("p-{t}-{iter}"));
+                        std::fs::create_dir_all(&udd).unwrap();
+                        let installed = install_widevine(&cache, &udd).unwrap();
+                        assert!(installed.is_some(), "cache must never appear absent");
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let v = cdm_version_of(&cache);
+    assert!(
+        matches!(v.as_deref(), Some("4.10.3112.0" | "4.10.3113.0")),
+        "cache version corrupted: {v:?}"
+    );
+    assert!(
+        !std::fs::read_dir(&root).unwrap().flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.contains("incoming") || n.contains("previous")
+        }),
+        "no leftover staging or backup dirs"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

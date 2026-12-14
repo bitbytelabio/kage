@@ -187,11 +187,21 @@ pub(crate) async fn handle_udp_associate(
         let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
         return;
     };
+    let mut upstream_lo: Option<Arc<UdpSocket>> = None;
     if let Some(t) = srv.t.upgrade()
-        && t.bind_upstream_udp(&upstream_sock).is_err()
+        && t.tun_active()
     {
-        let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
-        return;
+        // When macOS `--tun` is running, bind the external upstream socket to the default
+        // interface and keep a separate unbound socket for loopback destinations.
+        if t.bind_upstream_udp(&upstream_sock).is_err() {
+            let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
+            return;
+        }
+        let Ok(lo_sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await else {
+            let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
+            return;
+        };
+        upstream_lo = Some(Arc::new(lo_sock));
     }
     let Ok(relay_addr) = relay_sock.local_addr() else {
         let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
@@ -313,6 +323,7 @@ pub(crate) async fn handle_udp_associate(
     let srv_c2s = Arc::clone(&srv);
     let relay_c2s = Arc::clone(&relay);
     let up_c2s = Arc::clone(&upstream);
+    let up_lo_c2s = upstream_lo.clone();
     let st_c2s = Arc::clone(&state);
     let tx_c2s = close_tx.clone();
     let mut rx_c2s = close_rx.clone();
@@ -393,6 +404,7 @@ pub(crate) async fn handle_udp_associate(
                             state: Arc::clone(&st_c2s),
                             relay: Arc::clone(&relay_c2s),
                             upstream: Arc::clone(&up_c2s),
+                            upstream_lo: up_lo_c2s.clone(),
                             assoc_ctx: ctx_c2s.clone(),
                             assoc_id: aid_c2s.clone(),
                             host: dst_host,
@@ -416,6 +428,7 @@ pub(crate) async fn handle_udp_associate(
                 assoc_ctx: ctx_c2s.clone(),
                 state: Arc::clone(&st_c2s),
                 upstream: Arc::clone(&up_c2s),
+                upstream_lo: up_lo_c2s.clone(),
                 close_tx: tx_c2s.clone(),
                 close_rx: rx_c2s.clone(),
                 assoc_id: aid_c2s.clone(),
@@ -431,6 +444,7 @@ pub(crate) async fn handle_udp_associate(
     let srv_s2c = Arc::clone(&srv);
     let relay_s2c = Arc::clone(&relay);
     let up_s2c = Arc::clone(&upstream);
+    let up_lo_s2c = upstream_lo;
     let st_s2c = Arc::clone(&state);
     let tx_s2c = close_tx;
     let mut rx_s2c = close_rx;
@@ -438,17 +452,25 @@ pub(crate) async fn handle_udp_associate(
     let aid_s2c = assoc_id;
     let s2c_fut = async move {
         let mut buf = vec![0u8; DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE];
+        let mut buf_lo = if up_lo_s2c.is_some() {
+            vec![0u8; DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE]
+        } else {
+            Vec::new()
+        };
         loop {
             if *rx_s2c.borrow() {
                 return;
             }
-            let (n, from) = tokio::select! {
-                biased;
+            let (n, from, from_lo) = tokio::select! {
                 _ = wait_stop(&mut rx_s2c) => return,
                 r = up_s2c.recv_from(&mut buf) => match r {
-                    Ok(v) => v,
+                    Ok((n, from)) => (n, from, false),
                     Err(_) => return,
-                }
+                },
+                r = recv_from_opt(up_lo_s2c.as_deref(), &mut buf_lo) => match r {
+                    Ok((n, from)) => (n, from, true),
+                    Err(_) => return,
+                },
             };
             let SocketAddr::V4(from_v4) = from else {
                 continue;
@@ -463,7 +485,11 @@ pub(crate) async fn handle_udp_associate(
                 };
                 (h, c)
             };
-            let payload_copy = buf[..n].to_vec();
+            let payload_copy = if from_lo {
+                buf_lo[..n].to_vec()
+            } else {
+                buf[..n].to_vec()
+            };
             let within_budget = {
                 let mut g = st_s2c.lock().unwrap_or_else(|e| e.into_inner());
                 g.consume_budget(
@@ -507,12 +533,35 @@ pub(crate) async fn handle_udp_associate(
     lock_flows(&quic_flows_cleanup).clear();
 }
 
+/// Selects the interface-bound upstream socket for external IPv4 targets and the unbound
+/// loopback socket when `--tun` is active and `dst` does not route through the TUN interface.
+fn pick_upstream<'a, T>(dst: SocketAddr, upstream: &'a T, upstream_lo: Option<&'a T>) -> &'a T {
+    if let Some(lo) = upstream_lo
+        && !crate::net_rules::binds_to_tun_if(dst)
+    {
+        lo
+    } else {
+        upstream
+    }
+}
+
+async fn recv_from_opt(
+    sock: Option<&UdpSocket>,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    match sock {
+        Some(s) => s.recv_from(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// One client datagram on its way upstream.
 struct C2sDatagram {
     srv: Arc<Socks5Server>,
     assoc_ctx: CancellationToken,
     state: Arc<Mutex<AssocState>>,
     upstream: Arc<UdpSocket>,
+    upstream_lo: Option<Arc<UdpSocket>>,
     close_tx: watch::Sender<bool>,
     close_rx: watch::Receiver<bool>,
     assoc_id: String,
@@ -554,10 +603,12 @@ async fn send_c2s_datagram(d: C2sDatagram) {
         d.assoc_ctx.cancel();
         return;
     }
+    let dst = SocketAddr::V4(dst_v4);
+    let sock = pick_upstream(dst, &d.upstream, d.upstream_lo.as_ref());
     let send_res = tokio::select! {
         biased;
         _ = wait_stop(&mut rx) => return,
-        r = d.upstream.send_to(&d.payload, SocketAddr::V4(dst_v4)) => r,
+        r = sock.send_to(&d.payload, dst) => r,
     };
     if send_res.is_err() {
         return;
@@ -615,6 +666,7 @@ struct QuicFlowCtx {
     state: Arc<Mutex<AssocState>>,
     relay: Arc<UdpSocket>,
     upstream: Arc<UdpSocket>,
+    upstream_lo: Option<Arc<UdpSocket>>,
     assoc_ctx: CancellationToken,
     assoc_id: String,
     host: String,
@@ -635,6 +687,7 @@ async fn quic_flow(cx: QuicFlowCtx) {
         state,
         relay,
         upstream,
+        upstream_lo,
         assoc_ctx,
         assoc_id,
         host,
@@ -700,16 +753,14 @@ async fn quic_flow(cx: QuicFlowCtx) {
         .expect("UDP association lock holders never panic")
         .allowed_peers
         .insert(dst_v4, host.clone());
+    let dst = SocketAddr::V4(dst_v4);
+    let send_sock = Arc::clone(pick_upstream(dst, &upstream, upstream_lo.as_ref()));
     let send = |payload: Bytes| {
-        let upstream = Arc::clone(&upstream);
+        let upstream = Arc::clone(&send_sock);
         let srv = Arc::clone(&srv);
         let (assoc_id, host) = (assoc_id.clone(), host.clone());
         async move {
-            if upstream
-                .send_to(&payload, SocketAddr::V4(dst_v4))
-                .await
-                .is_ok()
-            {
+            if upstream.send_to(&payload, dst).await.is_ok() {
                 record_udp_capture(
                     &srv,
                     RawUdpCapture {
@@ -831,4 +882,24 @@ fn record_udp_capture(srv: &Socks5Server, rec: RawUdpCapture) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_upstream;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn pick_upstream_routes_loopback_to_unbound_socket_when_tun_active() {
+        let bound = "bound";
+        let lo = "loopback";
+        let dst_lo: SocketAddr = "127.0.0.1:5353".parse().expect("sa");
+        let dst_lo2: SocketAddr = "127.0.0.2:8080".parse().expect("sa");
+        let dst_ext: SocketAddr = "8.8.8.8:53".parse().expect("sa");
+
+        assert_eq!(*pick_upstream(dst_lo, &bound, Some(&lo)), "loopback");
+        assert_eq!(*pick_upstream(dst_lo2, &bound, Some(&lo)), "loopback");
+        assert_eq!(*pick_upstream(dst_ext, &bound, Some(&lo)), "bound");
+        assert_eq!(*pick_upstream(dst_lo, &bound, None), "bound");
+    }
 }

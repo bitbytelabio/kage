@@ -211,21 +211,18 @@ impl Traffic {
     /// many went.
     pub fn delete_ids(&self, ids: &[String]) -> Result<i64> {
         self.flush();
-        let deleted = {
-            let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
-            let mut seen = HashSet::with_capacity(ids.len());
-            let unique: Vec<&String> = ids.iter().filter(|id| seen.insert(id.as_str())).collect();
-            let mut tx = self.db.begin()?;
-            let mut deleted = 0i64;
-            for chunk in unique.chunks(500) {
-                let clause = format!("id IN ({})", vec!["?"; chunk.len()].join(","));
-                let args: Vec<&dyn ToSql> = chunk.iter().map(|id| *id as &dyn ToSql).collect();
-                deleted += self.delete_where(&mut tx, &clause, &args)?;
-            }
-            tx.commit()
-                .map_err(|source| CleanupError::CommitIndexDeletion { source })?;
-            deleted
-        };
+        let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = HashSet::with_capacity(ids.len());
+        let unique: Vec<&String> = ids.iter().filter(|id| seen.insert(id.as_str())).collect();
+        let mut tx = self.db.begin()?;
+        let mut deleted = 0i64;
+        for chunk in unique.chunks(500) {
+            let clause = format!("id IN ({})", vec!["?"; chunk.len()].join(","));
+            let args: Vec<&dyn ToSql> = chunk.iter().map(|id| *id as &dyn ToSql).collect();
+            deleted += self.delete_where(&mut tx, &clause, &args)?;
+        }
+        tx.commit()
+            .map_err(|source| CleanupError::CommitIndexDeletion { source })?;
         if deleted > 0 {
             self.scope_rows_deleted();
             self.reclaim();
@@ -1087,5 +1084,103 @@ fn with_restore_errors(err: impl Into<Error>, restored: Result<(), Vec<Error>>) 
             errs.extend(restore_errs);
             Error::Multiple(errs)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
+    use kage_scope::{ScopeFile, ScopeRules};
+
+    use crate::{BodySide, PageQuery, RawExchange, ScopeFilter, Traffic, TrafficOptions};
+
+    #[test]
+    fn delete_ids_serializes_with_concurrent_spills_and_scope_view() {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-del-ids-{}-{}",
+            std::process::id(),
+            crate::store::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        let rules = ScopeRules::parse(&ScopeFile {
+            include: vec!["https://app.test".into()],
+            exclude: Vec::new(),
+            locked: false,
+            enforce: false,
+        })
+        .expect("scope");
+        tr.set_scope(Some(rules)).expect("set_scope");
+
+        let mut to_delete = Vec::new();
+        for i in 0..10u8 {
+            let id = tr
+                .record_raw(RawExchange {
+                    method: "GET".into(),
+                    url: format!("https://app.test/del/{i}"),
+                    status: 200,
+                    response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                    response_body: vec![b'a' + i; 270 * 1024],
+                    ..RawExchange::default()
+                })
+                .expect("seed");
+            to_delete.push(id);
+        }
+        tr.scope_sync().expect("initial sync");
+
+        let tr_w = Arc::clone(&tr);
+        let writer = thread::spawn(move || {
+            let mut kept = Vec::new();
+            for i in 0..10u8 {
+                let mut body = vec![b'k'; 270 * 1024];
+                body[0] = i;
+                let id = tr_w
+                    .record_raw(RawExchange {
+                        method: "GET".into(),
+                        url: format!("https://app.test/keep/{i}"),
+                        status: 200,
+                        response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                        response_body: body,
+                        ..RawExchange::default()
+                    })
+                    .expect("write keep");
+                kept.push((id, i));
+            }
+            kept
+        });
+
+        for id in to_delete {
+            tr.delete_ids(&[id]).expect("delete_ids");
+        }
+        let kept = writer.join().expect("writer");
+
+        // Every concurrently written large blob must still exist and be readable.
+        for (id, tag) in &kept {
+            let body = tr
+                .read_body(id, BodySide::Resp, false, 0, 16)
+                .expect("kept blob intact");
+            assert_eq!(body.data[0], *tag);
+            assert_eq!(
+                tr.exchange_in_scope(id).expect("in_scope"),
+                Some(true),
+                "reused rowid exchange {id} must not be hidden from ScopeFilter::In"
+            );
+        }
+        let page = tr
+            .list(
+                &PageQuery {
+                    scope: ScopeFilter::In,
+                    ..PageQuery::default()
+                },
+                None,
+                50,
+            )
+            .expect("list");
+        assert_eq!(page.total, kept.len() as i64);
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

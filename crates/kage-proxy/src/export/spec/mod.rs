@@ -226,34 +226,46 @@ fn build_operations(
     Err(SpecError::UnknownFormat)
 }
 
-/// Lowercase `host:port` of an absolute http(s) URL.
-fn target_of(raw: &str) -> Option<String> {
-    let u = url::Url::parse(raw).ok()?;
+/// Parses `raw` as an absolute http(s) URL without fragment or userinfo, returning the
+/// normalized URL and its `host[:port]` header value when the authority is valid HTTP.
+fn parse_http_url(raw: &str) -> Option<(url::Url, String)> {
+    let mut u = url::Url::parse(raw.trim()).ok()?;
     if !matches!(u.scheme(), "http" | "https") {
         return None;
     }
+    u.set_fragment(None);
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    let raw_host = u.host_str()?;
+    let host_header = match u.port() {
+        Some(port) => format!("{raw_host}:{port}"),
+        None => raw_host.to_owned(),
+    };
+    host_header.parse::<http::uri::Authority>().ok()?;
+    Some((u, host_header))
+}
+
+/// Lowercase `host:port` of an absolute http(s) URL.
+fn target_of(raw: &str) -> Option<String> {
+    let (u, _) = parse_http_url(raw)?;
     let host = u.host_str()?.to_ascii_lowercase();
     Some(format!("{host}:{}", u.port_or_known_default()?))
 }
 
 /// Whether `raw` is an absolute http(s) URL with a host.
 fn is_absolute_http(raw: &str) -> bool {
-    url::Url::parse(raw)
-        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+    parse_http_url(raw).is_some()
 }
 
 /// The stored form of `op`; the reason it cannot be stored otherwise.
 fn to_exchange(op: &Op) -> Result<ParsedHarExchange, String> {
     const NOT_HTTP: &str = "url is not absolute http(s)";
-    let uri: http::Uri = op.url.parse().map_err(|_| NOT_HTTP.to_owned())?;
-    let (Some(authority), Some(host)) = (uri.authority(), uri.host()) else {
-        return Err(NOT_HTTP.to_owned());
-    };
-    let authority = authority.as_str().to_owned();
-    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if !matches!(uri.scheme_str(), Some("http" | "https")) {
-        return Err(NOT_HTTP.to_owned());
-    }
+    let (u, host_header) = parse_http_url(&op.url).ok_or_else(|| NOT_HTTP.to_owned())?;
+    let host = u
+        .host_str()
+        .ok_or_else(|| NOT_HTTP.to_owned())?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
     if !valid_header_name(&op.method) {
         return Err(format!("invalid method {:?}", op.method));
     }
@@ -265,8 +277,11 @@ fn to_exchange(op: &Op) -> Result<ParsedHarExchange, String> {
             return Err(format!("header {name} contains a line break"));
         }
     }
-    let target = uri.path_and_query().map_or("/", |pq| pq.as_str());
-    let mut req_head = format!("{} {target} HTTP/1.1\nHost: {authority}\n", op.method);
+    let target = match u.query() {
+        Some(q) => format!("{}?{q}", u.path()),
+        None => u.path().to_owned(),
+    };
+    let mut req_head = format!("{} {target} HTTP/1.1\nHost: {host_header}\n", op.method);
     for (name, value) in &op.headers {
         if name.eq_ignore_ascii_case("host") {
             continue;
@@ -277,14 +292,15 @@ fn to_exchange(op: &Op) -> Result<ParsedHarExchange, String> {
         req_head.push('\n');
     }
     let req_ct = header_value(&op.headers, "content-type").unwrap_or_default();
-    let id_src = format!("{}\0{}\0{}", op.method, op.url, sha256_hex(&op.body));
+    let clean_url = u.to_string();
+    let id_src = format!("{}\0{}\0{}", op.method, clean_url, sha256_hex(&op.body));
     Ok(ParsedHarExchange {
         id: format!("spec-{}", sha256_hex(id_src.as_bytes())),
         ts: unix_now(),
         host,
         method: op.method.clone(),
-        url_template: template_path(uri.path()),
-        raw_url: op.url.clone(),
+        url_template: template_path(u.path()),
+        raw_url: clean_url,
         status: 0,
         req_ct,
         resp_ct: String::new(),
@@ -342,5 +358,48 @@ fn value_text(v: &Value) -> String {
         Value::Array(items) => items.iter().map(value_text).collect::<Vec<_>>().join(","),
         Value::Object(_) => v.to_string(),
         Value::Bool(_) | Value::Number(_) => v.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_exchange_strips_userinfo_and_fragment_and_encodes_spaces() {
+        let op = Op {
+            label: "GET items".to_owned(),
+            method: "GET".to_owned(),
+            url: "https://alice:s3cr3t@API.Test:8443/v1/my items?q=a b#section".to_owned(),
+            headers: vec![("Accept".to_owned(), "application/json".to_owned())],
+            body: Vec::new(),
+        };
+        let ex = to_exchange(&op).expect("converts");
+        assert_eq!(ex.host, "api.test");
+        assert_eq!(ex.raw_url, "https://api.test:8443/v1/my%20items?q=a%20b");
+        assert!(
+            ex.req_head
+                .starts_with("GET /v1/my%20items?q=a%20b HTTP/1.1\nHost: api.test:8443\n"),
+            "{}",
+            ex.req_head
+        );
+        assert!(!ex.req_head.contains("s3cr3t"));
+        assert!(!ex.raw_url.contains("s3cr3t"));
+        assert!(!ex.raw_url.contains("#section"));
+
+        let ipv6 = Op {
+            label: "GET v6".to_owned(),
+            method: "GET".to_owned(),
+            url: "http://[::1]:8080/ping".to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let ex6 = to_exchange(&ipv6).expect("ipv6");
+        assert_eq!(ex6.host, "::1");
+        assert!(
+            ex6.req_head.contains("Host: [::1]:8080\n"),
+            "{}",
+            ex6.req_head
+        );
     }
 }

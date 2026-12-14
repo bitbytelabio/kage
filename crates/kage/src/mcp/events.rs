@@ -115,7 +115,7 @@ fn changed(kind: &str, data: &Value) -> Vec<String> {
             }
             v
         }
-        "issue" => {
+        "issue" | "issue-set" => {
             let mut v = vec!["kage://issues".to_owned()];
             if let Some(id) = data["issue"].as_i64() {
                 v.push(format!("kage://iss/{id}"));
@@ -178,9 +178,15 @@ async fn notify(ctx: &SubscriptionContext, uri: String) -> bool {
     }
 }
 
-/// The session's live watch stream (no replay).
+/// The session's live watch stream (no replay). Passive watchers never spawn `kaged`: when
+/// local and no daemon holds the lock, return `None` until another tool or CLI verb starts one.
 async fn watch(sh: &Inner) -> Option<tonic::Streaming<Event>> {
-    let c = connect(&sh.data, sh.key.clone(), true).await.ok()?;
+    if crate::client::remote().is_none()
+        && !kage_rpc::spawn::lock_held(&kage_rpc::paths::DaemonPaths::new(&sh.data))
+    {
+        return None;
+    }
+    let c = connect(&sh.data, sh.key.clone(), false).await.ok()?;
     let mut api = c.api.clone();
     api.watch(WatchReq {
         // The connection's own handle: `#ro` for a read-only client.
@@ -253,7 +259,7 @@ pub(super) async fn listen(sh: &Inner, ctx: SubscriptionContext) -> Result<(), M
 
 #[allow(deprecated)]
 fn level(kind: &str) -> rmcp::model::LoggingLevel {
-    if matches!(kind, "issue" | "held" | "oast" | "scope-blocked") {
+    if matches!(kind, "issue" | "held" | "oast" | "scope-out") {
         rmcp::model::LoggingLevel::Notice
     } else {
         rmcp::model::LoggingLevel::Info
@@ -269,18 +275,22 @@ pub(super) async fn forward_events(sh: Arc<Inner>, peer: Peer<RoleServer>) {
                 let mut data: Value = serde_json::from_str(&ev.json).unwrap_or(Value::Null);
                 let mut uris = changed(&ev.kind, &data);
                 uris.push("kage://events".to_owned());
-                redact_event(&mut data);
-                let line = redact_text(&ev.line);
                 #[allow(deprecated)]
-                let msg = rmcp::model::LoggingMessageNotificationParam::new(
-                    level(&ev.kind),
-                    json!({"kind": ev.kind, "seq": ev.seq, "line": line, "data": data}),
-                )
-                .with_logger("kage");
-                #[allow(deprecated)]
-                let sent = peer.notify_logging_message(msg).await;
-                if sent.is_err() {
-                    return;
+                let lvl = level(&ev.kind);
+                if sh.should_log(lvl) {
+                    redact_event(&mut data);
+                    let line = redact_text(&ev.line);
+                    #[allow(deprecated)]
+                    let msg = rmcp::model::LoggingMessageNotificationParam::new(
+                        lvl,
+                        json!({"kind": ev.kind, "seq": ev.seq, "line": line, "data": data}),
+                    )
+                    .with_logger("kage");
+                    #[allow(deprecated)]
+                    let sent = peer.notify_logging_message(msg).await;
+                    if sent.is_err() {
+                        return;
+                    }
                 }
                 let subscribed: Vec<String> = {
                     let subs = sh.legacy_subs.lock().unwrap_or_else(|e| e.into_inner());
@@ -368,6 +378,62 @@ mod tests {
             changed("issue", &json!({"issue": 9})),
             ["kage://issues", "kage://iss/9"]
         );
+        assert_eq!(
+            changed("issue-set", &json!({"issue": 9})),
+            ["kage://issues", "kage://iss/9"]
+        );
         assert!(changed("held", &json!({})).is_empty());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn level_and_log_filter_match_protocol_and_scope_out() {
+        use rmcp::model::LoggingLevel;
+        use std::sync::atomic::Ordering;
+
+        assert_eq!(level("scope-out"), LoggingLevel::Notice);
+        assert_eq!(level("issue"), LoggingLevel::Notice);
+        assert_eq!(level("held"), LoggingLevel::Notice);
+        assert_eq!(level("oast"), LoggingLevel::Notice);
+        assert_eq!(level("scope-blocked"), LoggingLevel::Info);
+        assert_eq!(level("job-progress"), LoggingLevel::Info);
+
+        let sh = Inner::for_tests(super::super::Policy::None);
+        assert!(sh.should_log(LoggingLevel::Debug));
+        assert!(sh.should_log(LoggingLevel::Info));
+        assert!(sh.should_log(LoggingLevel::Notice));
+
+        sh.min_log_level.store(
+            super::super::log_level_rank(LoggingLevel::Notice),
+            Ordering::Relaxed,
+        );
+        assert!(!sh.should_log(LoggingLevel::Info));
+        assert!(sh.should_log(LoggingLevel::Notice));
+        assert!(sh.should_log(LoggingLevel::Error));
+
+        sh.min_log_level.store(
+            super::super::log_level_rank(LoggingLevel::Error),
+            Ordering::Relaxed,
+        );
+        assert!(!sh.should_log(LoggingLevel::Notice));
+        assert!(!sh.should_log(LoggingLevel::Warning));
+        assert!(sh.should_log(LoggingLevel::Error));
+        assert!(sh.should_log(LoggingLevel::Emergency));
+    }
+
+    #[tokio::test]
+    async fn passive_watch_does_not_spawn_or_create_kaged_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("kage-mcp-watch-nospawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sh = Inner::for_tests(super::super::Policy::None);
+        sh.data = dir.clone();
+        assert!(watch(&sh).await.is_none());
+        assert!(
+            !dir.join("_kaged").exists(),
+            "passive MCP watch must not spawn kaged or create _kaged/"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

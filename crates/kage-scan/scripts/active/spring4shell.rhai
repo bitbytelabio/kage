@@ -13,7 +13,7 @@ fn check(ex) {
         return found;
     }
     let pair = vulnerability();
-    if ex.m == "GET" {
+    if ex.method == "GET" {
         let attack = scan.probe(ex.id, "", "", #{path: kg_add_query(kg_target(ex), pair)});
         let control = scan.probe(ex.id, "", "", #{path: kg_add_query(kg_target(ex), "kgctl=nonsense")});
         if attack.status == 400 && control.status != 400 {

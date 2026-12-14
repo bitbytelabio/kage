@@ -143,7 +143,7 @@ impl NetForms {
             ),
             cert: None,
             key: None,
-            password: field("{{secret:NAME}} or the password", window, cx),
+            password: secret_field("{{secret:NAME}} or the password", window, cx),
             module: 0,
             token: field(
                 "token label (default: the first holding the key)",
@@ -169,6 +169,9 @@ impl NetForms {
         self.hint = None;
         self.net = None;
         self.net_task = None;
+        self.module = 0;
+        self.cert = None;
+        self.key = None;
         self.cert_error = None;
         self.cert_task = None;
         self.picker = None;
@@ -183,6 +186,8 @@ impl Desktop {
     /// Reads the listeners and `net.show` for the Proxy and Connections pages.
     pub(super) fn load_net(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if cx.global::<Shared>().api.is_none() {
+            self.settings.net.clear();
+            cx.notify();
             return;
         }
         self.settings.net.ls_task = Some(shared::request(
@@ -211,7 +216,10 @@ impl Desktop {
                 let n = &mut app.settings.net;
                 n.net_task = None;
                 match r {
-                    Ok(show) => n.net = Some(show),
+                    Ok(show) => {
+                        n.module = n.module.min(show.pkcs11_modules.len().saturating_sub(1));
+                        n.net = Some(show);
+                    }
                     Err(e) => n.cert_error = Some(e),
                 }
                 cx.notify();
@@ -306,6 +314,10 @@ impl Desktop {
             "Choose",
             move |app: &mut Self, path, _, cx| {
                 let n = &mut app.settings.net;
+                n.picker = None;
+                let Some(path) = path else {
+                    return;
+                };
                 match project_relative(&root, &path) {
                     Ok(rel) => {
                         n.cert_error = None;
@@ -353,14 +365,19 @@ impl Desktop {
                     .as_ref()
                     .map(|s| s.pkcs11_modules.clone())
                     .unwrap_or_default();
-                let Some(module) = modules.get(n.module) else {
-                    return;
-                };
                 let pin = text(&n.pin);
-                if !pin.starts_with("{{secret:") {
-                    missing = Some("The PIN must be a vault reference: {{secret:NAME}}");
+                match modules.get(n.module.min(modules.len().saturating_sub(1))) {
+                    Some(module) => {
+                        args["pkcs11_module"] = json!(module);
+                        if !pin.starts_with("{{secret:") {
+                            missing = Some("The PIN must be a vault reference: {{secret:NAME}}");
+                        }
+                    }
+                    None => {
+                        missing =
+                            Some("No PKCS#11 modules are allowed by kaged (--pkcs11-module).");
+                    }
                 }
-                args["pkcs11_module"] = json!(module);
                 args["pkcs11_key"] = json!(text(&n.key_label));
                 args["pkcs11_pin"] = json!(pin);
                 let token = text(&n.token);
@@ -707,8 +724,14 @@ impl Desktop {
                         n.cert_kind,
                         cx,
                         |app: &mut Self, i, _, cx| {
-                            app.settings.net.cert_kind = i;
-                            cx.notify();
+                            let n = &mut app.settings.net;
+                            if n.cert_kind != i {
+                                n.cert_kind = i;
+                                n.cert = None;
+                                n.key = None;
+                                n.cert_error = None;
+                                cx.notify();
+                            }
                         },
                     ))
                     .when(p11_off, |el| {
@@ -744,7 +767,11 @@ impl Desktop {
                     h_flex()
                         .gap_2()
                         .child(widgets::label("Password", cx))
-                        .child(div().flex_1().child(self.input(&n.password, "Password"))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(self.input(&n.password, "Password").mask_toggle()),
+                        ),
                 )
             })
             .when(kind == "PKCS#11" && !modules.is_empty(), |el| {

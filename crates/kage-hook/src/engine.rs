@@ -53,6 +53,8 @@ struct Budget {
     tripped: Option<Tripped>,
     /// The run is a tamper hook, the only kind `local_rpc` serves.
     rpc: bool,
+    /// Compression helpers (`*_compress`) are forbidden (the input carries a vault secret).
+    no_compress: bool,
 }
 
 thread_local! {
@@ -63,6 +65,7 @@ thread_local! {
             deadline: None,
             tripped: None,
             rpc: false,
+            no_compress: false,
         })
     };
 }
@@ -79,6 +82,11 @@ pub(crate) fn hook_run() -> Option<HookRun> {
     budget.rpc.then_some(HookRun {
         deadline: budget.deadline,
     })
+}
+
+/// Whether compression helpers are forbidden for the run in progress on this thread.
+pub(crate) fn no_compress() -> bool {
+    BUDGET.get().no_compress
 }
 
 /// Fails the run in progress as timed out, even when the script catches the error at hand.
@@ -129,19 +137,25 @@ pub(crate) struct BudgetGuard {
 
 impl BudgetGuard {
     pub(crate) fn enter(deadline: Option<Instant>) -> BudgetGuard {
-        BudgetGuard::install(deadline, false)
+        BudgetGuard::install(deadline, false, false)
+    }
+
+    /// [`enter`](Self::enter) with compression helpers forbidden (`no_compress = true`).
+    pub(crate) fn enter_no_compress(deadline: Option<Instant>) -> BudgetGuard {
+        BudgetGuard::install(deadline, false, true)
     }
 
     /// [`enter`](Self::enter) for a tamper hook run, inside which `local_rpc` works.
     pub(crate) fn enter_hook(deadline: Option<Instant>) -> BudgetGuard {
-        BudgetGuard::install(deadline, true)
+        BudgetGuard::install(deadline, true, false)
     }
 
-    fn install(deadline: Option<Instant>, rpc: bool) -> BudgetGuard {
+    fn install(deadline: Option<Instant>, rpc: bool, no_compress: bool) -> BudgetGuard {
         let outer = BUDGET.replace(Budget {
             deadline,
             tripped: None,
             rpc,
+            no_compress,
         });
         BudgetGuard { outer }
     }

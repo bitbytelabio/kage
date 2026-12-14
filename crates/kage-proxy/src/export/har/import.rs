@@ -484,7 +484,7 @@ fn valid_legacy_exchange_id(id: &str) -> bool {
 }
 
 /// `u` without the userinfo of its authority; `None` when the rest is no valid authority.
-fn without_userinfo(u: Uri) -> Option<Uri> {
+pub(crate) fn without_userinfo(u: Uri) -> Option<Uri> {
     let Some((_, host_port)) = u.authority().and_then(|a| a.as_str().rsplit_once('@')) else {
         return Some(u);
     };
@@ -653,7 +653,7 @@ fn decode_har_body(text: &str, encoding: &str) -> Result<Vec<u8>, HarFieldError>
     }
 }
 
-fn sanitize_har_proto(v: &str) -> String {
+pub(crate) fn sanitize_har_proto(v: &str) -> String {
     let v = v.trim();
     if v.is_empty()
         || v.contains([' ', '\t', '\r', '\n', '\0'])
@@ -662,4 +662,92 @@ fn sanitize_har_proto(v: &str) -> String {
         return "HTTP/1.1".to_owned();
     }
     v.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_har_accepts_null_optional_fields() {
+        let har = r#"{
+            "log": {
+                "version": "1.2",
+                "creator": {"name": null, "version": null},
+                "_truncated": null,
+                "_truncatedReason": null,
+                "_totalMatched": null,
+                "entries": [{
+                    "startedDateTime": "2024-01-01T00:00:00Z",
+                    "time": null,
+                    "cache": null,
+                    "timings": {"send": null, "wait": null, "receive": null},
+                    "_fujinExchangeId": null,
+                    "request": {
+                        "method": "POST",
+                        "url": "https://null.test/submit",
+                        "httpVersion": null,
+                        "cookies": [{
+                            "name": "sid",
+                            "value": "abc",
+                            "path": null,
+                            "domain": null,
+                            "expires": null,
+                            "httpOnly": null,
+                            "secure": null
+                        }],
+                        "headers": [{"name": "X-Empty", "value": null}],
+                        "queryString": [{"name": "k", "value": null, "fileName": null, "contentType": null}],
+                        "postData": {
+                            "mimeType": null,
+                            "params": null,
+                            "text": null,
+                            "encoding": null
+                        },
+                        "headersSize": null,
+                        "bodySize": null
+                    },
+                    "response": {
+                        "status": 204,
+                        "statusText": null,
+                        "httpVersion": null,
+                        "cookies": [{
+                            "name": "resp",
+                            "value": "1",
+                            "path": null,
+                            "domain": null,
+                            "expires": null,
+                            "httpOnly": null,
+                            "secure": null
+                        }],
+                        "headers": null,
+                        "content": {
+                            "size": null,
+                            "mimeType": null,
+                            "text": null,
+                            "encoding": null
+                        },
+                        "redirectURL": null,
+                        "headersSize": null,
+                        "bodySize": null
+                    }
+                }]
+            }
+        }"#;
+        let dir = std::env::temp_dir().join(format!("kage-har-null-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let res = tr
+            .import_har(har.as_bytes(), HarImportOptions::default())
+            .expect("import har with nulls");
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        // `log.entries: null` still reports MissingEntries.
+        let missing = r#"{"log": {"version": "1.2", "entries": null}}"#;
+        assert!(matches!(
+            tr.import_har(missing.as_bytes(), HarImportOptions::default()),
+            Err(crate::Error::InvalidHar(HarError::MissingEntries))
+        ));
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -378,12 +378,25 @@ pub fn read_value(
     url: &Url,
 ) -> Result<Option<String>, String> {
     Ok(match from {
-        ExtractFrom::SetCookie { name } => headers
-            .iter()
-            .filter(|(h, _)| h.eq_ignore_ascii_case("set-cookie"))
-            .filter_map(|(_, v)| parse_set_cookie(v, url))
-            .find(|(c, delete)| !delete && c.name == *name)
-            .map(|(c, _)| c.value),
+        ExtractFrom::SetCookie { name } => {
+            let mut live: Vec<SessionCookie> = Vec::new();
+            for (_, v) in headers
+                .iter()
+                .filter(|(h, _)| h.eq_ignore_ascii_case("set-cookie"))
+            {
+                let Some((c, delete)) = parse_set_cookie(v, url) else {
+                    continue;
+                };
+                if c.name != *name {
+                    continue;
+                }
+                live.retain(|k| !(k.domain == c.domain && k.path == c.path));
+                if !delete {
+                    live.push(c);
+                }
+            }
+            live.pop().map(|c| c.value)
+        }
         ExtractFrom::Header { name } => headers
             .iter()
             .find(|(h, _)| h.eq_ignore_ascii_case(name))
@@ -603,6 +616,20 @@ impl Registry {
             .cloned()
     }
 
+    /// Capture source tags currently bound to persona `key`, sorted.
+    pub fn tags_for(&self, key: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .tags
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, k)| k.as_str() == key)
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
     /// Replaces `Cookie` and the persona's header names in `headers` with the persona's
     /// headers and its cookies matching `url`. `false` when the persona does not exist.
     pub fn apply_headers(&self, key: &str, url: &Url, headers: &mut Vec<(String, String)>) -> bool {
@@ -628,12 +655,12 @@ impl Registry {
         let mut out = Vec::with_capacity(raw.len() + 256);
         for (i, line) in lines.iter().enumerate() {
             if i > 0
-                && let Some((n, _)) = split_header(line)
-                && (n.eq_ignore_ascii_case("cookie")
+                && let Some((n, _)) = split_header_bytes(line)
+                && (n.eq_ignore_ascii_case(b"cookie")
                     || state
                         .headers
                         .iter()
-                        .any(|(pn, _)| pn.eq_ignore_ascii_case(n)))
+                        .any(|(pn, _)| pn.as_bytes().eq_ignore_ascii_case(n)))
             {
                 continue;
             }
@@ -942,9 +969,10 @@ fn sanitize_h1_header_value(s: &str) -> String {
 /// `{scheme}://{host}{target}`, `host` from `Host`, else from a `:authority:` line (an
 /// HTTP/2 request written as text, as kage-intruder's kettled requests are).
 fn raw_h1_url(scheme: &str, lines: &[&[u8]]) -> Option<Url> {
-    let request_line = lines.first().copied().unwrap_or_default();
+    let request_line = lines.first().copied().unwrap_or_default().trim_ascii();
     let target = request_line
         .split(|&b| b == b' ')
+        .filter(|p| !p.is_empty())
         .nth(1)
         .map(|t| String::from_utf8_lossy(t).into_owned())
         .unwrap_or_default();
@@ -958,30 +986,44 @@ fn raw_h1_url(scheme: &str, lines: &[&[u8]]) -> Option<Url> {
             return Url::parse(&target).ok();
         }
     }
-    const AUTHORITY: &str = ":authority:";
+    const AUTHORITY: &[u8] = b":authority:";
     let host = lines
         .iter()
         .skip(1)
         .find_map(|l| {
-            let (n, v) = split_header(l)?;
-            n.eq_ignore_ascii_case("host").then(|| v.to_owned())
+            let (n, v) = split_header_bytes(l)?;
+            n.eq_ignore_ascii_case(b"host")
+                .then(|| std::str::from_utf8(v).ok().map(str::to_owned))
+                .flatten()
         })
         .or_else(|| {
             lines.iter().skip(1).find_map(|l| {
-                let line = std::str::from_utf8(l).ok()?;
-                line.get(..AUTHORITY.len())
-                    .filter(|p| p.eq_ignore_ascii_case(AUTHORITY))?;
-                Some(line[AUTHORITY.len()..].trim().to_owned())
+                let prefix = l.get(..AUTHORITY.len())?;
+                prefix
+                    .eq_ignore_ascii_case(AUTHORITY)
+                    .then(|| std::str::from_utf8(l[AUTHORITY.len()..].trim_ascii()).ok())
+                    .flatten()
+                    .map(str::to_owned)
             })
         })?;
+    let target: std::borrow::Cow<'_, str> = if target.starts_with('/') {
+        std::borrow::Cow::Borrowed(target.as_str())
+    } else if target.starts_with('?') {
+        std::borrow::Cow::Owned(format!("/{target}"))
+    } else {
+        std::borrow::Cow::Borrowed("/")
+    };
     Url::parse(&format!("{scheme}://{host}{target}")).ok()
 }
 
-/// `name: value` of a head line (line ending trimmed).
-fn split_header(line: &[u8]) -> Option<(&str, &str)> {
-    let line = std::str::from_utf8(line).ok()?;
-    let (n, v) = line.split_once(':')?;
-    Some((n.trim(), v.trim()))
+/// `name: value` of a head line (ASCII whitespace and line endings trimmed).
+fn split_header_bytes(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let colon = line.iter().position(|&b| b == b':')?;
+    let name = line[..colon].trim_ascii();
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, line[colon + 1..].trim_ascii()))
 }
 
 /// Applies to `cur` what a refresh run changed from `base` to `next`: changed headers, new or
@@ -1628,6 +1670,194 @@ mod tests {
     }
 
     #[test]
+    fn read_value_set_cookie_replays_wire_order_and_deletions() {
+        let u = url("https://app.test/login");
+        let sc = |vals: &[&str]| -> Vec<(String, String)> {
+            vals.iter()
+                .map(|v| ("Set-Cookie".to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let from = ExtractFrom::SetCookie {
+            name: "sid".to_owned(),
+        };
+
+        // Last matching Set-Cookie wins on overwrite.
+        assert_eq!(
+            read_value(
+                &from,
+                &sc(&["sid=temp; Path=/", "sid=real; Path=/"]),
+                b"",
+                &u
+            )
+            .unwrap()
+            .as_deref(),
+            Some("real")
+        );
+
+        // Deletion clears a previously set cookie of the same (domain, path).
+        assert_eq!(
+            read_value(
+                &from,
+                &sc(&["sid=temp; Path=/", "sid=; Max-Age=0; Path=/"]),
+                b"",
+                &u
+            )
+            .unwrap(),
+            None
+        );
+
+        // Re-setting after deletion returns the new cookie.
+        assert_eq!(
+            read_value(
+                &from,
+                &sc(&["sid=; Max-Age=0; Path=/", "sid=fresh; Path=/"]),
+                b"",
+                &u
+            )
+            .unwrap()
+            .as_deref(),
+            Some("fresh")
+        );
+
+        // Deleting one (domain, path) leaves another live scope intact.
+        assert_eq!(
+            read_value(
+                &from,
+                &sc(&[
+                    "sid=root; Path=/",
+                    "sid=api; Path=/api",
+                    "sid=; Max-Age=0; Path=/api",
+                ]),
+                b"",
+                &u
+            )
+            .unwrap()
+            .as_deref(),
+            Some("root")
+        );
+
+        // Overwriting an earlier scope moves it to the most-recent live position.
+        assert_eq!(
+            read_value(
+                &from,
+                &sc(&["sid=r1; Path=/", "sid=api; Path=/api", "sid=r2; Path=/"]),
+                b"",
+                &u
+            )
+            .unwrap()
+            .as_deref(),
+            Some("r2")
+        );
+
+        // Cross-domain cookies are ignored per RFC 6265.
+        assert_eq!(
+            read_value(
+                &from,
+                &sc(&["sid=good; Path=/", "sid=bad; Domain=other.test; Path=/"]),
+                b"",
+                &u
+            )
+            .unwrap()
+            .as_deref(),
+            Some("good")
+        );
+    }
+
+    #[test]
+    fn apply_raw_h1_strips_non_utf8_headers_and_handles_asterisk_and_multi_space() {
+        let reg = Registry::new();
+        reg.upsert(Persona {
+            key: "k".into(),
+            state: PersonaState {
+                headers: vec![("Authorization".into(), "Bearer NEW".into())],
+                cookies: vec![
+                    SessionCookie {
+                        value: "rootv".into(),
+                        ..cookie("root", "app.test", true, "/", false)
+                    },
+                    SessionCookie {
+                        value: "apiv".into(),
+                        ..cookie("api", "app.test", true, "/api", false)
+                    },
+                ],
+            },
+            ..Persona::default()
+        });
+
+        // Non-UTF-8 Cookie and persona headers must be stripped, while unrelated non-UTF-8
+        // headers stay untouched.
+        let mut raw = b"GET /x HTTP/1.1\r\nHost: app.test\r\nCookie: old=".to_vec();
+        raw.extend_from_slice(&[0xff, 0xfe]);
+        raw.extend_from_slice(b"\r\nAuthorization: Basic ");
+        raw.push(0xff);
+        raw.extend_from_slice(b"\r\nX-Raw: ");
+        raw.push(0xff);
+        raw.extend_from_slice(b"\r\n\r\n");
+
+        let out = reg.apply_raw_h1("k", "https", &raw).expect("persona");
+        assert!(
+            !out.windows(b"old=".len()).any(|w| w == b"old="),
+            "old non-UTF-8 Cookie must be stripped"
+        );
+        assert!(
+            !out.windows(b"Basic".len()).any(|w| w == b"Basic"),
+            "old non-UTF-8 Authorization must be stripped"
+        );
+        assert!(
+            out.windows(b"X-Raw: \xff\r\n".len())
+                .any(|w| w == b"X-Raw: \xff\r\n"),
+            "unrelated non-UTF-8 header must stay byte-for-byte"
+        );
+        assert!(
+            out.windows(b"Authorization: Bearer NEW\r\n".len())
+                .any(|w| w == b"Authorization: Bearer NEW\r\n")
+        );
+        assert!(
+            out.windows(b"Cookie: root=rootv\r\n".len())
+                .any(|w| w == b"Cookie: root=rootv\r\n")
+        );
+
+        // OPTIONS * (with and without port) normalizes to `/` so root cookies apply and learn.
+        for host in ["app.test", "app.test:8443"] {
+            let opt = format!("OPTIONS * HTTP/1.1\r\nHost: {host}\r\nCookie: stale=1\r\n\r\n");
+            let out = String::from_utf8(
+                reg.apply_raw_h1("k", "https", opt.as_bytes())
+                    .expect("persona"),
+            )
+            .expect("utf8");
+            assert!(!out.contains("stale=1"), "{out}");
+            assert!(out.contains("Cookie: root=rootv\r\n"), "{out}");
+        }
+        let opt = b"OPTIONS * HTTP/1.1\r\nHost: app.test:8443\r\n\r\n";
+        reg.learn_raw_h1("k", "https", opt, &["learned=1"]);
+        let st = reg.snapshot("k").expect("snapshot").0;
+        assert!(
+            st.cookies
+                .iter()
+                .any(|c| c.name == "learned" && c.domain == "app.test" && c.path == "/"),
+            "{:?}",
+            st.cookies
+        );
+
+        // Multi-space request line still extracts `/api/items` and sends `/api`-scoped cookie.
+        let multi = b"GET   /api/items   HTTP/1.1\r\nHost: app.test\r\n\r\n";
+        let out = String::from_utf8(reg.apply_raw_h1("k", "https", multi).expect("persona"))
+            .expect("utf8");
+        assert!(out.contains("api=apiv"), "{out}");
+        assert!(out.contains("root=rootv"), "{out}");
+
+        // Query-only and authority-form/empty targets normalize cleanly without corrupting Host.
+        for req in [
+            &b"GET ?a=1 HTTP/1.1\r\nHost: app.test\r\n\r\n"[..],
+            &b"CONNECT app.test:443 HTTP/1.1\r\nHost: app.test:443\r\n\r\n"[..],
+        ] {
+            let out = String::from_utf8(reg.apply_raw_h1("k", "https", req).expect("persona"))
+                .expect("utf8");
+            assert!(out.contains("Cookie: root=rootv"), "{out}");
+        }
+    }
+
+    #[test]
     fn browser_login_serde_and_validate() {
         let raw = serde_json::json!({
             "profile": "p1",
@@ -1667,5 +1897,26 @@ mod tests {
         let mut bad = login;
         bad.steps.push(BrowserStep::Press { key: "F5".into() });
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn tags_for_returns_sorted_bound_tags() {
+        let reg = Registry::new();
+        assert!(reg.tags_for("alice").is_empty());
+
+        reg.bind_tag("profile-z", "alice");
+        reg.bind_tag("profile-a", "alice");
+        reg.bind_tag("profile-b", "bob");
+        assert_eq!(reg.tags_for("alice"), vec!["profile-a", "profile-z"]);
+        assert_eq!(reg.tags_for("bob"), vec!["profile-b"]);
+
+        // Rebinding a tag moves it to the new persona.
+        reg.bind_tag("profile-a", "bob");
+        assert_eq!(reg.tags_for("alice"), vec!["profile-z"]);
+        assert_eq!(reg.tags_for("bob"), vec!["profile-a", "profile-b"]);
+
+        reg.unbind_key("bob");
+        assert!(reg.tags_for("bob").is_empty());
+        assert_eq!(reg.tags_for("alice"), vec!["profile-z"]);
     }
 }

@@ -1188,7 +1188,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     let (body, from_client, binary) = if let Some(seq) = a.i64("seq")? {
                         recorded_ws_message(&cx, &from, seq, reveal)?
                     } else {
-                        (a.req_str("message")?.into_bytes(), !a.bool("from_server")?, false)
+                        (a.req_text("message")?.into_bytes(), !a.bool("from_server")?, false)
                     };
                     let r = dry_run_ws_hook(&def, &req, from_client, binary, &body, &key).map_err(|e| CallError::usage(e.to_string()))?;
                     let mut out = json!({"phase": PHASE_WS_MESSAGE, "changed": r.changed, "dropped": r.dropped});
@@ -1426,5 +1426,49 @@ mod tests {
             kage_rewrite::validate(&rule_of(&Args::new("rewrite.add", &none), &no_files).unwrap())
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn hook_test_accepts_empty_ws_message() {
+        let td = super::super::http::test_support::TestDaemon::new("hook-test-empty-ws");
+        let ex_id = td
+            .cx
+            .d
+            .traffic
+            .record_raw(kage_proxy::RawExchange {
+                method: "GET".into(),
+                url: "wss://target.test/ws".into(),
+                status: 101,
+                ..kage_proxy::RawExchange::default()
+            })
+            .expect("record");
+
+        let res = td
+            .call(
+                "hook.test",
+                json!({
+                    "from": ex_id,
+                    "phase": "ws_message",
+                    "source": "fn on_ws_message(req, msg) { if msg.body_text == \"\" { msg.body_text = \"filled\"; } }",
+                    "message": "",
+                }),
+            )
+            .await
+            .expect("empty ws message accepted");
+        assert_eq!(res["changed"], json!(true), "{res}");
+        assert_eq!(res["message"], json!("filled"), "{res}");
+
+        let missing = td
+            .call(
+                "hook.test",
+                json!({
+                    "from": ex_id,
+                    "phase": "ws_message",
+                    "source": "fn on_ws_message(req, msg) {}",
+                }),
+            )
+            .await
+            .expect_err("missing message");
+        assert_eq!(missing.code, "usage");
     }
 }

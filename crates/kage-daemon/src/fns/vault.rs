@@ -77,10 +77,10 @@ fn account_json(v: &Vault, a: &Account) -> Value {
                 .collect::<Vec<_>>()
         );
     }
-    if let Ok(spec) = v.otp_get(&a.name, None) {
+    if let Ok(spec) = v.otp_meta(&a.name, None) {
         out["otp"] = json!({"kind": spec.kind.as_str(), "algorithm": spec.algorithm.as_str(), "digits": spec.digits, "period": spec.period, "counter": spec.counter, "issuer": spec.issuer});
     }
-    if let Ok(pks) = v.passkey_ls(Some(&a.name), None) {
+    if let Ok(pks) = v.passkey_ls_meta(Some(&a.name), None) {
         out["passkeys"] = json!(pks.iter().map(passkey_summary).collect::<Vec<_>>());
     }
     out
@@ -153,15 +153,20 @@ fn otp_spec(d: &Daemon, a: &Args<'_>) -> Result<OtpSpec, CallError> {
             .map_err(|e| e.with_hint("pass uri, qr or secret"))?;
         OtpSpec {
             secret: otp::base32_decode(&s)
+                .filter(|k| !k.is_empty())
                 .ok_or_else(|| CallError::usage("secret is not base32"))?,
             ..OtpSpec::default()
         }
     };
-    apply_otp_params(a, &mut spec)?;
+    apply_otp_params(
+        a,
+        &mut spec,
+        a.get("uri").is_some() || a.get("qr").is_some(),
+    )?;
     Ok(spec)
 }
 
-fn apply_otp_params(a: &Args<'_>, s: &mut OtpSpec) -> Result<(), CallError> {
+fn apply_otp_params(a: &Args<'_>, s: &mut OtpSpec, apply_secret: bool) -> Result<(), CallError> {
     if let Some(k) = a.str("kind") {
         s.kind = OtpKind::parse(&k).ok_or_else(|| CallError::usage("kind: totp, hotp or steam"))?;
     }
@@ -181,13 +186,31 @@ fn apply_otp_params(a: &Args<'_>, s: &mut OtpSpec) -> Result<(), CallError> {
     if let Some(c) = a.i64("counter")? {
         s.counter = u64::try_from(c.max(0)).unwrap_or(0);
     }
-    if let Some(sec) = a.str("secret")
-        && a.get("uri").is_some()
-    {
-        s.secret =
-            otp::base32_decode(&sec).ok_or_else(|| CallError::usage("secret is not base32"))?;
+    if apply_secret && a.get("secret").is_some() {
+        let sec = a.str("secret").unwrap_or_default();
+        s.secret = otp::base32_decode(&sec)
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| CallError::usage("secret is not base32"))?;
     }
     Ok(())
+}
+
+/// Derives a valid browser profile name (`[A-Za-z0-9._-]`, <= 64 chars) from an account name.
+fn sanitize_profile_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if out.len() > 64 {
+        out.truncate(64);
+    }
+    out
 }
 
 /// Bytes from hex, base64url or base64.
@@ -296,26 +319,81 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("account.new", &v);
-            let name = a.req_str("name")?;
-            let mut mailbox = a.str_or("mailbox", "");
-            if mailbox == "new" {
-                let r = cx.d.registry().call(cx.clone(), "mail.new", json!({"label": name, "account": ""})).await?;
-                mailbox = r["box"].as_str().unwrap_or_default().to_owned();
+            let name = a.req_str("name")?.trim().to_owned();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
+            {
+                return Err(CallError::usage("account name: letters, digits, - _ . @"));
             }
+            let pw = match (a.str("password"), a.i64("gen_password")?) {
+                (Some(p), _) => Some(p),
+                (None, Some(n)) => {
+                    let len = usize::try_from(n)
+                        .ok()
+                        .filter(|&l| l > 0)
+                        .ok_or_else(|| CallError::usage("gen_password must be a positive length"))?;
+                    Some(gen_password(len).map_err(vault_err)?)
+                }
+                _ => None,
+            };
+            let mailbox_arg = a.str_or("mailbox", "");
+            let profile_arg = a.str_or("profile", "");
+            let want_new_mailbox = mailbox_arg == "new";
+            let want_new_profile = profile_arg == "new";
+            let pname = want_new_profile.then(|| sanitize_profile_name(&name));
             let cx2 = cx.clone();
             let v2 = v.clone();
+            let name_create = name.clone();
+            let pname_check = pname.clone();
+            let initial_mailbox = if want_new_mailbox {
+                String::new()
+            } else {
+                mailbox_arg
+            };
+            let initial_profile = if want_new_profile {
+                String::new()
+            } else {
+                profile_arg
+            };
             let mut out = blocking(cx2, move |cx| {
+                // Upfront validation: account uniqueness, vault unsealed if password given, and
+                // derived profile name unused if `profile == "new"`.
+                if cx.d.vault.account_get(&name_create).is_ok() {
+                    return Err(CallError::new(
+                        "exists",
+                        format!("account {name_create} already exists"),
+                        2,
+                    ));
+                }
+                if pw.is_some() {
+                    let st = cx.d.vault.status().map_err(vault_err)?;
+                    if st.sealed && !st.key_loaded {
+                        return Err(vault_err(VaultError::Sealed));
+                    }
+                }
+                if let Some(pn) = &pname_check
+                    && super::browser::profile_of(&cx.d, pn).is_ok()
+                {
+                    return Err(CallError::new(
+                        "exists",
+                        format!("profile {pn} exists"),
+                        2,
+                    ));
+                }
                 let a = Args::new("account.new", &v2);
                 let p = patch_of(&a);
                 let acct = Account {
-                    name: name.clone(),
+                    name: name_create.clone(),
                     target: p.target.unwrap_or_default(),
                     username: p.username.unwrap_or_default(),
                     email: p.email.unwrap_or_default(),
                     display_name: p.display_name.unwrap_or_default(),
                     role: p.role.unwrap_or_default(),
                     tenant: p.tenant.unwrap_or_default(),
-                    mailbox: mailbox.clone(),
+                    mailbox: initial_mailbox.clone(),
+                    browser_profile: initial_profile,
                     persona: p.persona.unwrap_or_default(),
                     notes: p.notes.unwrap_or_default(),
                     tags: p.tags.unwrap_or_default(),
@@ -323,30 +401,99 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     ..Account::default()
                 };
                 let mut acct = cx.d.vault.account_new(&acct).map_err(vault_err)?;
-                if !mailbox.is_empty() && acct.email.is_empty()
-                    && let Ok(addr) = cx.d.state.conn().query_row("SELECT address FROM mail_boxes WHERE id=?", rusqlite::params![mailbox], |r| r.get::<_, String>(0))
+                if !initial_mailbox.is_empty()
+                    && acct.email.is_empty()
+                    && let Ok(addr) = cx.d.state.conn().query_row(
+                        "SELECT address FROM mail_boxes WHERE id=?",
+                        rusqlite::params![initial_mailbox],
+                        |r| r.get::<_, String>(0),
+                    )
                 {
-                    acct = cx.d.vault.account_set(&name, &AccountPatch { email: Some(addr), ..AccountPatch::default() }).map_err(vault_err)?;
+                    match cx.d.vault.account_set(
+                        &name_create,
+                        &AccountPatch {
+                            email: Some(addr),
+                            ..AccountPatch::default()
+                        },
+                    ) {
+                        Ok(updated) => acct = updated,
+                        Err(e) => {
+                            let _ = cx.d.vault.account_rm(&name_create);
+                            return Err(vault_err(e));
+                        }
+                    }
                 }
-                let pw = match (a.str("password"), a.i64("gen_password")?) {
-                    (Some(p), _) => Some(p),
-                    (None, Some(n)) => Some(gen_password(usize::try_from(n).unwrap_or(24)).map_err(vault_err)?),
-                    _ => None,
-                };
-                if let Some(pw) = pw {
-                    cx.d.vault.secret_set(Some(&name), "password", "password", pw.as_bytes(), &json!({})).map_err(vault_err)?;
+                if let Some(pw) = pw
+                    && let Err(e) = cx.d.vault.secret_set(
+                        Some(&name_create),
+                        "password",
+                        "password",
+                        pw.as_bytes(),
+                        &json!({}),
+                    )
+                {
+                    let _ = cx.d.vault.account_rm(&name_create);
+                    return Err(vault_err(e));
                 }
-                let _ = &mut acct;
                 Ok(account_json(&cx.d.vault, &acct))
             })
             .await?;
-            if a.str("profile").as_deref() == Some("new") {
-                let name = out["name"].as_str().unwrap_or_default().to_owned();
-                let r = cx.d.registry().call(cx.clone(), "browser.new", json!({"name": name, "account": name})).await?;
-                let pname = r["name"].as_str().unwrap_or_default().to_owned();
+            let mut created_box: Option<String> = None;
+            if want_new_mailbox {
+                match cx
+                    .d
+                    .registry()
+                    .call(cx.clone(), "mail.new", json!({"label": name, "account": name}))
+                    .await
+                {
+                    Ok(r) => {
+                        created_box = r["box"].as_str().map(str::to_owned);
+                    }
+                    Err(e) => {
+                        let d = std::sync::Arc::clone(&cx.d);
+                        let n = name.clone();
+                        let _ = tokio::task::spawn_blocking(move || d.vault.account_rm(&n)).await;
+                        return Err(e);
+                    }
+                }
+            }
+            if let Some(pn) = pname
+                && let Err(e) = cx
+                    .d
+                    .registry()
+                    .call(cx.clone(), "browser.new", json!({"name": pn, "account": name}))
+                    .await
+            {
+                let d = std::sync::Arc::clone(&cx.d);
+                let n = name.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(bx) = created_box {
+                        let c = d.state.conn();
+                        let nonce: Option<String> = c
+                            .query_row(
+                                "SELECT nonce FROM mail_boxes WHERE id=?",
+                                rusqlite::params![bx],
+                                |r| r.get(0),
+                            )
+                            .ok();
+                        let _ = c.execute("DELETE FROM mail_boxes WHERE id=?", rusqlite::params![bx]);
+                        if let Some(nonce) = nonce.filter(|s| !s.is_empty()) {
+                            let _ = c.execute(
+                                "DELETE FROM oast_probes WHERE nonce=?",
+                                rusqlite::params![nonce],
+                            );
+                        }
+                    }
+                    let _ = d.vault.account_rm(&n);
+                })
+                .await;
+                return Err(e);
+            }
+            if want_new_mailbox || want_new_profile {
                 let cx2 = cx.clone();
+                let n = name.clone();
                 out = blocking(cx2, move |cx| {
-                    let acct = cx.d.vault.account_set(&name, &AccountPatch { browser_profile: Some(pname), ..AccountPatch::default() }).map_err(vault_err)?;
+                    let acct = cx.d.vault.account_get(&n).map_err(vault_err)?;
                     Ok(account_json(&cx.d.vault, &acct))
                 })
                 .await?;
@@ -458,13 +605,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("The plaintext of an account field (password, recovery codes, a secret label). Audited (vault_audit + vault-reveal event).")
             .arg("name", "string", "account name")
             .arg("field", "string", "password, or a secret label")
-            .returns("map"),
+            .returns("map")
+            .opts(&[("kind", "string", "secret kind")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.reveal", &v);
                 let name = a.req_str("name")?;
                 let field = a.str_or("field", "password");
-                let (info, value) = cx.d.vault.secret_get(Some(&name), None, &field).map_err(vault_err)?;
+                let kind = a.str("kind");
+                let (info, value) = cx
+                    .d
+                    .vault
+                    .secret_get(Some(&name), kind.as_deref(), &field)
+                    .map_err(vault_err)?;
                 cx.d.vault.mark_revealed(info.id).map_err(vault_err)?;
                 audit_reveal(&cx, &format!("kage://acct/{name}/secret/{field}"));
                 Ok(json!({"account": name, "field": field, "kind": info.kind, "value": String::from_utf8_lossy(&value)}))
@@ -547,29 +700,20 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("Edits OTP parameters directly: counter (rollback included), period, digits, algorithm, t0, kind, secret.")
             .arg("name", "string", "account name")
             .returns("map")
-            .opts(&[("counter", "int", ""), ("period", "int", ""), ("digits", "int", ""), ("algorithm", "string", ""), ("t0", "int", ""), ("kind", "string", ""), ("secret", "string", "base32"), ("label", "string", "")]),
+            .opts(&[("counter", "int", ""), ("period", "int", ""), ("digits", "int", ""), ("algorithm", "string", ""), ("t0", "int", ""), ("kind", "string", ""), ("secret", "string", "base32"), ("label", "string", "")])
+            .enum_values("kind", &["totp", "hotp", "steam"])
+            .enum_values("algorithm", &["SHA1", "SHA256", "SHA512"]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.otp_set", &v);
                 let name = a.req_str("name")?;
-                let mut err = None;
                 let spec = cx
                     .d
                     .vault
-                    .otp_set(&name, a.str("label").as_deref(), |s| {
-                        if let Err(e) = apply_otp_params(&a, s) {
-                            err = Some(e);
-                        }
-                        if let Some(sec) = a.str("secret")
-                            && let Some(k) = otp::base32_decode(&sec)
-                        {
-                            s.secret = k;
-                        }
+                    .otp_set_checked(&name, a.str("label").as_deref(), |s| {
+                        apply_otp_params(&a, s, true)
                     })
-                    .map_err(vault_err)?;
-                if let Some(e) = err {
-                    return Err(e);
-                }
+                    .map_err(vault_err)??;
                 Ok(json!({"kind": spec.kind.as_str(), "algorithm": spec.algorithm.as_str(), "digits": spec.digits, "period": spec.period, "t0": spec.t0, "counter": spec.counter}))
             })
         },
@@ -604,11 +748,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("account.recovery_next", &v);
                 let name = a.req_str("name")?;
                 let reveal = wants_reveal(&cx, &a)?;
-                let code = cx.d.vault.recovery_next(&name).map_err(vault_err)?;
+                let (label, code) = cx
+                    .d
+                    .vault
+                    .recovery_next_with_label(&name)
+                    .map_err(vault_err)?;
+                let reference = format!("secret:{name}/{label}");
                 if reveal && !cx.exec {
                     audit_reveal(&cx, &format!("kage://acct/{name}/recovery"));
                 }
-                Ok(secret_value(&cx, "recovery_code", "", code.as_bytes(), reveal))
+                Ok(secret_value(
+                    &cx,
+                    "recovery_code",
+                    &reference,
+                    code.as_bytes(),
+                    reveal,
+                ))
             })
         },
     );
@@ -638,15 +793,20 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("A secret: a Secret in scripts (usable without revealing), masked from Call unless `reveal` (audited).")
             .arg("label", "string", "label")
             .returns("any")
-            .opts(&[("account", "string", "account name"), ("reveal", "bool", "show the value (audited)")])
+            .opts(&[("account", "string", "account name"), ("kind", "string", "secret kind"), ("reveal", "bool", "show the value (audited)")])
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("secret.get", &v);
                 let label = a.req_str("label")?;
                 let account = a.str("account");
+                let kind = a.str("kind");
                 let reveal = wants_reveal(&cx, &a)?;
-                let (info, value) = cx.d.vault.secret_get(account.as_deref(), None, &label).map_err(vault_err)?;
+                let (info, value) = cx
+                    .d
+                    .vault
+                    .secret_get(account.as_deref(), kind.as_deref(), &label)
+                    .map_err(vault_err)?;
                 let reference = match &account {
                     Some(acc) => format!("secret:{acc}/{label}"),
                     None => format!("secret:{label}"),
@@ -679,13 +839,20 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("Deletes a secret.")
             .arg("label", "string", "label")
             .returns("map")
-            .opts(&[("account", "string", "account name")]),
+            .opts(&[
+                ("account", "string", "account name"),
+                ("kind", "string", "secret kind"),
+            ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("secret.rm", &v);
                 let label = a.req_str("label")?;
                 cx.d.vault
-                    .secret_rm(a.str("account").as_deref(), &label)
+                    .secret_rm_kind(
+                        a.str("account").as_deref(),
+                        a.str("kind").as_deref(),
+                        &label,
+                    )
                     .map_err(vault_err)?;
                 Ok(json!({"removed": label}))
             })
@@ -720,9 +887,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let resolved = cx
                     .d
                     .vault
-                    .resolve(kind, arg)
+                    .resolve_vault(kind, arg)
                     .ok_or_else(|| CallError::usage("ref: acct:… or secret:…"))?
-                    .map_err(CallError::not_found)?;
+                    .map_err(vault_err)?;
                 audit_reveal(&cx, &r);
                 Ok(json!({"value": resolved.value}))
             })
@@ -849,9 +1016,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .opts(&[("kind", "string", "totp, hotp, steam"), ("algorithm", "string", ""), ("digits", "int", ""), ("period", "int", ""), ("t0", "int", ""), ("counter", "int", ""), ("at", "int", "unix time")]),
         |_cx: Cx, v| async move {
             let a = Args::new("otp.code", &v);
-            let key = otp::base32_decode(&a.req_str("secret")?).ok_or_else(|| CallError::usage("secret is not base32"))?;
+            let key = otp::base32_decode(&a.req_str("secret")?)
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| CallError::usage("secret is not base32"))?;
             let mut spec = OtpSpec { secret: key, ..OtpSpec::default() };
-            apply_otp_params(&a, &mut spec)?;
+            apply_otp_params(&a, &mut spec, false)?;
+            if a.i64("counter")?.is_some() && a.str("kind").is_none() {
+                spec.kind = OtpKind::Hotp;
+            }
             let at = a.i64_or("at", now())?;
             let code = match spec.kind {
                 OtpKind::Totp => otp::totp(spec.algorithm, &spec.secret, at, spec.period, spec.t0, spec.digits),
@@ -924,7 +1096,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("passkey.ls", &v);
                 let list =
                     cx.d.vault
-                        .passkey_ls(a.str("account").as_deref(), a.str("rp").as_deref())
+                        .passkey_ls_meta(a.str("account").as_deref(), a.str("rp").as_deref())
                         .map_err(vault_err)?;
                 Ok(json!({"items": list.iter().map(passkey_summary).collect::<Vec<_>>()}))
             })
@@ -1131,6 +1303,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::persona::tests::TestEnv;
     use super::*;
 
     #[test]
@@ -1140,5 +1313,320 @@ mod tests {
         assert_eq!(p.notes.as_deref(), Some(""));
         assert_eq!(p.email.as_deref(), Some(""));
         assert_eq!(p.role, None);
+    }
+
+    #[test]
+    fn sanitize_profile_name_replaces_invalid_and_clamps() {
+        assert_eq!(
+            sanitize_profile_name("alice@target.com"),
+            "alice-target.com"
+        );
+        assert_eq!(sanitize_profile_name("ok_name-1.2"), "ok_name-1.2");
+        let long = "a".repeat(80);
+        assert_eq!(sanitize_profile_name(&long).len(), 64);
+    }
+
+    #[tokio::test]
+    async fn secret_get_rm_and_account_reveal_support_kind() {
+        let env = TestEnv::new("vault-kind");
+        env.call(
+            "secret.set",
+            json!({"label": "api", "value": "tok-val", "kind": "token"}),
+        )
+        .await
+        .unwrap();
+        env.call(
+            "secret.set",
+            json!({"label": "api", "value": "key-val", "kind": "api_key"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            env.call(
+                "secret.get",
+                json!({"label": "api", "kind": "token", "reveal": true})
+            )
+            .await
+            .unwrap(),
+            json!("tok-val")
+        );
+        assert_eq!(
+            env.call(
+                "secret.get",
+                json!({"label": "api", "kind": "api_key", "reveal": true})
+            )
+            .await
+            .unwrap(),
+            json!("key-val")
+        );
+        // Deleting one kind leaves the other kind intact.
+        env.call("secret.rm", json!({"label": "api", "kind": "token"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            env.call(
+                "secret.get",
+                json!({"label": "api", "kind": "api_key", "reveal": true})
+            )
+            .await
+            .unwrap(),
+            json!("key-val")
+        );
+        assert_eq!(
+            env.call("secret.get", json!({"label": "api", "kind": "token"}))
+                .await
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+
+        // Account-scoped duplicate labels across kinds resolved via account.reveal(kind).
+        env.call("account.new", json!({"name": "alice", "password": "pw1"}))
+            .await
+            .unwrap();
+        env.call(
+            "secret.set",
+            json!({"account": "alice", "label": "password", "kind": "token", "value": "tok-pw"}),
+        )
+        .await
+        .unwrap();
+        let r1 = env
+            .call(
+                "account.reveal",
+                json!({"name": "alice", "field": "password", "kind": "password"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1["value"], "pw1");
+        let r2 = env
+            .call(
+                "account.reveal",
+                json!({"name": "alice", "field": "password", "kind": "token"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2["value"], "tok-pw");
+    }
+
+    #[tokio::test]
+    async fn sealed_vault_without_key_exposes_metadata_and_maps_reveal_to_exit_9() {
+        let env = TestEnv::new("vault-sealed-meta");
+        env.call(
+            "account.new",
+            json!({"name": "alice", "password": "secret"}),
+        )
+        .await
+        .unwrap();
+        env.call(
+            "account.otp_add",
+            json!({"name": "alice", "secret": "JBSWY3DPEHPK3PXP"}),
+        )
+        .await
+        .unwrap();
+        env.call(
+            "passkey.new",
+            json!({"account": "alice", "rp": "example.com"}),
+        )
+        .await
+        .unwrap();
+        let key_file = env.d.vault.seal().expect("seal").expect("key file");
+        std::fs::remove_file(&key_file).expect("remove vault.key");
+        // Reopen sealed vault without key.
+        let sealed = Vault::open(&env.dir.join("_vault")).expect("open sealed");
+        let acct = sealed.account_get("alice").expect("acct");
+        let json_acct = account_json(&sealed, &acct);
+        assert_eq!(json_acct["otp"]["kind"], "totp");
+        assert_eq!(json_acct["passkeys"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            sealed.passkey_ls_meta(Some("alice"), None).unwrap().len(),
+            1
+        );
+        // vault.reveal on a sealed vault returns vault_sealed (exit 9), not not_found (exit 3).
+        let err = vault_err(
+            sealed
+                .resolve_vault("acct", "alice.password")
+                .expect("acct kind")
+                .unwrap_err(),
+        );
+        assert_eq!(err.code, "vault_sealed");
+        assert_eq!(err.exit, 9);
+    }
+
+    #[tokio::test]
+    async fn account_otp_set_rejects_bad_base32_and_enums_and_is_atomic() {
+        let env = TestEnv::new("vault-otp-set");
+        env.call("account.new", json!({"name": "alice"}))
+            .await
+            .unwrap();
+        env.call(
+            "account.otp_add",
+            json!({"name": "alice", "secret": "JBSWY3DPEHPK3PXP", "period": 30}),
+        )
+        .await
+        .unwrap();
+
+        // Invalid enum value rejected by FnDesc::enum_values.
+        let err = env
+            .call(
+                "account.otp_set",
+                json!({"name": "alice", "algorithm": "MD5"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "usage");
+
+        // Invalid base32 secret rejected AND earlier field changes (`period: 60`) rolled back.
+        let err = env
+            .call(
+                "account.otp_set",
+                json!({"name": "alice", "period": 60, "secret": "!!!invalid!!!"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "usage");
+        let spec = env.d.vault.otp_get("alice", None).unwrap();
+        assert_eq!(spec.period, 30, "partial mutation must be rolled back");
+    }
+
+    #[tokio::test]
+    async fn account_new_keeps_existing_profile_validates_upfront_and_rolls_back() {
+        let env = TestEnv::new("vault-account-new");
+        // Existing profile is stored on the Account.
+        let a1 = env
+            .call(
+                "account.new",
+                json!({"name": "alice", "profile": "existing-prof"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(a1["browser_profile"], "existing-prof");
+
+        // Duplicate account fails upfront.
+        let err = env
+            .call("account.new", json!({"name": "alice"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "exists");
+
+        // Negative gen_password fails upfront and leaves no account.
+        let err = env
+            .call("account.new", json!({"name": "bob", "gen_password": -5}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert!(env.d.vault.account_get("bob").is_err());
+
+        // Pre-existing profile colliding with sanitized name fails upfront before creating account.
+        env.d
+            .state
+            .conn()
+            .execute(
+                "INSERT INTO profiles(name,shardx_id,account,tag,headless,template,created) VALUES('carol-t.com','sx1','','profile-carol-t.com',1,'',1)",
+                [],
+            )
+            .unwrap();
+        let err = env
+            .call(
+                "account.new",
+                json!({"name": "carol@t.com", "profile": "new"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "exists");
+        assert!(env.d.vault.account_get("carol@t.com").is_err());
+
+        // mailbox: "new" links mail_boxes.account = name (using fumi token so no OAST network).
+        env.d
+            .vault
+            .secret_set(None, "tool", "fumi.token", b"tok", &json!({}))
+            .unwrap();
+        env.d.config.set("fumi.domain", "mail.test").unwrap();
+        let dave = env
+            .call("account.new", json!({"name": "dave", "mailbox": "new"}))
+            .await
+            .unwrap();
+        let bx = dave["mailbox"].as_str().unwrap();
+        assert!(!bx.is_empty());
+        let box_acct: String = env
+            .d
+            .state
+            .conn()
+            .query_row(
+                "SELECT account FROM mail_boxes WHERE id=?",
+                rusqlite::params![bx],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(box_acct, "dave");
+
+        // When profile="new" fails (deterministically triggered by blocking `_browser` with a file
+        // so the test does not depend on whether ShardX is installed on the host), BOTH the newly
+        // created mailbox and the account are rolled back.
+        let browser_dir = env.d.paths.data.join("_browser");
+        let _ = std::fs::remove_dir_all(&browser_dir);
+        std::fs::write(&browser_dir, b"block-profile-creation").unwrap();
+        let err = env
+            .call(
+                "account.new",
+                json!({"name": "eve@t.com", "mailbox": "new", "profile": "new"}),
+            )
+            .await
+            .unwrap_err();
+        assert_ne!(err.exit, 0);
+        assert!(env.d.vault.account_get("eve@t.com").is_err());
+        let leftover_boxes: i64 = env
+            .d
+            .state
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM mail_boxes WHERE account='eve@t.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover_boxes, 0);
+    }
+
+    #[tokio::test]
+    async fn recovery_next_emits_resolvable_secret_ref_and_otp_code_handles_counter() {
+        let env = TestEnv::new("vault-recovery-otp");
+        env.call("account.new", json!({"name": "alice"}))
+            .await
+            .unwrap();
+        env.call(
+            "account.recovery_add",
+            json!({"name": "alice", "codes": ["REC-1111", "REC-2222"]}),
+        )
+        .await
+        .unwrap();
+        let sec = env
+            .call_exec("account.recovery_next", json!({"name": "alice"}))
+            .await
+            .unwrap();
+        let reference = sec["$secret"]["ref"].as_str().unwrap();
+        assert_eq!(reference, "secret:alice/rc1");
+        let revealed = env
+            .call("vault.reveal", json!({"ref": reference}))
+            .await
+            .unwrap();
+        assert_eq!(revealed["value"], "REC-1111");
+
+        // otp.code defaults to HOTP when counter is provided without kind.
+        let hotp = env
+            .call(
+                "otp.code",
+                json!({"secret": "JBSWY3DPEHPK3PXP", "counter": 0}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hotp["code"], "282760");
+        // 1-char base32 input is rejected instead of hashing an empty key.
+        assert_eq!(
+            env.call("otp.code", json!({"secret": "A"}))
+                .await
+                .unwrap_err()
+                .code,
+            "usage"
+        );
     }
 }

@@ -35,6 +35,14 @@ use std::time::Duration;
 use super::h2tap::H2Spec;
 use super::hello::HelloSpec;
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The QUIC hello of `fp`, if it was captured over QUIC.
 fn quic_hello(fp: &ClientFingerprint) -> Option<HelloSpec> {
     HelloSpec::parse(&fp.quic.as_ref()?.raw_hello)
@@ -167,7 +175,7 @@ pub async fn fingerprinted_h2_send(
         .handshake::<_, bytes::Bytes>(io)
         .await
         .map_err(|e| crate::detect::map_h2_error(&e))?;
-    let driver = tokio::spawn(conn);
+    let _driver = AbortOnDrop(tokio::spawn(conn));
     let req = req.map(crate::forward::full_body);
     let resp = super::h2client::send_request(sender.clone(), req)
         .await
@@ -197,7 +205,6 @@ pub async fn fingerprinted_h2_send(
     }
     .await;
     drop(sender);
-    driver.abort();
     result
 }
 
@@ -275,12 +282,6 @@ pub async fn fingerprinted_h3_send(
         let (sender, driver) = kage_quic::h3::handshake(conn, &h3_spec)
             .await
             .map_err(|e| crate::ProxyError::UpstreamDial(format!("http/3: {e}")))?;
-        struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-        impl<T> Drop for AbortOnDrop<T> {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
-        }
         let _driver = AbortOnDrop(tokio::spawn(driver));
         let resp = sender
             .send(req.map(http_body_util::Full::new))
@@ -399,5 +400,56 @@ mod tests {
         for banned in ["connection", "keep-alive", "te", "upgrade"] {
             assert!(!names.iter().any(|n| n == banned), "{banned} in {names:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn fingerprinted_h2_send_aborts_driver_and_pipe_body_on_timeout() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            let mut conn = http2::server::handshake(server_io)
+                .await
+                .expect("h2 server handshake");
+            // Accept the request headers and intentionally hold the RecvStream without reading or
+            // issuing WINDOW_UPDATE so the client's >65535-byte pipe_body parks in poll_capacity.
+            let (_req, _respond) = conn
+                .accept()
+                .await
+                .expect("one request")
+                .expect("request ok");
+            // Once the client times out and drops `fingerprinted_h2_send`, AbortOnDrop must abort
+            // the driver task and close the underlying duplex so the server observes EOF promptly.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(res) = conn.accept().await {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+        });
+
+        let fp = ClientFingerprint {
+            id: String::new(),
+            raw_hello: vec![],
+            ja4: String::new(),
+            h2_spec: None,
+            akamai: String::new(),
+            quic: None,
+        };
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("http://a.test/upload")
+            .body(Bytes::from(vec![b'x'; 128 * 1024]))
+            .expect("request");
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(100),
+            fingerprinted_h2_send(Box::new(client_io), &fp, req, 1024),
+        )
+        .await;
+        assert!(timed_out.is_err(), "expected timeout while stalled");
+        server
+            .await
+            .expect("server join")
+            .expect("driver/socket must close promptly on cancellation");
     }
 }

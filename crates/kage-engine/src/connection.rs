@@ -122,6 +122,8 @@ pub struct ConnContext {
     /// Set for connections served by `Proxy::serve_tunnel`: how to dial the tunnel's target
     /// again through its front end.
     pub(crate) tunnel_dial: OnceLock<TunnelDial>,
+    /// Client TLS ClientHello SNI captured on a MITM tunnel, if non-empty.
+    pub(crate) client_sni: OnceLock<String>,
 }
 
 /// The client's ClientHello as captured on a MITM connection.
@@ -175,6 +177,7 @@ impl ConnContext {
             #[cfg(feature = "browser-fingerprint")]
             quic_dump: OnceLock::new(),
             tunnel_dial: OnceLock::new(),
+            client_sni: OnceLock::new(),
         }
     }
 

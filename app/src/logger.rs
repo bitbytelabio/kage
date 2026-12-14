@@ -24,7 +24,7 @@ use super::{
     grid::{self, Grid, GridRow},
     history::{
         filter,
-        table::{Col, HistoryPane, sender},
+        table::{Col, HistoryPane, ServerQuery, sender},
     },
     live::Row,
     preferences::{self, LoggerCapture, QueryPreset, ViewPrefs},
@@ -269,7 +269,7 @@ impl LoggerView {
                 }
             },
         ));
-        Self {
+        let mut view = Self {
             pane,
             search,
             search_debounce: Debounce::default(),
@@ -302,7 +302,13 @@ impl LoggerView {
             audit_task: None,
             error: None,
             _subscriptions: subscriptions,
-        }
+        };
+        view.apply_filter(cx);
+        view
+    }
+
+    pub(super) fn ready(&mut self, cx: &mut Context<Self>) {
+        self.pane.update(cx, |p, cx| p.retry_server(cx));
     }
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
@@ -324,13 +330,12 @@ impl LoggerView {
                     };
                     r.t > cleared && TOOLS.iter().zip(tools).any(|(t, on)| on && *t == origin)
                 });
-                let server = self.all_history.then(|| {
-                    (
-                        filter::combine(&origin_clause(&tools), &needle),
-                        TextOpts::default(),
-                        false,
-                        0,
-                    )
+                let server = self.all_history.then(|| ServerQuery {
+                    q: filter::combine(&origin_clause(&tools), &needle),
+                    opts: TextOpts::default(),
+                    scope_in: false,
+                    scope_rev: 0,
+                    since: (cleared > 0).then_some(cleared.saturating_add(1)),
                 });
                 self.pane.update(cx, |p, cx| {
                     p.set_filter(gate, cx);

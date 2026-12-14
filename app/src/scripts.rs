@@ -120,6 +120,27 @@ fn limit<T: std::str::FromStr>(text: &str, name: &str) -> Result<Option<T>, Stri
         .map_err(|_| format!("{name} must be a whole number"))
 }
 
+/// `job.start` arguments for a background script job; `0` omits `timeout`/`max_ops` so the
+/// daemon default applies instead of clamping to 1.
+fn job_start_args(
+    source: &str,
+    label: &str,
+    timeout: &str,
+    max_ops: &str,
+) -> Result<Value, String> {
+    let mut args = json!({"kind": "script", "source": source});
+    if !label.trim().is_empty() {
+        args["label"] = json!(label.trim());
+    }
+    if let Some(t) = limit::<u64>(timeout, "Timeout")?.filter(|&t| t > 0) {
+        args["timeout"] = json!(t);
+    }
+    if let Some(ops) = limit::<u64>(max_ops, "Max ops")?.filter(|&n| n > 0) {
+        args["max_ops"] = json!(ops);
+    }
+    Ok(args)
+}
+
 pub(super) struct ScriptsView {
     tab: usize,
     // Exec.
@@ -147,6 +168,7 @@ pub(super) struct ScriptsView {
     job: Option<i64>,
     job_detail: Entity<EditorState>,
     job_task: Option<Task<()>>,
+    start_job_task: Option<Task<()>>,
     // Snippets.
     snippets: Vec<SnippetRow>,
     snippet_table: Entity<TableState<Grid>>,
@@ -175,7 +197,9 @@ pub(super) struct ScriptsView {
     file_text: Entity<EditorState>,
     /// The editor holds a new file (Save writes `file_name`), not a preview.
     file_new: bool,
-    file_task: Option<Task<()>>,
+    files_list_task: Option<Task<()>>,
+    file_preview_task: Option<Task<()>>,
+    file_pick_task: Option<Task<()>>,
     // Hooks.
     hooks: Entity<HooksView>,
     task: Option<Task<()>>,
@@ -349,6 +373,7 @@ impl ScriptsView {
             job: None,
             job_detail: readonly("json", window, cx),
             job_task: None,
+            start_job_task: None,
             snippets: Vec::new(),
             snippet_table,
             snippet: None,
@@ -372,7 +397,9 @@ impl ScriptsView {
             file_name: field("users.txt", window, cx),
             file_text: readonly("text", window, cx),
             file_new: false,
-            file_task: None,
+            files_list_task: None,
+            file_preview_task: None,
+            file_pick_task: None,
             hooks: cx.new(|cx| HooksView::new(window, cx)),
             task: None,
             error: None,
@@ -391,6 +418,7 @@ impl ScriptsView {
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.exec_task = None;
         self.job_task = None;
+        self.start_job_task = None;
         self.snippet_task = None;
         self.ref_task = None;
         self.task = None;
@@ -410,7 +438,9 @@ impl ScriptsView {
         self.files.clear();
         self.file = None;
         self.file_new = false;
-        self.file_task = None;
+        self.files_list_task = None;
+        self.file_preview_task = None;
+        self.file_pick_task = None;
         self.file_text
             .update(cx, |e, cx| e.set_value("", window, cx));
         self.error = None;
@@ -692,14 +722,14 @@ impl ScriptsView {
     // ---- Files
 
     fn refresh_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.file_task = Some(shared::request(
+        self.files_list_task = Some(shared::request(
             window,
             cx,
             false,
             "file.ls",
             json!({}),
             |view: &mut Self, result: Result<Items<HostedFile>, String>, _, cx| {
-                view.file_task = None;
+                view.files_list_task = None;
                 match result {
                     Ok(list) => view.files = list.items,
                     Err(e) => view.error = Some(e),
@@ -713,14 +743,18 @@ impl ScriptsView {
         self.file = Some(name.clone());
         self.file_new = false;
         fill(&self.file_name, name.clone(), window, cx);
-        self.file_task = Some(shared::request(
+        let expected = name.clone();
+        self.file_preview_task = Some(shared::request(
             window,
             cx,
             false,
             "file.get",
             json!({"name": name, "limit": 200}),
-            |view: &mut Self, result: Result<Value, String>, window, cx| {
-                view.file_task = None;
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.file_preview_task = None;
+                if view.file.as_deref() != Some(expected.as_str()) {
+                    return;
+                }
                 let text = match result {
                     Ok(v) => {
                         let mut text: String = v["lines"]
@@ -748,6 +782,7 @@ impl ScriptsView {
     fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.file = None;
         self.file_new = true;
+        self.file_preview_task = None;
         fill(&self.file_name, "", window, cx);
         self.file_text
             .update(cx, |e, cx| e.set_value("", window, cx));
@@ -776,11 +811,15 @@ impl ScriptsView {
     }
 
     fn upload_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.file_task = Some(shared::pick_path(
+        self.file_pick_task = Some(shared::pick_path(
             window,
             cx,
             "Upload",
             |view: &mut Self, path, window, cx| {
+                view.file_pick_task = None;
+                let Some(path) = path else {
+                    return;
+                };
                 let task = shared::upload_hosted(window, cx, path, Self::file_saved);
                 view.file_done(task, cx);
             },
@@ -829,6 +868,7 @@ impl ScriptsView {
                     match result {
                         Ok(_) => {
                             view.file = None;
+                            view.file_preview_task = None;
                             view.file_text
                                 .update(cx, |e, cx| e.set_value("", window, cx));
                             view.refresh_files(window, cx);
@@ -958,37 +998,28 @@ impl ScriptsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut args = json!({"kind": "script", "source": source});
-        if !label.trim().is_empty() {
-            args["label"] = json!(label.trim());
-        }
-        match (
-            limit::<i64>(&self.job_timeout.read(cx).value(), "Timeout"),
-            limit::<u64>(&self.job_max_ops.read(cx).value(), "Max ops"),
+        let args = match job_start_args(
+            &source,
+            &label,
+            &self.job_timeout.read(cx).value(),
+            &self.job_max_ops.read(cx).value(),
         ) {
-            (Ok(t), Ok(ops)) => {
-                if let Some(t) = t {
-                    args["timeout"] = json!(t);
-                }
-                if let Some(ops) = ops {
-                    args["max_ops"] = json!(ops);
-                }
-            }
-            (Err(e), _) | (_, Err(e)) => {
+            Ok(args) => args,
+            Err(e) => {
                 self.error = Some(e);
                 cx.notify();
                 return;
             }
-        }
+        };
         self.error = None;
-        self.job_task = Some(shared::request(
+        self.start_job_task = Some(shared::request(
             window,
             cx,
             true,
             "job.start",
             args,
             |view: &mut Self, result: Result<Value, String>, window, cx| {
-                view.job_task = None;
+                view.start_job_task = None;
                 match result {
                     Ok(v) => {
                         view.job = v["job"]
@@ -1405,7 +1436,7 @@ impl ScriptsView {
     fn jobs_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = cx.theme();
         let size = window.viewport_size();
-        let busy = self.job_task.is_some() || self.task.is_some();
+        let busy = self.start_job_task.is_some() || self.task.is_some();
         let state = self
             .job
             .and_then(|id| self.jobs.iter().find(|j| j.id == id))
@@ -1637,7 +1668,7 @@ impl ScriptsView {
                     .child(
                         widgets::button("snippet-job", "Run as job", cx)
                             .ghost()
-                            .disabled(busy || self.job_task.is_some())
+                            .disabled(busy || self.start_job_task.is_some())
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.snippet_as_job(window, cx)),
                             ),
@@ -1935,5 +1966,22 @@ mod tests {
         assert_eq!(limit::<u64>(" ", "Max ops"), Ok(None));
         assert_eq!(limit::<u64>("500", "Max ops"), Ok(Some(500)));
         assert!(limit::<u32>("-1", "Timeout").is_err());
+    }
+
+    #[test]
+    fn job_start_args_rejects_negative_and_omits_zero_limits() {
+        assert!(job_start_args("1;", "", "-5", "").is_err());
+        assert!(job_start_args("1;", "", "", "-1").is_err());
+        let zero = job_start_args("1;", " demo ", "0", "0").expect("zero omits limits");
+        assert_eq!(zero["label"], "demo");
+        assert!(zero.get("timeout").is_none());
+        assert!(zero.get("max_ops").is_none());
+        let blank = job_start_args("1;", "  ", "", "").expect("blank omits limits");
+        assert!(blank.get("label").is_none());
+        assert!(blank.get("timeout").is_none());
+        assert!(blank.get("max_ops").is_none());
+        let set = job_start_args("1;", "", "120", "50000").expect("positive limits");
+        assert_eq!(set["timeout"], 120);
+        assert_eq!(set["max_ops"], 50_000);
     }
 }
