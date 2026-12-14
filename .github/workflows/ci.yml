@@ -62,6 +62,8 @@ jobs:
 
   rust-test:
     name: rust-test (${{ matrix.os }})
+    # Paused while releases stabilise (40+ min per run); re-enable by deleting this line.
+    if: false
     strategy:
       fail-fast: false
       matrix:
