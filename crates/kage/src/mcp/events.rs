@@ -108,7 +108,7 @@ pub(super) fn accepted(requested: &SubscriptionFilter) -> SubscriptionFilter {
 /// Resources an event changes, besides `kage://events`.
 fn changed(kind: &str, data: &Value) -> Vec<String> {
     match kind {
-        "job-progress" | "job-done" | "job-paused" | "job-resumed" => {
+        "job-started" | "job-progress" | "job-done" | "job-paused" | "job-resumed" => {
             let mut v = vec!["kage://jobs".to_owned()];
             if let Some(id) = data["job"].as_i64() {
                 v.push(format!("kage://job/{id}"));

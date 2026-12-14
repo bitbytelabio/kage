@@ -314,7 +314,9 @@ struct Dirty {
 impl Dirty {
     fn mark(&mut self, kind: &str) -> bool {
         match kind {
-            "job-progress" | "job-done" | "job-paused" | "job-resumed" => self.jobs = true,
+            "job-started" | "job-progress" | "job-done" | "job-paused" | "job-resumed" => {
+                self.jobs = true;
+            }
             "issue" | "issue-set" => self.issues = true,
             "scope-edit" => self.scope = true,
             _ => return false,
@@ -534,7 +536,7 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
     }
     let mut dirty = Dirty::default();
     let mut deadline: Option<Instant> = None;
-    // Starting a job emits no event, and a job without progress emits none either.
+    // A job without progress emits no event.
     let mut poll = tokio::time::interval_at(Instant::now() + JOB_POLL, JOB_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reconcile =

@@ -850,10 +850,9 @@ pub(super) fn start_crawl(
     };
     let spec = json!({"seeds": seeds.iter().map(Url::as_str).collect::<Vec<_>>(), "max_pages": max_pages, "browser": crawl.profile, "spa": spa});
     let job = jobs::Resume::or_new(resume, || {
-        cx.d.jobs.create(
-            &cx.d.state,
+        super::jobs::create_job(
+            cx,
             "crawl",
-            &cx.s.id,
             &a.str_or("label", ""),
             i64::try_from(max_pages).unwrap_or(0),
             &spec,

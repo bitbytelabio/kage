@@ -120,10 +120,9 @@ pub(crate) fn start_job(
     }
     let rate = Some(super::jobs::rps(cx, &a)?);
     let job = crate::jobs::Resume::or_new(resume, || {
-        cx.d.jobs.create(
-            &cx.d.state,
+        super::jobs::create_job(
+            cx,
             "sequencer",
-            &cx.s.id,
             &a.str_or("label", ""),
             count,
             &json!({"from": draft.parent, "url": draft.url, "count": count}),

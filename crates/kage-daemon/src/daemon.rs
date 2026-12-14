@@ -1206,6 +1206,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     tokio::spawn(pump(Arc::clone(&d)));
     tokio::spawn(housekeeping(Arc::clone(&d)));
     tokio::spawn(assist_loop(Arc::clone(&d)));
+    tokio::spawn(progress_loop(Arc::clone(&d)));
     tokio::spawn(signals(shutdown.clone()));
 
     // The control socket: same user only.
@@ -1450,7 +1451,6 @@ struct AssistTimers {
     oast: tokio::time::Instant,
     fumi: tokio::time::Instant,
     persona: tokio::time::Instant,
-    progress: tokio::time::Instant,
 }
 
 impl AssistTimers {
@@ -1460,7 +1460,6 @@ impl AssistTimers {
             oast: now,
             fumi: now,
             persona: now,
-            progress: now,
         }
     }
 }
@@ -1471,8 +1470,6 @@ async fn assist_loop(d: Arc<Daemon>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut timers = AssistTimers::new(tokio::time::Instant::now());
-    // Rows done per running job at the last progress event.
-    let mut progress: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     // The exchange count at the last automatic backup.
     let mut backed_up: Option<i32> = None;
     loop {
@@ -1553,14 +1550,44 @@ async fn assist_loop(d: Arc<Daemon>) {
                 tokio::task::spawn_blocking(move || crate::fns::persona::persist_dirty(&d2)).await;
             timers.persona = tokio::time::Instant::now();
         }
-        if timers.progress.elapsed() >= Duration::from_secs(5) {
-            let d2 = Arc::clone(&d);
-            let last = std::mem::take(&mut progress);
-            progress = tokio::task::spawn_blocking(move || job_progress(&d2, &last))
-                .await
-                .unwrap_or_default();
-            timers.progress = tokio::time::Instant::now();
+    }
+}
+
+/// How often running jobs' row counts are checked for `job-progress`.
+const PROGRESS_TICK: Duration = Duration::from_secs(1);
+/// The least time between two `job-progress` events of one job.
+const PROGRESS_EVERY: Duration = Duration::from_secs(2);
+
+/// Emits `job-progress` for running jobs, apart from [`assist_loop`] so slow OAST, mail or
+/// backup work never delays it.
+async fn progress_loop(d: Arc<Daemon>) {
+    let mut tick = tokio::time::interval(PROGRESS_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last = std::collections::HashMap::new();
+    loop {
+        tokio::select! {
+            () = d.shutdown.cancelled() => return,
+            _ = tick.tick() => {}
         }
+        let d2 = Arc::clone(&d);
+        let prev = std::mem::take(&mut last);
+        last = tokio::task::spawn_blocking(move || job_progress(&d2, &prev))
+            .await
+            .unwrap_or_default();
+    }
+}
+
+/// Whether a running job at `done` rows gets a `job-progress` at `now`: `last` is its rows
+/// and time at its previous event (none yet: any row is news); rows must have moved, at most
+/// one event per [`PROGRESS_EVERY`].
+fn progress_due(
+    last: Option<(i64, std::time::Instant)>,
+    done: i64,
+    now: std::time::Instant,
+) -> bool {
+    match last {
+        None => done != 0,
+        Some((was, at)) => was != done && now.duration_since(at) >= PROGRESS_EVERY,
     }
 }
 
@@ -1587,13 +1614,14 @@ async fn housekeeping(d: Arc<Daemon>) {
     }
 }
 
-/// Emits `job-progress` for each running job whose row count moved since `last`; returns the
-/// new counts.
+/// Emits `job-progress` for each running job whose row count moved since its event in `last`
+/// (see [`progress_due`]); returns each running job's rows and time at its latest event.
 fn job_progress(
     d: &Daemon,
-    last: &std::collections::HashMap<i64, i64>,
-) -> std::collections::HashMap<i64, i64> {
-    let mut now_done = std::collections::HashMap::new();
+    last: &std::collections::HashMap<i64, (i64, std::time::Instant)>,
+) -> std::collections::HashMap<i64, (i64, std::time::Instant)> {
+    let now = std::time::Instant::now();
+    let mut sent = std::collections::HashMap::new();
     for id in d.jobs.running() {
         let Ok(Some(j)) = crate::jobs::get(&d.state, id) else {
             continue;
@@ -1604,10 +1632,14 @@ fn job_progress(
         }
         let done = j["done"].as_i64().unwrap_or(0);
         let planned = j["planned"].as_i64().unwrap_or(0);
-        now_done.insert(id, done);
-        if last.get(&id).copied().unwrap_or(0) == done {
+        let prev = last.get(&id).copied();
+        if !progress_due(prev, done, now) {
+            if let Some(p) = prev {
+                sent.insert(id, p);
+            }
             continue;
         }
+        sent.insert(id, (done, now));
         let pct = if planned > 0 {
             format!(" ({}%)", done * 100 / planned)
         } else {
@@ -1623,7 +1655,7 @@ fn job_progress(
             json!({"job": id, "kind": j["kind"], "done": done, "planned": planned}),
         );
     }
-    now_done
+    sent
 }
 
 #[cfg(test)]
@@ -1752,6 +1784,19 @@ mod tests {
         assert!(!paths.socket.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_is_due_on_first_rows_then_throttled() {
+        use std::time::Duration;
+
+        use super::{PROGRESS_EVERY, progress_due};
+        let t = std::time::Instant::now();
+        assert!(!progress_due(None, 0, t));
+        assert!(progress_due(None, 3, t));
+        assert!(!progress_due(Some((3, t)), 3, t + Duration::from_secs(9)));
+        assert!(!progress_due(Some((3, t)), 5, t + Duration::from_secs(1)));
+        assert!(progress_due(Some((3, t)), 5, t + PROGRESS_EVERY));
     }
 
     #[tokio::test(start_paused = true)]

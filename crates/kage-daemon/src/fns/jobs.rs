@@ -102,6 +102,28 @@ fn pool_observer(
     })
 }
 
+/// Registers job `kind` of this session ([`jobs::Jobs::create`]) and announces it with
+/// `job-started` before its worker runs, so the event precedes its `job-progress`/`job-done`.
+pub(super) fn create_job(
+    cx: &Cx,
+    kind: &str,
+    label: &str,
+    planned: i64,
+    spec: &Value,
+    pool: &str,
+) -> Result<(i64, Live), CallError> {
+    let (id, live) =
+        cx.d.jobs
+            .create(&cx.d.state, kind, &cx.s.id, label, planned, spec, pool)?;
+    cx.d.events.emit(
+        "job-started",
+        &cx.s.id,
+        &format!("kage://job/{id} {kind} started"),
+        json!({"job": id, "kind": kind, "planned": planned}),
+    );
+    Ok((id, live))
+}
+
 /// Ends a job with a `job` event summarising its rows.
 pub(super) fn finish(d: &Daemon, id: i64, session: &str, state: &str, error: &str, result: Value) {
     let (final_state, _done) = d.jobs.finish(&d.state, id, state, error, &result);
@@ -214,10 +236,9 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
     let cap = max.saturating_mul(1 + redirects.as_ref().map_or(0, |r| i64::from(r.max)));
     let spec = json!({"from": draft.parent, "endpoint": endpoint, "attack": attack, "requests": combos.len(), "max_requests": max});
     let job = Resume::or_new(resume, || {
-        cx.d.jobs.create(
-            &cx.d.state,
+        create_job(
+            cx,
             "intruder",
-            &cx.s.id,
             &a.str_or("label", ""),
             planned,
             &spec,
@@ -746,10 +767,9 @@ async fn start_ws_intruder(cx: &Cx, v: &Value, resume: Option<Resume>) -> Result
     let planned = tuples.len() as i64;
     let spec = json!({"url": url, "from": parent, "attack": attack, "requests": tuples.len(), "max_requests": max});
     let job = Resume::or_new(resume, || {
-        cx.d.jobs.create(
-            &cx.d.state,
+        create_job(
+            cx,
             "ws_intruder",
-            &cx.s.id,
             &a.str_or("label", ""),
             planned,
             &spec,
@@ -1392,10 +1412,9 @@ fn start_scan(
             .any(|c| ["dom-xss", "dom-redirect", "postmessage"].contains(&c.name.as_str()));
     let rate = rps(cx, a)?;
     let job = Resume::or_new(resume, || {
-        cx.d.jobs.create(
-            &cx.d.state,
+        create_job(
+            cx,
             "scan",
-            &cx.s.id,
             &a.str_or("label", ""),
             planned,
             &spec,
@@ -1551,10 +1570,9 @@ fn start_script(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, 
     let src = a
         .req_str("source")
         .map_err(|e| e.with_hint("kage job start script --source @file.rhai"))?;
-    let (id, live) = cx.d.jobs.create(
-        &cx.d.state,
+    let (id, live) = create_job(
+        cx,
         "script",
-        &cx.s.id,
         &a.str_or("label", ""),
         0,
         &json!({"bytes": src.len()}),
@@ -1845,10 +1863,9 @@ fn start_authz(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, C
     }
     let planned = (ids.len() * who.len()) as i64;
     let job = Resume::or_new(resume, || {
-        cx.d.jobs.create(
-            &cx.d.state,
+        create_job(
+            cx,
             "authz",
-            &cx.s.id,
             &a.str_or("label", ""),
             planned,
             &json!({"targets": ids.len(), "identities": who}),
@@ -1935,10 +1952,9 @@ fn start_authz_live(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Val
     let rate = rps(cx, a)?;
     let spec = json!({"identities": who, "filter": {"host": filter.hosts, "methods": filter.methods, "q": q, "include_static": filter.include_static}});
     let job = Resume::or_new(resume, || {
-        cx.d.jobs.create(
-            &cx.d.state,
+        create_job(
+            cx,
             "authz_live",
-            &cx.s.id,
             &a.str_or("label", ""),
             0,
             &spec,
@@ -3462,6 +3478,45 @@ pub(super) mod tests {
             "{finished}"
         );
         assert_eq!(jobs::ranked(&td.d.state, id).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn job_started_precedes_job_done() {
+        let td = TestDaemon::new("scan-started");
+        let ex1 = td.record_exchange("GET", "https://api.test/a", kage_proxy::origin::PROXY);
+        let ex2 = td.record_exchange("GET", "https://api.test/b", kage_proxy::origin::PROXY);
+        td.set_budget("0");
+        let v = json!({"ids": [&ex1, &ex2], "source": "fn check(ex) { http.send(#{url: ex.url}); [] }"});
+        let a = Args::new("job.start", &v);
+        let checks = check_scripts(&td.cx, &a, "low").expect("checks");
+        let started = start_scan(
+            &td.cx,
+            &a,
+            vec![ex1, ex2],
+            vec!["https://api.test".into(), "https://api.test".into()],
+            checks,
+            Confidence::Firm,
+            None,
+            None,
+        )
+        .expect("start_scan");
+        let id = job_id(started["job"].as_str().unwrap()).unwrap();
+        td.wait_job(id).await;
+        let events = td.cx.d.traffic.events_after(0, 200).expect("events");
+        let started_at = events
+            .iter()
+            .position(|e| {
+                e.kind == "job-started" && e.line.contains(&format!("kage://job/{id} scan started"))
+            })
+            .expect("job-started event");
+        let done_at = events
+            .iter()
+            .position(|e| e.kind == "job-done" && e.line.contains(&format!("kage://job/{id} ")))
+            .expect("job-done event");
+        assert!(
+            started_at < done_at,
+            "job-started must come before job-done: {started_at} vs {done_at}"
+        );
     }
 
     #[tokio::test]
