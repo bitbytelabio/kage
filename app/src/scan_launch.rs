@@ -48,7 +48,10 @@ const HELP_CUSTOM: widgets::Help = widgets::Help {
     text: &["Run your own Rhai checks instead of the built-in ones."],
     terms: &[
         ("None", "use built-in checks"),
-        ("File or folder", "a .rhai file or a folder of them, inside the project"),
+        (
+            "File or folder",
+            "a .rhai file or a folder of them, inside the project",
+        ),
         ("Inline source", "a check written here: fn check(ex) { … }"),
     ],
     example: None,
@@ -66,8 +69,14 @@ const HELP_STRENGTH: widgets::Help = widgets::Help {
     title: "Strength and threshold",
     text: &["Default uses the project's scan policy (Settings)."],
     terms: &[
-        ("Strength", "how many payloads each check sends: low is fast and quiet, high is thorough and noisy (policy default: medium)"),
-        ("Threshold", "least confidence a finding needs to be filed: tentative files everything, certain only confirmed issues (policy default: tentative)"),
+        (
+            "Strength",
+            "how many payloads each check sends: low is fast and quiet, high is thorough and noisy (policy default: medium)",
+        ),
+        (
+            "Threshold",
+            "least confidence a finding needs to be filed: tentative files everything, certain only confirmed issues (policy default: tentative)",
+        ),
     ],
     example: None,
 };
@@ -75,8 +84,14 @@ const HELP_SEND_AS: widgets::Help = widgets::Help {
     title: "Send as",
     text: &[],
     terms: &[
-        ("Persona", "replays requests with that persona's session (cookies, headers) instead of the captured ones; No persona keeps them as captured"),
-        ("Browser profile", "the browser DOM checks run in; None skips DOM checks"),
+        (
+            "Persona",
+            "replays requests with that persona's session (cookies, headers) instead of the captured ones; No persona keeps them as captured",
+        ),
+        (
+            "Browser profile",
+            "the browser DOM checks run in; None skips DOM checks",
+        ),
     ],
     example: None,
 };
@@ -84,8 +99,14 @@ const HELP_RATE: widgets::Help = widgets::Help {
     title: "Rate and label",
     text: &[],
     terms: &[
-        ("RPS", "most requests per second this scan sends; blank = no extra limit"),
-        ("Pool", "resource pool sharing concurrency and throttling with other jobs; blank = default"),
+        (
+            "RPS",
+            "most requests per second this scan sends; blank = no extra limit",
+        ),
+        (
+            "Pool",
+            "resource pool sharing concurrency and throttling with other jobs; blank = default",
+        ),
         ("Label", "a name for this scan on the Dashboard"),
     ],
     example: None,
