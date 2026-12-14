@@ -87,6 +87,8 @@ mod shared;
 mod shell;
 #[path = "sitemap.rs"]
 mod sitemap;
+#[path = "tab_strip.rs"]
+mod tab_strip;
 #[path = "theme.rs"]
 mod theme;
 #[path = "tool_window.rs"]
@@ -121,6 +123,7 @@ use gpui::{
         command::{Command, CommandItem, CommandState},
         h_flex,
         input::{Input, InputEvent, InputState},
+        table::{TableEvent, TableState},
         tooltip::Tooltip,
         v_flex,
     },
@@ -266,6 +269,18 @@ struct Desktop {
     scope: Option<ScopeInfo>,
     task: TaskRef,
     task_detail: Option<Value>,
+    /// Summary › Result shows the job result's JSON instead of its fields.
+    job_result_raw: bool,
+    /// Dashboard › Audit items of the selected scan job: its rows (`job.rows`, read
+    /// incrementally after `audit_after`), the items they make, the two tables, and the
+    /// picked item's exchange.
+    audit_rows: Vec<shared::JobRow>,
+    audit_after: Option<i64>,
+    audit_list: Vec<dashboard::AuditItem>,
+    audit_items: Entity<TableState<grid::Grid>>,
+    audit_checks: Entity<TableState<grid::Grid>>,
+    audit_selected: Option<String>,
+    audit_task: Option<Task<()>>,
     dash_tab: DashTab,
     task_filter: Entity<InputState>,
     /// Index into the Dashboard's job state filter.
@@ -646,6 +661,44 @@ impl Desktop {
                 }
             },
         ));
+        let audit_items = grid::state(
+            grid::Grid::new(&[
+                ("#", 48.),
+                ("Host", 180.),
+                ("Path", 320.),
+                ("Checks", 70.),
+                ("Issues", 70.),
+                ("Errors", 70.),
+                ("Time (ms)", 90.),
+                ("Status", 110.),
+            ]),
+            window,
+            cx,
+        );
+        let audit_checks = grid::state(
+            grid::Grid::new(&[
+                ("Check", 220.),
+                ("Issues", 70.),
+                ("Error", 360.),
+                ("Time (ms)", 90.),
+                ("Status", 80.),
+            ]),
+            window,
+            cx,
+        );
+        tool_events.push(cx.subscribe(
+            &audit_items,
+            |app: &mut Self, table, e: &TableEvent, cx| {
+                if let TableEvent::SelectRow(row) = e
+                    && let Some(ix) = table.read(cx).delegate().key(*row)
+                    && let Some(item) = app.audit_list.get(ix)
+                {
+                    app.audit_selected = Some(item.x.clone());
+                    app.refill_audit_checks(cx);
+                    cx.notify();
+                }
+            },
+        ));
         let scope_rule = field("Rule: host, *.suffix, CIDR or URL prefix", window, cx);
         let scope_test = field("https://host/path to test", window, cx);
         tool_events.push(cx.subscribe_in(
@@ -680,6 +733,14 @@ impl Desktop {
             scope: None,
             task: TaskRef::default(),
             task_detail: None,
+            job_result_raw: false,
+            audit_rows: Vec::new(),
+            audit_after: None,
+            audit_list: Vec::new(),
+            audit_items,
+            audit_checks,
+            audit_selected: None,
+            audit_task: None,
             dash_tab: DashTab::default(),
             task_filter,
             task_state: 0,
@@ -812,6 +873,7 @@ impl Desktop {
         // Detached Repeater tabs go to the main Repeater first: one write saves them all.
         self.close_detached(cx);
         self.views.flush_repeater(cx);
+        self.views.flush_intruder(cx);
         self.connection.generation += 1;
         let api = self.api.take();
         self.sync_shared(cx);
@@ -1171,6 +1233,7 @@ impl Desktop {
         self.dash_tab = DashTab::Summary;
         self.job_op = None;
         self.task_detail = None;
+        self.clear_audit(cx);
         self.issue = None;
         self.issue_detail = None;
         self.issue_tab = IssueTab::Advisory;
@@ -1363,6 +1426,7 @@ impl Desktop {
             self.task = task;
             self.dash_tab = DashTab::Summary;
             self.task_detail = None;
+            self.clear_audit(cx);
         }
         self.load_task(cx);
         cx.notify();
@@ -1384,7 +1448,13 @@ impl Desktop {
                     return;
                 }
                 match result {
-                    Ok(detail) => app.task_detail = Some(detail),
+                    Ok(detail) => {
+                        // A scan's rows follow every change of the job.
+                        if detail["kind"] == "scan" {
+                            app.load_audit_rows(cx);
+                        }
+                        app.task_detail = Some(detail);
+                    }
                     Err(e) => app.connection.events.push(
                         Level::Error,
                         "connection",

@@ -21,7 +21,13 @@ use crate::util::{now, proxy_err};
 /// Largest `--image` file.
 const MAX_IMAGE: u64 = 4 << 20;
 
+/// The 2Captcha key: `captcha.api_key` in the global config, else the vault secret
+/// `2captcha.api_key`, else `KAGE_2CAPTCHA_KEY`.
 fn api_key(d: &Daemon) -> Option<String> {
+    let set = d.config.get().captcha.api_key.trim().to_owned();
+    if !set.is_empty() {
+        return Some(set);
+    }
     d.vault
         .secret_get(None, None, "2captcha.api_key")
         .ok()
@@ -216,7 +222,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("captcha.solve", Effect::Sends)
-            .doc("Solves a captcha with 2Captcha (key: secret 2captcha.api_key). Token captchas: --type/--sitekey/--url, or detected from --from (exchange) or --profile (live page; --inject puts the token into the page's form). Image captchas: --image FILE|base64 with --kind normal|text|grid|coordinates|rotate|boundingbox|drawaround|audio. Counted per day against config captcha.cap (exit 7 beyond).")
+            .doc("Solves a captcha with 2Captcha (key: config captcha.api_key, secret 2captcha.api_key or KAGE_2CAPTCHA_KEY). Token captchas: --type/--sitekey/--url, or detected from --from (exchange) or --profile (live page; --inject puts the token into the page's form). Image captchas: --image FILE|base64 with --kind normal|text|grid|coordinates|rotate|boundingbox|drawaround|audio. Counted per day against config captcha.cap (exit 7 beyond).")
             .returns("map")
             .opts(&[
                 ("type", "string", "recaptcha, recaptcha-v3, turnstile, funcaptcha, geetest, mtcaptcha, friendly, yandex"),
@@ -315,7 +321,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .map_err(|e| CallError::runtime(e.to_string()))?
                     .ok_or_else(|| {
                         CallError::new("captcha_unconfigured", "no 2Captcha API key", 2)
-                            .with_hint("kage secret set 2captcha.api_key KEY")
+                            .with_hint("kage config set captcha.api_key KEY --layer global (or kage secret set 2captcha.api_key KEY)")
                     })?
             };
             // Pin operator infrastructure BEFORE reserving a solve slot or spending budget.
@@ -407,7 +413,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .map_err(|e| CallError::runtime(e.to_string()))?
                 .ok_or_else(|| {
                     CallError::new("captcha_unconfigured", "no 2Captcha API key", 2)
-                        .with_hint("kage secret set 2captcha.api_key KEY")
+                        .with_hint("kage config set captcha.api_key KEY --layer global (or kage secret set 2captcha.api_key KEY)")
                 })?;
             let client = two_captcha(&cx, &key).await?;
             super::http::spend_async(&cx, 1).await?;

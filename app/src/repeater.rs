@@ -5,19 +5,18 @@
 
 use std::{
     collections::HashSet,
-    io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, LazyLock, Mutex},
 };
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
+        ActiveTheme, Disableable, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         h_flex, h_resizable,
         input::{InputEvent, InputState},
-        menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         resizable_panel,
         tooltip::Tooltip,
         v_flex,
@@ -27,7 +26,6 @@ use gpui::{
 };
 use kage_http::msg;
 use kage_query::url::hostname;
-use kage_rpc::paths::{create_dir_0700, write_atomic_0600};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,8 +40,9 @@ use super::{
     message::{Message, MessageView, Part, raw_text},
     preferences::Tool,
     shared::{self, Debounce, Handoff, RepeaterTab, SendOptions, SentSummary, Shared, ToolEvent},
+    tab_strip::{self, Chip, Close, GroupMeta, Rename, RenameTarget, TabHost, TabLike},
     websocket::WsHandoff,
-    widgets::{self, HIGHLIGHTS},
+    widgets,
     ws_repeater::{WsForm, WsRepeater},
 };
 
@@ -91,6 +90,9 @@ struct SavedTabs {
     next: u64,
     #[serde(default)]
     tabs: Vec<SavedTab>,
+    /// The tab groups' colours and folds.
+    #[serde(default)]
+    groups: Vec<GroupMeta>,
 }
 
 /// A tab of any kind, as saved with the project or moved to another window.
@@ -111,61 +113,10 @@ pub(super) struct Named<T> {
     color: String,
     #[serde(default)]
     group: String,
+    #[serde(default)]
+    pinned: bool,
     #[serde(flatten)]
     form: T,
-}
-
-/// Reads a tabs file; another version is an error.
-fn parse_tabs(bytes: &[u8]) -> Result<SavedTabs, String> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    match value.get("version").and_then(Value::as_u64) {
-        Some(TABS_VERSION) => serde_json::from_value(value).map_err(|e| e.to_string()),
-        Some(v) => Err(format!("unknown version {v}")),
-        None => Err("no version".into()),
-    }
-}
-
-/// The tabs saved at `path`; `None` when nothing was saved yet.
-fn read_tabs(path: &Path) -> Result<Option<SavedTabs>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => parse_tabs(&bytes).map(Some),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-/// Writes snapshot `generation` of the tabs to `path`; `written` holds the last generation
-/// written, so a writer that ran late never replaces a newer snapshot.
-fn write_tabs(
-    path: &Path,
-    tabs: &SavedTabs,
-    generation: u64,
-    written: &Mutex<u64>,
-) -> Result<(), String> {
-    let mut last = written
-        .lock()
-        .map_err(|_| "an earlier save of the tabs failed".to_owned())?;
-    if generation <= *last {
-        return Ok(());
-    }
-    let bytes = serde_json::to_vec_pretty(tabs).map_err(|e| e.to_string())?;
-    if let Some(dir) = path.parent() {
-        create_dir_0700(dir).map_err(|e| e.to_string())?;
-    }
-    write_atomic_0600(path, &bytes).map_err(|e| e.to_string())?;
-    *last = generation;
-    Ok(())
-}
-
-/// `wanted`, or `wanted (2)`, `wanted (3)`, … when `taken` has it.
-fn unique_name(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
-    if !taken(wanted) {
-        return wanted.to_owned();
-    }
-    (2..)
-        .map(|n| format!("{wanted} ({n})"))
-        .find(|name| !taken(name))
-        .unwrap_or_default()
 }
 
 /// The number a tab name ends with (`"7"`, `"WS 7"`): new tabs are numbered past it.
@@ -565,9 +516,29 @@ struct Tab {
     color: String,
     /// The tab group, `""` for none; a group's tabs sit together in the strip.
     group: String,
+    /// Pinned tabs sit first in the strip, compact and without a close button.
+    pinned: bool,
     body: Body,
     /// Saves the tabs when a client tab's form changes.
     _edited: Option<Subscription>,
+}
+
+impl TabLike for Tab {
+    fn key(&self) -> usize {
+        self.key
+    }
+    fn group(&self) -> &str {
+        &self.group
+    }
+    fn set_group(&mut self, g: String) {
+        self.group = g;
+    }
+    fn pinned(&self) -> bool {
+        self.pinned
+    }
+    fn set_pinned(&mut self, p: bool) {
+        self.pinned = p;
+    }
 }
 
 enum Body {
@@ -633,6 +604,7 @@ impl HttpTab {
             opts: self.opts.clone(),
             source: self.source.clone(),
             group: String::new(),
+            pinned: false,
         }
     }
 }
@@ -644,48 +616,19 @@ fn saved_tab(tab: &Tab, cx: &App) -> SavedTab {
             name: tab.name.clone(),
             color: tab.color.clone(),
             group: tab.group.clone(),
+            pinned: tab.pinned,
             form,
         }
     }
     match &tab.body {
         Body::Http(http) => SavedTab::Http(RepeaterTab {
             group: tab.group.clone(),
+            pinned: tab.pinned,
             ..http.state(&tab.name, &tab.color, cx)
         }),
         Body::Ws(ws) => SavedTab::Ws(named(tab, ws.read(cx).form(cx))),
         Body::Grpc(c) => SavedTab::Grpc(named(tab, c.read(cx).form(cx))),
         Body::Graphql(c) => SavedTab::Graphql(named(tab, c.read(cx).form(cx))),
-    }
-}
-
-/// The tab whose name (or, with `group`, new group name) is being edited.
-struct Rename {
-    key: usize,
-    input: Entity<InputState>,
-    group: bool,
-    _subscription: Subscription,
-}
-
-/// A Repeater tab being dragged to a new place in the strip.
-#[derive(Clone)]
-struct DraggedTab {
-    key: usize,
-    name: SharedString,
-}
-
-/// What follows the pointer while a tab is dragged.
-struct DragLabel(SharedString);
-
-impl Render for DragLabel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_1()
-            .rounded(px(6.))
-            .bg(cx.theme().secondary)
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(self.0.clone())
     }
 }
 
@@ -712,57 +655,6 @@ struct GroupItem {
 #[serde(default)]
 struct GroupSent {
     items: Vec<GroupItem>,
-}
-
-/// `tabs` reordered so each group's tabs are contiguous, at its first tab's place; ungrouped
-/// tabs keep their order. Returns the new order as indexes into `groups`.
-fn grouped_order(groups: &[&str]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..groups.len()).collect();
-    let first = |i: usize| {
-        if groups[i].is_empty() {
-            i
-        } else {
-            groups.iter().position(|g| *g == groups[i]).unwrap_or(i)
-        }
-    };
-    order.sort_by_key(|&i| (first(i), i));
-    order
-}
-
-/// Reorders `groups` when moving tab `ix` one place left (`step < 0`) or right (`step > 0`),
-/// keeping every group's tabs contiguous: moving inside a group (or between two ungrouped tabs)
-/// swaps the pair; crossing a group boundary swaps the two adjacent contiguous group units.
-fn move_tab_order(groups: &[&str], ix: usize, step: isize) -> Option<Vec<usize>> {
-    if step == 0 || ix >= groups.len() {
-        return None;
-    }
-    let dir = step.signum();
-    let to = ix.checked_add_signed(dir).filter(|&j| j < groups.len())?;
-    let mut order: Vec<usize> = (0..groups.len()).collect();
-    if groups[ix] == groups[to] {
-        order.swap(ix, to);
-        return Some(order);
-    }
-    let unit = |i: usize| {
-        if groups[i].is_empty() {
-            return i..i + 1;
-        }
-        let mut start = i;
-        while start > 0 && groups[start - 1] == groups[i] {
-            start -= 1;
-        }
-        let mut end = i + 1;
-        while end < groups.len() && groups[end] == groups[i] {
-            end += 1;
-        }
-        start..end
-    };
-    let a = unit(ix);
-    let b = unit(to);
-    let (left, right) = if a.start < b.start { (a, b) } else { (b, a) };
-    debug_assert_eq!(left.end, right.start);
-    order[left.start..right.end].rotate_left(left.len());
-    Some(order)
 }
 
 pub(super) struct RepeaterView {
@@ -796,8 +688,8 @@ pub(super) struct RepeaterView {
     /// Tabs of Repeater windows closed with no window to show them in (quit, project
     /// switch): saved after the shown tabs.
     adopted: Vec<SavedTab>,
-    /// Groups whose tabs the strip hides.
-    collapsed: HashSet<String>,
+    /// The tab groups' colours and folds.
+    groups: Vec<GroupMeta>,
     group_mode: usize,
     group_task: Option<Task<()>>,
     group_error: Option<String>,
@@ -827,7 +719,7 @@ impl RepeaterView {
             written: Arc::new(Mutex::new(0)),
             notice: None,
             adopted: Vec::new(),
-            collapsed: HashSet::new(),
+            groups: Vec::new(),
             group_mode: 0,
             group_task: None,
             group_error: None,
@@ -867,7 +759,7 @@ impl RepeaterView {
         self.file = None;
         self.load_task = None;
         self.notice = None;
-        self.collapsed.clear();
+        self.groups.clear();
         self.group_task = None;
         self.group_error = None;
         cx.notify();
@@ -895,7 +787,9 @@ impl RepeaterView {
             return;
         }
         let read = path.clone();
-        let job = shared.runtime.spawn_blocking(move || read_tabs(&read));
+        let job = shared
+            .runtime
+            .spawn_blocking(move || tab_strip::read_versioned::<SavedTabs>(&read, TABS_VERSION));
         self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update_in(cx, |view, window, cx| {
@@ -923,6 +817,7 @@ impl RepeaterView {
     fn restore(&mut self, saved: SavedTabs, window: &mut Window, cx: &mut Context<Self>) {
         let opened = self.tabs.len();
         let active = self.active;
+        self.groups = saved.groups;
         for tab in saved.tabs {
             self.restore_tab(tab, window, cx);
         }
@@ -946,16 +841,18 @@ impl RepeaterView {
                 name,
                 color,
                 group,
+                pinned,
                 form,
             }) => {
                 let ws = cx.new(|cx| WsRepeater::restored(form, window, cx));
                 let ix = self.push_tab(name, color, Body::Ws(ws), window, cx);
-                self.tabs[ix].group = group;
+                (self.tabs[ix].group, self.tabs[ix].pinned) = (group, pinned);
             }
             SavedTab::Grpc(Named {
                 name,
                 color,
                 group,
+                pinned,
                 form,
             }) => {
                 let client = cx.new(|cx| {
@@ -964,12 +861,13 @@ impl RepeaterView {
                     client
                 });
                 let ix = self.push_tab(name, color, Body::Grpc(client), window, cx);
-                self.tabs[ix].group = group;
+                (self.tabs[ix].group, self.tabs[ix].pinned) = (group, pinned);
             }
             SavedTab::Graphql(Named {
                 name,
                 color,
                 group,
+                pinned,
                 form,
             }) => {
                 let client = cx.new(|cx| {
@@ -978,7 +876,7 @@ impl RepeaterView {
                     client
                 });
                 let ix = self.push_tab(name, color, Body::Graphql(client), window, cx);
-                self.tabs[ix].group = group;
+                (self.tabs[ix].group, self.tabs[ix].pinned) = (group, pinned);
             }
         }
     }
@@ -999,7 +897,7 @@ impl RepeaterView {
             window,
             cx,
         );
-        self.tabs[ix].group = state.group;
+        (self.tabs[ix].group, self.tabs[ix].pinned) = (state.group, state.pinned);
         if let Some(Tab {
             body: Body::Http(tab),
             ..
@@ -1202,13 +1100,14 @@ impl RepeaterView {
             Body::Grpc(e) => watch(e, window, cx),
             Body::Graphql(e) => watch(e, window, cx),
         };
-        let name = unique_name(&name, |n| self.tabs.iter().any(|t| t.name == n));
+        let name = tab_strip::unique_name(&name, |n| self.tabs.iter().any(|t| t.name == n));
         self.next = self.next.max(number_after(&name));
         self.tabs.push(Tab {
             key: self.next_key,
             name,
             color,
             group: String::new(),
+            pinned: false,
             body,
             _edited: edited,
         });
@@ -1340,14 +1239,12 @@ impl RepeaterView {
         }
     }
 
-    fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_tab_at(self.active, window, cx);
-    }
-
     fn close_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
             let tab = self.tabs.remove(ix);
-            if self.renaming.as_ref().is_some_and(|r| r.key == tab.key) {
+            if self.renaming.as_ref().is_some_and(|r| {
+                matches!(r.target, RenameTarget::Tab(k) | RenameTarget::NewGroup(k) if k == tab.key)
+            }) {
                 self.renaming = None;
             }
             if self.active > ix {
@@ -1362,22 +1259,25 @@ impl RepeaterView {
     /// Moves tab `ix` one place left (`-1`) or right (`1`), moving whole groups across group
     /// boundaries; the shown tab stays shown.
     fn move_by(&mut self, ix: usize, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let order = {
-            let groups: Vec<&str> = self.tabs.iter().map(|t| t.group.as_str()).collect();
-            move_tab_order(&groups, ix, step)
-        };
-        let Some(order) = order else {
-            return;
-        };
-        let active = self.tabs.get(self.active).map(|t| t.key);
-        let mut old: Vec<Option<Tab>> = std::mem::take(&mut self.tabs)
-            .into_iter()
-            .map(Some)
-            .collect();
-        self.tabs = order.into_iter().filter_map(|i| old[i].take()).collect();
-        if let Some(key) = active {
-            self.active = self.tabs.iter().position(|t| t.key == key).unwrap_or(0);
+        if tab_strip::move_by(&mut self.tabs, &mut self.active, ix, step) {
+            self.changed(window, cx);
+            cx.notify();
         }
+    }
+
+    /// Closes the tabs with these keys.
+    fn close_keys(&mut self, keys: Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        for key in keys {
+            if let Some(ix) = self.tabs.iter().position(|t| t.key == key) {
+                self.close_tab_at(ix, window, cx);
+            }
+        }
+    }
+
+    /// Pins (`on`) or unpins tab `ix`.
+    fn pin(&mut self, ix: usize, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        tab_strip::pin(&mut self.tabs, &mut self.active, ix, on);
+        tab_strip::sync_groups(&self.tabs, &mut self.groups);
         self.changed(window, cx);
         cx.notify();
     }
@@ -1417,146 +1317,68 @@ impl RepeaterView {
 
     /// Edits tab `ix`'s name in place of its label.
     fn start_rename(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(ix) else {
-            return;
-        };
-        let key = tab.key;
-        let input = cx.new(|cx| InputState::new(window, cx));
-        fill(&input, tab.name.clone(), window, cx);
-        input.update(cx, |s, cx| {
-            s.focus(window, cx);
-            s.select_all(window, cx);
-        });
-        let subscription =
-            cx.subscribe_in(&input, window, |view, _, e: &InputEvent, window, cx| {
-                if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    view.finish_rename(true, window, cx);
-                }
-            });
-        self.renaming = Some(Rename {
-            key,
-            input,
-            group: false,
-            _subscription: subscription,
-        });
-        cx.notify();
+        if let Some(key) = self.tabs.get(ix).map(|t| t.key) {
+            self.strip_rename(RenameTarget::Tab(key), window, cx);
+        }
     }
 
     /// Asks for a new group name for tab `ix` in place of its label.
     fn start_new_group(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(ix) else {
-            return;
-        };
-        let key = tab.key;
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Group name"));
-        input.update(cx, |s, cx| s.focus(window, cx));
-        let subscription =
-            cx.subscribe_in(&input, window, |view, _, e: &InputEvent, window, cx| {
-                if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    view.finish_rename(true, window, cx);
-                }
-            });
-        self.renaming = Some(Rename {
-            key,
-            input,
-            group: true,
-            _subscription: subscription,
-        });
-        cx.notify();
+        if let Some(key) = self.tabs.get(ix).map(|t| t.key) {
+            self.strip_rename(RenameTarget::NewGroup(key), window, cx);
+        }
     }
 
     /// Puts tab `ix` in `group` (`""`: none), beside the group's other tabs.
     fn set_group(&mut self, ix: usize, group: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get_mut(ix) else {
-            return;
-        };
-        tab.group = group.to_owned();
-        self.regroup();
+        tab_strip::assign_group(
+            &mut self.tabs,
+            &mut self.active,
+            &mut self.groups,
+            ix,
+            group,
+        );
         self.changed(window, cx);
         cx.notify();
     }
 
-    /// Keeps each group's tabs together; the shown tab stays shown.
+    /// Runs a group operation, then saves.
+    fn group_op(
+        &mut self,
+        op: impl FnOnce(&mut Self),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        op(self);
+        tab_strip::sync_groups(&self.tabs, &mut self.groups);
+        self.changed(window, cx);
+        cx.notify();
+    }
+
+    /// Keeps pinned tabs first and each group's tabs together; the shown tab stays shown.
     fn regroup(&mut self) {
-        let active = self.tabs.get(self.active).map(|t| t.key);
-        let order = {
-            let groups: Vec<&str> = self.tabs.iter().map(|t| t.group.as_str()).collect();
-            grouped_order(&groups)
-        };
-        let mut old: Vec<Option<Tab>> = std::mem::take(&mut self.tabs)
-            .into_iter()
-            .map(Some)
-            .collect();
-        self.tabs = order.into_iter().filter_map(|i| old[i].take()).collect();
-        if let Some(key) = active {
-            self.active = self.tabs.iter().position(|t| t.key == key).unwrap_or(0);
-        }
+        tab_strip::normalize(&mut self.tabs, &mut self.active);
+        tab_strip::sync_groups(&self.tabs, &mut self.groups);
     }
 
-    /// The groups the tabs use, in strip order.
-    fn groups(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for t in &self.tabs {
-            if !t.group.is_empty() && !out.contains(&t.group) {
-                out.push(t.group.clone());
-            }
-        }
-        out
-    }
-
-    /// Drops dragged tab `key` at tab `to`'s place, taking `to`'s group.
+    /// Drops dragged tab `key` at tab `to`'s place, taking `to`'s pin and group.
     fn drop_tab(&mut self, key: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(from) = self.tabs.iter().position(|t| t.key == key) else {
-            return;
-        };
-        let Some(target_key) = self.tabs.get(to).map(|t| t.key) else {
-            return;
-        };
-        if target_key == key {
-            return;
+        if tab_strip::drop_onto(&mut self.tabs, &mut self.active, key, to) {
+            tab_strip::sync_groups(&self.tabs, &mut self.groups);
+            self.changed(window, cx);
+            cx.notify();
         }
-        let active = self.tabs.get(self.active).map(|t| t.key);
-        let mut tab = self.tabs.remove(from);
-        tab.group = self
-            .tabs
-            .iter()
-            .find(|t| t.key == target_key)
-            .map(|t| t.group.clone())
-            .unwrap_or_default();
-        let at = self
-            .tabs
-            .iter()
-            .position(|t| t.key == target_key)
-            .unwrap_or(self.tabs.len());
-        let at = if from <= at { at + 1 } else { at };
-        self.tabs.insert(at.min(self.tabs.len()), tab);
-        self.regroup();
-        if let Some(k) = active {
-            self.active = self.tabs.iter().position(|t| t.key == k).unwrap_or(0);
-        }
-        self.changed(window, cx);
-        cx.notify();
     }
 
-    /// Shows or hides the tabs of `group` in the strip.
-    fn toggle_group(&mut self, group: String, cx: &mut Context<Self>) {
-        if !self.collapsed.remove(&group) {
-            self.collapsed.insert(group);
-        }
-        cx.notify();
-    }
-
-    /// Sends the HTTP tabs of the shown tab's group together (`mode`: `http.send_group`'s).
-    fn send_group(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(group) = self
-            .tabs
-            .get(self.active)
-            .map(|t| t.group.clone())
-            .filter(|g| !g.is_empty())
-        else {
-            return;
-        };
-        if self.group_task.is_some() {
+    /// Sends the HTTP tabs of `group` together (`mode`: `http.send_group`'s).
+    fn send_group(
+        &mut self,
+        group: String,
+        mode: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if group.is_empty() || self.group_task.is_some() {
             return;
         }
         let mut keys = Vec::new();
@@ -1670,36 +1492,51 @@ impl RepeaterView {
         cx.notify();
     }
 
-    /// Ends the rename: `commit` takes the typed name (made unique; blank keeps the old).
+    /// Ends the rename: `commit` takes the typed name (a tab's made unique; blank keeps the
+    /// old one).
     fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rename) = self.renaming.take() else {
             return;
         };
         let wanted = rename.input.read(cx).value().trim().to_owned();
-        let ix = self.tabs.iter().position(|t| t.key == rename.key);
-        if rename.group {
-            if let Some(ix) = ix
-                && commit
-                && !wanted.is_empty()
-            {
-                self.set_group(ix, &wanted, window, cx);
-            }
-            cx.notify();
+        cx.notify();
+        if !commit || wanted.is_empty() {
             return;
         }
-        if let Some(ix) = ix
-            && commit
-            && !wanted.is_empty()
-            && wanted != self.tabs[ix].name
-        {
-            let name = unique_name(&wanted, |n| {
-                self.tabs.iter().any(|t| t.key != rename.key && t.name == n)
-            });
-            self.next = self.next.max(number_after(&name));
-            self.tabs[ix].name = name;
-            self.changed(window, cx);
+        match rename.target {
+            RenameTarget::Tab(key) => {
+                let Some(ix) = self.tabs.iter().position(|t| t.key == key) else {
+                    return;
+                };
+                if wanted == self.tabs[ix].name {
+                    return;
+                }
+                let name = tab_strip::unique_name(&wanted, |n| {
+                    self.tabs.iter().any(|t| t.key != key && t.name == n)
+                });
+                self.next = self.next.max(number_after(&name));
+                self.tabs[ix].name = name;
+                self.changed(window, cx);
+            }
+            RenameTarget::NewGroup(key) => {
+                if let Some(ix) = self.tabs.iter().position(|t| t.key == key) {
+                    self.set_group(ix, &wanted, window, cx);
+                }
+            }
+            RenameTarget::Group(old) => self.group_op(
+                |v| {
+                    tab_strip::rename_group(
+                        &mut v.tabs,
+                        &mut v.active,
+                        &mut v.groups,
+                        &old,
+                        &wanted,
+                    )
+                },
+                window,
+                cx,
+            ),
         }
-        cx.notify();
     }
 
     /// What reopens tab `ix` in another Repeater.
@@ -1737,6 +1574,7 @@ impl RepeaterView {
             active: self.active,
             next: self.next,
             tabs,
+            groups: self.groups.clone(),
         }
     }
 
@@ -1755,7 +1593,7 @@ impl RepeaterView {
         let job = cx
             .global::<Shared>()
             .runtime
-            .spawn_blocking(move || write_tabs(&path, &tabs, generation, &written));
+            .spawn_blocking(move || tab_strip::write_json(&path, &tabs, generation, &written));
         self.save_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, |view, cx| {
@@ -1780,7 +1618,9 @@ impl RepeaterView {
             return;
         };
         self.generation += 1;
-        if let Err(e) = write_tabs(&path, &self.snapshot(cx), self.generation, &self.written) {
+        if let Err(e) =
+            tab_strip::write_json(&path, &self.snapshot(cx), self.generation, &self.written)
+        {
             cx.emit(ToolEvent::Error(format!(
                 "Couldn't save the Repeater tabs: {e}"
             )));
@@ -2132,164 +1972,122 @@ impl RepeaterView {
         }
     }
 
-    /// The tab strip: group chips (click to fold a group), colour dots, the name being
-    /// edited, each tab's menu; tabs drag to a new place (and into the group dropped on).
-    fn strip_tabs(&self, cx: &Context<Self>) -> Div {
-        let m = widgets::metrics(cx);
-        let t = cx.theme();
-        let count = self.tabs.len();
-        let groups = self.groups();
-        let mut items: Vec<AnyElement> = Vec::new();
-        let mut last_group = String::new();
-        for (i, tab) in self.tabs.iter().enumerate() {
-            if !tab.group.is_empty() && tab.group != last_group {
-                let group = tab.group.clone();
-                let folded = self.collapsed.contains(&group);
-                let n = self.tabs.iter().filter(|x| x.group == group).count();
-                items.push(
-                    Button::new(("repeater-group", i))
-                        .ghost()
-                        .xsmall()
-                        .icon(if folded {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .label(format!("{group} ({n})"))
-                        .tooltip(if folded {
-                            "Show this group's tabs"
-                        } else {
-                            "Hide this group's tabs"
-                        })
-                        .on_click(
-                            cx.listener(move |view, _, _, cx| view.toggle_group(group.clone(), cx)),
-                        )
-                        .into_any_element(),
-                );
-            }
-            last_group = tab.group.clone();
-            if i != self.active && !tab.group.is_empty() && self.collapsed.contains(&tab.group) {
-                continue;
-            }
-            if let Some(rename) = self.renaming.as_ref().filter(|r| r.key == tab.key) {
-                items.push(
-                    div()
-                        .id(("repeater-rename", tab.key))
-                        .w(px(160.))
-                        .capture_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| {
-                            if e.keystroke.key == "escape" {
-                                cx.stop_propagation();
-                                view.finish_rename(false, window, cx);
-                            }
-                        }))
-                        .child(widgets::input(
-                            &rename.input,
-                            if rename.group {
-                                "Group name"
-                            } else {
-                                "Tab name"
-                            },
-                            cx,
-                        ))
-                        .into_any_element(),
-                );
-                continue;
-            }
-            let active = i == self.active;
-            let label = SharedString::from(tab.name.clone());
-            let dot = widgets::highlight_color(&tab.color);
-            let button = Button::new(("repeater-tab", tab.key))
-                .ghost()
-                .small()
-                .h(m.control)
-                .px_3()
-                .rounded(px(6.))
-                .accessibility_label(label.clone())
-                .selected(active)
-                // Every tab has the border, so selecting one never shifts its neighbours.
-                .border_1()
-                .when(active, |b| {
-                    b.bg(m.tab_active)
-                        .border_color(m.tab_active_border)
-                        .text_color(t.accent_foreground)
-                })
-                .when(!active, |b| {
-                    b.border_color(transparent_black())
-                        .text_color(t.muted_foreground)
-                })
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .when_some(dot, |el, color| {
-                            el.child(div().flex_none().size(px(8.)).rounded_full().bg(color))
-                        })
-                        .child(
-                            div()
-                                .text_size(px(widgets::ui_size(cx)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(label.clone()),
-                        ),
-                )
-                .on_click(cx.listener(move |view, _, window, cx| view.activate(i, window, cx)));
-            let view = cx.weak_entity();
-            let facts = TabFacts {
-                i,
-                count,
-                http: matches!(tab.body, Body::Http(_)),
+    /// The tab strip (see `tab_strip::strip`).
+    fn strip_tabs(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let chips: Vec<Chip> = self
+            .tabs
+            .iter()
+            .map(|tab| Chip {
+                key: tab.key,
+                name: tab.name.clone().into(),
                 color: tab.color.clone(),
                 group: tab.group.clone(),
-                groups: groups.clone(),
-            };
-            let drop_view = cx.weak_entity();
-            let accent = t.primary;
-            items.push(
-                div()
-                    .id(("repeater-tab-menu", tab.key))
-                    .rounded(px(6.))
-                    .border_l_2()
-                    .border_color(transparent_black())
-                    .child(button)
-                    .on_drag(
-                        DraggedTab {
-                            key: tab.key,
-                            name: label,
-                        },
-                        |drag, _, _, cx| cx.new(|_| DragLabel(drag.name.clone())),
-                    )
-                    .drag_over::<DraggedTab>(move |style, _, _, _| style.border_color(accent))
-                    .on_drop(move |drag: &DraggedTab, window, cx| {
-                        let _ = drop_view.update(cx, |v, cx| v.drop_tab(drag.key, i, window, cx));
-                    })
-                    .context_menu(move |menu, window, cx| tab_menu(&view, &facts, menu, window, cx))
-                    .into_any_element(),
-            );
-        }
-        h_flex().flex_none().gap_1().children(items)
+                pinned: tab.pinned,
+                busy: matches!(&tab.body, Body::Http(h) if h.sending.is_some()),
+                close_tip: "Close tab".into(),
+            })
+            .collect();
+        tab_strip::strip(
+            &chips,
+            &self.groups,
+            self.active,
+            self.renaming.as_ref(),
+            cx,
+        )
     }
 }
 
-/// What a tab's menu offers: tab `i` of `count`.
-struct TabFacts {
-    i: usize,
-    count: usize,
-    /// It can be duplicated (HTTP tabs).
-    http: bool,
-    color: String,
-    /// The tab's group and every group in use.
-    group: String,
-    groups: Vec<String>,
+impl TabHost for RepeaterView {
+    const STRIP: &'static str = "repeater";
+
+    fn strip_activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(ix, window, cx);
+    }
+
+    fn strip_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tab_at(ix, window, cx);
+    }
+
+    fn strip_rename(&mut self, target: RenameTarget, window: &mut Window, cx: &mut Context<Self>) {
+        // An open rename ends first, so its field's blur cannot end the new one.
+        self.finish_rename(true, window, cx);
+        let initial = match &target {
+            RenameTarget::Tab(key) => match self.tabs.iter().find(|t| t.key == *key) {
+                Some(t) => t.name.clone(),
+                None => return,
+            },
+            RenameTarget::NewGroup(_) => String::new(),
+            RenameTarget::Group(name) => name.clone(),
+        };
+        self.renaming = Some(tab_strip::start_rename(target, initial, window, cx));
+        cx.notify();
+    }
+
+    fn strip_rename_done(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_rename(commit, window, cx);
+    }
+
+    fn strip_drop(&mut self, key: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_tab(key, to, window, cx);
+    }
+
+    fn strip_toggle_group(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.group_op(
+            |v| tab_strip::toggle_collapsed(&mut v.groups, &name),
+            window,
+            cx,
+        );
+    }
+
+    fn tab_menu(
+        view: &WeakEntity<Self>,
+        ix: usize,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        tab_menu(view, ix, menu, window, cx)
+    }
+
+    fn group_menu(
+        view: &WeakEntity<Self>,
+        group: String,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        group_menu(view, group, menu, window, cx)
+    }
 }
 
+type TabFn = fn(&mut RepeaterView, usize, &mut Window, &mut Context<RepeaterView>);
+
+/// Tab `i`'s menu, in Chrome's order.
 fn tab_menu(
     view: &WeakEntity<RepeaterView>,
-    facts: &TabFacts,
+    i: usize,
     menu: PopupMenu,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    type TabFn = fn(&mut RepeaterView, usize, &mut Window, &mut Context<RepeaterView>);
-    let (i, count) = (facts.i, facts.count);
+    let Some(entity) = view.upgrade() else {
+        return menu;
+    };
+    let (http, color, group, pinned, groups, left, right) = {
+        let v = entity.read(cx);
+        let Some(tab) = v.tabs.get(i) else {
+            return menu;
+        };
+        (
+            matches!(tab.body, Body::Http(_)),
+            tab.color.clone(),
+            tab.group.clone(),
+            tab.pinned,
+            tab_strip::group_names(&v.tabs),
+            tab_strip::can_move(&v.tabs, i, -1),
+            tab_strip::can_move(&v.tabs, i, 1),
+        )
+    };
     let item = |label: &'static str, disabled: bool, f: TabFn| {
         let view = view.clone();
         PopupMenuItem::new(label)
@@ -2298,54 +2096,153 @@ fn tab_menu(
                 let _ = view.update(cx, |v, cx| f(v, i, window, cx));
             })
     };
-    let colors = view.clone();
-    let current = facts.color.clone();
-    let grouping = view.clone();
-    let (group, groups) = (facts.group.clone(), facts.groups.clone());
+    let pin: TabFn = if pinned {
+        |v, i, window, cx| v.pin(i, false, window, cx)
+    } else {
+        |v, i, window, cx| v.pin(i, true, window, cx)
+    };
+    let (grouping, colors) = (view.clone(), view.clone());
+    let no_group = group.is_empty();
     menu.item(item("Rename…", false, RepeaterView::start_rename))
-        .submenu("Group", window, cx, move |mut menu, _, _| {
-            let pick = |label: String, name: String, checked: bool| {
-                let view = grouping.clone();
-                PopupMenuItem::new(label)
-                    .checked(checked)
-                    .on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |v, cx| v.set_group(i, &name, window, cx));
-                    })
-            };
-            menu = menu.item(pick("None".into(), String::new(), group.is_empty()));
-            for g in &groups {
-                menu = menu.item(pick(g.clone(), g.clone(), *g == group));
-            }
+        .item(item(
+            if pinned { "Unpin tab" } else { "Pin tab" },
+            false,
+            pin,
+        ))
+        .submenu("Add tab to group", window, cx, move |mut menu, _, _| {
             let view = grouping.clone();
-            menu.separator()
-                .item(
-                    PopupMenuItem::new("New group…").on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |v, cx| v.start_new_group(i, window, cx));
-                    }),
-                )
-        })
-        .submenu("Color", window, cx, move |mut menu, _, _| {
-            let none = std::iter::once(("", "None"));
-            for (name, label) in none.chain(HIGHLIGHTS) {
-                let view = colors.clone();
-                menu = menu.item(PopupMenuItem::new(label).checked(name == current).on_click(
+            menu = menu.item(
+                PopupMenuItem::new("New group…").on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |v, cx| v.start_new_group(i, window, cx));
+                }),
+            );
+            if !groups.is_empty() {
+                menu = menu.separator();
+            }
+            for g in &groups {
+                let (view, name) = (grouping.clone(), g.clone());
+                menu = menu.item(PopupMenuItem::new(g.clone()).checked(*g == group).on_click(
                     move |_, window, cx| {
-                        let _ = view.update(cx, |v, cx| v.set_color(i, name, window, cx));
+                        let _ = view.update(cx, |v, cx| v.set_group(i, &name, window, cx));
                     },
                 ));
             }
             menu
         })
-        .item(item("Duplicate", !facts.http, RepeaterView::duplicate))
-        .item(item("Move left", i == 0, |v, i, window, cx| {
+        .item(item("Remove from group", no_group, |v, i, window, cx| {
+            v.set_group(i, "", window, cx)
+        }))
+        .submenu("Color", window, cx, move |menu, _, _| {
+            let view = colors.clone();
+            tab_strip::color_menu(menu, &color, true, move |name, window, cx| {
+                let _ = view.update(cx, |v, cx| v.set_color(i, name, window, cx));
+            })
+        })
+        .item(item("Duplicate", !http, RepeaterView::duplicate))
+        .separator()
+        .item(item("Move left", !left, |v, i, window, cx| {
             v.move_by(i, -1, window, cx)
         }))
-        .item(item("Move right", i + 1 >= count, |v, i, window, cx| {
+        .item(item("Move right", !right, |v, i, window, cx| {
             v.move_by(i, 1, window, cx)
         }))
-        .separator()
         .item(item("Move to new window", false, RepeaterView::move_tab))
+        .separator()
         .item(item("Close tab", false, RepeaterView::close_tab_at))
+        .item(item("Close other tabs", false, |v, i, window, cx| {
+            let keys = tab_strip::close_keys(&v.tabs, i, Close::Others);
+            v.close_keys(keys, window, cx)
+        }))
+        .item(item(
+            "Close tabs to the right",
+            false,
+            |v, i, window, cx| {
+                let keys = tab_strip::close_keys(&v.tabs, i, Close::Right);
+                v.close_keys(keys, window, cx)
+            },
+        ))
+}
+
+type GroupFn = fn(&mut RepeaterView, &str, &mut Window, &mut Context<RepeaterView>);
+
+/// Group `group`'s label menu.
+fn group_menu(
+    view: &WeakEntity<RepeaterView>,
+    group: String,
+    menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = view.upgrade() else {
+        return menu;
+    };
+    let (color, collapsed, sending) = {
+        let v = entity.read(cx);
+        let meta = v.groups.iter().find(|g| g.name == group);
+        (
+            meta.map(|g| g.color.clone()).unwrap_or_default(),
+            meta.is_some_and(|g| g.collapsed),
+            v.group_task.is_some(),
+        )
+    };
+    let item = |label: &'static str, f: GroupFn| {
+        let (view, group) = (view.clone(), group.clone());
+        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |v, cx| f(v, &group, window, cx));
+        })
+    };
+    let (colors, color_group) = (view.clone(), group.clone());
+    let (senders, send_group) = (view.clone(), group.clone());
+    menu.item(item("New tab in group", |v, g, window, cx| {
+        v.new_http_tab(window, cx);
+        v.set_group(v.active, g, window, cx);
+    }))
+    .item(item("Rename group…", |v, g, window, cx| {
+        v.strip_rename(RenameTarget::Group(g.to_owned()), window, cx)
+    }))
+    .submenu("Color", window, cx, move |menu, _, _| {
+        let (view, group) = (colors.clone(), color_group.clone());
+        tab_strip::color_menu(menu, &color, false, move |name, window, cx| {
+            let group = group.clone();
+            let _ = view.update(cx, |v, cx| {
+                v.group_op(
+                    |v| tab_strip::set_group_color(&mut v.groups, &group, name),
+                    window,
+                    cx,
+                )
+            });
+        })
+    })
+    .item(item(
+        if collapsed { "Expand" } else { "Collapse" },
+        |v, g, window, cx| v.strip_toggle_group(g.to_owned(), window, cx),
+    ))
+    .submenu("Send group", window, cx, move |mut menu, _, _| {
+        for (ix, (label, mode)) in GROUP_MODES.iter().enumerate() {
+            let (view, group) = (senders.clone(), send_group.clone());
+            menu = menu.item(PopupMenuItem::new(*label).disabled(sending).on_click(
+                move |_, window, cx| {
+                    let _ = view.update(cx, |v, cx| {
+                        v.group_mode = ix;
+                        v.send_group(group.clone(), mode, window, cx);
+                    });
+                },
+            ));
+        }
+        menu
+    })
+    .separator()
+    .item(item("Ungroup", |v, g, window, cx| {
+        v.group_op(
+            |v| tab_strip::ungroup(&mut v.tabs, &mut v.groups, g),
+            window,
+            cx,
+        )
+    }))
+    .item(item("Close group", |v, g, window, cx| {
+        let keys = tab_strip::close_keys(&v.tabs, 0, Close::Group(g.to_owned()));
+        v.close_keys(keys, window, cx)
+    }))
 }
 
 /// The comparison of a send with the one before, in a sentence.
@@ -2400,17 +2297,6 @@ impl Render for RepeaterView {
                             .item(item("gRPC", 2))
                             .item(item("GraphQL", 3))
                     })
-            })
-            .when(!self.tabs.is_empty(), |el| {
-                el.child(
-                    Button::new("repeater-close")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Close)
-                        .tooltip("Close this tab")
-                        .accessibility_label("Close Repeater tab")
-                        .on_click(cx.listener(|view, _, window, cx| view.close_tab(window, cx))),
-                )
             });
         let header = v_flex()
             .flex_none()
@@ -2534,6 +2420,8 @@ impl Render for RepeaterView {
                     .when(!self.tabs[self.active].group.is_empty(), |el| {
                         let mode = self.group_mode;
                         let view = cx.weak_entity();
+                        let group = self.tabs[self.active].group.clone();
+                        let main_group = group.clone();
                         el.child(widgets::split_button(
                             "repeater-send-group",
                             widgets::button(
@@ -2545,7 +2433,12 @@ impl Render for RepeaterView {
                             .tooltip("Send every HTTP tab of this tab's group together")
                             .on_click(cx.listener(
                                 move |view, _, window, cx| {
-                                    view.send_group(GROUP_MODES[mode].1, window, cx)
+                                    view.send_group(
+                                        main_group.clone(),
+                                        GROUP_MODES[mode].1,
+                                        window,
+                                        cx,
+                                    )
                                 },
                             )),
                             false,
@@ -2553,13 +2446,13 @@ impl Render for RepeaterView {
                             self.group_task.is_some(),
                             move |mut menu, _, _| {
                                 for (i, (label, value)) in GROUP_MODES.iter().enumerate() {
-                                    let view = view.clone();
+                                    let (view, group) = (view.clone(), group.clone());
                                     menu = menu.item(
                                         PopupMenuItem::new(*label).checked(i == mode).on_click(
                                             move |_, window, cx| {
                                                 let _ = view.update(cx, |v, cx| {
                                                     v.group_mode = i;
-                                                    v.send_group(value, window, cx);
+                                                    v.send_group(group.clone(), value, window, cx);
                                                 });
                                             },
                                         ),
@@ -2883,62 +2776,8 @@ mod tests {
                 hooks: true,
             },
             source: "1764999999-1".into(),
+            pinned: true,
         }
-    }
-
-    #[test]
-    fn groups_stay_together_in_first_seen_order() {
-        assert_eq!(
-            grouped_order(&["", "a", "", "b", "a", "b", ""]),
-            [0, 1, 4, 2, 3, 5, 6]
-        );
-        assert_eq!(grouped_order(&[]), Vec::<usize>::new());
-    }
-
-    #[test]
-    fn move_tab_order_preserves_group_contiguity() {
-        fn apply<'a>(groups: &[&'a str], ix: usize, step: isize) -> (Vec<usize>, Vec<&'a str>) {
-            let order = move_tab_order(groups, ix, step).expect("valid move");
-            let moved: Vec<&'a str> = order.iter().map(|&i| groups[i]).collect();
-            assert_eq!(
-                grouped_order(&moved),
-                (0..moved.len()).collect::<Vec<_>>(),
-                "groups must stay contiguous: {moved:?}"
-            );
-            (order, moved)
-        }
-        // Edges and zero step are no-ops.
-        assert_eq!(move_tab_order(&["a", "b"], 0, -1), None);
-        assert_eq!(move_tab_order(&["a", "b"], 1, 1), None);
-        assert_eq!(move_tab_order(&["a", "b"], 0, 0), None);
-        assert_eq!(move_tab_order(&["a", "b"], 2, 1), None);
-
-        // Moving inside a group or between ungrouped tabs swaps only that pair.
-        assert_eq!(apply(&["a", "a", "b"], 0, 1).0, [1, 0, 2]);
-        assert_eq!(apply(&["", "", "a"], 0, 1).0, [1, 0, 2]);
-
-        // Ungrouped tab crossing a group hops over the entire group.
-        let (order, moved) = apply(&["", "a", "a", ""], 0, 1);
-        assert_eq!(order, [1, 2, 0, 3]);
-        assert_eq!(moved, ["a", "a", "", ""]);
-
-        let (order, moved) = apply(&["", "a", "a", ""], 3, -1);
-        assert_eq!(order, [0, 3, 1, 2]);
-        assert_eq!(moved, ["", "", "a", "a"]);
-
-        // Group edge crossing an ungrouped tab moves the whole group.
-        let (order, moved) = apply(&["", "a", "a", ""], 1, -1);
-        assert_eq!(order, [1, 2, 0, 3]);
-        assert_eq!(moved, ["a", "a", "", ""]);
-
-        // Group edge crossing another group swaps both whole groups.
-        let (order, moved) = apply(&["a", "a", "b", "b"], 1, 1);
-        assert_eq!(order, [2, 3, 0, 1]);
-        assert_eq!(moved, ["b", "b", "a", "a"]);
-
-        let (order, moved) = apply(&["a", "a", "b", "b"], 2, -1);
-        assert_eq!(order, [2, 3, 0, 1]);
-        assert_eq!(moved, ["b", "b", "a", "a"]);
     }
 
     #[test]
@@ -2956,6 +2795,7 @@ mod tests {
         assert!(bare.update_length);
         assert_eq!(bare.opts.timeout, 30);
         assert!(bare.sends.is_empty());
+        assert!(!bare.pinned);
         // Tabs saved before the Fingerprint dropdown held a bool.
         let old: RepeaterTab = serde_json::from_str(
             r#"{"name":"1","target":"","request":"","opts":{"fingerprint":true}}"#,
@@ -2977,6 +2817,7 @@ mod tests {
                     name: "WS 3".into(),
                     color: String::new(),
                     group: "auth".into(),
+                    pinned: false,
                     form: WsForm {
                         url: "wss://example.com/ws".into(),
                         headers: "Cookie: a=1".into(),
@@ -2993,6 +2834,7 @@ mod tests {
                     name: "gRPC 4".into(),
                     color: "blue".into(),
                     group: String::new(),
+                    pinned: true,
                     form: GrpcForm {
                         endpoint: "https://api:443".into(),
                         method: "pkg.Svc/Get".into(),
@@ -3008,6 +2850,7 @@ mod tests {
                     name: "GraphQL 5".into(),
                     color: String::new(),
                     group: String::new(),
+                    pinned: false,
                     form: GraphqlForm {
                         url: "https://api/graphql".into(),
                         transport: "get".into(),
@@ -3017,6 +2860,11 @@ mod tests {
                     },
                 }),
             ],
+            groups: vec![GroupMeta {
+                name: "auth".into(),
+                color: "green".into(),
+                collapsed: true,
+            }],
         };
         let bytes = serde_json::to_vec(&saved).expect("serialize");
         let json: Value = serde_json::from_slice(&bytes).expect("json");
@@ -3024,45 +2872,25 @@ mod tests {
         assert_eq!(json["tabs"][1]["kind"], "ws");
         assert_eq!(json["tabs"][1]["url"], "wss://example.com/ws");
         assert_eq!(json["tabs"][3]["kind"], "graphql");
-        assert_eq!(parse_tabs(&bytes).expect("parse"), saved);
+        let parse = |b: &[u8]| tab_strip::parse_versioned::<SavedTabs>(b, TABS_VERSION);
+        assert_eq!(parse(&bytes).expect("parse"), saved);
         assert_eq!(
-            parse_tabs(br#"{"version":2,"tabs":[]}"#),
+            parse(br#"{"version":2,"tabs":[]}"#),
             Err("unknown version 2".into())
         );
-        assert!(parse_tabs(b"{").is_err());
+        assert!(parse(b"{").is_err());
+        // Files saved before pins and group looks parse to none.
+        let old = parse(
+            br#"{"version":1,"tabs":[{"kind":"http","name":"1","target":"","request":"","group":"g"},{"kind":"ws","name":"WS 2","url":"wss://x/"}]}"#,
+        )
+        .expect("old file");
+        assert!(old.groups.is_empty());
+        assert!(matches!(&old.tabs[0], SavedTab::Http(t) if !t.pinned && t.group == "g"));
+        assert!(matches!(&old.tabs[1], SavedTab::Ws(t) if !t.pinned));
     }
 
     #[test]
-    fn tabs_are_written_newest_snapshot_last() {
-        let dir = std::env::temp_dir().join(format!("kage-repeater-{}", std::process::id()));
-        let path = dir.join(TABS_FILE);
-        let written = Mutex::new(0);
-        let newer = SavedTabs {
-            version: TABS_VERSION,
-            active: 0,
-            next: 3,
-            tabs: vec![SavedTab::Http(http_tab())],
-        };
-        write_tabs(&path, &newer, 2, &written).expect("write");
-        let older = SavedTabs {
-            tabs: Vec::new(),
-            ..newer
-        };
-        // A writer that ran late does not replace the newer snapshot.
-        write_tabs(&path, &older, 1, &written).expect("skip");
-        let read = read_tabs(&path).expect("read").expect("saved");
-        assert_eq!(read.tabs.len(), 1);
-        assert_eq!(read_tabs(&dir.join("missing.json")), Ok(None));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn restored_names_stay_unique() {
-        let taken = ["Login", "Login (2)", "3"];
-        let is_taken = |n: &str| taken.contains(&n);
-        assert_eq!(unique_name("Login", is_taken), "Login (3)");
-        assert_eq!(unique_name("3", is_taken), "3 (2)");
-        assert_eq!(unique_name("Search", is_taken), "Search");
+    fn new_tabs_are_numbered_past_restored_names() {
         assert_eq!(name_number("7"), Some(7));
         assert_eq!(name_number("WS 12"), Some(12));
         assert_eq!(name_number("Login (2)"), None);

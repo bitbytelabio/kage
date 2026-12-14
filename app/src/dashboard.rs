@@ -1,14 +1,18 @@
 //! The Dashboard: a column of task cards (the two live proxy tasks, then the daemon's jobs)
 //! and the selected task's workspace (Summary, Issues, Task log), after Burp Suite's.
 
+use std::collections::{HashMap, HashSet};
+
 use super::*;
 use events::Events;
 use gpui::{
     base::SelectableText,
-    component::{h_resizable, resizable_panel},
+    component::{h_resizable, resizable_panel, tooltip::Tooltip, v_resizable},
 };
+use grid::GridRow;
 use kage_query::url::{host_of, path_query};
 use live::{Issue, Job};
+use shared::JobRow;
 use shell::{
     IssuesPlace, count_badge, dot, duration, island_frame, meta, severity_color, severity_rank,
     state_color,
@@ -36,9 +40,83 @@ impl TaskRef {
 pub(super) enum DashTab {
     #[default]
     Summary,
+    /// A scan job's exchanges and the checks run on each.
+    AuditItems,
     Issues,
     Log,
 }
+
+/// The workspace tabs of `task` (`kind`: a job's kind).
+fn dash_tabs(task: TaskRef, kind: Option<&str>) -> &'static [DashTab] {
+    match task {
+        TaskRef::LiveAudit => &[DashTab::Summary, DashTab::Issues, DashTab::Log],
+        TaskRef::Job(_) if kind == Some("scan") => &[
+            DashTab::Summary,
+            DashTab::AuditItems,
+            DashTab::Issues,
+            DashTab::Log,
+        ],
+        _ => &[DashTab::Summary, DashTab::Log],
+    }
+}
+
+/// One exchange a scan job checked: its row counts summed over the checks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct AuditItem {
+    pub x: String,
+    pub url: String,
+    pub checks: usize,
+    pub issues: i64,
+    pub errors: usize,
+    pub ms: i64,
+    pub issue_ids: Vec<i64>,
+}
+
+/// A scan job's rows (`"<check> <exchange>"`, `extra: {issues, ids}`) grouped by exchange,
+/// in first-seen order; `url_of` gives an exchange's URL (`""` when not loaded).
+pub(super) fn audit_items(rows: &[JobRow], url_of: impl Fn(&str) -> String) -> Vec<AuditItem> {
+    let mut items: Vec<AuditItem> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for r in rows {
+        let ix = *at.entry(r.x.as_str()).or_insert_with(|| {
+            items.push(AuditItem {
+                x: r.x.clone(),
+                url: url_of(&r.x),
+                ..AuditItem::default()
+            });
+            items.len() - 1
+        });
+        let item = &mut items[ix];
+        item.checks += 1;
+        item.issues += r.extra["issues"].as_i64().unwrap_or(0);
+        item.errors += usize::from(!r.error.is_empty());
+        item.ms += r.ms;
+        if let Some(ids) = r.extra["ids"].as_array() {
+            item.issue_ids.extend(ids.iter().filter_map(Value::as_i64));
+        }
+    }
+    items
+}
+
+/// The check a scan row ran (`"<check> <exchange>"`).
+fn row_check(r: &JobRow) -> String {
+    let words = r.words_text();
+    words
+        .split_once(' ')
+        .map_or(words.clone(), |(c, _)| c.to_owned())
+}
+
+/// A job result value as one line: scalars as text, the rest as compact JSON.
+fn result_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "—".into(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// Characters of a result value shown before it is cut.
+const RESULT_CHARS: usize = 300;
 
 const JOB_STATES: [&str; 5] = ["All", "Running", "Paused", "Finished", "Failed"];
 /// Event kinds shown in the Live capture log.
@@ -571,16 +649,13 @@ impl Desktop {
                 _ => Vec::new(),
             },
         };
-        let tabs: &[DashTab] = if self.task == TaskRef::LiveAudit {
-            &[DashTab::Summary, DashTab::Issues, DashTab::Log]
-        } else {
-            &[DashTab::Summary, DashTab::Log]
-        };
+        let tabs = dash_tabs(self.task, job.as_ref().map(|j| j.kind.as_str()));
         let labels: Vec<SharedString> = tabs
             .iter()
             .map(|tab| {
                 SharedString::from(match tab {
                     DashTab::Summary => "Summary",
+                    DashTab::AuditItems => "Audit items",
                     DashTab::Issues => "Issues",
                     DashTab::Log => "Task log",
                 })
@@ -594,8 +669,16 @@ impl Desktop {
         let selected = tabs.iter().position(|&x| x == tab).unwrap_or(0);
         let body = match tab {
             DashTab::Summary => self.summary(job.as_ref(), cx).into_any_element(),
+            DashTab::AuditItems => self.audit_view(window, cx).into_any_element(),
             DashTab::Issues => self
-                .issues_panel(IssuesPlace::Dashboard, window, cx)
+                .issues_panel(
+                    match self.task {
+                        TaskRef::Job(id) => IssuesPlace::Job(id),
+                        _ => IssuesPlace::Dashboard,
+                    },
+                    window,
+                    cx,
+                )
                 .into_any_element(),
             DashTab::Log => div()
                 .size_full()
@@ -633,11 +716,8 @@ impl Desktop {
                 true,
                 cx,
                 move |app: &mut Self, i, _, cx| {
-                    let tabs: &[DashTab] = if app.task == TaskRef::LiveAudit {
-                        &[DashTab::Summary, DashTab::Issues, DashTab::Log]
-                    } else {
-                        &[DashTab::Summary, DashTab::Log]
-                    };
+                    let job = app.selected_job();
+                    let tabs = dash_tabs(app.task, job.as_ref().map(|j| j.kind.as_str()));
                     app.dash_tab = tabs.get(i).copied().unwrap_or_default();
                     cx.notify();
                 },
@@ -965,7 +1045,7 @@ impl Desktop {
                 } else {
                     now()
                 };
-                vec![
+                let mut cells = vec![
                     (
                         "Progress",
                         if job.planned > 0 {
@@ -984,15 +1064,27 @@ impl Desktop {
                     ),
                     ("Rows", count("rows")),
                     ("Anomalies", count("anomalies")),
-                    (
-                        "Elapsed",
-                        if job.created > 0 {
-                            duration(end - job.created)
-                        } else {
-                            "—".into()
-                        },
-                    ),
-                ]
+                ];
+                if job.kind == "scan" {
+                    let result = |key: &str| {
+                        self.task_detail
+                            .as_ref()
+                            .and_then(|d| d["result"].get(key))
+                            .and_then(Value::as_i64)
+                            .map_or_else(|| "—".to_owned(), |n| n.to_string())
+                    };
+                    cells.push(("Issues filed", result("issues")));
+                    cells.push(("Check errors", result("errors")));
+                }
+                cells.push((
+                    "Elapsed",
+                    if job.created > 0 {
+                        duration(end - job.created)
+                    } else {
+                        "—".into()
+                    },
+                ));
+                cells
             }
         };
         let bar = job.filter(|j| j.planned > 0).map(|j| {
@@ -1186,37 +1278,300 @@ impl Desktop {
             )
     }
 
+    /// The job's result: its fields as rows (an object), or its JSON.
     fn job_result(&self, job: Option<&Job>, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let result = self
             .task_detail
             .as_ref()
             .and_then(|d| d.get("result"))
-            .filter(|r| !r.is_null())
-            .map(|r| serde_json::to_string_pretty(r).unwrap_or_default());
+            .filter(|r| !r.is_null());
         let error = job.map(|j| j.error.clone()).filter(|e| !e.is_empty());
+        let fields = result
+            .and_then(Value::as_object)
+            .filter(|_| !self.job_result_raw);
+        let toggle = result.filter(|r| r.is_object()).map(|_| {
+            self.button(
+                "job-result-raw",
+                if self.job_result_raw {
+                    "Show fields"
+                } else {
+                    "Show JSON"
+                },
+            )
+            .ghost()
+            .small()
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.job_result_raw = !app.job_result_raw;
+                cx.notify();
+            }))
+        });
+        let body = match (fields, result) {
+            (Some(fields), _) => v_flex()
+                .id("task-result")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .children(fields.iter().enumerate().map(|(i, (key, value))| {
+                    let full = result_text(value);
+                    let shown: String = if full.chars().count() > RESULT_CHARS {
+                        format!("{}…", full.chars().take(RESULT_CHARS).collect::<String>())
+                    } else {
+                        full.clone()
+                    };
+                    h_flex()
+                        .id(("task-result-row", i))
+                        .flex_none()
+                        .min_h(self.metrics.row)
+                        .px(px(8.))
+                        .gap_2()
+                        .bg(if i.is_multiple_of(2) {
+                            t.background
+                        } else {
+                            t.table_even
+                        })
+                        .child(
+                            div()
+                                .w(px(180.))
+                                .flex_none()
+                                .truncate()
+                                .text_color(t.muted_foreground)
+                                .child(key.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(t.mono_font_family.clone())
+                                .text_size(t.mono_font_size)
+                                .child(shown),
+                        )
+                        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                }))
+                .into_any_element(),
+            (None, Some(result)) => div()
+                .id("task-result")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_2()
+                .bg(t.background)
+                .font_family(t.mono_font_family.clone())
+                .text_size(t.mono_font_size)
+                .child(SelectableText::new(
+                    "task-result-text",
+                    serde_json::to_string_pretty(result).unwrap_or_default(),
+                ))
+                .into_any_element(),
+            (None, None) => div()
+                .p_3()
+                .text_color(t.muted_foreground)
+                .child("No result yet.")
+                .into_any_element(),
+        };
         v_flex()
             .flex_1()
             .min_h_0()
             .when_some(error, |el, e| el.child(widgets::banner(e, t.danger)))
-            .child(match result {
-                Some(result) => div()
-                    .id("task-result")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .bg(t.background)
-                    .font_family(t.mono_font_family.clone())
-                    .text_size(t.mono_font_size)
-                    .child(SelectableText::new("task-result-text", result))
-                    .into_any_element(),
-                None => div()
-                    .p_3()
-                    .text_color(t.muted_foreground)
-                    .child("No result yet.")
-                    .into_any_element(),
+            .when_some(toggle, |el, b| {
+                el.child(h_flex().flex_none().px_2().py_1().child(b))
             })
+            .child(body)
+    }
+
+    /// Dashboard › Audit items: the scan's exchanges above, the checks run on the picked one
+    /// below.
+    fn audit_view(&self, window: &Window, cx: &Context<Self>) -> Div {
+        if self.audit_list.is_empty() {
+            return v_flex().size_full().child(widgets::empty(
+                "No audit items yet",
+                "Rows appear as checks finish.",
+                cx,
+            ));
+        }
+        let t = cx.theme();
+        let h = window.viewport_size().height;
+        v_flex().size_full().child(
+            v_resizable("audit-split")
+                .child(
+                    resizable_panel()
+                        .size(h * 0.36)
+                        .size_range(h * 0.12..h * 0.7)
+                        .child(grid::table(&self.audit_items, cx)),
+                )
+                .child(
+                    resizable_panel().child(
+                        div()
+                            .size_full()
+                            .border_t_1()
+                            .border_color(t.border)
+                            .child(grid::table(&self.audit_checks, cx)),
+                    ),
+                ),
+        )
+    }
+
+    /// The issues the selected scan job filed.
+    pub(super) fn audit_issue_ids(&self) -> HashSet<i64> {
+        self.audit_list
+            .iter()
+            .flat_map(|item| item.issue_ids.iter().copied())
+            .collect()
+    }
+
+    /// Reads the selected scan job's new rows (all of them the first time).
+    pub(super) fn load_audit_rows(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.task.job() else { return };
+        let Some(mut api) = self.api.clone() else {
+            return;
+        };
+        let after = self.audit_after;
+        let job = self
+            .runtime
+            .spawn(async move { shared::fetch_job_rows(&mut api, id, after).await });
+        self.audit_task = Some(cx.spawn(async move |this, cx| {
+            let Ok(result) = job.await else { return };
+            let _ = this.update(cx, |app, cx| {
+                app.audit_task = None;
+                if app.task != TaskRef::Job(id) || app.audit_after != after {
+                    return;
+                }
+                match result {
+                    Ok(rows) if !rows.is_empty() => {
+                        app.audit_after = rows.last().map(|r| r.n);
+                        app.audit_rows.extend(rows);
+                        app.refill_audit(cx);
+                    }
+                    Ok(_) => {}
+                    Err(e) => app.connection.events.push(
+                        Level::Error,
+                        "connection",
+                        format!("Cannot load the audit items of task #{id}: {e}"),
+                    ),
+                }
+            });
+        }));
+    }
+
+    /// Clears the audit items (another task shows).
+    pub(super) fn clear_audit(&mut self, cx: &mut Context<Self>) {
+        self.audit_rows.clear();
+        self.audit_after = None;
+        self.audit_selected = None;
+        self.audit_task = None;
+        self.audit_list.clear();
+        self.audit_items.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(Vec::new());
+            cx.notify();
+        });
+        self.audit_checks.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(Vec::new());
+            cx.notify();
+        });
+    }
+
+    /// Rebuilds the audit items table from the rows read.
+    pub(super) fn refill_audit(&mut self, cx: &mut Context<Self>) {
+        let items = {
+            let traffic = self.traffic.read(cx);
+            audit_items(&self.audit_rows, |x| {
+                traffic.find(x).map(|r| r.url.clone()).unwrap_or_default()
+            })
+        };
+        let running = self.selected_job().is_some_and(|j| j.state == "running");
+        let last = self.audit_rows.last().map(|r| r.x.clone());
+        let danger = cx.theme().danger;
+        let rows: Vec<GridRow> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let (host, path) = if item.url.is_empty() {
+                    (format!("exchange {}", item.x), String::new())
+                } else {
+                    let (path, query) = path_query(&item.url);
+                    let path = if query.is_empty() {
+                        path.to_owned()
+                    } else {
+                        format!("{path}?{query}")
+                    };
+                    (host_of(&item.url).to_owned(), path)
+                };
+                let status = if item.errors > 0 {
+                    "Errors"
+                } else if running && last.as_deref() == Some(item.x.as_str()) {
+                    "Scanning"
+                } else {
+                    "Done"
+                };
+                GridRow::new(
+                    i,
+                    [
+                        (i + 1).to_string(),
+                        host,
+                        path,
+                        item.checks.to_string(),
+                        item.issues.to_string(),
+                        item.errors.to_string(),
+                        item.ms.to_string(),
+                        status.to_owned(),
+                    ],
+                )
+                .sort_key(0, i as i64)
+                .sort_key(3, item.checks as i64)
+                .sort_key(4, item.issues)
+                .sort_key(5, item.errors as i64)
+                .sort_key(6, item.ms)
+                .tone((item.errors > 0).then_some(danger))
+            })
+            .collect();
+        let selected = self
+            .audit_selected
+            .as_ref()
+            .and_then(|x| items.iter().position(|item| item.x == *x));
+        self.audit_list = items;
+        self.audit_items.update(cx, |table, cx| {
+            table.delegate_mut().set_rows(rows);
+            match selected.and_then(|key| table.delegate().index_of(key)) {
+                Some(row) => table.set_selected_row(row, cx),
+                None => cx.notify(),
+            }
+        });
+        self.refill_audit_checks(cx);
+        cx.notify();
+    }
+
+    /// Fills the checks table with the picked item's rows.
+    pub(super) fn refill_audit_checks(&mut self, cx: &mut Context<Self>) {
+        let danger = cx.theme().danger;
+        let rows: Vec<GridRow> = match &self.audit_selected {
+            Some(x) => self
+                .audit_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.x == *x)
+                .map(|(i, r)| {
+                    GridRow::new(
+                        i,
+                        [
+                            row_check(r),
+                            r.extra["issues"].as_i64().unwrap_or(0).to_string(),
+                            r.error.clone(),
+                            r.ms.to_string(),
+                            if r.error.is_empty() { "ok" } else { "error" }.to_owned(),
+                        ],
+                    )
+                    .sort_key(1, r.extra["issues"].as_i64().unwrap_or(0))
+                    .sort_key(3, r.ms)
+                    .tone((!r.error.is_empty()).then_some(danger))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        self.audit_checks.update(cx, |table, cx| {
+            table.delegate_mut().set_rows(rows);
+            cx.notify();
+        });
     }
 
     /// The selected task's event lines; `full` adds the level column and a header.
@@ -1310,6 +1665,54 @@ impl Desktop {
 mod tests {
     use super::*;
     use std::prelude::v1::test;
+
+    #[test]
+    fn audit_items_group_a_scans_rows_by_exchange() {
+        let row = |n: i64, check: &str, x: &str, issues: i64, ids: &[i64], error: &str| JobRow {
+            n,
+            words: json!(format!("{check} {x}")),
+            x: x.into(),
+            ms: 10,
+            error: error.into(),
+            extra: json!({"issues": issues, "ids": ids}),
+            ..JobRow::default()
+        };
+        let rows = [
+            row(1, "xss", "b", 1, &[7], ""),
+            row(2, "xss", "a", 0, &[], ""),
+            row(3, "sqli", "b", 2, &[8, 9], ""),
+            row(4, "sqli", "a", 0, &[], "timeout"),
+        ];
+        let items = audit_items(&rows, |x| {
+            if x == "b" {
+                "https://h/p?q=1".into()
+            } else {
+                String::new()
+            }
+        });
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].x, "b", "first-seen order");
+        assert_eq!(items[0].url, "https://h/p?q=1");
+        assert_eq!(
+            (items[0].checks, items[0].issues, items[0].errors),
+            (2, 3, 0)
+        );
+        assert_eq!(items[0].issue_ids, [7, 8, 9]);
+        assert_eq!(items[0].ms, 20);
+        assert_eq!((items[1].checks, items[1].errors), (2, 1));
+        assert_eq!(items[1].url, "");
+        assert_eq!(row_check(&rows[2]), "sqli");
+    }
+
+    #[test]
+    fn scan_jobs_get_audit_items_and_issues() {
+        assert_eq!(dash_tabs(TaskRef::Job(1), Some("scan")).len(), 4);
+        assert_eq!(
+            dash_tabs(TaskRef::Job(1), Some("intruder")),
+            [DashTab::Summary, DashTab::Log]
+        );
+        assert!(dash_tabs(TaskRef::LiveAudit, None).contains(&DashTab::Issues));
+    }
 
     fn issue(id: i64, sev: &str, ts: i64, source: &str) -> Issue {
         Issue {

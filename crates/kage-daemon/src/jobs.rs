@@ -476,6 +476,17 @@ pub(crate) fn cursor(db: &StateDb, id: i64) -> Option<Value> {
     serde_json::from_str(&raw).ok()
 }
 
+/// The spec a job was started with.
+pub(crate) fn spec(db: &StateDb, id: i64) -> Option<Value> {
+    let raw: String = db
+        .conn()
+        .query_row("SELECT spec FROM jobs WHERE id=?", params![id], |r| {
+            r.get(0)
+        })
+        .ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
 /// The job summary row.
 pub(crate) fn get(db: &StateDb, id: i64) -> Result<Option<Value>, CallError> {
     db.conn()

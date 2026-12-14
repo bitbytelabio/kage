@@ -794,6 +794,68 @@ pub fn remove_header(text: &str, index: usize) -> String {
     l.join(&lines, l.body)
 }
 
+/// Start-line part `field` (0, 1 or 2 of `METHOD TARGET PROTOCOL` or `PROTOCOL STATUS
+/// REASON`) set to `value`. A request target keeps its query when `value` has none.
+pub fn set_start_field(text: &str, field: usize, value: &str) -> String {
+    let l = lines_of(text);
+    let mut lines = l.owned();
+    let Some((start, _)) = lines.first_mut().filter(|_| field < 3) else {
+        return text.to_owned();
+    };
+    let request = !start.starts_with("HTTP/");
+    let mut parts: Vec<String> = start.splitn(3, ' ').map(str::to_owned).collect();
+    parts.resize(parts.len().max(field + 1), String::new());
+    parts[field] = match parts[field].split_once('?') {
+        Some((_, query)) if request && field == 1 && !value.contains('?') => {
+            format!("{value}?{query}")
+        }
+        _ => value.to_owned(),
+    };
+    *start = parts.join(" ").trim_end_matches(' ').to_owned();
+    l.join(&lines, l.body)
+}
+
+/// Bytes `range` of the body (`split(text).1`) replaced by `with`; out-of-range or
+/// mid-character ranges leave `text` as it is.
+pub fn replace_body_range(text: &str, range: Range<usize>, with: &str) -> String {
+    let at = text.len() - split(text).1.len();
+    let (start, end) = (at + range.start, at + range.end);
+    if start > end
+        || end > text.len()
+        || !text.is_char_boundary(start)
+        || !text.is_char_boundary(end)
+    {
+        return text.to_owned();
+    }
+    format!("{}{with}{}", &text[..start], &text[end..])
+}
+
+/// The `index`-th `Set-Cookie` header set to `name=value`, then `; attrs` when given.
+pub fn set_set_cookie(text: &str, index: usize, name: &str, value: &str, attrs: &str) -> String {
+    let l = lines_of(text);
+    let Some(header) = l
+        .lines
+        .iter()
+        .skip(1)
+        .enumerate()
+        .filter(|(_, (line, _))| is_header(line, "set-cookie"))
+        .nth(index)
+        .map(|(i, _)| i)
+    else {
+        return text.to_owned();
+    };
+    let key = l.lines[header + 1]
+        .0
+        .split_once(':')
+        .map_or("Set-Cookie", |(k, _)| k.trim());
+    let mut v = format!("{name}={value}");
+    if !attrs.trim().is_empty() {
+        v.push_str("; ");
+        v.push_str(attrs.trim());
+    }
+    set_header(text, header, key, &v)
+}
+
 /// The request's cookies (of every `Cookie` header, in order) with `edit` applied, in one
 /// `Cookie` header at the first one's place (dropped when empty).
 fn edit_cookies(text: &str, edit: impl FnOnce(&mut Vec<(String, String)>)) -> String {
@@ -1242,6 +1304,44 @@ mod edit_tests {
             add_header("GET / HTTP/1.1", "X", "1"),
             "GET / HTTP/1.1\nX: 1\n"
         );
+    }
+
+    #[test]
+    fn start_line_fields_keep_the_query_and_line_ends() {
+        assert!(set_start_field(CRLF, 0, "PUT").starts_with("PUT /a?x=1&y=2 HTTP/1.1\r\nHost"));
+        assert!(set_start_field(CRLF, 1, "/b").starts_with("POST /b?x=1&y=2 HTTP/1.1\r\n"));
+        assert!(set_start_field(CRLF, 1, "/b?z=3").starts_with("POST /b?z=3 HTTP/1.1\r\n"));
+        assert!(set_start_field(LF, 2, "HTTP/2").starts_with("GET /p HTTP/2\nHost"));
+        let resp = "HTTP/1.1 200 OK\nX: 1\n\nbody";
+        assert_eq!(
+            set_start_field(resp, 1, "404"),
+            "HTTP/1.1 404 OK\nX: 1\n\nbody"
+        );
+        assert_eq!(
+            set_start_field(resp, 2, "Not Found"),
+            "HTTP/1.1 200 Not Found\nX: 1\n\nbody"
+        );
+        assert_eq!(set_start_field(resp, 3, "x"), resp, "only three fields");
+    }
+
+    #[test]
+    fn body_ranges_and_set_cookie_edits() {
+        let t = "POST / HTTP/1.1\r\nX: 1\r\n\r\n{\"a\":1}";
+        assert_eq!(
+            replace_body_range(t, 5..6, "22"),
+            "POST / HTTP/1.1\r\nX: 1\r\n\r\n{\"a\":22}"
+        );
+        assert_eq!(replace_body_range(t, 5..60, "x"), t, "out of range");
+        let resp = "HTTP/1.1 200 OK\nSet-Cookie: a=1; Path=/\nX: y\nset-cookie: b=2\n\n";
+        assert_eq!(
+            set_set_cookie(resp, 1, "b", "9", "HttpOnly"),
+            "HTTP/1.1 200 OK\nSet-Cookie: a=1; Path=/\nX: y\nset-cookie: b=9; HttpOnly\n\n"
+        );
+        assert_eq!(
+            set_set_cookie(resp, 0, "z", "0", ""),
+            "HTTP/1.1 200 OK\nSet-Cookie: z=0\nX: y\nset-cookie: b=2\n\n"
+        );
+        assert_eq!(set_set_cookie(resp, 2, "q", "1", ""), resp);
     }
 
     #[test]

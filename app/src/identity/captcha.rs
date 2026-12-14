@@ -590,7 +590,7 @@ impl Render for CaptchaPanel {
                         .border_1()
                         .border_color(t.warning.alpha(0.5))
                         .child(div().flex_1().text_color(t.warning).child(
-                            "2Captcha is not set up: set the key in Identity › Secrets › 2captcha.api_key or KAGE_2CAPTCHA_KEY (the daily cap is in Settings › Mail & Captcha). Detect works without it.",
+                            "2Captcha is not set up: set the API key in Settings › Mail & Captcha (saved in ~/.kage/config.toml), Identity › Secrets › 2captcha.api_key, or KAGE_2CAPTCHA_KEY. Detect works without it.",
                         ))
                         .child(
                             widgets::button("captcha-secrets", "Open Secrets", cx)

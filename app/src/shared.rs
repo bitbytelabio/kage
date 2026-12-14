@@ -6,7 +6,7 @@ use gpui::{Context, Global, PathPromptOptions, Task, Window};
 use kage_query::filter::FilterSettings;
 use kage_rpc::v1::{BlobReq, ExecReq, RefReq, exec_event};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
 use super::{
@@ -78,6 +78,9 @@ pub(super) struct RepeaterTab {
     /// The tab group (`""`: none); a group's HTTP tabs can be sent together.
     #[serde(default)]
     pub group: String,
+    /// Pinned tabs sit first in the strip.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 fn yes() -> bool {
@@ -794,6 +797,38 @@ pub(super) struct JobRows {
     /// `next`: the cursor of the following page, when there is one.
     #[serde(default)]
     pub meta: Value,
+}
+
+/// Rows per `job.rows` page.
+const ROWS_PAGE: i64 = 5000;
+/// Most rows a view reads of one job.
+pub(super) const MAX_ROWS: usize = 200_000;
+
+/// Every row of `job` after row `after` (all with `None`), page by page.
+pub(super) async fn fetch_job_rows(
+    api: &mut Api,
+    job: i64,
+    mut after: Option<i64>,
+) -> Result<Vec<JobRow>, String> {
+    let mut out = Vec::new();
+    loop {
+        let mut args = json!({"job": job.to_string(), "sort": "n", "limit": ROWS_PAGE});
+        if let Some(c) = after {
+            args["after"] = json!(c);
+        }
+        let page: JobRows = live::call(api, true, "job.rows", args).await?;
+        let n = page.items.len();
+        out.extend(page.items);
+        let next = match &page.meta["next"] {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        };
+        match next {
+            Some(next) if n > 0 && out.len() < MAX_ROWS => after = Some(next),
+            _ => return Ok(out),
+        }
+    }
 }
 
 /// The job number of a `kage://job/N` handle (or a bare number).

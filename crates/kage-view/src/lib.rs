@@ -16,6 +16,8 @@ pub mod bytes;
 pub mod exchange;
 pub mod handle;
 pub mod inspector;
+pub mod json_spans;
+pub mod jwt;
 pub mod pretty;
 pub mod redact;
 pub mod text;

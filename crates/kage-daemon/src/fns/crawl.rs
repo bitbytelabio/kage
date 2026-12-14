@@ -7,7 +7,7 @@
 //! matches `avoid`) and follows client-side routes. `submit_forms` also POSTs the forms it
 //! finds with default values.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use kage_scan::crawl::{
 };
 use kage_script::{Args, CallError};
 use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::crawl_browser::{Allowed, CrawlPage};
@@ -43,6 +43,10 @@ struct CrawlCursor {
     /// The SPA crawl's frontier (`spa`).
     #[serde(default)]
     spa: Option<SpaFrontier>,
+    /// `(row words, parent row words)` of queued pages: the page that linked each (static
+    /// crawl); its row says so in `extra.from`.
+    #[serde(default)]
+    parents: Vec<(String, String)>,
 }
 
 struct Crawl {
@@ -88,6 +92,23 @@ fn in_reach(cx: &Cx, hosts: &HashSet<String>, u: &Url) -> bool {
 enum Item {
     Get(Url, usize),
     Post(Url, String, usize),
+}
+
+impl Item {
+    /// The words of the row the item's fetch adds.
+    fn words(&self) -> String {
+        match self {
+            Item::Get(u, _) => u.to_string(),
+            Item::Post(u, _, _) => format!("POST {u}"),
+        }
+    }
+}
+
+/// Records in `row.extra.from` the words of the row of the page that linked it.
+fn with_from(row: &mut Row, from: &str) {
+    let mut extra: Map<String, Value> = serde_json::from_str(&row.extra).unwrap_or_default();
+    extra.insert("from".into(), json!(from));
+    row.extra = Value::Object(extra).to_string();
 }
 
 impl Crawl {
@@ -326,9 +347,11 @@ impl Crawl {
         let mut queue: VecDeque<(Url, usize)> = VecDeque::new();
         let mut posts: VecDeque<(Url, String, usize)> = VecDeque::new();
         let mut seen: HashSet<String> = HashSet::new();
+        let mut parents: HashMap<String, String> = HashMap::new();
         let (mut pages, mut errors, mut out_of_scope) = (0usize, 0usize, 0usize);
         if let Some(c) = resumed {
             seen.extend(c.seen);
+            parents.extend(c.parents);
             queue.extend(
                 c.queue
                     .into_iter()
@@ -345,9 +368,11 @@ impl Crawl {
                        queue: &mut VecDeque<(Url, usize)>,
                        u: Url,
                        depth: usize| {
-            if seen.insert(url_shape(&u)) {
+            let new = seen.insert(url_shape(&u));
+            if new {
                 queue.push_back((u, depth));
             }
+            new
         };
         if pages == 0 && queue.is_empty() {
             queue = initial_queue(&seeds, self.profile.is_none(), &mut seen);
@@ -355,6 +380,7 @@ impl Crawl {
         let snapshot = |queue: &VecDeque<(Url, usize)>,
                         posts: &VecDeque<(Url, String, usize)>,
                         seen: &HashSet<String>,
+                        parents: &HashMap<String, String>,
                         pages: usize,
                         errors: usize,
                         out_of_scope: usize| CrawlCursor {
@@ -368,14 +394,26 @@ impl Crawl {
                 .map(|(u, b, d)| (u.to_string(), b.clone(), *d))
                 .collect(),
             spa: None,
+            parents: parents
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         };
         let mut saved_at = pages;
         let mut budget_stop: Option<String> = None;
         loop {
             // Between pages: the last page's links are queued, so the frontier is whole.
             if pages >= saved_at + 25 {
-                self.save_cursor(snapshot(&queue, &posts, &seen, pages, errors, out_of_scope))
-                    .await;
+                self.save_cursor(snapshot(
+                    &queue,
+                    &posts,
+                    &seen,
+                    &parents,
+                    pages,
+                    errors,
+                    out_of_scope,
+                ))
+                .await;
                 saved_at = pages;
             }
             if let Some(j) = &self.cx.job
@@ -401,7 +439,8 @@ impl Crawl {
                 break;
             }
             pages += 1;
-            let (row, found, forms, depth) = match &item {
+            let item_words = item.words();
+            let (mut row, found, forms, depth) = match &item {
                 Item::Post(u, b, d) => {
                     let (r, f, p) = self.fetch(u, *d, Some(b)).await;
                     (r, f, p, *d)
@@ -430,11 +469,17 @@ impl Crawl {
                     put_back(&mut queue, &mut posts, item);
                     pages -= 1;
                 } else {
+                    if let Some(from) = parents.remove(&row.words) {
+                        with_from(&mut row, &from);
+                    }
                     self.add_row(row).await;
                 }
                 break;
             }
             errors += usize::from(!row.error.is_empty());
+            if let Some(from) = parents.remove(&row.words) {
+                with_from(&mut row, &from);
+            }
             self.add_row(row).await;
             if depth >= self.lim.max_depth {
                 continue;
@@ -447,7 +492,10 @@ impl Crawl {
                     out_of_scope += 1;
                     continue;
                 }
-                enqueue(&mut seen, &mut queue, f, depth + 1);
+                let words = f.to_string();
+                if enqueue(&mut seen, &mut queue, f, depth + 1) {
+                    parents.insert(words, item_words.clone());
+                }
             }
             for (u, body) in forms {
                 if !self.allowed(&u) {
@@ -459,11 +507,20 @@ impl Crawl {
                 {
                     continue;
                 }
+                parents.insert(format!("POST {u}"), item_words.clone());
                 posts.push_back((u, body, depth + 1));
             }
         }
-        self.save_cursor(snapshot(&queue, &posts, &seen, pages, errors, out_of_scope))
-            .await;
+        self.save_cursor(snapshot(
+            &queue,
+            &posts,
+            &seen,
+            &parents,
+            pages,
+            errors,
+            out_of_scope,
+        ))
+        .await;
         let mut summary = json!({"pages": pages, "errors": errors, "queued": queue.len() + posts.len(), "shapes": seen.len(), "out_of_scope_links": out_of_scope});
         let interrupted = if let Some(err) = budget_stop {
             summary["error"] = json!(err);
@@ -884,13 +941,40 @@ mod tests {
                 states: vec!["0123456789abcdef".into()],
                 queued: vec!["0123456789abcdef #load".into()],
             }),
+            parents: vec![("https://t.test/a".into(), "https://t.test/".into())],
         };
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!(serde_json::from_value::<CrawlCursor>(v).unwrap(), c);
         // Cursors saved before posts and spa existed still load.
         let old = json!({"queue": [["https://t.test/a", 1]], "seen": [], "pages": 1, "errors": 0, "out_of_scope": 0});
         let old: CrawlCursor = serde_json::from_value(old).unwrap();
-        assert!(old.posts.is_empty() && old.spa.is_none());
+        assert!(old.posts.is_empty() && old.spa.is_none() && old.parents.is_empty());
+    }
+
+    #[test]
+    fn crawled_rows_name_the_page_that_linked_them() {
+        let seed = Url::parse("https://t.test/").unwrap();
+        let child = Url::parse("https://t.test/b?x=1").unwrap();
+        // The key a link is recorded under is the words of the row its fetch adds.
+        let parent = Item::Get(seed, 0).words();
+        assert_eq!(Item::Get(child.clone(), 1).words(), child.to_string());
+        assert_eq!(
+            Item::Post(child.clone(), "a=1".into(), 1).words(),
+            format!("POST {child}")
+        );
+        let mut row = Row {
+            words: child.to_string(),
+            extra: json!({"links": 2, "via": "static"}).to_string(),
+            ..Row::default()
+        };
+        with_from(&mut row, &parent);
+        let extra: Value = serde_json::from_str(&row.extra).unwrap();
+        assert_eq!(extra["from"], json!("https://t.test/"));
+        assert_eq!(extra["links"], json!(2), "other fields stay");
+        // A row without extra gets one.
+        let mut bare = Row::default();
+        with_from(&mut bare, "POST https://t.test/p");
+        assert_eq!(bare.extra, r#"{"from":"POST https://t.test/p"}"#);
     }
 
     #[tokio::test]

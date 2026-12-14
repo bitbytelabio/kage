@@ -1440,9 +1440,13 @@ fn start_scan(
                     "{src}\n;let __r = check(history.get({ex_id:?})); if type_of(__r) == \"map\" {{ [__r] }} else if type_of(__r) == \"array\" {{ __r }} else {{ [] }}"
                 );
                 let mut state = kage_script::engine::SessionState::default();
+                let started = std::time::Instant::now();
                 let res = d
                     .engine
                     .exec(&mut state, cx2.clone(), &driver, &opts, Arc::new(|_| {}));
+                let elapsed = started.elapsed();
+                // The issues this run filed: the Dashboard's per-job Issues list.
+                let mut filed_ids = Vec::new();
                 let (n_issues, err) = match res {
                     Ok(Value::Array(found)) => {
                         let mut n = 0;
@@ -1455,6 +1459,7 @@ fn start_scan(
                             }
                             if let Ok(Some(iid)) = super::issues::file_from(&d, ni, Some(name)) {
                                 n += 1;
+                                filed_ids.push(iid);
                                 super::issues::announce(&d, iid);
                             }
                         }
@@ -1485,7 +1490,8 @@ fn start_scan(
                         status: meta.status.into(),
                         exchange: ex_id.clone(),
                         error: err,
-                        extra: json!({"issues": n_issues}).to_string(),
+                        ttfb_us: i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX),
+                        extra: json!({"issues": n_issues, "ids": filed_ids}).to_string(),
                         ..Row::default()
                     },
                 );
@@ -2415,7 +2421,7 @@ fn parse_min_anomaly(a: &Args<'_>) -> Result<Option<f64>, CallError> {
 fn register_more(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("job.show", Effect::Reads)
-            .doc("A job: state, progress, error, result, row and anomaly counts and its top 5 anomalies. A sequencer job's tokens and report are redacted unless reveal (audited).")
+            .doc("A job: state, progress, error, result, row and anomaly counts and its top 5 anomalies; a scan's `checks` lists its check names. A sequencer job's tokens and report are redacted unless reveal (audited).")
             .arg("job", "string", "job id or kage://job/ handle")
             .returns("map")
             .opts(&[("reveal", "bool", "sequencer tokens and report unredacted (audited)")])
@@ -2433,6 +2439,11 @@ fn register_more(r: &mut Registry<Cx>) {
             let mut top: Vec<Value> = r.iter().take(5).filter(|x| x.anomaly > 0.0).map(jobs::ranked_json).collect();
             show_words(&mut top, &kind, raw);
             out["top"] = Value::Array(top);
+            if kind == "scan"
+                && let Some(checks) = jobs::spec(&cx.d.state, id).and_then(|s| s.get("checks").cloned())
+            {
+                out["checks"] = checks;
+            }
             redact_job(&mut out, raw);
             Ok(out)
         },

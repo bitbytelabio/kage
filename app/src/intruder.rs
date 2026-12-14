@@ -1,7 +1,11 @@
 //! Intruder: `§`-marked request (or WebSocket frame) positions, payload sets and processing,
 //! attack results.
 
-use std::rc::Rc;
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 
 use gpui::{
     component::{
@@ -10,7 +14,7 @@ use gpui::{
         checkbox::Checkbox,
         h_flex, h_resizable,
         input::{Editor, EditorState, InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         resizable_panel,
         table::{TableEvent, TableState},
         v_flex, v_resizable,
@@ -18,24 +22,25 @@ use gpui::{
     prelude::*,
     *,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use kage_http::msg;
 use kage_query::url::contains_ci;
 
 use super::{
-    api_client::header_lines,
+    api_client::{Edited, header_lines},
     comparer::{DiffView, diff_lines, diff_view},
     field, fill,
     grid::{self, Grid, GridRow},
     highlight,
     history::table::sender,
     identity,
-    live::{self, Api, Job},
+    live::{self, Job},
     message::{Message, MessageView, Part, raw_text},
     preferences::Tool,
-    shared::{self, Debounce, Handoff, Items, JobRow, JobRows, ToolEvent},
+    shared::{self, Debounce, Handoff, Items, JobRow, MAX_ROWS, Shared, ToolEvent},
+    tab_strip::{self, Chip, Close, GroupMeta, RenameTarget, TabHost, TabLike},
     theme::{CAPTION, Typeset},
     transfer::csv_line,
     websocket::{WsHandoff, WsMsg},
@@ -117,10 +122,6 @@ const REDIRECT_MODES: &[&str] = &["Never", "On-site only", "In-scope only", "Alw
 const REDIRECT_KEYS: [&str; 4] = ["never", "on_site", "in_scope", "always"];
 /// The Grep - Extract pattern of a redirect's target.
 const LOCATION_EXTRACT: &str = "(?im)^location:[ \\t]*([^\\r\\n]*)";
-/// Rows one `job.rows` page brings.
-const ROWS_PAGE: i64 = 5000;
-/// Rows an attack keeps (the daemon's own cap).
-const MAX_ROWS: usize = 200_000;
 /// `xss:` generator categories (the daemon rejects an unknown one with the real list).
 const XSS_CATEGORIES: &[&str] = &[
     "all",
@@ -447,39 +448,67 @@ impl PayloadSet {
         }
     }
 
-    /// A new set holding this one's settings (Duplicate attack).
-    fn copy(&self, window: &mut Window, cx: &mut App) -> Self {
-        let mut out = Self::new(window, cx);
-        let text = |f: &Entity<InputState>, cx: &App| f.read(cx).value().to_string();
-        for (from, to) in [
-            (&self.from, &out.from),
-            (&self.to, &out.to),
-            (&self.step, &out.step),
-            (&self.count, &out.count),
-            (&self.attacker, &out.attacker),
-            (&self.allowed, &out.allowed),
-            (&self.path, &out.path),
-            (&self.date_from, &out.date_from),
-            (&self.date_to, &out.date_to),
-            (&self.date_format, &out.date_format),
-            (&self.date_step, &out.date_step),
-            (&self.charset, &out.charset),
-            (&self.length, &out.length),
-            (&self.width, &out.width),
-        ] {
-            let value = text(from, cx);
-            fill(to, value, window, cx);
+    /// The set as saved with the project (and copied by Duplicate).
+    fn saved(&self, cx: &App) -> SavedSet {
+        let text = |f: &Entity<InputState>| f.read(cx).value().to_string();
+        SavedSet {
+            kind: self.kind,
+            list: self.list.read(cx).value().to_string(),
+            from: text(&self.from),
+            to: text(&self.to),
+            step: text(&self.step),
+            count: text(&self.count),
+            url_list: self.url_list,
+            url_tag: self.url_tag,
+            attacker: text(&self.attacker),
+            allowed: text(&self.allowed),
+            xss_category: self.xss_category,
+            xss_browser: self.xss_browser,
+            xss_no_interaction: self.xss_no_interaction,
+            path: text(&self.path),
+            date_from: text(&self.date_from),
+            date_to: text(&self.date_to),
+            date_format: text(&self.date_format),
+            date_step: text(&self.date_step),
+            charset: text(&self.charset),
+            length: text(&self.length),
+            width: text(&self.width),
+            process: self.process.clone(),
+            wordlist: self.wordlist.clone(),
         }
-        let list = self.list.read(cx).value().to_string();
+    }
+
+    /// A set from its saved form.
+    fn from_saved(s: &SavedSet, window: &mut Window, cx: &mut App) -> Self {
+        let mut out = Self::new(window, cx);
+        for (to, value) in [
+            (&out.from, &s.from),
+            (&out.to, &s.to),
+            (&out.step, &s.step),
+            (&out.count, &s.count),
+            (&out.attacker, &s.attacker),
+            (&out.allowed, &s.allowed),
+            (&out.path, &s.path),
+            (&out.date_from, &s.date_from),
+            (&out.date_to, &s.date_to),
+            (&out.date_format, &s.date_format),
+            (&out.date_step, &s.date_step),
+            (&out.charset, &s.charset),
+            (&out.length, &s.length),
+            (&out.width, &s.width),
+        ] {
+            fill(to, value.clone(), window, cx);
+        }
+        let list = s.list.clone();
         out.list.update(cx, |l, cx| l.set_value(list, window, cx));
-        out.kind = self.kind;
-        out.url_list = self.url_list;
-        out.url_tag = self.url_tag;
-        out.xss_category = self.xss_category;
-        out.xss_browser = self.xss_browser;
-        out.xss_no_interaction = self.xss_no_interaction;
-        out.process = self.process.clone();
-        out.wordlist = self.wordlist.clone();
+        out.kind = s.kind.min(PAYLOAD_TYPES.len() - 1);
+        out.url_list = s.url_list.min(URL_LISTS.len() - 1);
+        out.url_tag = s.url_tag.min(URL_TAGS.len() - 1);
+        out.xss_category = s.xss_category.min(XSS_CATEGORIES.len() - 1);
+        out.xss_browser = s.xss_browser.min(XSS_BROWSERS.len() - 1);
+        out.xss_no_interaction = s.xss_no_interaction;
+        out.process = s.process.clone();
+        out.wordlist = s.wordlist.clone();
         out
     }
 
@@ -646,10 +675,107 @@ fn job_needs_update(
         || (!job_error.is_empty() && cached_error != Some(job_error))
 }
 
+/// The saved attacks, under the project's data directory.
+const ATTACKS_FILE: &str = "_desktop/intruder.json";
+const ATTACKS_VERSION: u64 = 1;
+
+/// The attacks file: `{"version":1,"active","next","groups","attacks":[…]}`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedAttacks {
+    version: u64,
+    active: usize,
+    next: usize,
+    groups: Vec<GroupMeta>,
+    attacks: Vec<SavedAttack>,
+}
+
+/// An attack as saved with the project: its tab, configuration and last job (whose results
+/// load again from the daemon).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedAttack {
+    name: String,
+    color: String,
+    group: String,
+    pinned: bool,
+    mode: usize,
+    attack: usize,
+    target: String,
+    request: String,
+    update_length: bool,
+    script: String,
+    script_payloads: String,
+    payloads_open: bool,
+    example: usize,
+    persona: String,
+    sets: Vec<SavedSet>,
+    position: usize,
+    url_encode: bool,
+    grep: String,
+    extract: String,
+    redirects: usize,
+    max_hops: String,
+    retries: String,
+    max_requests: String,
+    timeout: String,
+    max_ops: String,
+    concurrency: String,
+    rps: String,
+    /// The resource pool's name (`""`: default).
+    pool: String,
+    fingerprint: String,
+    base_input: String,
+    base_open: bool,
+    handshake: String,
+    prelude: String,
+    idle: String,
+    ws_from: String,
+    settings_open: bool,
+    job: Option<i64>,
+    baseline: Option<String>,
+}
+
+/// A payload set as saved (see [`PayloadSet`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedSet {
+    kind: usize,
+    list: String,
+    from: String,
+    to: String,
+    step: String,
+    count: String,
+    url_list: usize,
+    url_tag: usize,
+    attacker: String,
+    allowed: String,
+    xss_category: usize,
+    xss_browser: usize,
+    xss_no_interaction: bool,
+    path: String,
+    date_from: String,
+    date_to: String,
+    date_format: String,
+    date_step: String,
+    charset: String,
+    length: String,
+    width: String,
+    process: Vec<String>,
+    wordlist: String,
+}
+
 struct Attack {
     /// Stable identity: callbacks find the attack by it after tabs close or move.
     key: usize,
     name: String,
+    /// A `widgets::HIGHLIGHTS` name, `""` for none.
+    color: String,
+    /// The tab group, `""` for none.
+    group: String,
+    pinned: bool,
+    /// A restored attack's pool name, until the pool list loads.
+    pool_wanted: Option<String>,
     /// Index into [`MODES`].
     mode: usize,
     script: Entity<EditorState>,
@@ -737,11 +863,22 @@ struct Attack {
     error: Option<String>,
 }
 
-/// An attack tab's name being edited.
-struct Rename {
-    key: usize,
-    input: Entity<InputState>,
-    _subscription: Subscription,
+impl TabLike for Attack {
+    fn key(&self) -> usize {
+        self.key
+    }
+    fn group(&self) -> &str {
+        &self.group
+    }
+    fn set_group(&mut self, g: String) {
+        self.group = g;
+    }
+    fn pinned(&self) -> bool {
+        self.pinned
+    }
+    fn set_pinned(&mut self, p: bool) {
+        self.pinned = p;
+    }
 }
 
 /// A `file.ls` row (Runtime file payloads).
@@ -757,7 +894,28 @@ pub(super) struct IntruderView {
     active: usize,
     next: usize,
     next_key: usize,
-    renaming: Option<Rename>,
+    renaming: Option<tab_strip::Rename>,
+    /// The tab groups' colours and folds.
+    groups: Vec<GroupMeta>,
+    /// Saves the attacks with the project (the main window's Intruder).
+    persist: bool,
+    /// The attacks file the attacks were loaded from and are saved to.
+    file: Option<PathBuf>,
+    /// The attacks changed since they were last saved.
+    dirty: bool,
+    save_debounce: Debounce,
+    load_task: Option<Task<()>>,
+    save_task: Option<Task<()>>,
+    /// Numbers the saved snapshots.
+    generation: u64,
+    /// The snapshot last written.
+    written: Arc<Mutex<u64>>,
+    /// The attacks as last loaded or written: a quit writes them when they differ.
+    saved: Option<SavedAttacks>,
+    /// The attacks file could not be read or written.
+    notice: Option<String>,
+    /// Every job the job list reported, for attacks restored after it came.
+    seen_jobs: Vec<Job>,
     hosted: Vec<HostedFile>,
     hosted_task: Option<Task<()>>,
     file_task: Option<Task<()>>,
@@ -791,6 +949,18 @@ impl IntruderView {
             next: 1,
             next_key: 0,
             renaming: None,
+            groups: Vec::new(),
+            persist: false,
+            file: None,
+            dirty: false,
+            save_debounce: Debounce::default(),
+            load_task: None,
+            save_task: None,
+            generation: 0,
+            written: Arc::new(Mutex::new(0)),
+            saved: None,
+            notice: None,
+            seen_jobs: Vec::new(),
             hosted: Vec::new(),
             hosted_task: None,
             file_task: None,
@@ -845,6 +1015,9 @@ impl IntruderView {
                 cx.notify();
             },
         ));
+        if self.persist {
+            self.load(window, cx);
+        }
     }
 
     /// Lists the hosted files (Runtime file payloads).
@@ -875,8 +1048,12 @@ impl IntruderView {
     fn set_pools(&mut self, pools: Vec<String>) {
         let named: Vec<Option<String>> = self
             .attacks
-            .iter()
-            .map(|a| self.pool_name(a.pool).cloned())
+            .iter_mut()
+            .map(|a| a.pool_wanted.take())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .zip(&self.attacks)
+            .map(|(wanted, a)| wanted.or_else(|| self.pool_name(a.pool).cloned()))
             .collect();
         self.pools = pools;
         let choices: Vec<&String> = self.pools.iter().filter(|p| *p != "default").collect();
@@ -908,10 +1085,17 @@ impl IntruderView {
     }
 
     pub(super) fn reset(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.flush(cx);
         self.attacks.clear();
         self.active = 0;
         self.next = 1;
         self.renaming = None;
+        self.groups.clear();
+        self.file = None;
+        self.load_task = None;
+        self.saved = None;
+        self.notice = None;
+        self.seen_jobs.clear();
         self.hosted.clear();
         self.hosted_task = None;
         self.pools.clear();
@@ -1027,13 +1211,22 @@ impl IntruderView {
             v
         });
         let origin_editor = editor.clone();
-        self._subscriptions
-            .push(cx.subscribe(&input, move |_, input, e: &InputEvent, cx| {
+        self._subscriptions.push(cx.subscribe_in(
+            &input,
+            window,
+            move |view, input, e: &InputEvent, window, cx| {
                 if matches!(e, InputEvent::Change) {
                     let origin = input.read(cx).value().trim().to_owned();
                     origin_editor.update(cx, |r, _| r.set_origin(Some(origin)));
+                    view.changed(window, cx);
                 }
-            }));
+            },
+        ));
+        self._subscriptions.push(cx.subscribe_in(
+            &editor,
+            window,
+            |view, _, _: &Edited, window, cx| view.changed(window, cx),
+        ));
         let ix = self.attacks.len();
         self._subscriptions.push(cx.subscribe_in(
             &results,
@@ -1077,6 +1270,10 @@ impl IntruderView {
         self.attacks.push(Attack {
             key,
             name: self.next.to_string(),
+            color: String::new(),
+            group: String::new(),
+            pinned: false,
+            pool_wanted: None,
             mode: 0,
             script: cx.new(|cx| {
                 let mut editor = EditorState::new(window, cx)
@@ -1183,6 +1380,7 @@ impl IntruderView {
         });
         self.next += 1;
         self.active = ix;
+        self.changed(window, cx);
         cx.notify();
         ix
     }
@@ -1637,6 +1835,7 @@ impl IntruderView {
                         a.job_progress = (0, v["planned"].as_i64().unwrap_or(0));
                         view.load_rows(key, window, cx);
                         view.check_job(key, window, cx);
+                        view.changed(window, cx);
                     }
                     Err(e) => a.error = Some(e),
                 }
@@ -1694,6 +1893,12 @@ impl IntruderView {
 
     /// The job list changed: refresh the rows of attacks whose job moved.
     pub(super) fn jobs(&mut self, jobs: &[Job], window: &mut Window, cx: &mut Context<Self>) {
+        for job in jobs {
+            match self.seen_jobs.iter_mut().find(|j| j.id == job.id) {
+                Some(seen) => seen.clone_from(job),
+                None => self.seen_jobs.push(job.clone()),
+            }
+        }
         let mut running = false;
         let mut reload = Vec::new();
         for a in &mut self.attacks {
@@ -1812,7 +2017,7 @@ impl IntruderView {
             window,
             cx,
             move |mut api| async move {
-                let rows = fetch_rows(&mut api, job, after).await?;
+                let rows = shared::fetch_job_rows(&mut api, job, after).await?;
                 Ok((rows, ended))
             },
             move |view: &mut Self, result: Result<(Vec<JobRow>, bool), String>, _, cx| {
@@ -1974,7 +2179,7 @@ impl IntruderView {
             cx,
             &name,
             move |mut api| async move {
-                let rows = fetch_rows(&mut api, job, None).await?;
+                let rows = shared::fetch_job_rows(&mut api, job, None).await?;
                 Ok(if csv {
                     rows_csv(&rows)
                 } else {
@@ -2000,132 +2205,271 @@ impl IntruderView {
     // MARK: Tabs
 
     fn start_rename(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(a) = self.attacks.get(ix) else {
-            return;
-        };
-        let key = a.key;
-        let input = cx.new(|cx| InputState::new(window, cx));
-        fill(&input, a.name.clone(), window, cx);
-        input.update(cx, |s, cx| {
-            s.focus(window, cx);
-            s.select_all(window, cx);
-        });
-        let subscription = cx.subscribe_in(&input, window, |view, _, e: &InputEvent, _, cx| {
-            if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                view.finish_rename(true, cx);
-            }
-        });
-        self.renaming = Some(Rename {
-            key,
-            input,
-            _subscription: subscription,
-        });
-        cx.notify();
+        if let Some(key) = self.attacks.get(ix).map(|a| a.key) {
+            self.strip_rename(RenameTarget::Tab(key), window, cx);
+        }
     }
 
-    fn finish_rename(&mut self, commit: bool, cx: &mut Context<Self>) {
+    fn start_new_group(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.attacks.get(ix).map(|a| a.key) {
+            self.strip_rename(RenameTarget::NewGroup(key), window, cx);
+        }
+    }
+
+    /// Ends the rename: `commit` takes the typed name (blank keeps the old one).
+    fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rename) = self.renaming.take() else {
             return;
         };
         let name = rename.input.read(cx).value().trim().to_owned();
-        if commit
-            && !name.is_empty()
-            && let Some(a) = self.attack_mut(rename.key)
-        {
-            a.name = name;
+        cx.notify();
+        if !commit || name.is_empty() {
+            return;
         }
+        match rename.target {
+            RenameTarget::Tab(key) => {
+                if let Some(a) = self.attack_mut(key) {
+                    a.name = name;
+                    self.changed(window, cx);
+                }
+            }
+            RenameTarget::NewGroup(key) => {
+                if let Some(ix) = self.attacks.iter().position(|a| a.key == key) {
+                    self.set_group(ix, &name, window, cx);
+                }
+            }
+            RenameTarget::Group(old) => self.group_op(
+                |v| {
+                    tab_strip::rename_group(
+                        &mut v.attacks,
+                        &mut v.active,
+                        &mut v.groups,
+                        &old,
+                        &name,
+                    )
+                },
+                window,
+                cx,
+            ),
+        }
+    }
+
+    /// Runs a strip operation, then saves.
+    fn group_op(
+        &mut self,
+        op: impl FnOnce(&mut Self),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        op(self);
+        tab_strip::sync_groups(&self.attacks, &mut self.groups);
+        self.changed(window, cx);
         cx.notify();
     }
 
-    /// A new attack with attack `ix`'s request, target, mode and settings (no results).
-    fn duplicate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(a) = self.attacks.get(ix) else {
-            return;
-        };
-        let target = a.target.read(cx).value().to_string();
-        let text = a.editor.read(cx).text(cx);
-        let script = a.script.read(cx).value().to_string();
-        let script_payloads = a.script_payloads.read(cx).value().to_string();
-        let grep = a.grep.read(cx).value().to_string();
-        let extract = a.extract.read(cx).value().to_string();
-        let hops = a.max_hops.read(cx).value().to_string();
-        let retries = a.retries.read(cx).value().to_string();
-        let numbers: Vec<String> = [
-            &a.max_requests,
-            &a.timeout,
-            &a.max_ops,
-            &a.concurrency,
-            &a.rps,
-        ]
-        .iter()
-        .map(|f| f.read(cx).value().to_string())
-        .collect();
-        let base_input = a.base_input.read(cx).value().to_string();
-        let handshake = a.handshake.read(cx).value().to_string();
-        let prelude = a.prelude.read(cx).value().to_string();
-        let idle = a.idle.read(cx).value().to_string();
-        let update_length = a.editor.read(cx).update_length();
-        let (pool, fingerprint) = (a.pool, a.fingerprint.clone());
-        let (mode, attack, persona, url_encode, redirects, ws_from) = (
-            a.mode,
-            a.attack,
-            a.persona.clone(),
-            a.url_encode,
-            a.redirects,
-            a.ws_from.clone(),
+    /// Puts attack `ix` in `group` (`""`: none).
+    fn set_group(&mut self, ix: usize, group: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.group_op(
+            |v| tab_strip::assign_group(&mut v.attacks, &mut v.active, &mut v.groups, ix, group),
+            window,
+            cx,
         );
-        let sets: Vec<PayloadSet> = self.attacks[ix]
+    }
+
+    fn set_color(&mut self, ix: usize, color: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(a) = self.attacks.get_mut(ix) {
+            a.color = color.to_owned();
+            self.changed(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn pin(&mut self, ix: usize, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.group_op(
+            |v| tab_strip::pin(&mut v.attacks, &mut v.active, ix, on),
+            window,
+            cx,
+        );
+    }
+
+    fn move_by(&mut self, ix: usize, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if tab_strip::move_by(&mut self.attacks, &mut self.active, ix, step) {
+            self.changed(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Closes the attacks with these keys (cancelling their jobs).
+    fn close_keys(&mut self, keys: Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        for key in keys {
+            if let Some(ix) = self.attacks.iter().position(|a| a.key == key) {
+                self.close_attack(ix, window, cx);
+            }
+        }
+    }
+
+    /// A new attack with the default request.
+    fn new_blank_attack(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let ix = self.new_attack("", window, cx);
+        self.attacks[ix].editor.update(cx, |e, cx| {
+            e.set_text("GET /?q=§x§ HTTP/1.1\nHost: \n\n", window, cx)
+        });
+        ix
+    }
+
+    /// Attack `ix` as saved with the project.
+    fn saved_attack(&self, ix: usize, cx: &App) -> Option<SavedAttack> {
+        let a = self.attacks.get(ix)?;
+        let input = |f: &Entity<InputState>| f.read(cx).value().to_string();
+        let editor = |e: &Entity<EditorState>| e.read(cx).value().to_string();
+        let request = a.editor.read(cx);
+        Some(SavedAttack {
+            name: a.name.clone(),
+            color: a.color.clone(),
+            group: a.group.clone(),
+            pinned: a.pinned,
+            mode: a.mode,
+            attack: a.attack,
+            target: input(&a.target),
+            request: request.text(cx),
+            update_length: request.update_length(),
+            script: editor(&a.script),
+            script_payloads: editor(&a.script_payloads),
+            payloads_open: a.payloads_open,
+            example: a.example,
+            persona: a.persona.clone(),
+            sets: a.sets.iter().map(|s| s.saved(cx)).collect(),
+            position: a.position,
+            url_encode: a.url_encode,
+            grep: editor(&a.grep),
+            extract: editor(&a.extract),
+            redirects: a.redirects,
+            max_hops: input(&a.max_hops),
+            retries: input(&a.retries),
+            max_requests: input(&a.max_requests),
+            timeout: input(&a.timeout),
+            max_ops: input(&a.max_ops),
+            concurrency: input(&a.concurrency),
+            rps: input(&a.rps),
+            pool: a
+                .pool_wanted
+                .clone()
+                .or_else(|| self.pool_name(a.pool).cloned())
+                .unwrap_or_default(),
+            fingerprint: a.fingerprint.clone(),
+            base_input: editor(&a.base_input),
+            base_open: a.base_open,
+            handshake: editor(&a.handshake),
+            prelude: editor(&a.prelude),
+            idle: input(&a.idle),
+            ws_from: a.ws_from.clone(),
+            settings_open: a.settings_open,
+            job: a.job,
+            baseline: a.baseline.clone(),
+        })
+    }
+
+    /// A new attack from its saved form; returns its index.
+    fn restore_attack(
+        &mut self,
+        s: SavedAttack,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let ix = self.new_attack(&s.target, window, cx);
+        self.set_mode(s.mode.min(MODES.len() - 1), window, cx);
+        let sets: Vec<PayloadSet> = s
             .sets
             .iter()
-            .map(|s| s.copy(window, cx))
+            .map(|set| PayloadSet::from_saved(set, window, cx))
             .collect();
-        let new = self.new_attack(&target, window, cx);
-        self.set_mode(mode, window, cx);
-        let b = &mut self.attacks[new];
-        b.attack = attack;
-        b.persona = persona;
-        b.url_encode = url_encode;
-        b.redirects = redirects;
-        b.ws_from = ws_from;
-        b.sets = sets;
-        b.pool = pool;
-        b.fingerprint = fingerprint;
-        let fields = [
-            b.max_requests.clone(),
-            b.timeout.clone(),
-            b.max_ops.clone(),
-            b.concurrency.clone(),
-            b.rps.clone(),
+        let pool = (!s.pool.is_empty()).then(|| {
+            self.pools
+                .iter()
+                .filter(|p| *p != "default")
+                .position(|p| *p == s.pool)
+        });
+        let pools_loaded = !self.pools.is_empty();
+        let a = &mut self.attacks[ix];
+        if !s.name.is_empty() {
+            a.name = s.name;
+        }
+        a.color = s.color;
+        a.group = s.group;
+        a.pinned = s.pinned;
+        a.attack = s.attack.min(ATTACKS.len() - 1);
+        a.persona = s.persona;
+        a.url_encode = s.url_encode;
+        a.redirects = s.redirects.min(REDIRECT_MODES.len() - 1);
+        a.ws_from = s.ws_from;
+        if !sets.is_empty() {
+            a.sets = sets;
+        }
+        a.position = s.position;
+        a.payloads_open = s.payloads_open;
+        a.example = s.example;
+        a.base_open = s.base_open;
+        a.settings_open = s.settings_open;
+        match pool {
+            Some(found) if pools_loaded => a.pool = found.map_or(0, |i| i + 1),
+            Some(_) => a.pool_wanted = Some(s.pool),
+            None => a.pool = 0,
+        }
+        a.fingerprint = s.fingerprint;
+        a.job = s.job;
+        a.baseline = s.baseline;
+        let inputs = [
+            (a.max_hops.clone(), s.max_hops),
+            (a.retries.clone(), s.retries),
+            (a.max_requests.clone(), s.max_requests),
+            (a.timeout.clone(), s.timeout),
+            (a.max_ops.clone(), s.max_ops),
+            (a.concurrency.clone(), s.concurrency),
+            (a.rps.clone(), s.rps),
+            (a.idle.clone(), s.idle),
         ];
-        let base_e = b.base_input.clone();
-        let (editor, script_e, payloads_e, grep_e, extract_e) = (
-            b.editor.clone(),
-            b.script.clone(),
-            b.script_payloads.clone(),
-            b.grep.clone(),
-            b.extract.clone(),
-        );
-        let (hops_f, retries_f) = (b.max_hops.clone(), b.retries.clone());
-        let (handshake_e, prelude_e, idle_f) =
-            (b.handshake.clone(), b.prelude.clone(), b.idle.clone());
+        let editors = [
+            (a.script.clone(), s.script),
+            (a.script_payloads.clone(), s.script_payloads),
+            (a.grep.clone(), s.grep),
+            (a.extract.clone(), s.extract),
+            (a.base_input.clone(), s.base_input),
+            (a.handshake.clone(), s.handshake),
+            (a.prelude.clone(), s.prelude),
+        ];
+        let (editor, update_length, request) = (a.editor.clone(), s.update_length, s.request);
         editor.update(cx, |e, cx| {
             e.set_update_length(update_length);
-            e.set_text(&text, window, cx)
+            e.set_text(&request, window, cx)
         });
-        handshake_e.update(cx, |e, cx| e.set_value(handshake, window, cx));
-        prelude_e.update(cx, |e, cx| e.set_value(prelude, window, cx));
-        fill(&idle_f, idle, window, cx);
-        script_e.update(cx, |e, cx| e.set_value(script, window, cx));
-        payloads_e.update(cx, |e, cx| e.set_value(script_payloads, window, cx));
-        grep_e.update(cx, |e, cx| e.set_value(grep, window, cx));
-        extract_e.update(cx, |e, cx| e.set_value(extract, window, cx));
-        fill(&hops_f, hops, window, cx);
-        fill(&retries_f, retries, window, cx);
-        for (f, v) in fields.iter().zip(numbers) {
-            fill(f, v, window, cx);
+        for (f, v) in inputs {
+            fill(&f, v, window, cx);
         }
-        base_e.update(cx, |e, cx| e.set_value(base_input, window, cx));
-        cx.notify();
+        for (e, v) in editors {
+            e.update(cx, |e, cx| e.set_value(v, window, cx));
+        }
+        ix
+    }
+
+    /// A new attack beside attack `ix` with its request, target, mode and settings (no
+    /// results).
+    fn duplicate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut s) = self.saved_attack(ix, cx) else {
+            return;
+        };
+        s.name.clear();
+        s.job = None;
+        s.baseline = None;
+        s.pinned = false;
+        let copy = self.restore_attack(s, window, cx);
+        let a = self.attacks.remove(copy);
+        self.attacks.insert(ix + 1, a);
+        self.active = ix + 1;
+        self.group_op(
+            |v| tab_strip::normalize(&mut v.attacks, &mut v.active),
+            window,
+            cx,
+        );
     }
 
     /// Closes attack `ix`, cancelling its job when it runs; the last one closed leaves an
@@ -2138,7 +2482,9 @@ impl IntruderView {
         if matches!(a.job_state.as_str(), "running" | "paused") {
             self.control_key(key, "job.cancel", window, cx);
         }
-        if self.renaming.as_ref().is_some_and(|r| r.key == key) {
+        if self.renaming.as_ref().is_some_and(
+            |r| matches!(r.target, RenameTarget::Tab(k) | RenameTarget::NewGroup(k) if k == key),
+        ) {
             self.renaming = None;
         }
         self.attacks.remove(ix);
@@ -2146,13 +2492,165 @@ impl IntruderView {
             self.active -= 1;
         }
         self.active = self.active.min(self.attacks.len().saturating_sub(1));
+        tab_strip::sync_groups(&self.attacks, &mut self.groups);
         if self.attacks.is_empty() {
-            let new = self.new_attack("", window, cx);
-            self.attacks[new].editor.update(cx, |e, cx| {
-                e.set_text("GET /?q=§x§ HTTP/1.1\nHost: \n\n", window, cx)
-            });
+            self.new_blank_attack(window, cx);
         }
+        self.changed(window, cx);
         cx.notify();
+    }
+
+    // MARK: Saving
+
+    /// Saves the attacks in the project and restores them when it opens (the main window's
+    /// Intruder only: two views must not write one file).
+    pub(super) fn set_persist(&mut self, on: bool) {
+        self.persist = on;
+    }
+
+    /// Restores the attacks saved in the project, once per project; attacks opened before
+    /// stay, before them.
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shared = cx.global::<Shared>();
+        let Some(path) = shared.data.as_ref().map(|d| d.join(ATTACKS_FILE)) else {
+            return;
+        };
+        if self.file.as_ref() == Some(&path) || self.load_task.is_some() {
+            return;
+        }
+        let read = path.clone();
+        let job = shared.runtime.spawn_blocking(move || {
+            tab_strip::read_versioned::<SavedAttacks>(&read, ATTACKS_VERSION)
+        });
+        self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.load_task = None;
+                view.file = Some(path);
+                // Attacks opened while the file loaded were not marked to save then.
+                let opened = !view.attacks.is_empty();
+                match result {
+                    Ok(Some(saved)) => view.restore(saved, window, cx),
+                    Ok(None) => (),
+                    Err(e) => {
+                        view.notice = Some(format!(
+                            "Couldn't load the saved Intruder attacks: {e}. Changing the attacks here replaces that file."
+                        ))
+                    }
+                }
+                if opened {
+                    view.changed(window, cx);
+                } else {
+                    view.dirty = false;
+                    view.saved = Some(view.snapshot(cx));
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn restore(&mut self, saved: SavedAttacks, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = self.attacks.len();
+        let active = self.active;
+        self.groups = saved.groups;
+        let mut with_job = Vec::new();
+        for s in saved.attacks {
+            let ix = self.restore_attack(s, window, cx);
+            if self.attacks[ix].job.is_some() {
+                with_job.push(self.attacks[ix].key);
+            }
+        }
+        self.next = self.next.max(saved.next);
+        self.active = if opened == 0 {
+            saved.active.min(self.attacks.len().saturating_sub(1))
+        } else {
+            active
+        };
+        tab_strip::normalize(&mut self.attacks, &mut self.active);
+        tab_strip::sync_groups(&self.attacks, &mut self.groups);
+        // The results of the last attacks come back from the daemon; the job list gives
+        // their state.
+        let seen = std::mem::take(&mut self.seen_jobs);
+        self.jobs(&seen, window, cx);
+        for key in with_job {
+            if self.attack_mut(key).is_some_and(|a| a.job_state.is_empty()) {
+                self.load_rows(key, window, cx);
+            }
+            self.refresh_log(key, window, cx);
+        }
+    }
+
+    /// The attacks changed: saved within a second (when saved with the project).
+    fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file.is_some() {
+            self.dirty = true;
+            self.save_debounce.schedule(window, cx, 1000, Self::save);
+        }
+    }
+
+    fn snapshot(&self, cx: &App) -> SavedAttacks {
+        SavedAttacks {
+            version: ATTACKS_VERSION,
+            active: self.active,
+            next: self.next,
+            groups: self.groups.clone(),
+            attacks: (0..self.attacks.len())
+                .filter_map(|ix| self.saved_attack(ix, cx))
+                .collect(),
+        }
+    }
+
+    /// Writes the attacks off the UI thread.
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dirty {
+            return;
+        }
+        let Some(path) = self.file.clone() else {
+            return;
+        };
+        self.dirty = false;
+        self.generation += 1;
+        let snapshot = self.snapshot(cx);
+        self.saved = Some(snapshot.clone());
+        let (generation, written) = (self.generation, self.written.clone());
+        let job = cx
+            .global::<Shared>()
+            .runtime
+            .spawn_blocking(move || tab_strip::write_json(&path, &snapshot, generation, &written));
+        self.save_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update(cx, |view, cx| {
+                view.save_task = None;
+                match result {
+                    Ok(()) => view.notice = None,
+                    Err(e) => {
+                        view.notice = Some(format!("Couldn't save the Intruder attacks: {e}"))
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Writes the attacks now when they changed (the project is closing): edits that
+    /// marked nothing (payload lists, settings) are caught by comparing with the last save.
+    pub(super) fn flush(&mut self, cx: &mut Context<Self>) {
+        self.save_debounce.cancel();
+        self.save_task = None;
+        let Some(path) = self.file.clone() else {
+            return;
+        };
+        let snapshot = self.snapshot(cx);
+        if !std::mem::take(&mut self.dirty) && self.saved.as_ref() == Some(&snapshot) {
+            return;
+        }
+        self.generation += 1;
+        match tab_strip::write_json(&path, &snapshot, self.generation, &self.written) {
+            Ok(()) => self.saved = Some(snapshot),
+            Err(e) => cx.emit(ToolEvent::Error(format!(
+                "Couldn't save the Intruder attacks: {e}"
+            ))),
+        }
     }
 
     fn payloads(&self, a: &Attack, cx: &Context<Self>) -> Stateful<Div> {
@@ -3212,6 +3710,10 @@ impl IntruderView {
             a.target
                 .update(cx, |t, cx| t.set_placeholder(placeholder, window, cx));
         }
+        self.changed(window, cx);
+        let Some(a) = self.attacks.get_mut(self.active) else {
+            return;
+        };
         if mode == SCRIPT_MODE {
             let script = a.script.clone();
             if script.read(cx).value().is_empty() {
@@ -3567,33 +4069,6 @@ fn job_log(v: &Value) -> String {
     out.join("\n")
 }
 
-/// Every row of `job` after row `after` (all with `None`), page by page.
-async fn fetch_rows(
-    api: &mut Api,
-    job: i64,
-    mut after: Option<i64>,
-) -> Result<Vec<JobRow>, String> {
-    let mut out = Vec::new();
-    loop {
-        let mut args = json!({"job": job.to_string(), "sort": "n", "limit": ROWS_PAGE});
-        if let Some(c) = after {
-            args["after"] = json!(c);
-        }
-        let page: JobRows = live::call(api, true, "job.rows", args).await?;
-        let n = page.items.len();
-        out.extend(page.items);
-        let next = match &page.meta["next"] {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.parse().ok(),
-            _ => None,
-        };
-        match next {
-            Some(next) if n > 0 && out.len() < MAX_ROWS => after = Some(next),
-            _ => return Ok(out),
-        }
-    }
-}
-
 /// The results filter bar's conditions.
 struct RowFilter {
     status: String,
@@ -3734,68 +4209,285 @@ fn with_newline(text: &str) -> String {
     }
 }
 
+impl TabHost for IntruderView {
+    const STRIP: &'static str = "intruder";
+
+    fn strip_activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix < self.attacks.len() {
+            self.active = ix;
+            self.changed(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn strip_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_attack(ix, window, cx);
+    }
+
+    fn strip_rename(&mut self, target: RenameTarget, window: &mut Window, cx: &mut Context<Self>) {
+        // An open rename ends first, so its field's blur cannot end the new one.
+        self.finish_rename(true, window, cx);
+        let initial = match &target {
+            RenameTarget::Tab(key) => match self.attacks.iter().find(|a| a.key == *key) {
+                Some(a) => a.name.clone(),
+                None => return,
+            },
+            RenameTarget::NewGroup(_) => String::new(),
+            RenameTarget::Group(name) => name.clone(),
+        };
+        self.renaming = Some(tab_strip::start_rename(target, initial, window, cx));
+        cx.notify();
+    }
+
+    fn strip_rename_done(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_rename(commit, window, cx);
+    }
+
+    fn strip_drop(&mut self, key: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if tab_strip::drop_onto(&mut self.attacks, &mut self.active, key, to) {
+            self.group_op(|_| {}, window, cx);
+        }
+    }
+
+    fn strip_toggle_group(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.group_op(
+            |v| tab_strip::toggle_collapsed(&mut v.groups, &name),
+            window,
+            cx,
+        );
+    }
+
+    fn tab_menu(
+        view: &WeakEntity<Self>,
+        ix: usize,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        tab_menu(view, ix, menu, window, cx)
+    }
+
+    fn group_menu(
+        view: &WeakEntity<Self>,
+        group: String,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        group_menu(view, group, menu, window, cx)
+    }
+}
+
+type TabFn = fn(&mut IntruderView, usize, &mut Window, &mut Context<IntruderView>);
+
+/// Attack tab `i`'s menu, in Chrome's order.
+fn tab_menu(
+    view: &WeakEntity<IntruderView>,
+    i: usize,
+    menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = view.upgrade() else {
+        return menu;
+    };
+    let (color, group, pinned, running, groups, left, right) = {
+        let v = entity.read(cx);
+        let Some(a) = v.attacks.get(i) else {
+            return menu;
+        };
+        (
+            a.color.clone(),
+            a.group.clone(),
+            a.pinned,
+            matches!(a.job_state.as_str(), "running" | "paused"),
+            tab_strip::group_names(&v.attacks),
+            tab_strip::can_move(&v.attacks, i, -1),
+            tab_strip::can_move(&v.attacks, i, 1),
+        )
+    };
+    let item = |label: &'static str, disabled: bool, f: TabFn| {
+        let view = view.clone();
+        PopupMenuItem::new(label)
+            .disabled(disabled)
+            .on_click(move |_, window, cx| {
+                let _ = view.update(cx, |v, cx| f(v, i, window, cx));
+            })
+    };
+    let pin: TabFn = if pinned {
+        |v, i, window, cx| v.pin(i, false, window, cx)
+    } else {
+        |v, i, window, cx| v.pin(i, true, window, cx)
+    };
+    let (grouping, colors) = (view.clone(), view.clone());
+    let no_group = group.is_empty();
+    menu.item(item("Rename…", false, IntruderView::start_rename))
+        .item(item(
+            if pinned { "Unpin tab" } else { "Pin tab" },
+            false,
+            pin,
+        ))
+        .submenu("Add tab to group", window, cx, move |mut menu, _, _| {
+            let view = grouping.clone();
+            menu = menu.item(
+                PopupMenuItem::new("New group…").on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |v, cx| v.start_new_group(i, window, cx));
+                }),
+            );
+            if !groups.is_empty() {
+                menu = menu.separator();
+            }
+            for g in &groups {
+                let (view, name) = (grouping.clone(), g.clone());
+                menu = menu.item(PopupMenuItem::new(g.clone()).checked(*g == group).on_click(
+                    move |_, window, cx| {
+                        let _ = view.update(cx, |v, cx| v.set_group(i, &name, window, cx));
+                    },
+                ));
+            }
+            menu
+        })
+        .item(item("Remove from group", no_group, |v, i, window, cx| {
+            v.set_group(i, "", window, cx)
+        }))
+        .submenu("Color", window, cx, move |menu, _, _| {
+            let view = colors.clone();
+            tab_strip::color_menu(menu, &color, true, move |name, window, cx| {
+                let _ = view.update(cx, |v, cx| v.set_color(i, name, window, cx));
+            })
+        })
+        .item(item("Duplicate", false, IntruderView::duplicate))
+        .separator()
+        .item(item("Move left", !left, |v, i, window, cx| {
+            v.move_by(i, -1, window, cx)
+        }))
+        .item(item("Move right", !right, |v, i, window, cx| {
+            v.move_by(i, 1, window, cx)
+        }))
+        .separator()
+        .item(item(
+            if running {
+                "Close (cancels the attack)"
+            } else {
+                "Close"
+            },
+            false,
+            IntruderView::close_attack,
+        ))
+        .item(item("Close other tabs", false, |v, i, window, cx| {
+            let keys = tab_strip::close_keys(&v.attacks, i, Close::Others);
+            v.close_keys(keys, window, cx)
+        }))
+        .item(item(
+            "Close tabs to the right",
+            false,
+            |v, i, window, cx| {
+                let keys = tab_strip::close_keys(&v.attacks, i, Close::Right);
+                v.close_keys(keys, window, cx)
+            },
+        ))
+}
+
+type GroupFn = fn(&mut IntruderView, &str, &mut Window, &mut Context<IntruderView>);
+
+/// Group `group`'s label menu.
+fn group_menu(
+    view: &WeakEntity<IntruderView>,
+    group: String,
+    menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(entity) = view.upgrade() else {
+        return menu;
+    };
+    let (color, collapsed) = {
+        let v = entity.read(cx);
+        let meta = v.groups.iter().find(|g| g.name == group);
+        (
+            meta.map(|g| g.color.clone()).unwrap_or_default(),
+            meta.is_some_and(|g| g.collapsed),
+        )
+    };
+    let item = |label: &'static str, f: GroupFn| {
+        let (view, group) = (view.clone(), group.clone());
+        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |v, cx| f(v, &group, window, cx));
+        })
+    };
+    let (colors, color_group) = (view.clone(), group.clone());
+    menu.item(item("New tab in group", |v, g, window, cx| {
+        let ix = v.new_blank_attack(window, cx);
+        v.set_group(ix, g, window, cx);
+    }))
+    .item(item("Rename group…", |v, g, window, cx| {
+        v.strip_rename(RenameTarget::Group(g.to_owned()), window, cx)
+    }))
+    .submenu("Color", window, cx, move |menu, _, _| {
+        let (view, group) = (colors.clone(), color_group.clone());
+        tab_strip::color_menu(menu, &color, false, move |name, window, cx| {
+            let group = group.clone();
+            let _ = view.update(cx, |v, cx| {
+                v.group_op(
+                    |v| tab_strip::set_group_color(&mut v.groups, &group, name),
+                    window,
+                    cx,
+                )
+            });
+        })
+    })
+    .item(item(
+        if collapsed { "Expand" } else { "Collapse" },
+        |v, g, window, cx| v.strip_toggle_group(g.to_owned(), window, cx),
+    ))
+    .separator()
+    .item(item("Ungroup", |v, g, window, cx| {
+        v.group_op(
+            |v| tab_strip::ungroup(&mut v.attacks, &mut v.groups, g),
+            window,
+            cx,
+        )
+    }))
+    .item(item("Close group", |v, g, window, cx| {
+        let keys = tab_strip::close_keys(&v.attacks, 0, Close::Group(g.to_owned()));
+        v.close_keys(keys, window, cx)
+    }))
+}
+
 impl Render for IntruderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
-        let labels: Vec<SharedString> = self
+        let chips: Vec<Chip> = self
             .attacks
             .iter()
-            .map(|a| SharedString::from(a.name.clone()))
+            .map(|a| {
+                let busy = matches!(a.job_state.as_str(), "running" | "paused");
+                Chip {
+                    key: a.key,
+                    name: a.name.clone().into(),
+                    color: a.color.clone(),
+                    group: a.group.clone(),
+                    pinned: a.pinned,
+                    busy,
+                    close_tip: if busy {
+                        "Close (cancels the attack)".into()
+                    } else {
+                        "Close".into()
+                    },
+                }
+            })
             .collect();
-        let menu_view = cx.weak_entity();
-        let running_tabs: Vec<bool> = self
-            .attacks
-            .iter()
-            .map(|a| matches!(a.job_state.as_str(), "running" | "paused"))
-            .collect();
-        let rename = self.renaming.as_ref().map(|r| {
-            div()
-                .id("intruder-rename")
-                .w(px(160.))
-                .capture_key_down(cx.listener(|view, e: &KeyDownEvent, _, cx| {
-                    if e.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        view.finish_rename(false, cx);
-                    }
-                }))
-                .child(widgets::input(&r.input, "Attack name", cx))
-        });
         let strip = h_flex()
             .flex_none()
             .px_2()
             .py_1()
             .gap_2()
-            .children(rename)
-            .child(widgets::tabs_with_menu(
-                "intruder-tab",
-                &labels,
+            .child(tab_strip::strip(
+                &chips,
+                &self.groups,
                 self.active,
-                true,
+                self.renaming.as_ref(),
                 cx,
-                |view: &mut Self, i, _, cx| {
-                    view.active = i;
-                    cx.notify();
-                },
-                move |i, menu, _, _| {
-                    let (v1, v2, v3) = (menu_view.clone(), menu_view.clone(), menu_view.clone());
-                    let close = if running_tabs.get(i).copied().unwrap_or(false) {
-                        "Close (cancels the attack)"
-                    } else {
-                        "Close"
-                    };
-                    menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-                        let _ = v1.update(cx, |v, cx| v.start_rename(i, window, cx));
-                    }))
-                    .item(
-                        PopupMenuItem::new("Duplicate").on_click(move |_, window, cx| {
-                            let _ = v2.update(cx, |v, cx| v.duplicate(i, window, cx));
-                        }),
-                    )
-                    .separator()
-                    .item(PopupMenuItem::new(close).on_click(move |_, window, cx| {
-                        let _ = v3.update(cx, |v, cx| v.close_attack(i, window, cx));
-                    }))
-                },
             ))
             .child(
                 Button::new("intruder-new")
@@ -3805,12 +4497,15 @@ impl Render for IntruderView {
                     .tooltip("New attack")
                     .accessibility_label("New Intruder attack")
                     .on_click(cx.listener(|view, _, window, cx| {
-                        let ix = view.new_attack("", window, cx);
-                        view.attacks[ix].editor.update(cx, |e, cx| {
-                            e.set_text("GET /?q=§x§ HTTP/1.1\nHost: \n\n", window, cx)
-                        });
+                        view.new_blank_attack(window, cx);
                     })),
             );
+        let strip = v_flex()
+            .flex_none()
+            .child(strip)
+            .when_some(self.notice.clone(), |el, notice| {
+                el.child(widgets::banner(notice, t.danger))
+            });
         let Some(a) = self.attacks.get(self.active) else {
             return widgets::island(cx).child(strip).child(widgets::empty(
                 "No attacks",
@@ -4092,6 +4787,59 @@ impl Render for IntruderView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attacks_file_round_trips() {
+        let set = |list: &str| SavedSet {
+            kind: 0,
+            list: list.into(),
+            from: "1".into(),
+            to: "10".into(),
+            process: vec!["prefix:a".into()],
+            xss_no_interaction: true,
+            ..SavedSet::default()
+        };
+        let saved = SavedAttacks {
+            version: ATTACKS_VERSION,
+            active: 1,
+            next: 4,
+            groups: vec![GroupMeta {
+                name: "login".into(),
+                color: "blue".into(),
+                collapsed: false,
+            }],
+            attacks: vec![
+                SavedAttack {
+                    name: "Pinned".into(),
+                    pinned: true,
+                    target: "https://example.com".into(),
+                    request: "GET /?q=§x§ HTTP/1.1\nHost: example.com\n\n".into(),
+                    sets: vec![set("a\nb"), set("c")],
+                    pool: "slow".into(),
+                    job: Some(42),
+                    baseline: Some("1765000000-1".into()),
+                    ..SavedAttack::default()
+                },
+                SavedAttack {
+                    name: "2".into(),
+                    group: "login".into(),
+                    color: "red".into(),
+                    mode: SCRIPT_MODE,
+                    script: "fn queue_requests(t, w) {}".into(),
+                    ..SavedAttack::default()
+                },
+            ],
+        };
+        let bytes = serde_json::to_vec(&saved).expect("serialize");
+        let parse = |b: &[u8]| tab_strip::parse_versioned::<SavedAttacks>(b, ATTACKS_VERSION);
+        assert_eq!(parse(&bytes).expect("parse"), saved);
+        // Missing fields take their defaults.
+        let bare = parse(br#"{"version":1,"attacks":[{"name":"1"}]}"#).expect("bare");
+        assert_eq!(bare.attacks[0].job, None);
+        assert!(bare.attacks[0].sets.is_empty());
+        assert!(bare.groups.is_empty());
+        assert_eq!(parse(br#"{"version":2}"#), Err("unknown version 2".into()));
+    }
 
     #[test]
     fn job_log_lists_lines_drops_and_error() {

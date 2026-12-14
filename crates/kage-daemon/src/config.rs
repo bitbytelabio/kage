@@ -31,6 +31,9 @@ pub(crate) struct FumiConfig {
     pub url: String,
     /// Catch-all domain Kage mints addresses under (`k-<random>@<domain>`).
     pub domain: String,
+    /// fumi Pull API token; global layer only (`~/.kage/config.toml`), never returned by
+    /// `config.show`.
+    pub token: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,6 +52,9 @@ pub(crate) struct CaptchaConfig {
     pub api: String,
     /// Solves allowed per UTC day across the project (default 50; budget exit 7 beyond).
     pub cap: u32,
+    /// 2Captcha API key; global layer only (`~/.kage/config.toml`), never returned by
+    /// `config.show`.
+    pub api_key: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -375,9 +381,11 @@ pub(crate) const KEYS: &[&str] = &[
     "oast.token",
     "fumi.url",
     "fumi.domain",
+    "fumi.token",
     "browser.engine",
     "browser.widevine",
     "captcha.api",
+    "captcha.api_key",
     "captcha.cap",
     "pacer.rps",
     "net.verify_upstream",
@@ -410,7 +418,7 @@ pub(crate) const LIST_KEYS: &[&str] = &[
 pub(crate) const RESTART_KEYS: &[&str] = &["proxy.listen"];
 
 /// Keys kept only in the global file and hidden from `config.show` (shown as [`REDACTED`]).
-pub(crate) const SECRET_KEYS: &[&str] = &["oast.token"];
+pub(crate) const SECRET_KEYS: &[&str] = &["oast.token", "fumi.token", "captcha.api_key"];
 /// What `config.show` returns for a set secret key.
 pub(crate) const REDACTED: &str = "********";
 
@@ -837,14 +845,19 @@ impl ConfigFile {
                 }
                 c.oast.poll_secs = v;
             }
-            "oast.token" => {
+            "oast.token" | "fumi.token" | "captcha.api_key" => {
                 let v = value.trim();
                 if v == REDACTED {
-                    return Err(CallError::usage(
-                        "oast.token: send the token itself, not the redacted placeholder",
-                    ));
+                    return Err(CallError::usage(format!(
+                        "{key}: send the token itself, not the redacted placeholder"
+                    )));
                 }
-                c.oast.token = v.to_owned();
+                let slot = match key {
+                    "oast.token" => &mut c.oast.token,
+                    "fumi.token" => &mut c.fumi.token,
+                    _ => &mut c.captcha.api_key,
+                };
+                *slot = v.to_owned();
             }
             "fumi.url" => c.fumi.url = value.to_owned(),
             "fumi.domain" => c.fumi.domain = value.to_owned(),
@@ -1025,23 +1038,35 @@ mod tests {
     }
 
     #[test]
-    fn oast_token_global_only() {
-        let d = Dirs::new("oast-token");
-        let c = d.load("", "[oast]\ntoken = \"proj\"\n");
-        assert_eq!(c.get().oast.token, "", "a project file never supplies the token");
-        c.commit(Layer::Global, "oast.token", &Edit::Set(" t1 ".into()))
-            .unwrap();
-        assert_eq!(Dirs::table(d.global())["oast"]["token"].as_str(), Some("t1"));
-        assert_eq!(c.get().oast.token, "t1");
-        for edit in [Edit::Set("x".into()), Edit::Unset] {
-            let err = c.commit(Layer::Project, "oast.token", &edit).unwrap_err();
-            assert_eq!(err.code, "usage", "{err}");
+    fn secret_keys_global_only() {
+        fn value(c: &ConfigFile, key: &str) -> String {
+            let v = serde_json::to_value(c.get()).unwrap();
+            let (table, field) = key.split_once('.').unwrap();
+            v[table][field].as_str().unwrap().to_owned()
         }
-        let err = c
-            .commit(Layer::Global, "oast.token", &Edit::Set(REDACTED.into()))
-            .unwrap_err();
-        assert_eq!(err.code, "usage", "{err}");
-        assert_eq!(c.get().oast.token, "t1");
+        for key in SECRET_KEYS {
+            let (table, field) = key.split_once('.').unwrap();
+            let d = Dirs::new(&format!("secret-{table}"));
+            let c = d.load("", &format!("[{table}]\n{field} = \"proj\"\n"));
+            assert_eq!(
+                value(&c, key),
+                "",
+                "{key}: a project file never supplies it"
+            );
+            c.commit(Layer::Global, key, &Edit::Set(" t1 ".into()))
+                .unwrap();
+            assert_eq!(Dirs::table(d.global())[table][field].as_str(), Some("t1"));
+            assert_eq!(value(&c, key), "t1");
+            for edit in [Edit::Set("x".into()), Edit::Unset] {
+                let err = c.commit(Layer::Project, key, &edit).unwrap_err();
+                assert_eq!(err.code, "usage", "{key}: {err}");
+            }
+            let err = c
+                .commit(Layer::Global, key, &Edit::Set(REDACTED.into()))
+                .unwrap_err();
+            assert_eq!(err.code, "usage", "{key}: {err}");
+            assert_eq!(value(&c, key), "t1");
+        }
     }
 
     #[test]

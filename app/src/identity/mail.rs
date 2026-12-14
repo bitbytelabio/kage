@@ -889,7 +889,7 @@ impl Render for MailPanel {
         let body: AnyElement = if self.boxes.is_empty() && !self.unmatched {
             widgets::empty(
                 "No mailboxes",
-                "Create one with New mailbox; fumi needs the fumi.token secret (Secrets tab).",
+                "Create one with New mailbox; fumi needs a token (Settings › Mail & Captcha, or the fumi.token secret).",
                 cx,
             )
             .into_any_element()

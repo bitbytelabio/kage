@@ -248,6 +248,7 @@ impl ToolEntity {
             Self::Discover(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
             Self::Identity(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
             Self::Scripts(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
+            Self::SiteMap(v) => v.update(cx, |v, cx| v.jobs(jobs, window, cx)),
             _ => (),
         }
     }
@@ -384,7 +385,12 @@ impl Views {
             }),
             browser: cx.new(|cx| BrowserView::new(prefs.default_browser.clone(), window, cx)),
             identity: cx.new(|cx| IdentityView::new(window, cx)),
-            intruder: cx.new(|cx| IntruderView::new(window, cx)),
+            // Only the main window's Intruder saves its attacks with the project.
+            intruder: cx.new(|cx| {
+                let mut v = IntruderView::new(window, cx);
+                v.set_persist(true);
+                v
+            }),
             // Only the main window's Repeater saves its tabs with the project.
             repeater: cx.new(|cx| {
                 let mut v = RepeaterView::new(window, cx);
@@ -545,6 +551,11 @@ impl Views {
     /// Writes the Repeater tabs not saved yet (quit).
     pub(super) fn flush_repeater(&self, cx: &mut App) {
         self.repeater.update(cx, |v, cx| v.flush(cx));
+    }
+
+    /// Writes the Intruder attacks not saved yet (quit).
+    pub(super) fn flush_intruder(&self, cx: &mut App) {
+        self.intruder.update(cx, |v, cx| v.flush(cx));
     }
 
     /// The main Repeater shows the tabs of a Repeater window that closed.

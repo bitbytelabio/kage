@@ -308,7 +308,7 @@ pub(super) fn parse_list(key: &str, text: &str) -> Result<Value, String> {
 }
 
 /// Text keys of the Kage pages, with their placeholders.
-pub(super) const TEXT_KEYS: [(&str, &str); 13] = [
+pub(super) const TEXT_KEYS: [(&str, &str); 15] = [
     ("proxy.listen", "127.0.0.1:8080"),
     (
         "net.upstream",
@@ -320,7 +320,9 @@ pub(super) const TEXT_KEYS: [(&str, &str); 13] = [
     ("oast.poll_secs", "5"),
     ("fumi.url", "https://fumi.bitbytelab.dev"),
     ("fumi.domain", "bitbytelab.dev"),
+    ("fumi.token", "fumi API token (write-only)"),
     ("captcha.api", "https://api.2captcha.com"),
+    ("captcha.api_key", "2Captcha API key (write-only)"),
     ("captcha.cap", "50"),
     ("browser.engine", "shardx-cdn"),
     (
@@ -332,7 +334,7 @@ pub(super) const TEXT_KEYS: [(&str, &str); 13] = [
 
 /// Keys the daemon keeps in the global file only and never shows (`config.show` → "********"):
 /// edited on either tab, always saved to the global layer, the field stays empty (write-only).
-pub(super) const SECRET_KEYS: [&str; 1] = ["oast.token"];
+pub(super) const SECRET_KEYS: [&str; 3] = ["oast.token", "fumi.token", "captcha.api_key"];
 
 /// The layer an edit of `key` goes to from the `layer` tab.
 pub(super) fn key_layer(layer: Layer, key: &str) -> Layer {
@@ -1045,11 +1047,23 @@ mod view {
                     vec![
                         self.text_row("fumi.url", "Mail API", None, cx),
                         self.text_row("fumi.domain", "Mail domain", None, cx),
+                        self.text_row(
+                            "fumi.token",
+                            "Mail API token",
+                            caption("Saved in ~/.kage/config.toml for every project; used before the vault secret fumi.token and KAGE_FUMI_TOKEN. Type a new token and press Enter to replace it, Reset removes it."),
+                            cx,
+                        ),
                         self.text_row("captcha.api", "Captcha API", None, cx),
+                        self.text_row(
+                            "captcha.api_key",
+                            "2Captcha API key",
+                            caption("Saved in ~/.kage/config.toml for every project; used before the vault secret 2captcha.api_key and KAGE_2CAPTCHA_KEY. Type a new key and press Enter to replace it, Reset removes it."),
+                            cx,
+                        ),
                         self.text_row(
                             "captcha.cap",
                             "Solves per day",
-                            caption("Tokens: secret.set fumi.token / 2captcha.api_key."),
+                            caption("Solves allowed per UTC day across the project."),
                             cx,
                         ),
                     ],

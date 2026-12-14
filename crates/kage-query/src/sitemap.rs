@@ -18,6 +18,10 @@ pub struct MapNode {
     pub n: i64,
     /// An endpoint's methods; empty on other nodes.
     pub m: Vec<String>,
+    /// The statuses seen under the node.
+    pub s: Vec<i64>,
+    /// An endpoint's parameter names.
+    pub p: Vec<String>,
 }
 
 /// The last path segment: `dir/` for a directory, `/` for a directory's index endpoint.

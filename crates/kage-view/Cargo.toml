@@ -8,9 +8,11 @@ repository.workspace = true
 description = "Agent views of captured traffic: clipping, grep, ranges, line wrapping, untrusted fences, header redaction, secret masks, the kage:// handle grammar, body pretty-printing, the message inspector and hex views"
 
 [dependencies]
+base64 = { workspace = true }
 kage-http = { workspace = true }
 percent-encoding = { workspace = true }
 regex = { workspace = true }
+roxmltree = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

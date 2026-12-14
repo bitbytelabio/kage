@@ -17,7 +17,13 @@ use crate::util::{now, rand_hex};
 /// Text bytes stored per message.
 const MAX_TEXT: usize = 64 * 1024;
 
+/// The fumi token: `fumi.token` in the global config, else the vault secret `fumi.token`,
+/// else `KAGE_FUMI_TOKEN`.
 fn fumi_token(d: &Daemon) -> Option<String> {
+    let set = d.config.get().fumi.token.trim().to_owned();
+    if !set.is_empty() {
+        return Some(set);
+    }
     d.vault
         .secret_get(None, None, "fumi.token")
         .ok()
@@ -233,7 +239,7 @@ pub(crate) async fn fetch_fumi(
         .flatten();
     let Some(token) = token else {
         return Err(CallError::new("fumi_unconfigured", "no fumi token", 2)
-            .with_hint("kage secret set fumi.token TOKEN (or KAGE_FUMI_TOKEN)"));
+            .with_hint("kage config set fumi.token TOKEN --layer global (or kage secret set fumi.token TOKEN, or KAGE_FUMI_TOKEN)"));
     };
     let cfg = d.config.get().fumi;
     // Operator infrastructure (DR-2): resolved once, vetted, and dialed only there.
@@ -428,7 +434,7 @@ fn messages(d: &Daemon, box_id: &str, after: i64, limit: usize) -> Result<Vec<Va
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("mail.new", Effect::Mutates)
-            .doc("A test mailbox: fumi (`k-<random>@<fumi.domain>`, needs secret fumi.token) or oast (Interactsh SMTP on a probe domain). Linked to an account when given. `{{mail:BOX}}` expands to its address.")
+            .doc("A test mailbox: fumi (`k-<random>@<fumi.domain>`, needs a fumi token: config fumi.token, secret fumi.token or KAGE_FUMI_TOKEN) or oast (Interactsh SMTP on a probe domain). Linked to an account when given. `{{mail:BOX}}` expands to its address.")
             .returns("map")
             .opts(&[("provider", "string", "fumi or oast (default: fumi when a token is set, else oast)"), ("label", "string", "label"), ("account", "string", "account to link")])
             .enum_values("provider", &["fumi", "oast"]),
@@ -455,7 +461,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 return Err(CallError::usage(format!("provider must be fumi or oast, got {provider:?}")));
             }
             if provider == "fumi" && !has_fumi {
-                return Err(CallError::new("fumi_unconfigured", "no fumi token", 2).with_hint("kage secret set fumi.token TOKEN, or --provider oast"));
+                return Err(CallError::new("fumi_unconfigured", "no fumi token", 2).with_hint("kage config set fumi.token TOKEN --layer global (or kage secret set fumi.token TOKEN, or KAGE_FUMI_TOKEN), or --provider oast"));
             }
             let local = format!("k-{}", rand_hex(5));
             let (address, nonce) = match provider.as_str() {

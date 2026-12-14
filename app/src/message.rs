@@ -3,9 +3,20 @@
 //! Find & Replace, the Inspector rail, non-printable characters, a right-click menu
 //! (convert, Send to, Copy as, Insert) and, for large bodies, Load full and Save body.
 
-use std::{cell::Cell, collections::HashSet, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::HashSet,
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use gpui::{
     component::{
         ActiveTheme, Disableable, IconName, Sizable,
@@ -27,6 +38,7 @@ use kage_http::msg::{self, Snippet};
 use kage_view::{
     bytes::{hex_pairs, hexdump, parse_hex_pairs, visible_controls},
     inspector::{self, Facts},
+    jwt::Jwt,
     pretty::{self, body_extension, content_type_of, is_protobuf},
 };
 use serde::Deserialize;
@@ -117,9 +129,237 @@ struct RowEdit {
     index: Option<usize>,
     /// The row's name before the edit (cookies are found by name).
     old_name: String,
+    /// The value before the edit: an unchanged value is not rewritten.
+    old_value: String,
     name: Entity<InputState>,
+    /// The name can change (not for start-line attributes or XML fields).
+    rename: bool,
     value: Entity<InputState>,
-    _subscriptions: [Subscription; 2],
+    /// A response cookie's attributes (`Path=/; HttpOnly`).
+    extra: Option<Entity<InputState>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// What an Inspector section's rows offer.
+#[derive(Clone, Copy, Default)]
+struct RowCaps {
+    edit: bool,
+    add: bool,
+    remove: bool,
+}
+
+/// The JWT editor's signing choices.
+const JWT_SIGNS: [&str; 5] = ["Keep signature", "alg: none", "HS256", "HS384", "HS512"];
+
+/// A JWT being edited: its header and payload JSON, how it is signed, the HMAC key.
+struct JwtEdit {
+    token: String,
+    header: Entity<EditorState>,
+    payload: Entity<EditorState>,
+    /// Index into [`JWT_SIGNS`].
+    sign: usize,
+    key: Entity<InputState>,
+}
+
+/// A body edit: bytes `range` of the body replaced by the text.
+type BodyEdit = (Range<usize>, String);
+
+/// The JSON token a value typed in the Inspector becomes: a string field stays a string;
+/// otherwise the text when it is JSON (a number, `true`, an object…), else a string.
+fn json_token(value: &str, string: bool) -> String {
+    let t = value.trim();
+    if !string && serde_json::from_str::<Value>(t).is_ok() {
+        t.to_owned()
+    } else {
+        serde_json::to_string(value).unwrap_or_default()
+    }
+}
+
+/// XML text with `& < > " '` escaped.
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The key a JSON path's last segment names after the path `old` was edited to `new`.
+fn json_key(old: &str, new: &str) -> String {
+    match old.rsplit_once('.') {
+        Some((parent, _)) => new
+            .strip_prefix(&format!("{parent}."))
+            .unwrap_or_else(|| new.rsplit('.').next().unwrap_or(new))
+            .to_owned(),
+        None => new.to_owned(),
+    }
+}
+
+/// The body edits of body field `i` (JSON, multipart or XML) renamed from `old_name` to
+/// `name` and set to `value` (left as is when it equals `old_value`), later range first.
+fn field_edits(
+    f: &Facts,
+    i: usize,
+    old_name: &str,
+    name: &str,
+    old_value: &str,
+    value: &str,
+) -> Result<Vec<BodyEdit>, String> {
+    let field = f.fields.get(i).ok_or("The message changed; try again")?;
+    let mut edits = Vec::new();
+    if name != old_name {
+        let span = field
+            .name
+            .clone()
+            .ok_or("This field's name cannot change here")?;
+        let new = match f.body_kind {
+            "JSON" => serde_json::to_string(&json_key(old_name, name)).unwrap_or_default(),
+            _ => name.to_owned(),
+        };
+        edits.push((span, new));
+    }
+    if value != old_value {
+        let token = match f.body_kind {
+            "JSON" => json_token(value, field.string),
+            "XML" => xml_escape(value),
+            _ => value.to_owned(),
+        };
+        edits.push((field.value.clone(), token));
+    }
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    Ok(edits)
+}
+
+/// The body edit adding field `name` = `value` to a JSON object or multipart body.
+fn field_add(f: &Facts, body: &str, name: &str, value: &str) -> Result<BodyEdit, String> {
+    match f.body_kind {
+        "JSON" => {
+            let at = f
+                .json_insert
+                .ok_or("Fields are added to a JSON object only")?;
+            let at = body[..at].trim_end().len();
+            let key = serde_json::to_string(name).unwrap_or_default();
+            let token = json_token(value, false);
+            let comma = if body[..at].ends_with('{') { "" } else { "," };
+            Ok((at..at, format!("{comma}{key}:{token}")))
+        }
+        "Multipart" => {
+            let (at, boundary) = f
+                .multipart_insert
+                .clone()
+                .ok_or("The multipart body has no closing boundary")?;
+            let nl = if body.contains("\r\n") { "\r\n" } else { "\n" };
+            Ok((
+                at..at,
+                format!(
+                    "--{boundary}{nl}Content-Disposition: form-data; name=\"{name}\"{nl}{nl}{value}{nl}"
+                ),
+            ))
+        }
+        _ => Err("Fields cannot be added to this body".into()),
+    }
+}
+
+/// The body edit removing field `i`: a JSON member with its comma, a multipart part.
+fn field_remove(f: &Facts, body: &str, i: usize) -> Result<BodyEdit, String> {
+    let member = f
+        .fields
+        .get(i)
+        .map(|x| x.member.clone())
+        .ok_or("The message changed; try again")?;
+    match f.body_kind {
+        "JSON" => {
+            let after = &body[member.end..];
+            let rest = after.trim_start();
+            if let Some(next) = rest.strip_prefix(',') {
+                let end = body.len() - next.trim_start().len();
+                return Ok((member.start..end, String::new()));
+            }
+            let before = body[..member.start].trim_end();
+            let start = before.strip_suffix(',').map_or(member.start, str::len);
+            Ok((start..member.end, String::new()))
+        }
+        "Multipart" => Ok((member, String::new())),
+        _ => Err("Fields cannot be removed from this body".into()),
+    }
+}
+
+/// `text` with body `edits` applied (a frame's text is all body), later range first.
+fn apply_body_edits(text: &str, frame: bool, edits: &[BodyEdit]) -> String {
+    let mut out = text.to_owned();
+    for (range, with) in edits {
+        out = if frame {
+            match (out.get(..range.start), out.get(range.end..)) {
+                (Some(a), Some(b)) => format!("{a}{with}{b}"),
+                _ => out,
+            }
+        } else {
+            msg::replace_body_range(&out, range.clone(), with)
+        };
+    }
+    out
+}
+
+/// A `Set-Cookie` value: `name=value`, then `; attrs` when given.
+fn set_cookie_line(name: &str, value: &str, attrs: &str) -> String {
+    if attrs.trim().is_empty() {
+        format!("{name}={value}")
+    } else {
+        format!("{name}={value}; {}", attrs.trim())
+    }
+}
+
+/// The start-line field (`msg::set_start_field`) an attribute row edits.
+fn start_field(request: bool, label: &str) -> Option<usize> {
+    match (request, label) {
+        (true, "Method") | (false, "Protocol") => Some(0),
+        (true, "Path") | (false, "Status") => Some(1),
+        (true, "Protocol") | (false, "Reason") => Some(2),
+        _ => None,
+    }
+}
+
+/// A JWT claim as shown: times (`exp`, `iat`, `nbf`) as UTC dates, `exp` marked when past.
+fn claim_text(name: &str, value: &Value, now: i64) -> String {
+    match (name, value.as_i64()) {
+        ("exp" | "iat" | "nbf", Some(t)) => {
+            let date = jiff::Timestamp::from_second(t).map_or_else(
+                |_| t.to_string(),
+                |ts| {
+                    ts.to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                        .strftime("%Y-%m-%d %H:%M:%S UTC")
+                        .to_string()
+                },
+            );
+            if name == "exp" && t < now {
+                format!("{date} (expired)")
+            } else {
+                date
+            }
+        }
+        _ => match value {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        },
+    }
+}
+
+/// A JWT part as base64url of its compact JSON.
+fn jwt_part(v: &Value) -> String {
+    URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).unwrap_or_default())
+}
+
+fn text_hash(text: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 /// `history.message`.
@@ -184,6 +424,8 @@ type Section<'a> = (&'static str, String, &'a [(String, String)]);
 struct Decoded {
     text: Option<String>,
     recipe: Vec<String>,
+    /// The recipe's steps as `codec.unbake` takes them (Re-encode & apply).
+    steps: Vec<Value>,
 }
 
 /// What the Inspector's Selection section shows.
@@ -273,6 +515,8 @@ pub(super) struct MessageView {
     find: Option<Entity<FindBar>>,
     inspector_open: bool,
     facts: Option<Arc<Facts>>,
+    /// The hash of the text `facts` describe: a row edit on other text is refused.
+    facts_hash: u64,
     facts_task: Option<Task<()>>,
     facts_debounce: Debounce,
     collapsed: HashSet<&'static str>,
@@ -284,6 +528,10 @@ pub(super) struct MessageView {
     action: Option<Task<()>>,
     /// The Inspector row being edited (editable views).
     row_edit: Option<RowEdit>,
+    /// The JWT being edited (editable views).
+    jwt_edit: Option<JwtEdit>,
+    /// The decoded selection as edited for Re-encode & apply (editable views).
+    sel_edit: Option<Entity<InputState>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -537,6 +785,7 @@ impl MessageView {
             find: None,
             inspector_open: false,
             facts: None,
+            facts_hash: 0,
             facts_task: None,
             facts_debounce: Debounce::default(),
             collapsed: HashSet::new(),
@@ -546,6 +795,8 @@ impl MessageView {
             selection_task: None,
             action: None,
             row_edit: None,
+            jwt_edit: None,
+            sel_edit: None,
             _subscriptions: subscriptions,
         }
     }
@@ -794,6 +1045,8 @@ impl MessageView {
 
     /// The Inspector's selection belongs to the text being replaced.
     fn forget_selection(&mut self) {
+        self.sel_edit = None;
+        self.jwt_edit = None;
         self.selection = None;
         self.selection_task = None;
         self.selection_debounce.cancel();
@@ -928,6 +1181,11 @@ impl MessageView {
         }
     }
 
+    /// The Inspector edits the message (an editable view, in any mode).
+    fn inspector_editing(&self) -> bool {
+        self.editable
+    }
+
     /// Opens Inspector row `index` of section `key` (`None`: a new row) for editing.
     fn start_row_edit(
         &mut self,
@@ -938,11 +1196,27 @@ impl MessageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let facts = self.facts.clone();
+        let response = facts.as_ref().is_some_and(|f| !f.request && !f.frame);
+        let rename = !(key == "attrs"
+            || (key == "body" && facts.as_ref().is_some_and(|f| f.body_kind == "XML")));
         let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let value_in = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
         super::fill(&name_in, name.clone(), window, cx);
-        super::fill(&value_in, value, window, cx);
-        let focus = if index.is_some() { &value_in } else { &name_in };
+        super::fill(&value_in, value.clone(), window, cx);
+        let extra = (key == "cookies" && response).then(|| {
+            let attrs = index
+                .and_then(|i| facts.as_ref()?.set_cookie_attrs.get(i).cloned())
+                .unwrap_or_default();
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Attributes"));
+            super::fill(&input, attrs, window, cx);
+            input
+        });
+        let focus = if index.is_some() || !rename {
+            &value_in
+        } else {
+            &name_in
+        };
         focus.update(cx, |s, cx| s.focus(window, cx));
         let commit = |view: &mut Self,
                       _: &Entity<InputState>,
@@ -953,22 +1227,94 @@ impl MessageView {
                 view.commit_row_edit(window, cx);
             }
         };
+        let mut subscriptions = vec![
+            cx.subscribe_in(&name_in, window, commit),
+            cx.subscribe_in(&value_in, window, commit),
+        ];
+        if let Some(extra) = &extra {
+            subscriptions.push(cx.subscribe_in(extra, window, commit));
+        }
         self.row_edit = Some(RowEdit {
             key,
             index,
             old_name: name,
-            _subscriptions: [
-                cx.subscribe_in(&name_in, window, commit),
-                cx.subscribe_in(&value_in, window, commit),
-            ],
+            old_value: value,
             name: name_in,
+            rename,
             value: value_in,
+            extra,
+            _subscriptions: subscriptions,
         });
         cx.notify();
     }
 
+    /// The facts the Inspector shows, when they still describe `text`.
+    fn current_facts(&self, text: &str) -> Result<Arc<Facts>, String> {
+        match &self.facts {
+            Some(f) if self.facts_hash == text_hash(text) => Ok(f.clone()),
+            _ => Err("The message changed; try again".into()),
+        }
+    }
+
+    /// The edited body of `text` (a frame's whole text).
+    fn body_of<'a>(&self, text: &'a str) -> &'a str {
+        if self.frame { text } else { msg::split(text).1 }
+    }
+
+    /// The text after the row edit, or why it cannot be made.
+    fn row_edit_text(&self, edit: &RowEdit, text: &str, cx: &App) -> Result<String, String> {
+        let name = edit.name.read(cx).value().trim().to_owned();
+        let value = edit.value.read(cx).value().to_string();
+        let attrs = edit
+            .extra
+            .as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return Err("Give the field a name".into());
+        }
+        let f = self.current_facts(text)?;
+        let response = !f.request && !f.frame;
+        let span_body = matches!(f.body_kind, "JSON" | "Multipart" | "XML");
+        let next = match (edit.key, edit.index) {
+            ("attrs", Some(i)) => {
+                let label = f.attrs.get(i).map_or("", |(k, _)| *k);
+                let field = start_field(f.request, label).ok_or("This attribute cannot change")?;
+                msg::set_start_field(text, field, value.trim())
+            }
+            ("query", Some(i)) => msg::set_query_param(text, i, &name, &value),
+            ("query", None) => msg::add_query_param(text, &name, &value),
+            ("body", Some(i)) if span_body => {
+                let edits = field_edits(&f, i, &edit.old_name, &name, &edit.old_value, &value)?;
+                apply_body_edits(text, self.frame, &edits)
+            }
+            ("body", None) if span_body => {
+                let edit = field_add(&f, self.body_of(text), &name, &value)?;
+                apply_body_edits(text, self.frame, &[edit])
+            }
+            ("body", Some(i)) => msg::set_form_param(text, i, &name, &value),
+            ("body", None) => msg::add_form_param(text, &name, &value),
+            ("cookies", Some(i)) if response => msg::set_set_cookie(text, i, &name, &value, &attrs),
+            ("cookies", None) if response => {
+                msg::add_header(text, "Set-Cookie", &set_cookie_line(&name, &value, &attrs))
+            }
+            ("cookies", Some(_)) => msg::rename_cookie(text, &edit.old_name, &name, &value),
+            ("cookies", None) => msg::set_cookie(text, &name, &value),
+            ("headers", Some(i)) => msg::set_header(text, i, &name, &value),
+            ("headers", None) => msg::add_header(text, &name, &value),
+            _ => text.to_owned(),
+        };
+        if f.body_kind == "JSON"
+            && edit.key == "body"
+            && serde_json::from_str::<Value>(self.body_of(&next)).is_err()
+        {
+            return Err("Not valid JSON after the edit".into());
+        }
+        Ok(next)
+    }
+
     fn commit_row_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing() {
+        if !self.inspector_editing() {
             self.row_edit = None;
             cx.notify();
             return;
@@ -976,26 +1322,19 @@ impl MessageView {
         let Some(edit) = self.row_edit.take() else {
             return;
         };
-        let name = edit.name.read(cx).value().trim().to_owned();
-        let value = edit.value.read(cx).value().to_string();
-        if name.is_empty() {
-            cx.notify();
-            return;
-        }
         let text = self.text(cx);
-        let next = match (edit.key, edit.index) {
-            ("query", Some(i)) => msg::set_query_param(&text, i, &name, &value),
-            ("query", None) => msg::add_query_param(&text, &name, &value),
-            ("body", Some(i)) => msg::set_form_param(&text, i, &name, &value),
-            ("body", None) => msg::add_form_param(&text, &name, &value),
-            ("cookies", Some(_)) => msg::rename_cookie(&text, &edit.old_name, &name, &value),
-            ("cookies", None) => msg::set_cookie(&text, &name, &value),
-            ("headers", Some(i)) => msg::set_header(&text, i, &name, &value),
-            ("headers", None) => msg::add_header(&text, &name, &value),
-            _ => text.clone(),
-        };
-        if next != text {
-            self.apply_text(next, window, cx);
+        match self.row_edit_text(&edit, &text, cx) {
+            Ok(next) => {
+                self.status = None;
+                if next != text {
+                    self.apply_inspector_text(next, window, cx);
+                }
+            }
+            Err(e) => {
+                self.status = Some(e);
+                // Keep the edit open so the input is not lost.
+                self.row_edit = Some(edit);
+            }
         }
         cx.notify();
     }
@@ -1008,16 +1347,182 @@ impl MessageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.inspector_editing() {
+            return;
+        }
         let text = self.text(cx);
-        let next = match key {
-            "query" => msg::remove_query_param(&text, index),
-            "body" => msg::remove_form_param(&text, index),
-            "cookies" => msg::remove_cookie(&text, &name),
-            "headers" => msg::remove_header(&text, index),
+        let facts = self.current_facts(&text);
+        let next = match (key, &facts) {
+            ("query", _) => Ok(msg::remove_query_param(&text, index)),
+            ("body", Ok(f)) if matches!(f.body_kind, "JSON" | "Multipart") => {
+                field_remove(f, self.body_of(&text), index)
+                    .map(|edit| apply_body_edits(&text, self.frame, &[edit]))
+                    .and_then(|next| {
+                        if f.body_kind == "JSON"
+                            && serde_json::from_str::<Value>(self.body_of(&next)).is_err()
+                        {
+                            Err("Not valid JSON after the edit".to_owned())
+                        } else {
+                            Ok(next)
+                        }
+                    })
+            }
+            ("body", Ok(f)) if f.body_kind == "Form" => Ok(msg::remove_form_param(&text, index)),
+            ("body", Err(e)) => Err(e.clone()),
+            ("cookies", Ok(f)) if !f.request && !f.frame => {
+                // The `index`-th Set-Cookie line among the headers.
+                let header = f
+                    .headers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (k, _))| k.eq_ignore_ascii_case("set-cookie"))
+                    .nth(index)
+                    .map(|(i, _)| i);
+                header
+                    .map(|h| msg::remove_header(&text, h))
+                    .ok_or_else(|| "The message changed; try again".to_owned())
+            }
+            ("cookies", _) => Ok(msg::remove_cookie(&text, &name)),
+            ("headers", _) => Ok(msg::remove_header(&text, index)),
             _ => return,
         };
         self.row_edit = None;
-        self.apply_text(next, window, cx);
+        match next {
+            Ok(next) => {
+                self.status = None;
+                self.apply_inspector_text(next, window, cx);
+            }
+            Err(e) => self.set_status(Some(e), cx),
+        }
+    }
+
+    /// An Inspector edit: the text changes, previews and facts follow at once.
+    fn apply_inspector_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_text(text, window, cx);
+        if self.mode != Mode::Raw {
+            self.render_text(window, cx);
+        }
+        self.refresh_facts(window, cx);
+    }
+
+    /// Opens the JWT editor on `jwt`.
+    fn start_jwt_edit(&mut self, jwt: &Jwt, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = |value: &Value, window: &mut Window, cx: &mut Context<Self>| {
+            let state = editor_state("json", window, cx);
+            let text = serde_json::to_string_pretty(value).unwrap_or_default();
+            state.update(cx, |e, cx| e.set_value(text, window, cx));
+            state
+        };
+        let header = editor(&jwt.header, window, cx);
+        let payload = editor(&jwt.payload, window, cx);
+        let sign = match jwt.alg.as_str() {
+            "HS256" => 2,
+            "HS384" => 3,
+            "HS512" => 4,
+            _ => 0,
+        };
+        self.jwt_edit = Some(JwtEdit {
+            token: jwt.token.clone(),
+            header,
+            payload,
+            sign,
+            key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("HMAC key")
+                    .masked(true)
+            }),
+        });
+        cx.notify();
+    }
+
+    /// Rebuilds the edited JWT (signed as chosen) and puts it in place of the old one.
+    fn apply_jwt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &self.jwt_edit else { return };
+        let parse = |state: &Entity<EditorState>, what: &str| {
+            serde_json::from_str::<Value>(&state.read(cx).value())
+                .map_err(|e| format!("JWT {what}: {e}"))
+        };
+        let (mut header, payload) = match (
+            parse(&edit.header, "header"),
+            parse(&edit.payload, "payload"),
+        ) {
+            (Ok(h), Ok(p)) => (h, p),
+            (Err(e), _) | (_, Err(e)) => return self.set_status(Some(e), cx),
+        };
+        let old = edit.token.clone();
+        let signature = old.splitn(3, '.').nth(2).unwrap_or_default().to_owned();
+        match edit.sign {
+            0 => {
+                let new = format!("{}.{}.{signature}", jwt_part(&header), jwt_part(&payload));
+                self.replace_jwt(&old, &new, window, cx);
+            }
+            1 => {
+                header["alg"] = json!("none");
+                let new = format!("{}.{}.", jwt_part(&header), jwt_part(&payload));
+                self.replace_jwt(&old, &new, window, cx);
+            }
+            sign => {
+                header["alg"] = json!(JWT_SIGNS[sign]);
+                let key = edit.key.read(cx).value().to_string();
+                let data = STANDARD.encode(serde_json::to_vec(&header).unwrap_or_default());
+                self.action = Some(shared::request(
+                    window,
+                    cx,
+                    false,
+                    "codec.bake",
+                    json!({"data": data, "b64": true, "recipe": [["jwt_sign", payload, key]]}),
+                    move |view: &mut Self, result: Result<Codec, String>, window, cx| match result
+                        .map(|c| c.text().map(str::to_owned))
+                    {
+                        Ok(Some(new)) => view.replace_jwt(&old, &new, window, cx),
+                        Ok(None) => view.set_status(Some("Signing gave no token".into()), cx),
+                        Err(e) => view.set_status(Some(e), cx),
+                    },
+                ));
+            }
+        }
+    }
+
+    fn replace_jwt(&mut self, old: &str, new: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.text(cx);
+        if !text.contains(old) {
+            return self.set_status(Some("The token is no longer in the message".into()), cx);
+        }
+        self.jwt_edit = None;
+        self.status = None;
+        self.apply_inspector_text(text.replace(old, new), window, cx);
+    }
+
+    /// The edited decoded selection, encoded again with the decode's recipe, replaces the
+    /// selection ("Re-encode & apply").
+    fn reencode_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing() {
+            return;
+        }
+        let (Some(sel), Some(input)) = (&self.selection, &self.sel_edit) else {
+            return;
+        };
+        let Some(steps) = sel.decoded.as_ref().map(|d| d.steps.clone()) else {
+            return;
+        };
+        let edited = input.read(cx).value().to_string();
+        let expected = sel.text.clone();
+        let range = self.last_selection.clone();
+        let editor = self.editor.clone();
+        self.action = Some(shared::request(
+            window,
+            cx,
+            false,
+            "codec.unbake",
+            json!({"data": STANDARD.encode(edited.as_bytes()), "b64": true, "recipe": steps}),
+            move |view: &mut Self, result: Result<Codec, String>, window, cx| match result
+                .map(|c| c.text().map(str::to_owned))
+            {
+                Ok(Some(out)) => view.replace_range(&editor, range, &expected, out, window, cx),
+                Ok(None) => view.set_status(Some("The re-encoded value is binary".into()), cx),
+                Err(e) => view.set_status(Some(e), cx),
+            },
+        ));
     }
 
     /// The message as text: the loaded exchange's, else the editor's.
@@ -1342,13 +1847,17 @@ impl MessageView {
             .global::<Shared>()
             .runtime
             .spawn_blocking(move || match frame {
-                Some((text, bytes)) => inspector::frame_facts(&text, bytes.as_deref()),
-                None => inspector::facts(&text),
+                Some((text, bytes)) => (
+                    inspector::frame_facts(&text, bytes.as_deref()),
+                    text_hash(&text),
+                ),
+                None => (inspector::facts(&text), text_hash(&text)),
             });
         self.facts_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let Ok(facts) = job.await else { return };
+            let Ok((facts, hash)) = job.await else { return };
             let _ = view.update(cx, |view, cx| {
                 view.facts = Some(Arc::new(facts));
+                view.facts_hash = hash;
                 cx.notify();
             });
         }));
@@ -1385,23 +1894,32 @@ impl MessageView {
             text: text.clone(),
             ..SelectionInfo::default()
         });
+        self.sel_edit = None;
         self.selection_task = Some(shared::request(
             window,
             cx,
             false,
             "codec.decode",
             json!({"data": STANDARD.encode(text.as_bytes()), "b64": true}),
-            move |view: &mut Self, result: Result<Codec, String>, _, _| {
+            move |view: &mut Self, result: Result<Codec, String>, window, cx| {
+                let editable = view.editing();
                 let Some(sel) = view.selection.as_mut().filter(|s| s.text == text) else {
                     return;
                 };
                 if let Ok(codec) = result
                     && !codec.recipe.is_empty()
                 {
+                    let decoded = codec.text().map(str::to_owned);
                     sel.decoded = Some(Decoded {
-                        text: codec.text().map(str::to_owned),
+                        text: decoded.clone(),
                         recipe: codec.recipe_names(),
+                        steps: codec.recipe.clone(),
                     });
+                    if editable && let Some(decoded) = decoded {
+                        let input = cx.new(|cx| InputState::new(window, cx));
+                        super::fill(&input, decoded, window, cx);
+                        view.sel_edit = Some(input);
+                    }
                 }
             },
         ));
@@ -1865,18 +2383,41 @@ impl MessageView {
                     &f.headers,
                 ));
             }
+            let all = RowCaps {
+                edit: true,
+                add: true,
+                remove: true,
+            };
+            let spans = f.fields.len() == f.body.len();
             for (key, title, rows) in groups {
-                let editable = self.editing()
-                    && match key {
-                        "query" | "headers" => f.request || !f.frame,
-                        "cookies" => f.request,
-                        "body" => f.body_kind == "Form",
-                        _ => false,
-                    };
-                sections.push(
-                    self.section(key, title, rows, editable, cx)
-                        .into_any_element(),
-                );
+                let caps = if !self.inspector_editing() {
+                    RowCaps::default()
+                } else {
+                    match key {
+                        "attrs" if !f.frame => RowCaps {
+                            edit: true,
+                            ..RowCaps::default()
+                        },
+                        "query" | "headers" | "cookies" if !f.frame => all,
+                        "body" => match f.body_kind {
+                            "Form" => all,
+                            "JSON" | "Multipart" if spans => all,
+                            "XML" if spans => RowCaps {
+                                edit: true,
+                                ..RowCaps::default()
+                            },
+                            _ => RowCaps::default(),
+                        },
+                        _ => RowCaps::default(),
+                    }
+                };
+                sections.push(self.section(key, title, rows, caps, cx).into_any_element());
+                if key == "cookies" && !f.jwts.is_empty() {
+                    sections.push(self.jwt_section(&f.jwts, cx).into_any_element());
+                }
+            }
+            if f.frame && !f.jwts.is_empty() {
+                sections.push(self.jwt_section(&f.jwts, cx).into_any_element());
             }
         }
         div()
@@ -1914,12 +2455,13 @@ impl MessageView {
         key: &'static str,
         title: String,
         rows: &[(String, String)],
-        editable: bool,
+        caps: RowCaps,
         cx: &mut Context<Self>,
     ) -> Div {
         let open = !self.collapsed.contains(key);
         let muted = cx.theme().muted_foreground;
-        let editing = editable
+        let editing = caps
+            .edit
             .then_some(self.row_edit.as_ref())
             .flatten()
             .filter(|e| e.key == key);
@@ -1928,18 +2470,26 @@ impl MessageView {
                 h_flex()
                     .gap_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .w(px(100.))
-                            .flex_none()
-                            .child(widgets::input(&edit.name, "Name", cx)),
-                    )
+                    .child(div().w(px(100.)).flex_none().map(|el| {
+                        if edit.rename {
+                            el.child(widgets::input(&edit.name, "Name", cx))
+                        } else {
+                            el.truncate().text_color(muted).child(edit.old_name.clone())
+                        }
+                    }))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .child(widgets::input(&edit.value, "Value", cx)),
                     )
+                    .when_some(edit.extra.as_ref(), |el, extra| {
+                        el.child(div().w(px(120.)).flex_none().child(widgets::input(
+                            extra,
+                            "Attributes",
+                            cx,
+                        )))
+                    })
                     .child(widgets::button("row-save", "Save", cx).xsmall().on_click(
                         cx.listener(|view, _, window, cx| view.commit_row_edit(window, cx)),
                     ))
@@ -1978,40 +2528,39 @@ impl MessageView {
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                 });
-            if editable {
+            if caps.edit {
                 let (n, v) = (name.clone(), value.clone());
+                row = row.child(
+                    widgets::button(
+                        ElementId::Name(format!("{key}-edit-{i}").into()),
+                        "Edit",
+                        cx,
+                    )
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.start_row_edit(key, Some(i), n.clone(), v.clone(), window, cx)
+                    })),
+                );
+            }
+            if caps.remove {
                 let rm = name.clone();
-                row = row
-                    .child(
-                        widgets::button(
-                            ElementId::Name(format!("{key}-edit-{i}").into()),
-                            "Edit",
-                            cx,
-                        )
+                row = row.child(
+                    Button::new(ElementId::Name(format!("{key}-rm-{i}").into()))
                         .ghost()
                         .xsmall()
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.start_row_edit(key, Some(i), n.clone(), v.clone(), window, cx)
-                            },
-                        )),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("{key}-rm-{i}").into()))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .tooltip("Remove")
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.remove_row(key, i, rm.clone(), window, cx)
-                            })),
-                    );
+                        .icon(IconName::Close)
+                        .tooltip("Remove")
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.remove_row(key, i, rm.clone(), window, cx)
+                        })),
+                );
             }
             items.push(row.into_any_element());
         }
-        if editable {
+        if caps.add {
             match editing.filter(|e| e.index.is_none()) {
                 Some(edit) => items.push(edit_row(edit, cx).into_any_element()),
                 None => items.push(
@@ -2028,6 +2577,164 @@ impl MessageView {
         v_flex()
             .gap_1()
             .child(self.section_header(key, title, cx))
+            .when(open, |el| el.children(items))
+    }
+
+    /// The message's JWTs: where each sits, its claims, copy and (editable views) edit.
+    fn jwt_section(&self, jwts: &[Jwt], cx: &mut Context<Self>) -> Div {
+        let open = !self.collapsed.contains("jwt");
+        let t = cx.theme();
+        let (muted, border) = (t.muted_foreground, t.border);
+        let now = super::events::now();
+        let can_edit = self.inspector_editing();
+        let mut items: Vec<AnyElement> = Vec::new();
+        for (j, jwt) in jwts.iter().enumerate() {
+            let alg = if jwt.alg.is_empty() {
+                "—"
+            } else {
+                jwt.alg.as_str()
+            };
+            let (token, decoded) = (
+                jwt.token.clone(),
+                serde_json::to_string_pretty(
+                    &json!({"header": jwt.header, "payload": jwt.payload}),
+                )
+                .unwrap_or_default(),
+            );
+            let edit_of = jwt.clone();
+            let mut block = v_flex().gap_1().min_w_0().child(
+                h_flex()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(muted)
+                            .child(format!("{} · alg {alg}", jwt.place)),
+                    )
+                    .child(
+                        widgets::button(
+                            ElementId::Name(format!("jwt-copy-{j}").into()),
+                            "Copy",
+                            cx,
+                        )
+                        .ghost()
+                        .xsmall()
+                        .tooltip("Copy the token")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(token.clone()))
+                        }),
+                    )
+                    .child(
+                        widgets::button(
+                            ElementId::Name(format!("jwt-json-{j}").into()),
+                            "JSON",
+                            cx,
+                        )
+                        .ghost()
+                        .xsmall()
+                        .tooltip("Copy the decoded header and payload")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(decoded.clone()))
+                        }),
+                    )
+                    .when(can_edit, |el| {
+                        el.child(
+                            widgets::button(
+                                ElementId::Name(format!("jwt-edit-{j}").into()),
+                                "Edit…",
+                                cx,
+                            )
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.start_jwt_edit(&edit_of, window, cx)
+                                },
+                            )),
+                        )
+                    }),
+            );
+            for (k, v) in jwt.payload.as_object().into_iter().flatten() {
+                block = block.child(
+                    h_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(110.))
+                                .truncate()
+                                .text_color(muted)
+                                .child(k.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(claim_text(k, v, now)),
+                        ),
+                );
+            }
+            if let Some(edit) = self.jwt_edit.as_ref().filter(|e| e.token == jwt.token) {
+                let pane = |state: &Entity<EditorState>, h: f32, label: &'static str| {
+                    div()
+                        .h(px(h))
+                        .border_1()
+                        .border_color(border)
+                        .overflow_hidden()
+                        .child(
+                            Editor::new(state)
+                                .bordered(false)
+                                .aria_label(label)
+                                .h(relative(1.)),
+                        )
+                };
+                block = block
+                    .child(div().text_color(muted).child("Header"))
+                    .child(pane(&edit.header, 90., "JWT header"))
+                    .child(div().text_color(muted).child("Payload"))
+                    .child(pane(&edit.payload, 140., "JWT payload"))
+                    .child(widgets::choice_list(
+                        "jwt-sign",
+                        JWT_SIGNS.map(SharedString::from).to_vec(),
+                        edit.sign,
+                        cx,
+                        |view: &mut Self, i, _, cx| {
+                            if let Some(e) = view.jwt_edit.as_mut() {
+                                e.sign = i;
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .when(edit.sign >= 2, |el| {
+                        el.child(widgets::input(&edit.key, "HMAC key", cx))
+                    })
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(widgets::button("jwt-apply", "Apply", cx).xsmall().on_click(
+                                cx.listener(|view, _, window, cx| view.apply_jwt(window, cx)),
+                            ))
+                            .child(
+                                widgets::button("jwt-cancel", "Cancel", cx)
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.jwt_edit = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+            }
+            items.push(block.into_any_element());
+        }
+        v_flex()
+            .gap_1()
+            .child(self.section_header("jwt", format!("JWT ({})", jwts.len()), cx))
             .when(open, |el| el.children(items))
     }
 
@@ -2077,6 +2784,22 @@ impl MessageView {
                     );
                 }
                 el = el.child(buttons);
+                if editing && let Some(input) = &self.sel_edit {
+                    el = el.child(
+                        h_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .child(div().flex_1().min_w_0().child(widgets::input(input, "Decoded value", cx)))
+                            .child(
+                                widgets::button("reencode-apply", "Re-encode & apply", cx)
+                                    .xsmall()
+                                    .tooltip("Encodes the edited value with the decode's recipe and replaces the selection")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.reencode_selection(window, cx)
+                                    })),
+                            ),
+                    );
+                }
                 if let Some(result) = sel.result.clone() {
                     let copy = result.clone();
                     el = el.child(
@@ -2368,6 +3091,116 @@ mod tests {
     // `gpui::*` exports its own `test` attribute; tests here are plain ones.
     use std::prelude::v1::test;
 
+    /// `text` after editing body field `i` of its facts.
+    fn edit_field(text: &str, i: usize, name: &str, value: &str) -> Result<String, String> {
+        let f = inspector::facts(text);
+        let (old_name, old_value) = f.body[i].clone();
+        let edits = field_edits(&f, i, &old_name, name, &old_value, value)?;
+        Ok(apply_body_edits(text, false, &edits))
+    }
+
+    #[test]
+    fn json_fields_edit_in_place_and_keep_order() {
+        let text =
+            "POST / HTTP/1.1\nContent-Type: application/json\n\n{\"b\": \"x\", \"a\": {\"n\": 1}}";
+        let out = edit_field(text, 0, "b", "y\"z").expect("string");
+        assert!(out.ends_with(r#"{"b": "y\"z", "a": {"n": 1}}"#), "{out}");
+        let out = edit_field(text, 1, "a.n", "2.5").expect("number");
+        assert!(out.ends_with(r#"{"b": "x", "a": {"n": 2.5}}"#), "{out}");
+        let out = edit_field(text, 1, "a.m", "1").expect("rename");
+        assert!(out.ends_with(r#"{"b": "x", "a": {"m": 1}}"#), "{out}");
+        // A non-JSON value for a number field becomes a string.
+        let out = edit_field(text, 1, "a.n", "abc").expect("to string");
+        assert!(out.ends_with(r#""n": "abc"}}"#), "{out}");
+
+        let f = inspector::facts(text);
+        let body = msg::split(text).1;
+        let add = field_add(&f, body, "c", "true").expect("add");
+        let added = apply_body_edits(text, false, &[add]);
+        assert!(
+            added.ends_with(r#"{"b": "x", "a": {"n": 1},"c":true}"#),
+            "{added}"
+        );
+        let rm = field_remove(&f, body, 0).expect("remove first");
+        let removed = apply_body_edits(text, false, &[rm]);
+        assert!(removed.ends_with(r#"{"a": {"n": 1}}"#), "{removed}");
+        let rm = field_remove(&f, body, 1).expect("remove a nested member");
+        let removed = apply_body_edits(text, false, &[rm]);
+        assert!(removed.ends_with(r#"{"b": "x", "a": {}}"#), "{removed}");
+        let two = "POST / HTTP/1.1\nContent-Type: application/json\n\n{\"a\": 1, \"b\": 2}";
+        let f2 = inspector::facts(two);
+        let rm = field_remove(&f2, msg::split(two).1, 1).expect("remove the last member");
+        let removed = apply_body_edits(two, false, &[rm]);
+        assert!(removed.ends_with(r#"{"a": 1}"#), "{removed}");
+
+        let empty = "POST / HTTP/1.1\nContent-Type: application/json\n\n{ }";
+        let f = inspector::facts(empty);
+        let add = field_add(&f, msg::split(empty).1, "k", "v").expect("add to empty");
+        assert!(apply_body_edits(empty, false, &[add]).ends_with(r#"{"k":"v" }"#));
+
+        let arr = "POST / HTTP/1.1\nContent-Type: application/json\n\n[1,2]";
+        assert!(
+            edit_field(arr, 0, "renamed", "1").is_err(),
+            "array items have no name"
+        );
+    }
+
+    #[test]
+    fn multipart_and_xml_fields_edit_in_place() {
+        let text = "POST / HTTP/1.1\nContent-Type: multipart/form-data; boundary=XX\n\n\
+             --XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n\
+             --XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.png\"\r\n\r\n1234\r\n--XX--\r\n";
+        let out = edit_field(text, 1, "f", "evil.php").expect("rename file");
+        assert!(out.contains("name=\"f\"; filename=\"evil.php\""), "{out}");
+        let out = edit_field(text, 0, "b", "bye").expect("name and value");
+        assert!(out.contains("name=\"b\"\r\n\r\nbye\r\n"), "{out}");
+        let f = inspector::facts(text);
+        let body = msg::split(text).1;
+        let add = field_add(&f, body, "c", "3").expect("add part");
+        let added = apply_body_edits(text, false, &[add]);
+        assert!(
+            added.ends_with(
+                "--XX\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n3\r\n--XX--\r\n"
+            ),
+            "{added}"
+        );
+        assert_eq!(inspector::facts(&added).body.len(), 3);
+        let rm = field_remove(&f, body, 0).expect("remove part");
+        assert_eq!(
+            inspector::facts(&apply_body_edits(text, false, &[rm]))
+                .body
+                .len(),
+            1
+        );
+
+        let xml = "POST / HTTP/1.1\nContent-Type: text/xml\n\n<a id=\"7\"><b>x</b></a>";
+        let out = edit_field(xml, 0, "a@id", "8\"<").expect("attribute");
+        assert!(out.ends_with("<a id=\"8&quot;&lt;\"><b>x</b></a>"), "{out}");
+        let out = edit_field(xml, 1, "a/b", "y & z").expect("text");
+        assert!(out.ends_with("<b>y &amp; z</b></a>"), "{out}");
+    }
+
+    #[test]
+    fn inspector_helpers() {
+        assert_eq!(start_field(true, "Path"), Some(1));
+        assert_eq!(start_field(false, "Protocol"), Some(0));
+        assert_eq!(start_field(false, "Reason"), Some(2));
+        assert_eq!(set_cookie_line("a", "1", " Path=/ "), "a=1; Path=/");
+        assert_eq!(set_cookie_line("a", "1", ""), "a=1");
+        assert_eq!(
+            claim_text("exp", &json!(0), 10),
+            "1970-01-01 00:00:00 UTC (expired)"
+        );
+        assert_eq!(claim_text("iat", &json!(0), 10), "1970-01-01 00:00:00 UTC");
+        assert_eq!(claim_text("sub", &json!("a"), 10), "a");
+        assert_eq!(json_key("a.b", "a.c"), "c");
+        assert_eq!(json_key("a", "z"), "z");
+        let frame = r#"{"op":"sub"}"#;
+        let f = inspector::frame_facts(frame, None);
+        let edits = field_edits(&f, 0, "op", "op", "sub", "pub").expect("frame");
+        assert_eq!(apply_body_edits(frame, true, &edits), r#"{"op":"pub"}"#);
+    }
+
     #[test]
     fn raw_text_joins_head_and_body() {
         let msg = Message {
@@ -2545,6 +3378,7 @@ mod tests {
         let binary_decoded = Decoded {
             text: binary_codec.text().map(str::to_owned),
             recipe: binary_codec.recipe_names(),
+            steps: binary_codec.recipe.clone(),
         };
         assert_eq!(binary_decoded.text, None);
         assert_eq!(
@@ -2560,6 +3394,7 @@ mod tests {
         let literal_decoded = Decoded {
             text: literal_codec.text().map(str::to_owned),
             recipe: literal_codec.recipe_names(),
+            steps: literal_codec.recipe.clone(),
         };
         assert_eq!(literal_decoded.text.as_deref(), Some("(binary)"));
     }

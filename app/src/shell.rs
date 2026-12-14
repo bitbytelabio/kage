@@ -196,6 +196,8 @@ pub(super) enum IssuesPlace {
     Target,
     /// Dashboard › Live audit: passive findings only.
     Dashboard,
+    /// Dashboard › a scan job: the issues it filed.
+    Job(i64),
 }
 
 /// The issue detail tabs, as in Burp: the advisory and the exchange it was filed on.
@@ -1118,14 +1120,23 @@ impl Desktop {
             IssuesPlace::Drawer => ("issues-split", "issue-detail"),
             IssuesPlace::Target => ("target-issues-split", "target-issue-detail"),
             IssuesPlace::Dashboard => ("dash-issues-split", "dash-issue-detail"),
+            IssuesPlace::Job(_) => ("job-issues-split", "job-issue-detail"),
         };
-        let rows = live::filter_issues(
+        let mut rows = live::filter_issues(
             &self.issues,
             self.severity,
             &self.issue_filter[slot].read(cx).value(),
-            (place == IssuesPlace::Dashboard).then_some("passive"),
+            match place {
+                IssuesPlace::Dashboard => Some("passive"),
+                IssuesPlace::Job(_) => Some("active"),
+                _ => None,
+            },
             self.issue_state,
         );
+        if let IssuesPlace::Job(_) = place {
+            let ids = self.audit_issue_ids();
+            rows.retain(|&i| ids.contains(&self.issues[i].id));
+        }
         let count = rows.len();
         let owner = cx.entity();
         let selected = self.issue;
@@ -1298,7 +1309,7 @@ impl Desktop {
             })
             .when(count > 0, |el| el.child(table));
         let pane = self.issue_pane(place, detail_id, cx);
-        let split = if place == IssuesPlace::Dashboard {
+        let split = if matches!(place, IssuesPlace::Dashboard | IssuesPlace::Job(_)) {
             let h = window.viewport_size().height;
             v_resizable(split_id)
                 .child(
