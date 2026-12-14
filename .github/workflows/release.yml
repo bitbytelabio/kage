@@ -9,7 +9,7 @@ on:
         options: [patch, minor, major]
         default: patch
       version:
-        description: Exact version (e.g. 3.0.0); overrides bump
+        description: Exact version (e.g. 3.0.0 or 4.0.0-beta.4); overrides bump
         type: string
         default: ""
 
@@ -33,6 +33,7 @@ jobs:
     outputs:
       tag: v${{ steps.version.outputs.new }}
       version: ${{ steps.version.outputs.new }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,19 +54,25 @@ jobs:
           current=$(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "kage") | .version' | head -1)
           if [ -n "$VERSION_INPUT" ]; then
-            if ! [[ "$VERSION_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::version '$VERSION_INPUT' is not MAJOR.MINOR.PATCH"
+            if ! [[ "$VERSION_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::version '$VERSION_INPUT' is not MAJOR.MINOR.PATCH[-PRERELEASE]"
               exit 1
             fi
             new="$VERSION_INPUT"
           else
-            IFS=. read -r major minor patch <<< "$current"
-            case "$BUMP" in
-              major) major=$((major + 1)); minor=0; patch=0 ;;
-              minor) minor=$((minor + 1)); patch=0 ;;
-              patch) patch=$((patch + 1)) ;;
-            esac
-            new="$major.$minor.$patch"
+            base=${current%%-*}
+            IFS=. read -r major minor patch <<< "$base"
+            if [ "$base" != "$current" ] && [ "$BUMP" = patch ]; then
+              # A patch bump of a prerelease finalizes it: 4.0.0-beta.4 -> 4.0.0.
+              new="$base"
+            else
+              case "$BUMP" in
+                major) major=$((major + 1)); minor=0; patch=0 ;;
+                minor) minor=$((minor + 1)); patch=0 ;;
+                patch) patch=$((patch + 1)) ;;
+              esac
+              new="$major.$minor.$patch"
+            fi
           fi
           if git rev-parse -q --verify "refs/tags/v$new" >/dev/null; then
             echo "::error::tag v$new already exists"
@@ -73,6 +80,11 @@ jobs:
           fi
           echo "current $current -> $new"
           echo "new=$new" >> "$GITHUB_OUTPUT"
+          if [[ "$new" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Bump workspace version
         env:
@@ -130,7 +142,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NEW: ${{ steps.version.outputs.new }}
-        run: gh release create "v$NEW" --verify-tag --generate-notes --title "v$NEW"
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release create "v$NEW" --verify-tag --generate-notes --title "v$NEW" "${flags[@]}"
 
   cli:
     needs: release
@@ -200,10 +217,133 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
 
+  # Builds Kage.app (kage-desktop + kaged + kage) and packs Kage-<version>-aarch64-apple-darwin.dmg.
+  # Signs with Developer ID and notarizes when APPLE_CERT_P12 / APPLE_CERT_PASSWORD (base64 .p12 of a
+  # "Developer ID Application" identity) and APPLE_API_KEY / APPLE_API_KEY_ID / APPLE_API_ISSUER
+  # (App Store Connect API key, .p8 contents) are set; otherwise signs ad-hoc and warns.
+  desktop:
+    needs: release
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+      TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
+          submodules: true
+
+      - name: Install BoringSSL build deps
+        run: command -v cmake || brew install cmake
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: desktop-aarch64-apple-darwin
+
+      - name: Build
+        run: cargo build --release --locked -p kage -p kage-daemon -p kage-desktop --target "$TARGET"
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          "target/$TARGET/release/kage-desktop" --version | grep -Fx "Kage Proxy $VERSION"
+          "target/$TARGET/release/kage" --version | grep -Fx "kage $VERSION"
+
+      - name: Import the Developer ID identity
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APPLE_CERT_P12" ]; then
+            echo "::warning::APPLE_CERT_P12 is not set; Kage.app is signed ad-hoc (Gatekeeper will block it until the user clears quarantine)"
+            echo "SIGN_IDENTITY=-" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpass=$(openssl rand -hex 16)
+          security create-keychain -p "$kcpass" "$kc"
+          echo "SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          (umask 077; printf '%s' "$APPLE_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12")
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" > /dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$kc" | awk -F'"' '/Developer ID Application/ {print $2; exit}')
+          if [ -z "$identity" ]; then
+            echo "::error::APPLE_CERT_P12 holds no Developer ID Application identity"
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="Kage-$VERSION-$TARGET.dmg"
+          .github/scripts/package-macos-app.sh "$VERSION" "target/$TARGET/release" "$name"
+          echo "ASSET=$name" >> "$GITHUB_ENV"
+
+      # A Developer ID signature without notarization is still blocked by Gatekeeper, but the signed DMG
+      # stays useful, so missing API secrets only warn.
+      - name: Notarize
+        if: env.SIGN_IDENTITY != '-'
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APPLE_API_KEY" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER" ]; then
+            echo "::warning::APPLE_API_KEY / APPLE_API_KEY_ID / APPLE_API_ISSUER are not all set; the DMG is signed but not notarized"
+            exit 0
+          fi
+          key="$RUNNER_TEMP/AuthKey.p8"
+          (umask 077; printf '%s\n' "$APPLE_API_KEY" > "$key")
+          auth=(--key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+          out=$(xcrun notarytool submit "$ASSET" "${auth[@]}" --wait --timeout 30m --output-format json)
+          echo "$out"
+          id=$(jq -r .id <<< "$out")
+          status=$(jq -r .status <<< "$out")
+          if [ "$status" != Accepted ]; then
+            xcrun notarytool log "$id" "${auth[@]}" || true
+            echo "::error::notarization ended with status $status"
+            exit 1
+          fi
+          xcrun stapler staple "$ASSET"
+          xcrun stapler validate "$ASSET"
+          spctl -a -vvv -t install "$ASSET"
+          rm -f "$key"
+
+      - name: Checksum
+        run: shasum -a 256 "$ASSET" > "$ASSET.sha256"
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
+
+      - name: Remove the signing keychain
+        if: always()
+        run: if [ -n "${SIGN_KEYCHAIN:-}" ]; then security delete-keychain "$SIGN_KEYCHAIN"; fi
+
   # Regenerates Formula/kage.rb in bitbytelabio/homebrew-tap. HOMEBREW_TAP_DEPLOY_KEY is the private
-  # half of a write deploy key on that repo; without it the job warns and skips.
+  # half of a write deploy key on that repo; without it the job warns and skips. Prereleases never move
+  # the stable formula.
   homebrew:
     needs: [release, cli]
+    if: needs.release.outputs.prerelease != 'true'
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.release.outputs.tag }}
