@@ -472,7 +472,10 @@ mod tests {
         }
         // POST with empty body retains Content-Length: 0.
         let post_out = shape(POST, &s).expect("post");
-        assert!(post_out.ends_with("Content-Length: 0\r\n\r\n"), "{post_out}");
+        assert!(
+            post_out.ends_with("Content-Length: 0\r\n\r\n"),
+            "{post_out}"
+        );
         // GET with non-empty body keeps its Content-Length.
         let get_non_empty = shape(
             "GET /a HTTP/1.1\r\nHost: h\r\n\r\n",
@@ -482,12 +485,16 @@ mod tests {
             },
         )
         .expect("get non-empty");
-        assert!(get_non_empty.ends_with("Content-Length: 3\r\n\r\nabc"), "{get_non_empty}");
+        assert!(
+            get_non_empty.ends_with("Content-Length: 3\r\n\r\nabc"),
+            "{get_non_empty}"
+        );
     }
 
     #[test]
     fn upsert_cookie_joins_all_existing_cookie_headers() {
-        let multi = "GET / HTTP/1.1\r\nHost: h\r\nCookie: a=1\r\nX-T: 1\r\nCookie: b=2; c=3\r\n\r\n";
+        let multi =
+            "GET / HTTP/1.1\r\nHost: h\r\nCookie: a=1\r\nX-T: 1\r\nCookie: b=2; c=3\r\n\r\n";
         let out = upsert_cookie(multi, "sid", "tok").expect("upsert");
         assert_eq!(
             out,
@@ -495,7 +502,10 @@ mod tests {
         );
         let with_blank = "GET / HTTP/1.1\r\nHost: h\r\nCookie:   \r\nCookie: a=1\r\n\r\n";
         let out = upsert_cookie(with_blank, "sid", "tok").expect("upsert blank");
-        assert_eq!(out, "GET / HTTP/1.1\r\nHost: h\r\nCookie: a=1; sid=tok\r\n\r\n");
+        assert_eq!(
+            out,
+            "GET / HTTP/1.1\r\nHost: h\r\nCookie: a=1; sid=tok\r\n\r\n"
+        );
         let absent = "GET / HTTP/1.1\r\nHost: h\r\n\r\n";
         let out = upsert_cookie(absent, "sid", "tok").expect("upsert absent");
         assert_eq!(out, "GET / HTTP/1.1\r\nHost: h\r\nCookie: sid=tok\r\n\r\n");

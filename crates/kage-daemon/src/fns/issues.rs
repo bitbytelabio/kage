@@ -720,7 +720,13 @@ mod tests {
         })
         .expect_err("invalid regex");
         assert_eq!(err.code, "usage");
-        assert!(!cfg.get().scan.policy.disabled.contains(&"rule-bad".to_owned()));
+        assert!(
+            !cfg.get()
+                .scan
+                .policy
+                .disabled
+                .contains(&"rule-bad".to_owned())
+        );
         assert!(!policy.read().expect("policy").disabled("rule-bad"));
         let _ = std::fs::remove_dir_all(&dir);
     }

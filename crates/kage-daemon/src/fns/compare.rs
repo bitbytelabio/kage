@@ -35,9 +35,16 @@ fn side(a: &Args<'_>, k: &str, b64: bool) -> Result<Vec<u8>, CallError> {
 
 /// Diffs `x` and `y` by `unit` (`line`, `word`, `byte`) after `ignore`; line and word modes
 /// reject invalid UTF-8 rather than diffing lossy text.
-fn diff_sides(x: &[u8], y: &[u8], unit: &str, ignore: Ignore, context: usize) -> Result<TextDiff, CallError> {
+fn diff_sides(
+    x: &[u8],
+    y: &[u8],
+    unit: &str,
+    ignore: Ignore,
+    context: usize,
+) -> Result<TextDiff, CallError> {
     let utf8_err = || {
-        CallError::usage("input is not valid UTF-8; use unit=byte for binary data").with_hint("unit: \"byte\"")
+        CallError::usage("input is not valid UTF-8; use unit=byte for binary data")
+            .with_hint("unit: \"byte\"")
     };
     match unit {
         "byte" if ignore.any() => Err(CallError::usage("ignore options do not apply to unit=byte")),
@@ -105,9 +112,13 @@ mod tests {
                 (&b"hello"[..], &b"\xff"[..]),
                 (&b"\x80"[..], &b"hello"[..]),
             ] {
-                let err = diff_sides(a, b, mode, Ignore::default(), 3).expect_err("invalid UTF-8 must be rejected");
+                let err = diff_sides(a, b, mode, Ignore::default(), 3)
+                    .expect_err("invalid UTF-8 must be rejected");
                 assert_eq!(err.code, "usage");
-                assert_eq!(err.message, "input is not valid UTF-8; use unit=byte for binary data");
+                assert_eq!(
+                    err.message,
+                    "input is not valid UTF-8; use unit=byte for binary data"
+                );
                 assert_eq!(err.hint, "unit: \"byte\"");
             }
         }
@@ -121,7 +132,8 @@ mod tests {
             ws: true,
             ..Ignore::default()
         };
-        let err = diff_sides(b"\x80", b"\xff", "byte", ws, 3).expect_err("ignore options rejected for byte");
+        let err = diff_sides(b"\x80", b"\xff", "byte", ws, 3)
+            .expect_err("ignore options rejected for byte");
         assert_eq!(err.code, "usage");
     }
 }

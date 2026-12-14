@@ -571,14 +571,21 @@ mod tests {
             let err = set_of(&json!(bad)).expect_err(bad);
             assert!(err.contains("bad date"), "{bad}: {err}");
         }
-        assert_eq!(set_of(&json!("date:2024-02-29..2024-02-29")).unwrap(), ["2024-02-29"]);
-        assert_eq!(set_of(&json!("date:2000-02-29..2000-02-29")).unwrap(), ["2000-02-29"]);
+        assert_eq!(
+            set_of(&json!("date:2024-02-29..2024-02-29")).unwrap(),
+            ["2024-02-29"]
+        );
+        assert_eq!(
+            set_of(&json!("date:2000-02-29..2000-02-29")).unwrap(),
+            ["2000-02-29"]
+        );
     }
 
     #[test]
     fn file_generator_tolerates_non_utf8_and_errors_past_max_set() {
         let non_utf8 = b"admin\r\n\n\xff\xfe\n\r\npass\r\r\n".to_vec();
-        let got = super::set_of(&json!("file:rockyou.txt"), &|_| Ok(non_utf8.clone())).expect("lossy decode");
+        let got = super::set_of(&json!("file:rockyou.txt"), &|_| Ok(non_utf8.clone()))
+            .expect("lossy decode");
         assert_eq!(got, ["admin", "\u{FFFD}\u{FFFD}", "pass"]);
 
         let too_many = "a\n".repeat(MAX_SET + 1).into_bytes();
