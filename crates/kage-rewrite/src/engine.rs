@@ -94,7 +94,7 @@ pub struct Input<'f> {
     /// A response whose body is not in memory (SSE): rules that read or rewrite the response
     /// body are skipped, the others apply.
     pub stream: bool,
-    /// `None`: a body with a NUL byte in its first 512 bytes is binary.
+    /// `None`: [`kage_mime::is_binary`].
     pub is_binary: Option<IsBinary<'f>>,
     /// Whether the request URL is in the project scope; `None` without an active scope (no
     /// include rule), where no rule with a scope matcher matches.
@@ -406,15 +406,10 @@ impl Run<'_, '_> {
         let content_type = header_get(h, "Content-Type");
         let binary = match self.is_binary {
             Some(f) => f(content_type, body),
-            None => nul_in_head(body),
+            None => kage_mime::is_binary(content_type, body),
         };
         binary.then_some(trace::REASON_BINARY)
     }
-}
-
-/// Whether the first 512 bytes hold a NUL byte.
-fn nul_in_head(body: &[u8]) -> bool {
-    body[..body.len().min(512)].contains(&0)
 }
 
 impl CompiledRule {

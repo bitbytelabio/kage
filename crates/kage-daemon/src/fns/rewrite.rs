@@ -3,6 +3,7 @@
 //! after every edit. Every rule or hook application is traced per exchange (`rewrite.trace`).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -349,7 +350,7 @@ fn actions_of(a: &Args<'_>, read: ReadLocal<'_>) -> Result<Vec<Action>, CallErro
             return Err(CallError::usage("map_local and respond_body are exclusive"));
         }
         (Some(path), None) => Some((read(&path)?, content_type_of(&path))),
-        (None, Some(text)) => Some((text.into_bytes(), "text/plain; charset=utf-8")),
+        (None, Some(text)) => Some((text.into_bytes(), kage_mime::TEXT_UTF8)),
         (None, None) => None,
     };
     if let Some((body, guessed)) = canned {
@@ -375,21 +376,14 @@ fn actions_of(a: &Args<'_>, read: ReadLocal<'_>) -> Result<Vec<Action>, CallErro
 
 /// The Content-Type `map_local` sends for a file, from its extension.
 fn content_type_of(path: &str) -> &'static str {
-    let ext = std::path::Path::new(path)
+    Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    match ext.as_str() {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json",
-        "txt" => "text/plain; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        _ => "application/octet-stream",
-    }
+        .and_then(kage_mime::by_extension)
+        .map_or(
+            kage_mime::APPLICATION_OCTET_STREAM,
+            kage_mime::MimeType::mime,
+        )
 }
 
 /// Checks a rule's `set_target` (`map_remote`) origins against egress enforcement: an agent

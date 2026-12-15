@@ -3,6 +3,7 @@
 //! `Content-Type` says about saving or decoding a body.
 
 use kage_http::msg;
+use kage_query::mime::{Mime, mime_class};
 use serde_json::Value;
 
 /// Bodies longer than this show raw.
@@ -21,26 +22,27 @@ pub fn pretty_body(content_type: &str, body: &str) -> Option<String> {
     if body.len() > PRETTY_MAX {
         return None;
     }
-    let ct = content_type.to_ascii_lowercase();
+    let class = mime_class(content_type, "");
     let trimmed = body.trim_start();
-    if ct.contains("json") || trimmed.starts_with(['{', '[']) {
+    if class == Mime::Json || trimmed.starts_with(['{', '[']) {
         if let Ok(value) = serde_json::from_str::<Value>(body) {
             return Some(pretty_json(&value));
         }
-        if ct.contains("json") {
+        if class == Mime::Json {
             return None;
         }
     }
-    if ct.contains("graphql") {
+    if content_type.to_ascii_lowercase().contains("graphql") {
         return Some(format_graphql(body));
     }
-    if ct.contains("xml") || ct.contains("html") || ct.contains("svg") || trimmed.starts_with('<') {
+    // SVG bodies start with `<`.
+    if matches!(class, Mime::Xml | Mime::Html) || trimmed.starts_with('<') {
         return Some(format_markup(body));
     }
-    if ct.contains("javascript") || ct.contains("ecmascript") {
+    if class == Mime::Script {
         return format_braces(body, /* js= */ true);
     }
-    if ct.contains("css") {
+    if class == Mime::Css {
         return format_braces(body, /* js= */ false);
     }
     None
@@ -59,31 +61,16 @@ pub fn pretty_message(text: &str) -> String {
 /// Whether a body of `content_type` is protobuf (gRPC or bare).
 pub fn is_protobuf(content_type: &str) -> bool {
     let ct = content_type.to_ascii_lowercase();
-    let ct = ct.split(';').next().unwrap_or_default().trim();
-    ct.starts_with("application/grpc")
-        || matches!(
-            ct,
-            "application/x-protobuf" | "application/protobuf" | "application/vnd.google.protobuf"
-        )
+    ct.trim_start().starts_with("application/grpc")
+        || kage_mime::lookup(content_type).is_some_and(|m| m.is(kage_mime::APPLICATION_X_PROTOBUF))
 }
 
 /// The file extension "Save body…" suggests for `content_type`.
 pub fn body_extension(content_type: &str) -> &'static str {
-    let ct = content_type.to_ascii_lowercase();
-    if ct.contains("json") {
-        "json"
-    } else if ct.contains("html") {
-        "html"
-    } else if ct.contains("xml") || ct.contains("svg") {
-        "xml"
-    } else if ct.contains("javascript") || ct.contains("ecmascript") {
-        "js"
-    } else if ct.contains("css") {
-        "css"
-    } else if ct.starts_with("text/") {
-        "txt"
-    } else {
-        "bin"
+    match kage_mime::lookup(content_type).map(|m| m.extension().trim_start_matches('.')) {
+        Some(ext) if !ext.is_empty() => ext,
+        _ if mime_class(content_type, "") == Mime::OtherText => "txt",
+        _ => "bin",
     }
 }
 
@@ -876,7 +863,7 @@ mod tests {
         assert!(is_protobuf("application/x-protobuf; charset=x"));
         assert!(!is_protobuf("application/json"));
         assert_eq!(body_extension("application/json; charset=utf-8"), "json");
-        assert_eq!(body_extension("image/png"), "bin");
+        assert_eq!(body_extension("image/png"), "png");
         assert_eq!(body_extension("text/plain"), "txt");
     }
 }

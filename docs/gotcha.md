@@ -62,6 +62,8 @@ Thiếu điển hình: `api-key`, `x-access-token`, `x-session-token`, `x-amz-se
 
 **Sửa:** tách `type/subtype`, khớp `+xml`/`+json` theo suffix và danh sách subtype cụ thể thay vì `contains`; bổ sung đuôi file fallback (`OtherBinary`/`OtherText`). Nên dùng chung logic với `kage-proxy` (`is_binary_body`).
 
+**Đã sửa:** `mime_class` tra bảng `kage-mime` (`lookup`: alias + `+suffix`; `by_extension` cho fallback đuôi file); DOCX/XLSX/PPTX → `OtherBinary`. `is_binary_body` đã bị thay bằng `kage_mime::is_binary` trên cùng bảng.
+
 ## 6. Hai danh sách header phụ thuộc body lệch nhau ✅
 
 - Intercept `STALE_ON_BODY` (`intercept.rs:368-374`): `Content-Length, Content-Md5, Digest, Content-Digest, Repr-Digest` (+ `ETag`, `Content-Encoding` xử lý riêng ở `:357-360`).

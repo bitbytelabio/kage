@@ -1449,17 +1449,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cfb"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a347dcabdae9c31b0825fd6a8bed285ec9c2acb89c47827126d52fa4f59cece3"
-dependencies = [
- "fnv",
- "uuid",
- "web-time",
-]
-
-[[package]]
 name = "cfb-mode"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5403,15 +5392,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "infer"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4200d433cbd5178df7797c9c2e75b348b728e39631cf14520d1e2fc424201f4"
-dependencies = [
- "cfb",
-]
-
-[[package]]
 name = "inotify"
 version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5862,6 +5842,7 @@ dependencies = [
  "hyper-util",
  "kage-engine",
  "kage-hook",
+ "kage-mime",
  "kage-quic",
  "percent-encoding",
  "prost",
@@ -5933,6 +5914,7 @@ dependencies = [
  "kage-hook",
  "kage-http",
  "kage-intruder",
+ "kage-mime",
  "kage-oast",
  "kage-proxy",
  "kage-query",
@@ -6004,6 +5986,7 @@ dependencies = [
 name = "kage-diff"
 version = "4.0.0"
 dependencies = [
+ "kage-mime",
  "regex",
  "serde",
  "serde_json",
@@ -6029,8 +6012,8 @@ dependencies = [
  "http2",
  "hyper",
  "hyper-util",
- "infer",
  "kage-http",
+ "kage-mime",
  "kage-quic",
  "kage-scope",
  "loona-hpack",
@@ -6157,6 +6140,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kage-mime"
+version = "4.0.0"
+
+[[package]]
 name = "kage-oast"
 version = "4.0.0"
 dependencies = [
@@ -6205,6 +6192,7 @@ dependencies = [
  "kage-engine",
  "kage-hook",
  "kage-http",
+ "kage-mime",
  "kage-query",
  "kage-quic",
  "kage-rewrite",
@@ -6245,6 +6233,7 @@ dependencies = [
 name = "kage-query"
 version = "4.0.0"
 dependencies = [
+ "kage-mime",
  "pest",
  "pest_derive",
  "regex",
@@ -6286,6 +6275,7 @@ dependencies = [
  "http",
  "jiff 1.1.1",
  "kage-http",
+ "kage-mime",
  "regex",
  "serde",
  "serde_json",
@@ -6429,6 +6419,8 @@ dependencies = [
  "base64 0.23.1",
  "hex",
  "kage-http",
+ "kage-mime",
+ "kage-query",
  "percent-encoding",
  "regex",
  "roxmltree",

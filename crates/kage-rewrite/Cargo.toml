@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Rewrite rules of the capture proxy: model, validation and engine"
 
 [dependencies]
+kage-mime = { workspace = true }
 base64 = { workspace = true }
 jiff = { workspace = true, features = ["serde"] }
 kage-http = { workspace = true }

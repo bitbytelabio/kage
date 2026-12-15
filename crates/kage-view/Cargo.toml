@@ -10,6 +10,8 @@ description = "Agent views of captured traffic: clipping, grep, ranges, line wra
 [dependencies]
 base64 = { workspace = true }
 kage-http = { workspace = true }
+kage-mime = { workspace = true }
+kage-query = { workspace = true }
 percent-encoding = { workspace = true }
 regex = { workspace = true }
 roxmltree = { workspace = true }

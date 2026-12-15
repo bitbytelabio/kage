@@ -33,7 +33,7 @@ use crate::rewrite::hooks::HookSet;
 use crate::store::sqlite_pool::TxGuard;
 use crate::store::{
     RecordMeta, RecordTiming, RequestView, ResponseView, StoredBody, StoredFp, Traffic,
-    flow_request_view, flow_response_view, is_binary_body, micros, opt_nonempty,
+    flow_request_view, flow_response_view, micros, opt_nonempty,
 };
 
 pub(crate) const MAX_SNAP_ENTRIES: usize = 1024;
@@ -439,10 +439,6 @@ pub struct RewriteTraceRow {
     pub reason: String,
     /// The new value as stored (empty for sensitive actions), clipped.
     pub after: String,
-}
-
-fn rules_is_binary(ct: &[u8], body: &[u8]) -> bool {
-    is_binary_body(&String::from_utf8_lossy(ct), body)
 }
 
 fn new_entry(
@@ -1120,7 +1116,7 @@ impl Sink {
                             request: req.clone(),
                             response: rewrite::Response::default(),
                             stream: false,
-                            is_binary: Some(&rules_is_binary),
+                            is_binary: None,
                             in_scope,
                         },
                     )
@@ -1137,7 +1133,7 @@ impl Sink {
                             request: req,
                             response: rewrite::Response::default(),
                             stream: false,
-                            is_binary: Some(&rules_is_binary),
+                            is_binary: None,
                             in_scope,
                         },
                         None,
@@ -1263,7 +1259,7 @@ impl Sink {
                         body: Vec::new(),
                     },
                     stream: true,
-                    is_binary: Some(&rules_is_binary),
+                    is_binary: None,
                     in_scope: scope,
                 },
             );
@@ -1305,7 +1301,7 @@ impl Sink {
                     body: Vec::new(),
                 },
                 stream: true,
-                is_binary: Some(&rules_is_binary),
+                is_binary: None,
                 in_scope: scope,
             },
         );
@@ -1434,7 +1430,7 @@ impl Addon for Sink {
                         request: req.clone(),
                         response: rewrite::Response::default(),
                         stream: false,
-                        is_binary: Some(&rules_is_binary),
+                        is_binary: None,
                         in_scope: scope,
                     },
                 ),
@@ -1452,7 +1448,7 @@ impl Addon for Sink {
                         request: res.request.clone(),
                         response: rewrite::Response::default(),
                         stream: false,
-                        is_binary: Some(&rules_is_binary),
+                        is_binary: None,
                         in_scope: scope,
                     },
                     res.tainted.as_ref(),
@@ -1549,7 +1545,7 @@ impl Addon for Sink {
                     body: rs.body.clone(),
                 },
                 stream: false,
-                is_binary: Some(&rules_is_binary),
+                is_binary: None,
                 in_scope: in_scope(&t, || flow.request.url.to_string()),
             },
         );

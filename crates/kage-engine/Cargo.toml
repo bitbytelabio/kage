@@ -33,7 +33,7 @@ http-body-util = { workspace = true }
 http2 = { workspace = true, optional = true, features = ["unstable"] }
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["client", "client-legacy", "http1", "http2", "server", "server-auto", "tokio"] }
-infer = { workspace = true }
+kage-mime = { workspace = true }
 loona-hpack = { workspace = true, optional = true }
 p12-keystore = { workspace = true }
 pem = { workspace = true }

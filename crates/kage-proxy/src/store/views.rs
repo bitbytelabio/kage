@@ -10,26 +10,6 @@ use crate::store::sqlite_pool::row_string;
 
 pub(super) const UNAVAILABLE_MARKER: &str = "[original request unavailable]\n";
 
-const BINARY_TYPES: &[&str] = &[
-    "image/",
-    "audio/",
-    "video/",
-    "font/",
-    "application/octet-stream",
-    "application/zip",
-    "application/gzip",
-    "application/x-gzip",
-    "application/x-tar",
-    "application/x-7z-compressed",
-    "application/x-rar",
-    "application/pdf",
-    "application/x-msdownload",
-    "application/vnd.android.package-archive",
-    "application/java-archive",
-    "application/wasm",
-    "application/x-shockwave-flash",
-];
-
 /// One row of the traffic index returned by `search`, `page`, and `meta`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExchangeMeta {
@@ -313,19 +293,6 @@ pub(super) fn scan_exchange_meta(
         proto: row_string(r, 13)?,
         ip: row_string(r, 14)?,
     })
-}
-
-pub fn is_binary_body(content_type: &str, body: &[u8]) -> bool {
-    let mut ct = content_type.trim().to_lowercase();
-    if let Some(i) = ct.find(';') {
-        ct = ct[..i].trim().to_owned();
-    }
-    for p in BINARY_TYPES {
-        if ct.starts_with(p) {
-            return true;
-        }
-    }
-    clip_bytes(body, 512).contains(&0)
 }
 
 pub(crate) fn binary_tag(content_type: &str, body: &[u8]) -> String {

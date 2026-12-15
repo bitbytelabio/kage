@@ -1,4 +1,4 @@
-//! Protocol detection, canonical addresses, content sniffing and error-kind mapping.
+//! Protocol detection, canonical addresses and error-kind mapping.
 
 use std::error::Error as StdError;
 
@@ -265,26 +265,6 @@ pub(crate) fn hyper_h2_unprocessed(err: &hyper::Error) -> bool {
     false
 }
 
-/// Sniffs a `Content-Type` for a body that arrived without one: file signatures and HTML/XML
-/// markup via `infer`, then `text/plain` for UTF-8 text, else `application/octet-stream`.
-pub fn detect_content_type(data: &[u8]) -> &'static str {
-    match infer::get(data).map(|t| t.mime_type()) {
-        Some("text/html") => "text/html; charset=utf-8",
-        Some("text/xml") => "text/xml; charset=utf-8",
-        Some(mime) => mime,
-        None if is_utf8_prefix(data) => "text/plain; charset=utf-8",
-        None => "application/octet-stream",
-    }
-}
-
-/// Whether `data` is UTF-8, allowing a multi-byte character cut off by the sniff window.
-fn is_utf8_prefix(data: &[u8]) -> bool {
-    match std::str::from_utf8(data) {
-        Ok(_) => true,
-        Err(e) => e.error_len().is_none(),
-    }
-}
-
 /// Returns whether an HTTP status code permits a response body (RFC 9110).
 pub(crate) fn body_allowed_for_status(status: u16) -> bool {
     !((100..=199).contains(&status) || status == 204 || status == 304)
@@ -427,9 +407,7 @@ pub(crate) mod hello_fixtures {
 #[cfg(test)]
 mod tests {
     use super::hello_fixtures::{client_hello, record};
-    use super::{
-        HelloScan, detect_content_type, parse_http1_request_head, scan_client_hello, sni_alpn,
-    };
+    use super::{HelloScan, parse_http1_request_head, scan_client_hello, sni_alpn};
 
     #[test]
     fn hellos_reassemble_across_records() {
@@ -451,27 +429,6 @@ mod tests {
             HelloScan::Incomplete
         );
         assert_eq!(scan_client_hello(&[0x17, 3, 3, 0, 1, 0]), HelloScan::NotTls);
-    }
-
-    #[test]
-    fn sniffs_markup_text_and_binary() {
-        assert_eq!(
-            detect_content_type(b"  <!DOCTYPE html><html></html>"),
-            "text/html; charset=utf-8"
-        );
-        assert_eq!(
-            detect_content_type(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
-            "image/png"
-        );
-        // A window ending inside a multi-byte character is still text.
-        assert_eq!(
-            detect_content_type(&"plain é".as_bytes()[..7]),
-            "text/plain; charset=utf-8"
-        );
-        assert_eq!(
-            detect_content_type(&[0x80, 0x81, 0x00, 0x00]),
-            "application/octet-stream"
-        );
     }
 
     #[test]

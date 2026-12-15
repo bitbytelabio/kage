@@ -21,8 +21,6 @@ use serde_json::Value;
 
 /// Changed `path=value` entries kept in a [`DiffReport`].
 const MAX_CHANGED: usize = 50;
-/// Body prefix scanned for NUL bytes.
-const BINARY_SNIFF: usize = 8 * 1024;
 const MASK: &str = "<v>";
 
 /// One side of a comparison.
@@ -115,7 +113,7 @@ pub fn kind_of(r: &Resp<'_>) -> BodyKind {
     if looks_json && serde_json::from_slice::<Value>(trimmed).is_ok() {
         return BodyKind::Json;
     }
-    if r.body[..r.body.len().min(BINARY_SNIFF)].contains(&0) {
+    if kage_mime::is_binary(r.content_type, r.body) {
         return BodyKind::Binary;
     }
     if ct.contains("html") || trimmed[0] == b'<' {

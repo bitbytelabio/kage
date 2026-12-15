@@ -18,8 +18,7 @@ use crate::store::sqlite_pool::{
 };
 use crate::store::{
     BLOB_REF_RE, MAX_INDEX_BODY, Traffic, clip_bytes, create_dir_0700, enforce_mode_0600,
-    enforce_mode_0700, head_header, is_binary_body, is_valid_blob_hash, opt_nonempty, sha256_hex,
-    write_file_0600,
+    enforce_mode_0700, head_header, is_valid_blob_hash, opt_nonempty, sha256_hex, write_file_0600,
 };
 
 const ARCHIVE_VERSION_V1: i32 = 1;
@@ -462,17 +461,17 @@ impl Traffic {
         inline: &[u8],
         blob_hash: &str,
     ) -> Result<String> {
-        if is_binary_body(content_type, &[]) {
+        if kage_mime::is_binary(content_type, &[]) {
             return Ok(String::new());
         }
         if !blob_hash.is_empty() {
             let (data, _) = self.blob_range(blob_hash, 0, MAX_INDEX_BODY as i64)?;
-            if is_binary_body(content_type, &data) {
+            if kage_mime::is_binary(content_type, &data) {
                 return Ok(String::new());
             }
             return Ok(String::from_utf8_lossy(&data).into_owned());
         }
-        if inline.is_empty() || is_binary_body(content_type, inline) {
+        if inline.is_empty() || kage_mime::is_binary(content_type, inline) {
             return Ok(String::new());
         }
         Ok(String::from_utf8_lossy(clip_bytes(inline, MAX_INDEX_BODY)).into_owned())

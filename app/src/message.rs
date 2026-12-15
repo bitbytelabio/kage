@@ -1107,14 +1107,14 @@ impl MessageView {
     fn is_html(&self, cx: &App) -> bool {
         let ct = match &self.msg {
             Some(msg) if msg.binary => String::new(),
-            Some(msg) => content_type_of(&msg.headers).to_ascii_lowercase(),
+            Some(msg) => content_type_of(&msg.headers).to_owned(),
             None if self.editable && !self.frame => {
                 let text = self.text(cx);
-                content_type_of(&msg::parse(msg::split(&text).0).headers).to_ascii_lowercase()
+                content_type_of(&msg::parse(msg::split(&text).0).headers).to_owned()
             }
             None => String::new(),
         };
-        ct.contains("text/html") || ct.contains("application/xhtml")
+        kage_query::mime::mime_class(&ct, "") == kage_query::mime::Mime::Html
     }
 
     /// Switches Render to Pretty once the message is no longer an HTML page; whether it did

@@ -8,6 +8,7 @@ repository.workspace = true
 description = "The history query language shared by kaged and the desktop: key:value terms, AND/OR/NOT, header and body leaves"
 
 [dependencies]
+kage-mime = { workspace = true }
 pest = { workspace = true }
 pest_derive = { workspace = true }
 regex = { workspace = true }

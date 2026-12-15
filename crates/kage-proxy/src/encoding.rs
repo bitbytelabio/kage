@@ -8,7 +8,7 @@ use brotli_decompressor::Decompressor as BrotliDecoder;
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use kage_engine::Headers;
 
-use crate::store::{MAX_INDEX_BODY, is_binary_body};
+use crate::store::MAX_INDEX_BODY;
 
 /// Why a body could not be decoded exactly.
 #[derive(Debug, thiserror::Error)]
@@ -333,11 +333,11 @@ fn read_bounded_partial(reader: &mut dyn Read, limit: usize) -> Option<Vec<u8>> 
 /// `decode_body` does not apply or `Content-Type` is already binary.
 pub fn index_body(header: &Headers, body: &[u8]) -> Option<String> {
     let ct = header.get("Content-Type");
-    if is_binary_body(&ct, &[]) {
+    if kage_mime::is_binary(&ct, &[]) {
         return None;
     }
     let dec = decode_body(header, body, MAX_INDEX_BODY)?;
-    if is_binary_body(&ct, &dec) {
+    if kage_mime::is_binary(&ct, &dec) {
         return Some(String::new());
     }
     Some(String::from_utf8_lossy(&dec).into_owned())

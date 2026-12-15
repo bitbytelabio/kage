@@ -15,6 +15,7 @@ path = "src/main.rs"
 browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fingerprint", "kage-intruder/browser-fingerprint"]
 
 [dependencies]
+kage-mime = { workspace = true }
 rustls = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 getrandom = { workspace = true }

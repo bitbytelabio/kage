@@ -1,6 +1,8 @@
 //! What kind of content an exchange carries, from its Content-Type or extension.
 
-use crate::url::{contains_ci, extension, path_query};
+use std::iter;
+
+use crate::url::{extension, path_query};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mime {
@@ -72,51 +74,49 @@ impl Mime {
     }
 }
 
-fn starts_ci(hay: &str, prefix: &str) -> bool {
-    hay.len() >= prefix.len()
-        && hay.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-}
-
+/// The class of a Content-Type (parameters ignored), or of the URL's extension when there is
+/// none. Known types follow the `kage-mime` table, its aliases and `+suffix` rule, so a type is
+/// the class of its nearest classified ancestor (`application/rss+xml` is XML, a DOCX is binary);
+/// unknown types fall back to their RFC top-level type.
 pub fn mime_class(ct: &str, url: &str) -> Mime {
-    let ct = ct.split(';').next().unwrap_or_default().trim();
-    if ct.is_empty() {
-        let ext = extension(path_query(url).0);
-        let is = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(ext));
-        return if is(&["css"]) {
-            Mime::Css
-        } else if is(&[
-            "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "bmp", "avif",
-        ]) {
+    let essence = ct.split(';').next().unwrap_or_default().trim();
+    let node = if essence.is_empty() {
+        kage_mime::by_extension(extension(path_query(url).0))
+    } else {
+        kage_mime::lookup(essence)
+    };
+    let Some(m) = node else {
+        if essence.is_empty() {
+            return Mime::Unknown;
+        }
+        let top = essence.split('/').next().unwrap_or_default();
+        return if top.eq_ignore_ascii_case("text") {
+            Mime::OtherText
+        } else if top.eq_ignore_ascii_case("image") {
             Mime::Images
-        } else if is(&["woff", "woff2", "ttf", "otf", "eot"]) {
+        } else if top.eq_ignore_ascii_case("font") {
             Mime::Fonts
-        } else if is(&["js", "mjs"]) {
-            Mime::Script
-        } else if is(&["json"]) {
-            Mime::Json
-        } else if is(&["html", "htm"]) {
-            Mime::Html
-        } else if is(&["xml"]) {
-            Mime::Xml
         } else {
-            Mime::Unknown
+            Mime::OtherBinary
         };
-    }
-    if starts_ci(ct, "image/") {
+    };
+    let is_a = |mime: &str| iter::successors(Some(m), |n| n.parent()).any(|n| n.is(mime));
+    let kind = m.kind();
+    if kind.is_image() {
         Mime::Images
-    } else if starts_ci(ct, "text/html") || starts_ci(ct, "application/xhtml") {
+    } else if is_a(kage_mime::TEXT_HTML_BASE) || is_a(kage_mime::APPLICATION_XHTML_XML) {
         Mime::Html
-    } else if contains_ci(ct, "javascript") || contains_ci(ct, "ecmascript") {
+    } else if is_a(kage_mime::TEXT_JAVASCRIPT) {
         Mime::Script
-    } else if contains_ci(ct, "json") {
+    } else if is_a(kage_mime::APPLICATION_JSON) {
         Mime::Json
-    } else if contains_ci(ct, "xml") {
+    } else if is_a(kage_mime::TEXT_XML_BASE) {
         Mime::Xml
-    } else if starts_ci(ct, "text/css") {
+    } else if is_a(kage_mime::TEXT_CSS) {
         Mime::Css
-    } else if contains_ci(ct, "font") {
+    } else if kind.is_font() {
         Mime::Fonts
-    } else if starts_ci(ct, "text/") {
+    } else if kind.is_text() {
         Mime::OtherText
     } else {
         Mime::OtherBinary
@@ -140,6 +140,25 @@ mod tests {
             Mime::OtherBinary
         );
         assert_eq!(mime_class("", "https://a/api"), Mime::Unknown);
+        assert_eq!(
+            mime_class(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                ""
+            ),
+            Mime::OtherBinary
+        );
+        assert_eq!(mime_class("", "https://a/app.wasm"), Mime::OtherBinary);
+        assert_eq!(mime_class("", "https://a/x.htm"), Mime::Html);
+        assert_eq!(mime_class("", "https://a/s.css"), Mime::Css);
+        assert_eq!(mime_class("application/font-woff", ""), Mime::Fonts);
+        assert_eq!(mime_class("application/vnd.api+json", ""), Mime::Json);
+        assert_eq!(mime_class("application/rss+xml", ""), Mime::Xml);
+        assert_eq!(mime_class("text/x-unknown", ""), Mime::OtherText);
+        assert_eq!(mime_class("image/x-unknown", ""), Mime::Images);
+        assert_eq!(
+            mime_class("application/x-www-form-urlencoded", ""),
+            Mime::OtherBinary
+        );
         assert_eq!(Mime::from_name("Images"), Some(Mime::Images));
         assert_eq!(Mime::from_name("font"), Some(Mime::Fonts));
         assert_eq!(Mime::from_name("nope"), None);

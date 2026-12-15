@@ -759,7 +759,6 @@ fn hook_body_ineligible(
     req: &Request,
     resp: &Response,
 ) -> Option<&'static str> {
-    let default_is_bin = |_ct: &[u8], b: &[u8]| b[..b.len().min(512)].contains(&0);
     let check = |h: &Header, body: &[u8]| -> Option<&'static str> {
         if body.len() > MAX_BODY_SIZE {
             return Some(REASON_BODY_TOO_LARGE);
@@ -775,7 +774,7 @@ fn hook_body_ineligible(
         let ct = header_get(h, "Content-Type");
         let is_bin = match input.is_binary {
             Some(f) => f(ct, body),
-            None => default_is_bin(ct, body),
+            None => kage_mime::is_binary(ct, body),
         };
         if is_bin {
             return Some(REASON_BINARY);

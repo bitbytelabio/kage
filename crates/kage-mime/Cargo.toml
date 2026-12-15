@@ -1,0 +1,12 @@
+[package]
+name = "kage-mime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+publish.workspace = true
+repository.workspace = true
+description = "Kage's fork of mimetype-detector: magic-number detection of ~610 formats, plus the Content-Type and extension lookups and the text/binary body verdict kage uses"
+
+[lints]
+workspace = true

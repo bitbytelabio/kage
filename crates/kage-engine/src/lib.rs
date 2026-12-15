@@ -32,9 +32,8 @@ pub use breakpoint::{Breakpoint, BreakpointFuture, Verdict, WsFrame};
 pub use ca::{CA_CERT_FILE, CA_KEY_FILE, SelfSignCa};
 pub use connection::{ClientConn, ConnContext, ServerConn};
 pub use detect::{
-    DEFAULT_STREAM_LARGE_BODIES, DIRECT_REQUEST_BODY, canonical_addr, detect_content_type, is_tls,
-    is_websocket_plain, proto_string, uri_addr, uri_host_port, uri_hostname, url_addr,
-    url_hostname,
+    DEFAULT_STREAM_LARGE_BODIES, DIRECT_REQUEST_BODY, canonical_addr, is_tls, is_websocket_plain,
+    proto_string, uri_addr, uri_host_port, uri_hostname, url_addr, url_hostname,
 };
 pub use entry::{
     InterceptRequestInfo, Proxy, ProxyOptions, RouteHint, ShouldInterceptFn, TUNNEL_PEEK_TIMEOUT,

@@ -7,7 +7,7 @@ use super::body::{
     stream_to_http_body_with_trailers, unsized_body,
 };
 use crate::addon::BodyStream;
-use crate::detect::{body_allowed_for_status, detect_content_type};
+use crate::detect::body_allowed_for_status;
 use crate::flow::{FlowDoneGuard, FlowResponse, Headers};
 
 pub(super) fn is_upstream_close<B>(resp: &Response<B>) -> bool {
@@ -63,7 +63,7 @@ pub(super) fn strip_connection_close_header(headers: &mut Headers) {
     }
 }
 
-/// Builds the client-facing HTTP response with WHATWG `Content-Type` sniffing and canonical headers.
+/// Builds the client-facing HTTP response with `Content-Type` sniffing and canonical headers.
 pub(crate) fn build_client_response(
     req_method: &str,
     mut resp: FlowResponse,
@@ -96,7 +96,7 @@ pub(crate) fn build_client_response(
             .map(Headers::to_http_headers);
         // Content-Type sniffing:
         // when upstream response has none of Content-Type, Content-Encoding, Transfer-Encoding
-        // and a body is written, sniff via WHATWG DetectContentType.
+        // and a body is written, sniff via `kage_mime::sniff_content_type`.
         if !is_head
             && body_allowed_for_status(resp.status_code)
             && !bytes.is_empty()
@@ -104,7 +104,7 @@ pub(crate) fn build_client_response(
             && !resp.header.has("Content-Encoding")
             && !resp.header.has("Transfer-Encoding")
         {
-            let sniffed = detect_content_type(&bytes[..bytes.len().min(512)]);
+            let sniffed = kage_mime::sniff_content_type(&bytes);
             resp.header.set("Content-Type", sniffed.as_bytes().to_vec());
         }
         if is_head || !body_allowed_for_status(resp.status_code) {

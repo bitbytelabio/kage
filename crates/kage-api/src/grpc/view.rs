@@ -49,23 +49,25 @@ pub fn structured_view(
     if !complete || data.is_empty() {
         return None;
     }
-    match mime.as_str() {
-        "application/x-protobuf" | "application/protobuf" | "application/vnd.google.protobuf" => {
-            Some(("protobuf", pretty(&proto_json(schema, data)?)))
-        }
-        "application/msgpack" | "application/x-msgpack" | "application/vnd.msgpack" => {
-            let mut rd = data;
-            let v = rmpv::decode::read_value(&mut rd).ok()?;
-            rd.is_empty().then(|| ("msgpack", pretty(&msgpack_json(v))))
-        }
-        _ => None,
+    let node = kage_mime::lookup(ct);
+    if node.is_some_and(|m| m.is(kage_mime::APPLICATION_X_PROTOBUF)) {
+        Some(("protobuf", pretty(&proto_json(schema, data)?)))
+    } else if node.is_some_and(|m| m.is(kage_mime::APPLICATION_MSGPACK)) {
+        let mut rd = data;
+        let v = rmpv::decode::read_value(&mut rd).ok()?;
+        rd.is_empty().then(|| ("msgpack", pretty(&msgpack_json(v))))
+    } else {
+        None
     }
 }
 
 /// Whether `ct` is a content type [`structured_view`] renders.
 pub fn has_structured_view(ct: &str) -> bool {
     let mime = mime_of(ct);
-    mime.starts_with("application/grpc") || mime.ends_with("protobuf") || mime.ends_with("msgpack")
+    mime.starts_with("application/grpc")
+        || kage_mime::lookup(ct).is_some_and(|m| {
+            m.is(kage_mime::APPLICATION_X_PROTOBUF) || m.is(kage_mime::APPLICATION_MSGPACK)
+        })
 }
 
 /// The message coding of a gRPC (`grpc-encoding`) or Connect (`connect-content-encoding`)

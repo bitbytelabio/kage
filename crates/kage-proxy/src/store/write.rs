@@ -17,7 +17,7 @@ use super::perms::{create_dir_0700, enforce_mode_0600, enforce_mode_0700};
 use super::schema::{BLOB_PREVIEW, MAX_INDEX_BODY, MAX_INLINE_BODY};
 use super::views::{
     RequestView, ResponseView, binary_tag, binary_tag_sized, clip_bytes, header_lines,
-    is_binary_body, opt_nonempty, request_head, truncate_utf8,
+    opt_nonempty, request_head, truncate_utf8,
 };
 use super::{Traffic, unix_now};
 use crate::encoding::index_body;
@@ -655,7 +655,7 @@ impl Traffic {
         if body.is_empty() {
             return StoredBody::default();
         }
-        let is_text = !is_binary_body(content_type, body);
+        let is_text = !kage_mime::is_binary(content_type, body);
         let index_text = if is_text {
             String::from_utf8_lossy(clip_bytes(body, MAX_INDEX_BODY)).into_owned()
         } else {
@@ -733,7 +733,7 @@ impl Traffic {
             .take(len.min(MAX_INDEX_BODY as u64))
             .read_to_end(&mut prefix)?;
         let ct = header.get("Content-Type");
-        let is_text = !is_binary_body(&ct, &prefix);
+        let is_text = !kage_mime::is_binary(&ct, &prefix);
         let index = index_body(header, &prefix).unwrap_or_else(|| {
             if is_text {
                 String::from_utf8_lossy(&prefix).into_owned()

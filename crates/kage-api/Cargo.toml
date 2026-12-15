@@ -8,6 +8,7 @@ repository.workspace = true
 description = "API clients for pentesting: gRPC (reflection, protobuf, gRPC-Web, Connect) and GraphQL (introspection, fingerprint, schema recovery)"
 
 [dependencies]
+kage-mime = { workspace = true }
 kage-engine = { workspace = true }
 kage-hook = { workspace = true }
 kage-quic = { workspace = true }

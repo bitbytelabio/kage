@@ -18,7 +18,7 @@ use rusqlite::{ToSql, params};
 use serde::Serialize;
 
 use super::query::REWRITTEN_EXISTS_SQL;
-use super::views::{ExchangeMeta, PageQuery, ScopeFilter, is_binary_body, scan_exchange_meta};
+use super::views::{ExchangeMeta, PageQuery, ScopeFilter, scan_exchange_meta};
 use super::{Traffic, unix_now};
 use crate::encoding::decoding_reader;
 use crate::error::{Error, Result};
@@ -715,7 +715,7 @@ impl Traffic {
                 !rest_err && rest < MAX_DECODED_MEASURE,
             )
         };
-        let binary = is_binary_body(&content_type, &data[..data.len().min(512)]);
+        let binary = kage_mime::is_binary(&content_type, &data);
         Ok(BodyRead {
             data,
             offset,

@@ -33,7 +33,7 @@ pub(crate) use schema::{
 };
 pub use views::{
     ExchangeEvent, ExchangeMeta, HostCount, PageQuery, ScopeFilter, SiteMap, SiteMapNode,
-    SiteMapQuery, clip_bytes, is_binary_body, truncate_utf8,
+    SiteMapQuery, clip_bytes, truncate_utf8,
 };
 pub(crate) use views::{
     RequestView, ResponseView, binary_tag, flow_request_view, flow_response_view, header_lines,

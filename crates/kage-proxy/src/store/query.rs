@@ -12,7 +12,7 @@ use super::agent::IN_SCOPE_SQL;
 use super::schema::{MAX_INDEX_BODY, MIN_TRIGRAM};
 use super::views::{
     ExchangeMeta, HostCount, PageQuery, ScopeFilter, SiteMap, SiteMapNode, SiteMapQuery,
-    assemble_raw, is_binary_body, scan_exchange_meta,
+    assemble_raw, scan_exchange_meta,
 };
 use super::{Traffic, normalize_search_host};
 use crate::encoding::decode_body;
@@ -177,7 +177,7 @@ impl Traffic {
         };
         let (_, _, headers) = parse_stored_response_head(&resp_head);
         let ct = find_header_value(&headers, "Content-Type");
-        if is_binary_body(&ct, &[]) {
+        if kage_mime::is_binary(&ct, &[]) {
             return false;
         }
         let Ok((reader, _)) = self.open_blob(&blob_hash) else {
@@ -191,7 +191,7 @@ impl Traffic {
         {
             return false;
         }
-        if is_binary_body(&ct, &buf) {
+        if kage_mime::is_binary(&ct, &buf) {
             return false;
         }
         String::from_utf8_lossy(&buf).contains(line)
@@ -215,7 +215,7 @@ impl Traffic {
                 hdr.add("Content-Encoding", h.value.as_bytes().to_vec());
             }
         }
-        if !hdr.has("Content-Encoding") || is_binary_body(&ct, &[]) {
+        if !hdr.has("Content-Encoding") || kage_mime::is_binary(&ct, &[]) {
             return None;
         }
         if let Some(blob_hash) = resp_blob
@@ -224,7 +224,7 @@ impl Traffic {
             resp_body = self.read_blob(&blob_hash).ok()?;
         }
         let dec = decode_body(&hdr, &resp_body, MAX_INDEX_BODY)?;
-        if is_binary_body(&ct, &dec) {
+        if kage_mime::is_binary(&ct, &dec) {
             return None;
         }
         Some((resp_head, dec))
