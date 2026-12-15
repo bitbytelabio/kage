@@ -1393,6 +1393,7 @@ mod tests {
             journal.contains(r#""archive_id":7,"task_id":9,"hosts":["a.test"]"#),
             "{journal}"
         );
+        assert!(journal.contains(&format!(r#""upto":{mark}"#)), "{journal}");
 
         // Recording goes on while the deletion is pending.
         let (tx, rx) = mpsc::channel();
@@ -1472,6 +1473,100 @@ mod tests {
                 .map_err(Into::into)
             })
             .expect("count")
+    }
+
+    #[test]
+    fn archive_host_delete_keeps_rows_recorded_after_the_mark() {
+        let (tr, dir) = seeded("arch-mark");
+        let mark = tr.host_delete_mark().expect("mark");
+        let p = tr
+            .prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)
+            .expect("prepare");
+        record(&tr, "https://a.test/late");
+        assert_eq!(p.finish(&tr).expect("finish"), 3);
+        assert!(has_rows(&tr, "a.test"));
+        assert_eq!(count_rows(&tr, "a.test"), 1);
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Same through crash recovery.
+        let (tr, dir) = seeded("arch-mark-recover");
+        let mark = tr.host_delete_mark().expect("mark");
+        let p = tr
+            .prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)
+            .expect("prepare");
+        drop(p);
+        record(&tr, "https://a.test/late");
+        tr.flush();
+        tr.recover_host_delete_stages(Some(|_, _| Ok::<_, BoxError>(true)))
+            .expect("recover");
+        assert_eq!(count_rows(&tr, "a.test"), 1);
+        assert!(staging_entries(&dir).is_empty());
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A mark taken on an empty store bounds the delete too: nothing existed to archive.
+        let dir = std::env::temp_dir().join(format!(
+            "kage-arch-mark-empty-{}-{}",
+            std::process::id(),
+            crate::store::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        let mark = tr.host_delete_mark().expect("mark");
+        assert_eq!(mark, 0, "empty store");
+        let p = tr
+            .prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)
+            .expect("prepare");
+        record(&tr, "https://a.test/late");
+        assert_eq!(p.finish(&tr).expect("finish"), 0);
+        assert_eq!(count_rows(&tr, "a.test"), 1);
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_host_delete_pending_stage_keeps_legacy_blobs() {
+        let (tr, dir) = seeded("arch-blobs");
+        tr.flush();
+        tr.db
+            .with_conn(|c| {
+                c.execute(
+                    "UPDATE exchanges SET path='a.test/x' WHERE lower(host)='a.test'",
+                    [],
+                )
+                .map_err(Into::into)
+            })
+            .expect("set path");
+        let h = "ab".repeat(32);
+        let resp = dir.join("a.test").join("x").join("response.http");
+        std::fs::create_dir_all(resp.parent().expect("parent")).expect("mkdir tree");
+        std::fs::write(&resp, format!("HTTP/1.1 200 OK\r\n\r\n@blob sha256:{h}")).expect("resp");
+        let blob = dir
+            .join("_blobs")
+            .join("sha256")
+            .join("ab")
+            .join(format!("{h}.zst"));
+        std::fs::create_dir_all(blob.parent().expect("parent")).expect("mkdir blobs");
+        std::fs::write(&blob, b"blob").expect("blob");
+
+        let mark = tr.host_delete_mark().expect("mark");
+        let p = tr
+            .prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)
+            .expect("prepare");
+        assert!(!dir.join("a.test").exists(), "tree not staged");
+
+        tr.delete_host("b.test").expect("delete b.test");
+        assert!(
+            blob.exists(),
+            "GC dropped a blob a pending stage references"
+        );
+
+        p.abort().expect("abort");
+        assert!(resp.exists());
+        assert!(blob.exists());
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

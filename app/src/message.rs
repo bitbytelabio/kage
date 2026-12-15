@@ -219,7 +219,12 @@ fn field_edits(
             .clone()
             .ok_or("This field's name cannot change here")?;
         let new = match f.body_kind {
-            "JSON" => serde_json::to_string(&json_key(old_name, name)).unwrap_or_default(),
+            "JSON" => {
+                let changed = "The message changed; try again";
+                let old_key: String = serde_json::from_str(body.get(span.clone()).ok_or(changed)?)
+                    .map_err(|_| changed)?;
+                serde_json::to_string(&json_key(old_name, &old_key, name)).unwrap_or_default()
+            }
             _ => name.to_owned(),
         };
         edits.push((span, new));
@@ -3125,7 +3130,15 @@ mod tests {
     fn edit_field(text: &str, i: usize, name: &str, value: &str) -> Result<String, String> {
         let f = inspector::facts(text);
         let (old_name, old_value) = f.body[i].clone();
-        let edits = field_edits(&f, i, &old_name, name, &old_value, value)?;
+        let edits = field_edits(
+            &f,
+            msg::split(text).1,
+            i,
+            &old_name,
+            name,
+            &old_value,
+            value,
+        )?;
         Ok(apply_body_edits(text, false, &edits))
     }
 
@@ -3173,6 +3186,18 @@ mod tests {
             edit_field(arr, 0, "renamed", "1").is_err(),
             "array items have no name"
         );
+    }
+
+    #[test]
+    fn json_rename_keeps_dots_in_keys() {
+        let text = "POST / HTTP/1.1\nContent-Type: application/json\n\n{\"m\":{\"user.id\":\"x\"}}";
+        let i = inspector::facts(text)
+            .body
+            .iter()
+            .position(|(path, _)| path == "m.user.id")
+            .expect("field m.user.id");
+        let out = edit_field(text, i, "m.user.email", "x").expect("rename");
+        assert!(out.ends_with(r#"{"m":{"user.email":"x"}}"#), "{out}");
     }
 
     #[test]

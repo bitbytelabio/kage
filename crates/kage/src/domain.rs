@@ -100,6 +100,121 @@ pub(crate) fn after_help(shadowed: &[&str]) -> String {
     )
 }
 
+/// The first sentence of a function's doc (as `kage <group> --help` lists it).
+fn first_sentence(d: &FnDesc) -> &'static str {
+    d.doc
+        .split(". ")
+        .next()
+        .unwrap_or(d.doc)
+        .trim_end_matches('.')
+}
+
+/// A node of the verb tree: the function its words name (if any) and longer verbs.
+#[derive(Default)]
+struct VerbNode {
+    desc: Option<&'static FnDesc>,
+    children: BTreeMap<&'static str, VerbNode>,
+}
+
+impl VerbNode {
+    fn insert(&mut self, path: &[&'static str], d: &'static FnDesc) {
+        match path.split_first() {
+            None => self.desc = Some(d),
+            Some((word, rest)) => self.children.entry(word).or_default().insert(rest, d),
+        }
+    }
+
+    fn command(&self, word: &'static str, about: Option<String>, globals: &[String]) -> Command {
+        let mut cmd = Command::new(word).disable_help_subcommand(true);
+        if let Some(about) = about {
+            cmd = cmd.about(about);
+        }
+        if let Some(d) = self.desc {
+            cmd = cmd.about(first_sentence(d));
+            let mut seen = HashSet::new();
+            for &(k, ty, doc) in &d.options {
+                let long = k.replace('_', "-");
+                if globals.contains(&long)
+                    || matches!(long.as_str(), "help" | "version")
+                    || !seen.insert(long.clone())
+                {
+                    continue;
+                }
+                let mut arg = Arg::new(long.clone()).long(long).help(doc);
+                arg = if ty == "bool" {
+                    arg.action(ArgAction::SetTrue)
+                } else {
+                    arg.action(ArgAction::Append).value_name(ty.to_uppercase())
+                };
+                if let Some((_, values)) = d.enums.iter().find(|(name, _)| *name == k) {
+                    arg = arg.value_parser(PossibleValuesParser::new(values.iter().copied()));
+                }
+                cmd = cmd.arg(arg);
+            }
+        }
+        for (word, child) in &self.children {
+            cmd = cmd.subcommand(child.command(word, None, globals));
+        }
+        cmd
+    }
+}
+
+/// The registry verbs as clap commands, for shell completion: the groups (minus those a
+/// built-in command `shadowed`), `send` and `diff`, nested the way [`resolve`] reads words,
+/// with each function's options (minus the `globals` flags). Positionals are left out.
+pub(crate) fn verb_commands(shadowed: &[String], globals: &[String]) -> Vec<Command> {
+    let groups: Vec<&'static str> = groups()
+        .into_iter()
+        .filter(|g| !shadowed.iter().any(|s| s == g))
+        .collect();
+    let mut root = VerbNode::default();
+    let mut add = |name: &'static str, d: &'static FnDesc| {
+        let Some((group, rest)) = name.split_once('.') else {
+            return;
+        };
+        if !groups.contains(&group) {
+            return;
+        }
+        let mut path = vec![group];
+        // `resolve` matches at most 3 words; the underscored form always resolves.
+        if rest.split('_').count() <= 3 {
+            path.extend(rest.split('_'));
+        } else {
+            path.push(rest);
+        }
+        root.insert(&path, d);
+    };
+    for d in descs() {
+        add(d.name.as_str(), d);
+    }
+    for &(alias, target) in ALIASES {
+        if let Some(d) = find(target) {
+            add(alias, d);
+        }
+    }
+    let mut out: Vec<Command> = root
+        .children
+        .iter()
+        .map(|(group, node)| {
+            node.command(
+                group,
+                Some(format!("Registry verbs: kage {group} --help")),
+                globals,
+            )
+        })
+        .collect();
+    for (word, func) in [("send", "http.send"), ("diff", "diff")] {
+        if let Some(d) = find(func) {
+            let node = VerbNode {
+                desc: Some(d),
+                children: BTreeMap::new(),
+            };
+            out.push(node.command(word, None, globals));
+        }
+    }
+    out
+}
+
 fn fn_help(d: &FnDesc, verb: &str) -> String {
     let mut s = format!("kage {verb}");
     // `kage send [ID]`: the positional is the exchange (--from), not http.send's `req`.
