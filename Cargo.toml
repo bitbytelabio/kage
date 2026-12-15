@@ -169,6 +169,8 @@ serde_norway = "0.9"
 rhai = { version = "1.27", default-features = false }
 x509-parser = "0.18"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4.6"
+clap_complete_nushell = "4.6"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Official MCP SDK (kage mcp), stdio server.
 rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io", "elicitation"] }

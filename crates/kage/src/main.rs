@@ -6,6 +6,7 @@
 
 mod client;
 mod client_blob;
+mod completions;
 mod domain;
 #[cfg(feature = "browser-fingerprint")]
 mod fp;
@@ -103,6 +104,12 @@ pub(crate) enum Cmd {
     /// Install the bundled agent skill.
     #[command(subcommand)]
     Skill(skill::SkillCmd),
+    /// Print a shell completion script: bash, zsh, fish, elvish, powershell, nushell
+    /// (`kage completions zsh > ~/.zfunc/_kage`).
+    Completions {
+        #[arg(value_enum)]
+        shell: completions::Shell,
+    },
     /// List recorded exchanges (NDJSON rows + a meta line; out-of-scope hidden by default).
     Ls(Box<verbs::LsArgs>),
     /// Clipped view of an exchange (or a spilled exec output).
@@ -491,6 +498,10 @@ async fn run(cli: Cli, fmt: &mut Fmt) -> Result<u8, RpcError> {
         let key = client::session_key(g.session.as_deref().or(cli.session.as_deref()));
         return domain::run(*fmt, data_flag.as_deref(), key, words).await;
     }
+    // No daemon, remote token or project needed.
+    if let Cmd::Completions { shell } = cli.cmd {
+        return completions::print(shell);
+    }
 
     if let Some(k) =
         resolve_idempotency_key(cli.idempotency_key.as_deref(), None, env_idem.as_deref())?
@@ -547,7 +558,7 @@ async fn run(cli: Cli, fmt: &mut Fmt) -> Result<u8, RpcError> {
             let key = client::session_key(cli.session.as_deref());
             verbs::run(*fmt, &data, key, Cmd::Daemon(d)).await
         }
-        Cmd::External(_) => unreachable!("handled above"),
+        Cmd::External(_) | Cmd::Completions { .. } => unreachable!("handled above"),
         cmd => {
             let data = data_dir(data_flag.as_deref())?;
             let key = client::session_key(cli.session.as_deref());

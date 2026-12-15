@@ -48,6 +48,7 @@ class Kage < Formula
 
   def install
     bin.install "kage", "kaged"
+    generate_completions_from_executable(bin/"kage", "completions")
   end
 
   test do

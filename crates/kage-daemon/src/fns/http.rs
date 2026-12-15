@@ -868,24 +868,30 @@ async fn send_prepared(
     spend_async(cx, 1).await?;
     let deadline = tokio::time::Instant::now() + timeout;
     let shown = cx.sent.as_ref().map(|_| match &req.raw {
-        Some(raw) => {
-            let line = raw.trim_ascii_start();
-            let end = line.iter().position(|&b| b == b' ').unwrap_or(line.len());
-            (
-                String::from_utf8_lossy(&line[..end]).into_owned(),
-                raw_url.unwrap_or_else(|| url.clone()),
-            )
-        }
+        Some(raw) => (raw_method(raw), raw_url.unwrap_or_else(|| url.clone())),
         None => (req.method.clone(), url.clone()),
     });
-    let res =
-        cx.d.traffic
-            .replay(req, Some(deadline))
-            .await
-            .map_err(|e| match e {
+    let started = std::time::Instant::now();
+    let res = match cx.d.traffic.replay(req, Some(deadline)).await {
+        Ok(r) => r,
+        Err(e) => {
+            // A failed send still counts and shows in the scan's request log.
+            if let (Some(sent), Some((method, shown_url))) = (&cx.sent, shown) {
+                let mut log = sent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                log.total += 1;
+                if log.items.len() < crate::daemon::SENT_CAP {
+                    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    log.items.push(json!({"x": null, "m": method, "url": shown_url, "s": 0, "len": 0, "ms": ms, "error": e.to_string()}));
+                }
+            }
+            return Err(match e {
                 kage_proxy::ReplayError::Blocked { reason } => crate::egress::blocked(reason),
                 e => CallError::runtime(format!("send: {e}")),
-            })?;
+            });
+        }
+    };
     let retry_after = res
         .headers
         .iter()
@@ -914,6 +920,16 @@ async fn send_prepared(
         }
     }
     Ok((res, probes, url))
+}
+
+/// The method of a raw request: its first word, ended by any whitespace.
+fn raw_method(raw: &[u8]) -> String {
+    let line = raw.trim_ascii_start();
+    let end = line
+        .iter()
+        .position(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .unwrap_or(line.len());
+    String::from_utf8_lossy(&line[..end]).into_owned()
 }
 
 /// Sends a draft as the session (placeholders expanded, budget spent) and returns the
@@ -1768,6 +1784,13 @@ fn id_empty(v: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_method_stops_at_any_whitespace() {
+        assert_eq!(raw_method(b"GET\r\nHost: x\r\n\r\n"), "GET");
+        assert_eq!(raw_method(b"  POST /a HTTP/1.1\r\n"), "POST");
+        assert_eq!(raw_method(b""), "");
+    }
 
     #[test]
     fn response_head_renders_status_and_headers() {

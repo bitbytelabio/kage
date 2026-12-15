@@ -191,21 +191,20 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-/// The key a JSON path's last segment names after the path `old` was edited to `new`.
-fn json_key(old: &str, new: &str) -> String {
-    match old.rsplit_once('.') {
-        Some((parent, _)) => new
-            .strip_prefix(&format!("{parent}."))
-            .unwrap_or_else(|| new.rsplit('.').next().unwrap_or(new))
-            .to_owned(),
-        None => new.to_owned(),
-    }
+/// The new key of the member at `old_path` (whose key is `old_key`, dots and all) after its
+/// path was edited to `new_path`.
+fn json_key(old_path: &str, old_key: &str, new_path: &str) -> String {
+    // The parent path keeps its trailing `.`; empty for a top-level key.
+    let parent = old_path.strip_suffix(old_key).unwrap_or("");
+    new_path.strip_prefix(parent).unwrap_or(new_path).to_owned()
 }
 
-/// The body edits of body field `i` (JSON, multipart or XML) renamed from `old_name` to
-/// `name` and set to `value` (left as is when it equals `old_value`), later range first.
+/// The body edits of body field `i` (JSON, multipart or XML) of `body` renamed from
+/// `old_name` to `name` and set to `value` (left as is when it equals `old_value`), later
+/// range first.
 fn field_edits(
     f: &Facts,
+    body: &str,
     i: usize,
     old_name: &str,
     name: &str,
@@ -1275,7 +1274,8 @@ impl MessageView {
 
     /// The text after the row edit, or why it cannot be made.
     fn row_edit_text(&self, edit: &RowEdit, text: &str, cx: &App) -> Result<String, String> {
-        let name = edit.name.read(cx).value().trim().to_owned();
+        let raw_name = edit.name.read(cx).value().to_string();
+        let name = raw_name.trim().to_owned();
         let value = edit.value.read(cx).value().to_string();
         let attrs = edit
             .extra
@@ -1297,7 +1297,21 @@ impl MessageView {
             ("query", Some(i)) => msg::set_query_param(text, i, &name, &value),
             ("query", None) => msg::add_query_param(text, &name, &value),
             ("body", Some(i)) if span_body => {
-                let edits = field_edits(&f, i, &edit.old_name, &name, &edit.old_value, &value)?;
+                // JSON keys may start or end with spaces.
+                let new_name = if f.body_kind == "JSON" {
+                    raw_name.as_str()
+                } else {
+                    name.as_str()
+                };
+                let edits = field_edits(
+                    &f,
+                    self.body_of(text),
+                    i,
+                    &edit.old_name,
+                    new_name,
+                    &edit.old_value,
+                    &value,
+                )?;
                 apply_body_edits(text, self.frame, &edits)
             }
             ("body", None) if span_body => {
@@ -1461,6 +1475,10 @@ impl MessageView {
             (Ok(h), Ok(p)) => (h, p),
             (Err(e), _) | (_, Err(e)) => return self.set_status(Some(e), cx),
         };
+        // Setting `alg` indexes the header, which panics on a non-object.
+        if edit.sign != 0 && !header.is_object() {
+            return self.set_status(Some("JWT header: expected a JSON object".into()), cx);
+        }
         let old = edit.token.clone();
         let signature = old.splitn(3, '.').nth(2).unwrap_or_default().to_owned();
         match edit.sign {
@@ -3205,11 +3223,15 @@ mod tests {
         );
         assert_eq!(claim_text("iat", &json!(0), 10), "1970-01-01 00:00:00 UTC");
         assert_eq!(claim_text("sub", &json!("a"), 10), "a");
-        assert_eq!(json_key("a.b", "a.c"), "c");
-        assert_eq!(json_key("a", "z"), "z");
+        assert_eq!(json_key("a.b", "b", "a.c"), "c");
+        assert_eq!(json_key("a", "a", "z"), "z");
+        assert_eq!(
+            json_key("match.user.id", "user.id", "match.user.email"),
+            "user.email"
+        );
         let frame = r#"{"op":"sub"}"#;
         let f = inspector::frame_facts(frame, None);
-        let edits = field_edits(&f, 0, "op", "op", "sub", "pub").expect("frame");
+        let edits = field_edits(&f, frame, 0, "op", "op", "sub", "pub").expect("frame");
         assert_eq!(apply_body_edits(frame, true, &edits), r#"{"op":"pub"}"#);
     }
 

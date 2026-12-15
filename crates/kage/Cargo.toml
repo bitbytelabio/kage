@@ -17,7 +17,9 @@ browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fi
 
 [dependencies]
 base64 = { workspace = true }
-clap = { workspace = true, features = ["env"] }
+clap = { workspace = true, features = ["env", "string"] }
+clap_complete = { workspace = true }
+clap_complete_nushell = { workspace = true }
 kage-engine = { workspace = true }
 kage-wire = { workspace = true }
 sha2 = { workspace = true }

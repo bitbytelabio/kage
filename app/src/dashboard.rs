@@ -1500,29 +1500,37 @@ impl Desktop {
         let Some(mut api) = self.api.clone() else {
             return;
         };
+        // One read at a time; rows that land meanwhile are read once it ends.
+        if self.audit_task.is_some() {
+            self.audit_reload = true;
+            return;
+        }
         let after = self.audit_after;
         let job = self
             .runtime
             .spawn(async move { shared::fetch_job_rows(&mut api, id, after).await });
         self.audit_task = Some(cx.spawn(async move |this, cx| {
-            let Ok(result) = job.await else { return };
+            // A failed join must still clear `audit_task`, or every later load only queues.
+            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, |app, cx| {
                 app.audit_task = None;
-                if app.task != TaskRef::Job(id) || app.audit_after != after {
-                    return;
-                }
-                match result {
-                    Ok(rows) if !rows.is_empty() => {
-                        app.audit_after = rows.last().map(|r| r.n);
-                        app.audit_rows.extend(rows);
-                        app.refill_audit(cx);
+                if app.task == TaskRef::Job(id) && app.audit_after == after {
+                    match result {
+                        Ok(rows) if !rows.is_empty() => {
+                            app.audit_after = rows.last().map(|r| r.n);
+                            app.audit_rows.extend(rows);
+                            app.refill_audit(cx);
+                        }
+                        Ok(_) => {}
+                        Err(e) => app.connection.events.push(
+                            Level::Error,
+                            "connection",
+                            format!("Cannot load the audit items of task #{id}: {e}"),
+                        ),
                     }
-                    Ok(_) => {}
-                    Err(e) => app.connection.events.push(
-                        Level::Error,
-                        "connection",
-                        format!("Cannot load the audit items of task #{id}: {e}"),
-                    ),
+                }
+                if std::mem::take(&mut app.audit_reload) {
+                    app.load_audit_rows(cx);
                 }
             });
         }));
@@ -1534,6 +1542,7 @@ impl Desktop {
         self.audit_after = None;
         self.audit_selected = None;
         self.audit_task = None;
+        self.audit_reload = false;
         self.audit_list.clear();
         self.audit_items.update(cx, |t, cx| {
             t.delegate_mut().set_rows(Vec::new());
@@ -1718,13 +1727,18 @@ impl Desktop {
                 let status = s["s"].as_i64().unwrap_or(0);
                 let len = s["len"].as_i64().unwrap_or(0);
                 let ms = s["ms"].as_i64().unwrap_or(0);
+                let failed = s["error"].is_string();
                 GridRow::new(
                     i,
                     [
                         (i + 1).to_string(),
                         s["m"].as_str().unwrap_or_default().to_owned(),
                         s["url"].as_str().unwrap_or_default().to_owned(),
-                        status.to_string(),
+                        if failed {
+                            "error".to_owned()
+                        } else {
+                            status.to_string()
+                        },
                         len.to_string(),
                         ms.to_string(),
                     ],
@@ -1733,7 +1747,7 @@ impl Desktop {
                 .sort_key(3, status)
                 .sort_key(4, len)
                 .sort_key(5, ms)
-                .tone((status >= 500).then_some(danger))
+                .tone((status >= 500 || failed).then_some(danger))
             })
             .collect();
         self.audit_sent.update(cx, |table, cx| {

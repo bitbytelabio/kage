@@ -389,7 +389,7 @@ pub async fn resolve_route(
 const SYSTEM_LOOKUP_HEAD_START: Duration = Duration::from_millis(300);
 
 /// `tokio::net::lookup_host` that survives one failing address family: when the system
-/// lookup has not answered within [`SYSTEM_LOOKUP_HEAD_START`], [`SystemResolver`] races it
+/// lookup has not answered within `SYSTEM_LOOKUP_HEAD_START`, [`SystemResolver`] races it
 /// and the first success wins; when both fail, the system error is returned.
 ///
 /// musl's `getaddrinfo` (static builds) fails the whole lookup with `EAI_AGAIN` ("Try again"),

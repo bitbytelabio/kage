@@ -3,9 +3,12 @@
 //! descriptor (`kage account otp add alice --uri …` → `account.otp_add`). Help comes from the
 //! same descriptors, so the CLI and `kage ref` never disagree.
 
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 use std::path::Path;
 
+use clap::builder::PossibleValuesParser;
+use clap::{Arg, ArgAction, Command};
 use kage_rpc::{RpcError, exit};
 use kage_script::FnDesc;
 use serde_json::{Map, Value};
@@ -61,8 +64,7 @@ fn group_help(group: &str) -> String {
     fs.sort_by(|a, b| a.name.cmp(&b.name));
     for d in fs {
         let verb = d.name[group.len() + 1..].replace('_', " ");
-        let first = d.doc.split(". ").next().unwrap_or(d.doc);
-        s.push_str(&format!("  {verb:<16} {}\n", first.trim_end_matches('.')));
+        s.push_str(&format!("  {verb:<16} {}\n", first_sentence(d)));
     }
     let aliases: Vec<&(&str, &str)> = ALIASES
         .iter()

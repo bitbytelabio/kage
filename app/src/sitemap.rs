@@ -321,7 +321,7 @@ pub(super) struct SiteMapView {
     search_error: Option<String>,
     text_filter: Option<Filter>,
     /// "Delete branch…" waiting for confirmation: kind, key and the exchanges it deletes.
-    confirm_delete: Option<(String, String, usize)>,
+    confirm_delete: Option<(String, String, Option<usize>)>,
     /// The left pane: 0 the tree, 1 crawl paths.
     left_mode: usize,
     /// Crawl jobs, newest first, and the one whose pages Crawl paths shows.
@@ -678,14 +678,8 @@ impl SiteMapView {
         .item(item(
             "Delete branch…",
             Box::new(move |v, _, cx| {
-                let n = if k2 == "host" {
-                    v.nodes
-                        .iter()
-                        .find(|n| n.key == n2)
-                        .map_or(0, |n| usize::try_from(n.n).unwrap_or(0))
-                } else {
-                    v.branch_ids(&k2, &n2, None, cx).len()
-                };
+                // A host delete removes every exchange of the host, beyond the scoped map.
+                let n = (k2 != "host").then(|| v.branch_ids(&k2, &n2, None, cx).len());
                 v.confirm_delete = Some((k2.clone(), n2.clone(), n));
                 cx.notify();
             }),
@@ -818,7 +812,11 @@ impl SiteMapView {
                         view.crawl_rows.extend(rows);
                         view.refill_crawl(cx);
                     }
-                    Err(e) => view.error = Some(format!("Crawl paths: {e}")),
+                    Err(e) => {
+                        view.error = Some(format!("Crawl paths: {e}"));
+                        // Reload on the next job update.
+                        view.crawl_done = -1;
+                    }
                 }
                 cx.notify();
             },
@@ -1206,10 +1204,17 @@ impl Render for SiteMapView {
                         .min_w_0()
                         .truncate()
                         .text_color(t.danger)
-                        .child(format!(
-                            "Delete {n} exchanges under {}? This cannot be undone.",
-                            key.trim_end_matches('#')
-                        )),
+                        .child(match n {
+                            Some(n) => format!(
+                                "Delete {n} exchanges under {}? This cannot be undone.",
+                                key.trim_end_matches('#')
+                            ),
+                            None => format!(
+                                "Delete every exchange recorded for {} (out-of-scope and tool \
+                                 traffic included)? This cannot be undone.",
+                                key.trim_end_matches('#')
+                            ),
+                        }),
                 )
                 .child(
                     widgets::button("sitemap-delete-confirm", "Delete", cx)

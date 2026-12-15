@@ -1247,6 +1247,7 @@ impl RepeaterView {
             }) {
                 self.renaming = None;
             }
+            tab_strip::sync_groups(&self.tabs, &mut self.groups);
             if self.active > ix {
                 self.active -= 1;
             }
@@ -1600,7 +1601,11 @@ impl RepeaterView {
                 view.save_task = None;
                 match result {
                     Ok(()) => view.notice = None,
-                    Err(e) => view.notice = Some(format!("Couldn't save the Repeater tabs: {e}")),
+                    Err(e) => {
+                        // Not on disk: make `flush` write it on quit.
+                        view.dirty = true;
+                        view.notice = Some(format!("Couldn't save the Repeater tabs: {e}"));
+                    }
                 }
                 cx.notify();
             });

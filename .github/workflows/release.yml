@@ -404,9 +404,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
 
-  # Regenerates Formula/kage.rb in bitbytelabio/homebrew-tap. HOMEBREW_TAP_DEPLOY_KEY is the private
-  # half of a write deploy key on that repo; without it the job warns and skips. Prereleases never move
-  # the stable formula.
+  # Regenerate Formula/kage.rb (CLI tarballs) and Casks/kage-desktop.rb (Kage.app DMG) in
+  # bitbytelabio/homebrew-tap through .github/scripts/push-homebrew-tap.sh. HOMEBREW_TAP_DEPLOY_KEY is
+  # the private half of a write deploy key on that repo; without it the jobs warn and skip. Prereleases
+  # never move the stable formula or cask.
   homebrew:
     needs: [release, cli]
     if: needs.release.outputs.prerelease != 'true'
@@ -426,36 +427,35 @@ jobs:
           HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
-            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY is not set; the Homebrew formula was not bumped"
-            exit 0
-          fi
           gh release download "$TAG" -p '*.sha256' -D "$RUNNER_TEMP/shas"
           sha() { cut -d' ' -f1 "$RUNNER_TEMP/shas/$1.sha256"; }
           mac_arm=$(sha "kage-$VERSION-aarch64-apple-darwin.tar.gz")
           linux_arm=$(sha "kage-$VERSION-aarch64-unknown-linux-gnu.tar.gz")
           linux_x86=$(sha "kage-$VERSION-x86_64-unknown-linux-gnu.tar.gz")
-          ssh_dir="$RUNNER_TEMP/tap-ssh"
-          mkdir -m 700 "$ssh_dir"
-          (umask 077; printf '%s\n' "$HOMEBREW_TAP_DEPLOY_KEY" | tr -d '\r' > "$ssh_dir/key")
-          if ! ssh-keygen -y -P '' -f "$ssh_dir/key" > /dev/null; then
-            echo "::error::HOMEBREW_TAP_DEPLOY_KEY is not an unencrypted OpenSSH private key (gh secret set HOMEBREW_TAP_DEPLOY_KEY < key)"
-            exit 1
-          fi
-          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
-          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
-          git clone --depth 1 git@github.com:bitbytelabio/homebrew-tap.git "$RUNNER_TEMP/tap"
-          mkdir -p "$RUNNER_TEMP/tap/Formula"
-          .github/scripts/render-homebrew-formula.sh "$VERSION" "$mac_arm" "$linux_arm" "$linux_x86" > "$RUNNER_TEMP/tap/Formula/kage.rb"
-          cd "$RUNNER_TEMP/tap"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/kage.rb
-          if git diff --cached --quiet; then exit 0; fi
-          git commit -m "kage $VERSION"
-          for _ in 1 2 3; do
-            git push origin HEAD:main && exit 0
-            git pull --rebase origin main
-          done
-          echo "::error::could not push the Homebrew formula bump"
-          exit 1
+          .github/scripts/render-homebrew-formula.sh "$VERSION" "$mac_arm" "$linux_arm" "$linux_x86" > "$RUNNER_TEMP/kage.rb"
+          .github/scripts/push-homebrew-tap.sh Formula/kage.rb "$RUNNER_TEMP/kage.rb" "kage $VERSION"
+
+  homebrew-cask:
+    needs: [release, desktop]
+    if: needs.release.outputs.prerelease != 'true'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Bump the Homebrew cask
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          dmg="Kage-$VERSION-aarch64-apple-darwin.dmg"
+          gh release download "$TAG" -p "$dmg.sha256" -D "$RUNNER_TEMP/shas"
+          sha=$(cut -d' ' -f1 "$RUNNER_TEMP/shas/$dmg.sha256")
+          .github/scripts/render-homebrew-cask.sh "$VERSION" "$sha" > "$RUNNER_TEMP/kage-desktop.rb"
+          .github/scripts/push-homebrew-tap.sh Casks/kage-desktop.rb "$RUNNER_TEMP/kage-desktop.rb" "kage-desktop $VERSION"

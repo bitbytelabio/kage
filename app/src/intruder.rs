@@ -1625,7 +1625,13 @@ impl IntruderView {
         if let Some(n) = parse_rps(&a.rps.read(cx).value())? {
             args["rps"] = json!(n);
         }
-        if let Some(pool) = self.pool_name(a.pool) {
+        // A restored attack names its pool before the pool list has loaded.
+        let pool = a
+            .pool_wanted
+            .as_ref()
+            .filter(|p| !p.is_empty() && *p != "default")
+            .or_else(|| self.pool_name(a.pool));
+        if let Some(pool) = pool {
             args["pool"] = json!(pool);
         }
         Ok(())
@@ -2624,7 +2630,9 @@ impl IntruderView {
                 match result {
                     Ok(()) => view.notice = None,
                     Err(e) => {
-                        view.notice = Some(format!("Couldn't save the Intruder attacks: {e}"))
+                        // Not on disk: make `flush` write it on quit.
+                        view.saved = None;
+                        view.notice = Some(format!("Couldn't save the Intruder attacks: {e}"));
                     }
                 }
                 cx.notify();

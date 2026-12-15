@@ -289,6 +289,8 @@ struct Desktop {
     audit_sent: Entity<TableState<grid::Grid>>,
     audit_messages: (Entity<MessageView>, Entity<MessageView>),
     audit_task: Option<Task<()>>,
+    /// A row read was asked for while one ran: read again when it ends.
+    audit_reload: bool,
     dash_tab: DashTab,
     task_filter: Entity<InputState>,
     /// Index into the Dashboard's job state filter.
@@ -798,6 +800,7 @@ impl Desktop {
             audit_sent,
             audit_messages: Self::message_pair(window, cx),
             audit_task: None,
+            audit_reload: false,
             dash_tab: DashTab::default(),
             task_filter,
             task_state: 0,
