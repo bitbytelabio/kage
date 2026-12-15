@@ -31,25 +31,69 @@ Kage (影, "shadow") brings a recording MITM proxy, traffic history, HAR tools, 
 | **Assist** | 2Captcha solving with widget detection, test mailboxes (fumi or Interactsh SMTP) with code and link extraction. |
 | **Libraries** | Embed capture, HTTP, MITM, rewriting, hooks, scope, OAST, intruder and API client components independently. |
 
-## Get started
+## Install
 
-Build the CLI from the repository with the Rust toolchain specified in `rust-toolchain.toml`:
+Release binaries: macOS on Apple silicon (`aarch64-apple-darwin`), Linux on x86_64 and aarch64 (glibc).
+
+### macOS
+
+Desktop app (Kage.app, bundles `kage` and `kaged`):
+
+```sh
+brew install --cask bitbytelabio/tap/kage-desktop
+```
+
+CLI only (`kage` and `kaged` in `~/.local/bin`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bitbytelabio/kage/main/install.sh | sh
+```
+
+### Linux
+
+CLI only:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bitbytelabio/kage/main/install.sh | sh
+```
+
+Desktop app (`kage-desktop` with `kaged` and `kage`, a `.desktop` entry and the icon):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bitbytelabio/kage/main/install.sh | sh -s -- --ui
+```
+
+### Installer options
+
+| Option | Effect |
+|---|---|
+| `--version V` / `KAGE_VERSION` | Install a given release (`4.0.0` or `v4.0.0`); default is the latest |
+| `--prefix DIR` / `KAGE_PREFIX` | Install root (default `~/.local`); binaries go to `DIR/bin` |
+| `--no-completions` | Skip the bash, zsh and fish completion scripts |
+
+The installer never edits shell rc files: add `~/.local/bin` to `PATH` if it is missing, then check with `kage --version`.
+
+### Build from source
+
+Needs the Rust toolchain from `rust-toolchain.toml` plus the BoringSSL build deps: `cmake` on macOS (`brew install cmake`), `cmake clang libclang-dev` on Debian/Ubuntu.
 
 ```sh
 cargo build --release -p kage -p kage-daemon
 ./target/release/kage --help
 ```
 
+## Get started
+
 `kage` talks to `kaged`, one daemon per project data directory, which it starts on demand (keep both binaries side by side, or set `KAGED`). Any verb spawns it; to run it in the foreground with listener options instead (by default the proxy listens on `127.0.0.1:8080`, then the port is kept for the project):
 
 ```sh
-./target/release/kage proxy
+kage proxy
 ```
 
 Configure your client to use that address as its HTTP proxy. To inspect HTTPS, retrieve the CA certificate path and configure the client to trust that certificate:
 
 ```sh
-./target/release/kage ca
+kage ca
 ```
 
 Trust this CA only in a dedicated testing environment. Stop the proxy with `Ctrl-C` and remove trust when it is no longer needed.
