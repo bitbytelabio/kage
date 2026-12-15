@@ -49,7 +49,7 @@ pub struct Decoded {
 /// - Returns `None` when unencoded, unsupported, more than
 ///   [`MAX_LAYERS`](kage_http::coding::MAX_LAYERS) codings, or an empty body. A response that
 ///   is a byte range not starting the representation is the caller's to skip
-///   ([`range_slice`]).
+///   ([`kage_http::coding::mid_range`]).
 /// - `deflate` is zlib (RFC 9110), or raw deflate when the body has no zlib header.
 /// - Each layer under the outermost reads at most twice `limit` (at least 128 KiB) of the layer
 ///   above, so stacked codings cannot spin on input that decodes to nothing.
