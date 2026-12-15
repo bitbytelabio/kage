@@ -20,8 +20,10 @@ use kage_rewrite::{
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 use tracing::{error, warn};
 
+use crate::capture::spool::{self, SpoolOutcome};
 use crate::capture::stream::StreamState;
 use crate::error::{RecordError, RecordStep, Result};
 use crate::intercept::{InterceptPhase, TagMap, item_url};
@@ -30,8 +32,8 @@ use crate::repeater::{NonceInfo, REPLAY_NONCE_HEADER, consume_replay_nonce};
 use crate::rewrite::hooks::HookSet;
 use crate::store::sqlite_pool::TxGuard;
 use crate::store::{
-    RecordMeta, RequestView, ResponseView, StoredBody, StoredFp, Traffic, flow_request_view,
-    flow_response_view, is_binary_body, opt_nonempty,
+    RecordMeta, RecordTiming, RequestView, ResponseView, StoredBody, StoredFp, Traffic,
+    flow_request_view, flow_response_view, is_binary_body, micros, opt_nonempty,
 };
 
 pub(crate) const MAX_SNAP_ENTRIES: usize = 1024;
@@ -40,7 +42,6 @@ pub(crate) const MAX_SNAP_TOMBS: usize = 4096;
 pub(crate) const SNAP_TTL: Duration = Duration::from_secs(15 * 60);
 pub(crate) const SWEEP_DEBOUNCE: Duration = Duration::from_secs(1);
 pub(crate) const SWEEP_PERIOD: Duration = Duration::from_secs(60);
-pub(crate) const LIBRARY_STREAM_BODY: usize = 5 << 20;
 pub(crate) const REASON_SNAPSHOT_CAPACITY: &str = "not rewritten: snapshot capacity";
 pub(crate) const REASON_ORIGINAL_UNAVAILABLE: &str = "original request unavailable";
 
@@ -113,7 +114,6 @@ pub struct SnapTable {
     capacity: AtomicI64,
     tomb_drops: AtomicI64,
     conversions: AtomicI64,
-    large_responses: AtomicI64,
 }
 
 impl SnapTable {
@@ -136,7 +136,6 @@ impl SnapTable {
             capacity: AtomicI64::new(0),
             tomb_drops: AtomicI64::new(0),
             conversions: AtomicI64::new(0),
-            large_responses: AtomicI64::new(0),
         }
     }
 
@@ -342,7 +341,6 @@ impl SnapTable {
 
     pub fn stats(&self) -> RewriteStats {
         RewriteStats {
-            large_responses: self.large_responses.load(Ordering::Relaxed),
             capacity_refusals: self.capacity.load(Ordering::Relaxed),
             tombstone_drops: self.tomb_drops.load(Ordering::Relaxed),
             conversions: self.conversions.load(Ordering::Relaxed),
@@ -359,7 +357,6 @@ impl Default for SnapTable {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewriteStats {
-    pub large_responses: i64,
     pub capacity_refusals: i64,
     pub tombstone_drops: i64,
     pub conversions: i64,
@@ -771,6 +768,17 @@ pub(crate) struct Sink {
     pub(crate) replays: Mutex<HashMap<FlowKey, NonceInfo>>,
     /// Source tag (`Proxy-Authorization` password) of each client connection.
     pub(crate) tags: TagMap,
+    /// Disk spools of streamed request bodies, taken when the exchange is recorded.
+    req_spools: Arc<Mutex<HashMap<FlowKey, oneshot::Receiver<SpoolOutcome>>>>,
+}
+
+/// Appends `line` to the exchange note.
+fn note(meta: &mut RecordMeta, line: String) {
+    let n = &mut meta.annotation.note;
+    if !n.is_empty() {
+        n.push('\n');
+    }
+    n.push_str(&line);
 }
 
 impl Sink {
@@ -783,6 +791,7 @@ impl Sink {
             streams: Mutex::new(HashMap::new()),
             bypass: Mutex::new(HashSet::new()),
             replays: Mutex::new(HashMap::new()),
+            req_spools: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -821,6 +830,120 @@ impl Sink {
             proto: flow.request.proto.clone(),
             // Through an upstream proxy this is the proxy's address.
             ip: flow_server_ip(flow),
+            timing: RecordTiming::from_flow(flow),
+        }
+    }
+
+    /// The request-body spool of a flow whose request streamed.
+    fn take_req_spool(&self, fk: &FlowKey) -> Option<oneshot::Receiver<SpoolOutcome>> {
+        self.req_spools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(fk)
+    }
+
+    /// Records an exchange whose request (and maybe response) body streamed, once the spools
+    /// report how the bodies ended. `headers_at` is when the response head arrived.
+    #[allow(clippy::too_many_arguments)]
+    fn record_later(
+        &self,
+        t: &Arc<Traffic>,
+        rq: RequestView,
+        rs: ResponseView,
+        lines: Vec<TraceLine>,
+        mut meta: RecordMeta,
+        req: Option<oneshot::Receiver<SpoolOutcome>>,
+        resp: Option<oneshot::Receiver<SpoolOutcome>>,
+        headers_at: Option<Instant>,
+    ) {
+        let weak = Arc::downgrade(t);
+        tokio::runtime::Handle::current().spawn(async move {
+            let resp = match resp {
+                Some(rx) => match rx.await {
+                    Ok(o) => Some(o),
+                    // The traffic store closed.
+                    Err(_) => return,
+                },
+                None => None,
+            };
+            let req = match req {
+                Some(rx) => match rx.await {
+                    Ok(o) => Some(o),
+                    Err(_) => {
+                        note(
+                            &mut meta,
+                            "request body not stored: capture stopped".to_owned(),
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            if let Some(o) = &resp {
+                meta.timing.receive_us =
+                    headers_at.map_or(-1, |h| micros(o.ended.saturating_duration_since(h)));
+            }
+            for (side, o) in [("request", &req), ("response", &resp)] {
+                let Some(o) = o else { continue };
+                let len = o.body.len;
+                if let Some(e) = &o.error {
+                    note(
+                        &mut meta,
+                        format!("{side} body not stored ({len} bytes): {e}"),
+                    );
+                } else if !o.complete {
+                    note(
+                        &mut meta,
+                        format!("{side} body incomplete: transfer ended after {len} bytes"),
+                    );
+                }
+            }
+            let Some(t) = weak.upgrade() else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                t.record_spooled(
+                    rq,
+                    rs,
+                    &lines,
+                    meta,
+                    req.map(|o| o.body),
+                    resp.map(|o| o.body),
+                );
+            })
+            .await;
+        });
+    }
+
+    /// [`Sink::commit_record`] of `flow` as it stands (no rewrite trace).
+    fn record_flow(&self, t: &Arc<Traffic>, fk: FlowKey, flow: &Flow) {
+        let Some(resp) = &flow.response else {
+            return;
+        };
+        let meta = self.record_meta(flow);
+        self.commit_record(
+            t,
+            fk,
+            flow_request_view(&flow.request),
+            flow_response_view(resp),
+            Vec::new(),
+            meta,
+        );
+    }
+
+    /// Records a buffered response: now, or once the streamed request body is on disk.
+    fn commit_record(
+        &self,
+        t: &Arc<Traffic>,
+        fk: FlowKey,
+        rq: RequestView,
+        rs: ResponseView,
+        lines: Vec<TraceLine>,
+        meta: RecordMeta,
+    ) {
+        match self.take_req_spool(&fk) {
+            None => t.record_views(rq, rs, &lines, meta),
+            Some(rx) => self.record_later(t, rq, rs, lines, meta, Some(rx), None, None),
         }
     }
 
@@ -1392,7 +1515,7 @@ impl Addon for Sink {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&fk)
         {
-            t.record(flow, self.record_meta(flow));
+            self.record_flow(&t, fk, flow);
             return;
         }
         let snap = t.snaps.take(fk);
@@ -1404,7 +1527,7 @@ impl Addon for Sink {
         let set_len = set.as_deref().map_or(0, |s| s.len(PHASE_RESPONSE));
         let hook_len = hooks.as_deref().map_or(0, |h| h.len(PHASE_RESPONSE));
         if snap.is_none() && set_len == 0 && hook_len == 0 {
-            t.record(flow, self.record_meta(flow));
+            self.record_flow(&t, fk, flow);
             return;
         }
 
@@ -1431,7 +1554,8 @@ impl Addon for Sink {
             },
         );
         lines.extend(res.lines);
-        t.record_views(rq, rs, &lines, self.record_meta(flow));
+        let meta = self.record_meta(flow);
+        self.commit_record(&t, fk, rq, rs, lines, meta);
         if res.changed
             && let Some(resp) = flow.response.as_mut()
         {
@@ -1453,6 +1577,7 @@ impl Addon for Sink {
         };
         let fk = key_of(flow);
         self.forget_flow(&fk);
+        self.take_req_spool(&fk);
         if let Some(snap) = t.snaps.take(fk)
             && snap.request_rewritten()
         {
@@ -1473,25 +1598,85 @@ impl Addon for Sink {
         t.maybe_passthrough(flow, err);
     }
 
-    fn stream_response_modifier(&self, flow: &Flow, body: BodyStream) -> BodyStream {
-        if !flow.stream || flow.sse.is_some() {
+    /// A streamed request body (at or over `stream_large_bodies`) is teed to disk so the
+    /// exchange is recorded in full.
+    fn stream_request_modifier(&self, flow: &Flow, body: BodyStream) -> BodyStream {
+        if !flow.stream {
             return body;
         }
         let Some(t) = self.t.upgrade() else {
             return body;
         };
         let fk = key_of(flow);
-        self.forget_flow(&fk);
-        if let Some(snap) = t.snaps.take(fk) {
-            t.snaps.large_responses.fetch_add(1, Ordering::Relaxed);
-            warn!(
-                host = %snap.host,
-                rules = ?snap.applied_rule_ids(),
-                size_mib = LIBRARY_STREAM_BODY >> 20,
-                "[traffic] large response passed through, not recorded"
-            );
+        if !t.capture_on()
+            && !self
+                .replays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&fk)
+        {
+            return body;
         }
-        body
+        let (s, rx) = spool::tee(&t, body, flow.request.header.clone());
+        self.req_spools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fk, rx);
+        // A flow dropped mid-way (client reset) reaches no hook that takes the spool: release
+        // it when the flow ends, so its temp blob goes with it.
+        let spools = Arc::downgrade(&self.req_spools);
+        let done = flow.done();
+        tokio::runtime::Handle::current().spawn(async move {
+            done.wait().await;
+            if let Some(spools) = spools.upgrade() {
+                spools.lock().unwrap_or_else(|e| e.into_inner()).remove(&fk);
+            }
+        });
+        s
+    }
+
+    /// A streamed response body is forwarded unchanged (not rewritten) and teed to disk; the
+    /// exchange is recorded once both streamed sides ended. Trailers are not recorded.
+    fn stream_response_modifier(&self, flow: &Flow, body: BodyStream) -> BodyStream {
+        if !flow.stream {
+            return body;
+        }
+        let fk = key_of(flow);
+        // The request spool of an SSE exchange is not recorded: the stream recorder owns it.
+        let req = self.take_req_spool(&fk);
+        if flow.sse.is_some() {
+            return body;
+        }
+        let Some(t) = self.t.upgrade() else {
+            return body;
+        };
+        // While the replay info is still there: replays teach no persona.
+        self.learn_persona_response(flow);
+        // Before forget_flow: it takes the replay info.
+        let meta = self.record_meta(flow);
+        self.forget_flow(&fk);
+        let snap = t.snaps.take(fk);
+        if meta.origin == crate::origin::PROXY && !t.capture_on() {
+            return body;
+        }
+        let (rq, lines) = original_request(flow, snap);
+        let rs = flow
+            .response
+            .as_ref()
+            .map(flow_response_view)
+            .unwrap_or_default();
+        let (s, resp) = spool::tee(&t, body, rs.header.clone());
+        self.record_later(
+            &t,
+            rq,
+            rs,
+            lines,
+            meta,
+            req,
+            Some(resp),
+            flow.timings.response_headers,
+        );
+        s
     }
 
     fn websocket_start(&self, flow: &Flow) {

@@ -40,8 +40,8 @@ pub(crate) use views::{
     header_lines_map, opt_nonempty, request_head, valid_header_name,
 };
 pub(crate) use write::{
-    INSERT_EXCHANGE_SQL, RecordMeta, StoredBody, StoredFp, WriteLock, WriteLockGuard,
-    clear_replaced_exchange, head_proto, sha256_hex,
+    INSERT_EXCHANGE_SQL, RecordMeta, RecordTiming, SpoolTmp, SpooledBody, StoredBody, StoredFp,
+    WriteLock, WriteLockGuard, clear_replaced_exchange, head_proto, micros, sha256_hex,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -145,6 +145,10 @@ pub struct Traffic {
     pub(crate) net: RwLock<crate::net_rules::NetRules>,
     /// Proxied traffic is recorded ([`Traffic::set_capture`]); tool traffic always is.
     capture: std::sync::atomic::AtomicBool,
+    /// [`crate::repeater::ReplayLimits::body`] ([`Traffic::set_replay_limits`]).
+    replay_body: std::sync::atomic::AtomicUsize,
+    /// [`crate::repeater::ReplayLimits::response`].
+    replay_response: std::sync::atomic::AtomicUsize,
 }
 
 /// Options of [`Traffic::open`].
@@ -202,6 +206,25 @@ impl Traffic {
         self.capture.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Sets the body caps of every later replay, each clamped to `1..=MAX_REPLAY_LIMIT`.
+    pub fn set_replay_limits(&self, l: crate::repeater::ReplayLimits) {
+        let clamp = |v: usize| v.clamp(1, crate::repeater::MAX_REPLAY_LIMIT);
+        self.replay_body
+            .store(clamp(l.body), std::sync::atomic::Ordering::Relaxed);
+        self.replay_response
+            .store(clamp(l.response), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The body caps replays use now.
+    pub fn replay_limits(&self) -> crate::repeater::ReplayLimits {
+        crate::repeater::ReplayLimits {
+            body: self.replay_body.load(std::sync::atomic::Ordering::Relaxed),
+            response: self
+                .replay_response
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
     /// Initializes the traffic directory tree, blob store, SQLite index, and MITM proxy.
     pub fn open(dir: impl AsRef<Path>, opts: TrafficOptions) -> Result<Arc<Self>> {
         let dir = dir.as_ref().to_path_buf();
@@ -220,6 +243,8 @@ impl Traffic {
         let blobs_root = dir.join("_blobs");
         create_dir_0700(&blobs_root)?;
         tighten_blob_perms(&blobs_root);
+        // Bodies a crashed or killed run was still teeing to disk (`capture::spool`).
+        let _ = std::fs::remove_dir_all(blobs_root.join("spool"));
 
         let index_path = dir.join("_index").join("index.sqlite");
         let db = SqlitePool::open(&index_path)?;
@@ -307,6 +332,12 @@ impl Traffic {
             ws_stop: tokio_util::sync::CancellationToken::new(),
             net: RwLock::new(crate::net_rules::NetRules::default()),
             capture: std::sync::atomic::AtomicBool::new(true),
+            replay_body: std::sync::atomic::AtomicUsize::new(
+                crate::repeater::DEFAULT_MAX_REPLAY_BODY,
+            ),
+            replay_response: std::sync::atomic::AtomicUsize::new(
+                crate::repeater::DEFAULT_MAX_REPLAY_RESPONSE,
+            ),
         });
         traffic.writer.start(Arc::downgrade(&traffic), write_rx);
 

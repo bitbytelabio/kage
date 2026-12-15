@@ -483,7 +483,9 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
     let channel = kage_rpc::uds::connect(&socket)
         .await
         .map_err(|e| e.to_string())?;
-    let mut client = KageClient::new(channel).max_decoding_message_size(64 << 20);
+    let mut client = KageClient::new(channel)
+        .max_decoding_message_size(kage_rpc::MAX_MESSAGE)
+        .max_encoding_message_size(kage_rpc::MAX_MESSAGE);
     let [rw, ro_key] = super::daemon::session_keys();
     let ro = client
         .open_session(OpenSessionReq {

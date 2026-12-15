@@ -37,3 +37,6 @@ pub const PROTOCOL: u32 = 1;
 
 /// Largest `ReadBlob` chunk.
 pub const MAX_CHUNK: usize = 1 << 20;
+
+/// Largest gRPC message kaged and its clients exchange (a 512 MiB replay body base64-encoded fits).
+pub const MAX_MESSAGE: usize = 1 << 30;

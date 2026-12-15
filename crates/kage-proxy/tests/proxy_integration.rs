@@ -19,11 +19,12 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use kage_engine::Headers;
 use kage_proxy::{
-    ArchiveExchange, ArchiveSnapshot, BoxConn, CancellationToken, DbError, DialError, DialFn,
+    ArchiveExchange, ArchiveSnapshot, BodySide, BoxConn, CancellationToken,
+    DEFAULT_MAX_REPLAY_BODY, DEFAULT_MAX_REPLAY_RESPONSE, DbError, DialError, DialFn,
     ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InterceptConfig, InterceptEdit,
-    InterceptError, InterceptItem, InterceptPhase, InvalidReplay, MAX_REPLAY_BODY, PaceGuard,
-    Pacer, PageQuery, REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter, ReplayError,
-    ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, SiteMapQuery, SnippetFormat, Socks5Config,
+    InterceptError, InterceptItem, InterceptPhase, InvalidReplay, PaceGuard, Pacer, PageQuery,
+    REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter, ReplayError, ReplayHeader,
+    ReplayHttp, ReplayLimits, ReplayMode, ReplayRequest, SiteMapQuery, SnippetFormat, Socks5Config,
     Socks5UdpError, SpecImportOptions, SqlitePool, TcpReverseConfig, Traffic, TrafficOptions,
     TransparentTcpConfig, TransparentTcpError, Udp4ResolverFn, build_socks5_udp_packet,
     compile_hooks, decode_body, dry_run_hook, index_body, is_self_redirect,
@@ -798,7 +799,7 @@ async fn replay_validation_and_single_use_nonce() {
                 method: "POST".to_owned(),
                 url: "http://example.com/".to_owned(),
                 headers: Vec::new(),
-                body: vec![0u8; MAX_REPLAY_BODY + 1],
+                body: vec![0u8; DEFAULT_MAX_REPLAY_BODY + 1],
                 apply_rules: false,
                 ..Default::default()
             },
@@ -895,6 +896,337 @@ async fn replay_validation_and_single_use_nonce() {
         .expect("spoof resp");
     let spoof_body = spoof_resp.bytes().await.expect("spoof body");
     assert_eq!(&spoof_body[..], b"rw=from-rule;nonce=false");
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+/// `n` bytes of the `(i % 251)` pattern the bulk origin serves.
+fn pattern(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i % 251) as u8).collect()
+}
+
+/// An HTTP/1 origin: `GET /three|/five|/six` → 3, 5 or 6 MiB of [`pattern`];
+/// `POST /up` → reads the body, answers `ok`; `GET /slow` → `slow` after 200 ms.
+async fn spawn_bulk_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    use http_body_util::BodyExt;
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = ln.local_addr().expect("origin addr");
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(tcp),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let mib = |n: usize| {
+                                build_resp(
+                                    "application/octet-stream",
+                                    None,
+                                    Bytes::from(pattern(n << 20)),
+                                )
+                            };
+                            let resp = match req.uri().path() {
+                                "/three" => mib(3),
+                                "/five" => mib(5),
+                                "/six" => mib(6),
+                                "/up" => {
+                                    let _ = req.into_body().collect().await;
+                                    build_resp("text/plain", None, Bytes::from_static(b"ok"))
+                                }
+                                "/slow" => {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    build_resp("text/plain", None, Bytes::from_static(b"slow"))
+                                }
+                                _ => {
+                                    let mut r = build_resp("text/plain", None, Bytes::new());
+                                    *r.status_mut() = http::StatusCode::NOT_FOUND;
+                                    r
+                                }
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn repeater_limits_follow_settings() {
+    let dir = TempDir::new("replay-limits");
+    let (tr, proxy_task) = open_live_traffic(dir.path()).await;
+    let (origin, origin_task) = spawn_bulk_origin().await;
+    let get = || ReplayRequest {
+        method: "GET".to_owned(),
+        url: format!("http://{origin}/three"),
+        apply_rules: false,
+        ..Default::default()
+    };
+    let full = timeout(TEST_TIMEOUT, tr.replay(get(), None))
+        .await
+        .expect("replay timeout")
+        .expect("replay ok");
+    assert!(!full.truncated, "3 MiB fits the 32 MiB default");
+    assert_eq!(full.body, pattern(3 << 20));
+
+    tr.set_replay_limits(ReplayLimits {
+        body: DEFAULT_MAX_REPLAY_BODY,
+        response: 1 << 20,
+    });
+    let cut = timeout(TEST_TIMEOUT, tr.replay(get(), None))
+        .await
+        .expect("replay timeout")
+        .expect("replay ok");
+    assert!(cut.truncated, "cut at the 1 MiB setting");
+    assert_eq!(cut.body, pattern(1 << 20));
+    // Over the proxy's stream threshold: the replay still gets its recorded exchange.
+    let started = std::time::Instant::now();
+    let streamed = timeout(
+        TEST_TIMEOUT,
+        tr.replay(
+            ReplayRequest {
+                url: format!("http://{origin}/six"),
+                ..get()
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("replay timeout")
+    .expect("replay ok");
+    assert!(
+        streamed.truncated && streamed.recorded,
+        "truncated={} recorded={}",
+        streamed.truncated,
+        streamed.recorded
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "recorded without waiting out the record timeout: {:?}",
+        started.elapsed()
+    );
+
+    tr.set_replay_limits(ReplayLimits {
+        body: 1 << 20,
+        response: DEFAULT_MAX_REPLAY_RESPONSE,
+    });
+    let err = tr
+        .replay(
+            ReplayRequest {
+                method: "POST".to_owned(),
+                url: format!("http://{origin}/up"),
+                body: vec![0u8; 2 << 20],
+                apply_rules: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("over the request cap");
+    assert!(
+        matches!(
+            err,
+            ReplayError::BodyTooLarge {
+                limit: 1_048_576,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+/// Every row of `tr` once there are `n`, polling up to 5 s.
+async fn wait_rows(tr: &Traffic, n: usize) -> Vec<kage_proxy::ExchangeMeta> {
+    let q = PageQuery {
+        resp_min: -1,
+        resp_max: -1,
+        ..PageQuery::default()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (rows, _) = tr.page(&q, 0, 10).expect("page");
+        if rows.len() >= n || tokio::time::Instant::now() >= deadline {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn large_bodies_are_recorded_in_full() {
+    let dir = TempDir::new("large-bodies");
+    let (tr, proxy_task) = open_live_traffic(dir.path()).await;
+    let (origin, origin_task) = spawn_bulk_origin().await;
+    let cli = proxy_client(&tr);
+    for (path, mib) in [("five", 5usize), ("six", 6)] {
+        let body = timeout(TEST_TIMEOUT, async {
+            cli.get(format!("http://{origin}/{path}"))
+                .send()
+                .await?
+                .bytes()
+                .await
+        })
+        .await
+        .expect("download timeout")
+        .expect("download");
+        assert_eq!(
+            &body[..],
+            &pattern(mib << 20)[..],
+            "/{path} through the proxy"
+        );
+    }
+    let upload = pattern((5 << 20) + 128);
+    let ok = timeout(TEST_TIMEOUT, async {
+        cli.post(format!("http://{origin}/up"))
+            .body(upload.clone())
+            .send()
+            .await?
+            .bytes()
+            .await
+    })
+    .await
+    .expect("upload timeout")
+    .expect("upload");
+    assert_eq!(&ok[..], b"ok");
+
+    let rows = wait_rows(&tr, 3).await;
+    assert_eq!(rows.len(), 3, "every exchange is recorded: {rows:?}");
+    for (path, mib) in [("/five", 5usize), ("/six", 6)] {
+        let row = rows
+            .iter()
+            .find(|r| r.url.ends_with(path))
+            .unwrap_or_else(|| panic!("{path} recorded"));
+        let len = mib << 20;
+        assert_eq!(row.resp_len, len as i64, "{path} length");
+        let b = tr
+            .read_body(&row.id, BodySide::Resp, false, 0, 0)
+            .expect("read the response body");
+        assert_eq!(b.total, len as u64, "{path} stored size");
+        assert!(b.data == pattern(len), "{path} body stored exactly");
+    }
+    let up = rows
+        .iter()
+        .find(|r| r.url.ends_with("/up"))
+        .expect("/up recorded");
+    let b = tr
+        .read_body(&up.id, BodySide::Req, false, 0, 0)
+        .expect("read the request body");
+    assert!(
+        b.data == upload,
+        "upload stored exactly ({} bytes)",
+        b.data.len()
+    );
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn large_response_cut_short_is_recorded_with_note() {
+    const SENT: usize = (11 << 20) / 2;
+    let dir = TempDir::new("large-cut");
+    let (tr, proxy_task) = open_live_traffic(dir.path()).await;
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = ln.local_addr().expect("origin addr");
+    let origin_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = ln.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 6291456\r\n\r\n",
+                    )
+                    .await;
+                let _ = s.write_all(&pattern(SENT)).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    let mut ev = tr.subscribe();
+    let cli = proxy_client(&tr);
+    let got = timeout(TEST_TIMEOUT, async {
+        cli.get(format!("http://{origin}/cut"))
+            .send()
+            .await?
+            .bytes()
+            .await
+    })
+    .await
+    .expect("download timeout");
+    assert!(got.is_err(), "the client sees the transfer fail");
+
+    let e = timeout(Duration::from_secs(5), ev.recv())
+        .await
+        .expect("an exchange event within 5 s")
+        .expect("event");
+    assert_eq!(e.resp_len, SENT as i64);
+    assert!(
+        e.note.contains("response body incomplete"),
+        "note: {:?}",
+        e.note
+    );
+
+    origin_task.abort();
+    proxy_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn har_export_has_measured_timings() {
+    let dir = TempDir::new("har-timings");
+    let (tr, proxy_task) = open_live_traffic(dir.path()).await;
+    let (origin, origin_task) = spawn_bulk_origin().await;
+    let cli = proxy_client(&tr);
+    let body = timeout(TEST_TIMEOUT, async {
+        cli.get(format!("http://{origin}/slow"))
+            .send()
+            .await?
+            .bytes()
+            .await
+    })
+    .await
+    .expect("timeout")
+    .expect("fetch /slow");
+    assert_eq!(&body[..], b"slow");
+    assert_eq!(wait_rows(&tr, 1).await.len(), 1);
+
+    let (har, _) = tr
+        .export_har(
+            &PageQuery {
+                resp_min: -1,
+                resp_max: -1,
+                ..PageQuery::default()
+            },
+            HarExportOptions::default(),
+        )
+        .expect("export");
+    let entries = har.log.and_then(|l| l.entries).expect("entries");
+    let e = &entries[0];
+    let t = &e.timings;
+    assert!(t.wait >= 200.0, "wait covers the origin's 200 ms: {t:?}");
+    assert!(t.blocked >= 0.0 && t.receive >= 0.0, "{t:?}");
+    assert_eq!(t.dns, -1.0);
+    assert!(
+        (e.time - (t.blocked + t.send + t.wait + t.receive)).abs() < 1e-6,
+        "time {} is the sum of {t:?}",
+        e.time
+    );
 
     origin_task.abort();
     proxy_task.abort();

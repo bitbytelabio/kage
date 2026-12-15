@@ -62,14 +62,45 @@ pub struct HarCreator {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarCache {}
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// HAR 1.2 `timings` (ms): `blocked`, `dns`, `connect` and `ssl` are -1 when not applicable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarTimings {
+    #[serde(default = "har_na", deserialize_with = "null_as_na")]
+    pub blocked: f64,
+    #[serde(default = "har_na", deserialize_with = "null_as_na")]
+    pub dns: f64,
+    #[serde(default = "har_na", deserialize_with = "null_as_na")]
+    pub connect: f64,
+    #[serde(default = "har_na", deserialize_with = "null_as_na")]
+    pub ssl: f64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub send: f64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub wait: f64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub receive: f64,
+}
+
+impl Default for HarTimings {
+    fn default() -> Self {
+        Self {
+            blocked: -1.0,
+            dns: -1.0,
+            connect: -1.0,
+            ssl: -1.0,
+            send: 0.0,
+            wait: 0.0,
+            receive: 0.0,
+        }
+    }
+}
+
+fn har_na() -> f64 {
+    -1.0
+}
+
+fn null_as_na<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(-1.0))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

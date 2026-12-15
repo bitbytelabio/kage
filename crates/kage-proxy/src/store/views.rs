@@ -41,7 +41,7 @@ pub struct ExchangeMeta {
     pub url: String,
     pub status: i32,
     pub content_type: String,
-    pub resp_len: i32,
+    pub resp_len: i64,
     pub path: String,
     pub rewritten: bool,
     /// Where the exchange came from (`kage_proxy::origin`).
@@ -304,7 +304,7 @@ pub(super) fn scan_exchange_meta(
         url: row_string(r, 5)?,
         status: r.get(6)?,
         content_type: row_string(r, 7)?,
-        resp_len: i32::try_from(r.get::<_, i64>(8)?).unwrap_or(i32::MAX),
+        resp_len: r.get::<_, i64>(8)?,
         path: row_string(r, 9)?,
         rewritten,
         origin: row_string(r, 10)?,
@@ -329,12 +329,17 @@ pub fn is_binary_body(content_type: &str, body: &[u8]) -> bool {
 }
 
 pub(crate) fn binary_tag(content_type: &str, body: &[u8]) -> String {
+    binary_tag_sized(content_type, body, body.len() as u64)
+}
+
+/// [`binary_tag`] of a `len`-byte body of which only `head` is at hand.
+pub(crate) fn binary_tag_sized(content_type: &str, head: &[u8], len: u64) -> String {
     let mut ct = content_type.trim();
     if ct.is_empty() {
         ct = "application/octet-stream";
     }
-    let magic = hex::encode(clip_bytes(body, 4));
-    format!("[binary {ct}, {} bytes, magic={magic}]", body.len())
+    let magic = hex::encode(clip_bytes(head, 4));
+    format!("[binary {ct}, {len} bytes, magic={magic}]")
 }
 
 pub fn clip_bytes(b: &[u8], n: usize) -> &[u8] {
@@ -439,7 +444,7 @@ pub(super) fn request_header_lines_of(header: &Headers, url_host: &str, raw_host
     out
 }
 
-pub(super) fn assemble_raw(head: &str, body: &[u8], blob: Option<&str>, total: i32) -> String {
+pub(super) fn assemble_raw(head: &str, body: &[u8], blob: Option<&str>, total: i64) -> String {
     let mut out = String::with_capacity(head.len() + body.len() + 64);
     out.push_str(head);
     out.push('\n');

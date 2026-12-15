@@ -12,6 +12,7 @@ use gpui::{
         input::{Editor, EditorState, InputState},
         menu::PopupMenuItem,
         resizable_panel,
+        scroll::ScrollableElement,
         table::{TableEvent, TableState},
         v_flex,
     },
@@ -948,12 +949,36 @@ impl HooksView {
                 .child(widgets::prop_label(label, cx))
                 .child(div().w(px(w)).child(widgets::input(input, label, cx)))
         };
-        let lines_row = |label: &'static str, state: &Entity<EditorState>| {
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            h_flex()
+                .gap_2()
+                .child(widgets::prop_label(label, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(widgets::input(input, label, cx)),
+                )
+        };
+        let lines = |label: &'static str, state: &Entity<EditorState>| {
             h_flex()
                 .gap_2()
                 .items_start()
-                .child(widgets::prop_label(label, cx))
-                .child(widgets::lines_input(state, label, 260., cx))
+                .child(widgets::prop_label(label, cx).pt_1())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(widgets::lines_input(state, label, 0., cx).w_full()),
+                )
+        };
+        let caption = |text: &'static str| {
+            div()
+                .pt_2()
+                .typeset(CAPTION)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
         };
         v_flex()
             .size_full()
@@ -990,11 +1015,15 @@ impl HooksView {
                     ),
             )
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_x_4()
-                    .gap_y_2()
-                    .child(row("Name", &self.name, 180.))
+                v_flex()
+                    .flex_none()
+                    // The scrollbar wrapper is full height unless told otherwise: auto keeps the
+                    // form as tall as its fields, up to the cap.
+                    .h_auto()
+                    .max_h(relative(0.55))
+                    .gap_2()
+                    .overflow_y_scrollbar()
+                    .child(field("Name", &self.name))
                     .child(
                         h_flex()
                             .gap_2()
@@ -1005,33 +1034,42 @@ impl HooksView {
                                 self.phase,
                                 cx,
                                 |v: &mut Self, i, window, cx| v.set_phase(i, window, cx),
-                            )),
+                            ))
+                            .child(div().w_4())
+                            .child(widgets::label("Priority", cx))
+                            .child(div().w(px(80.)).child(widgets::input(
+                                &self.priority,
+                                "Priority",
+                                cx,
+                            )))
+                            .child(div().flex_1())
+                            .child(
+                                Checkbox::new("hook-enabled")
+                                    .label("Enabled")
+                                    .checked(self.enabled)
+                                    .on_click(cx.listener(|v, on: &bool, _, cx| {
+                                        v.enabled = *on;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
-                    .child(row("Priority", &self.priority, 80.))
-                    .child(row("Host", &self.host, 180.))
-                    .child(row("Methods", &self.methods, 120.))
-                    .child(row("URL regex", &self.url_regex, 180.))
+                    .child(caption("Match"))
+                    .child(field("Host", &self.host))
+                    .child(field("Methods", &self.methods))
                     .when(phase == "response", |el| {
-                        el.child(row("Status", &self.status, 120.))
+                        el.child(field("Status", &self.status))
                     })
-                    .child(lines_row("Headers", &self.req_headers))
+                    .child(field("URL regex", &self.url_regex))
+                    .child(lines("Request headers", &self.req_headers))
                     .when(phase != "ws_message", |el| {
-                        el.child(row("Body regex", &self.body_regex, 160.))
+                        el.child(field("Request body regex", &self.body_regex))
                     })
                     .when(phase == "response", |el| {
-                        el.child(lines_row("Response headers", &self.resp_headers))
-                            .child(row("Response body regex", &self.resp_body_regex, 160.))
+                        el.child(lines("Response headers", &self.resp_headers))
+                            .child(field("Response body regex", &self.resp_body_regex))
                     })
-                    .child(
-                        Checkbox::new("hook-enabled")
-                            .label("Enabled")
-                            .checked(self.enabled)
-                            .on_click(cx.listener(|v, on: &bool, _, cx| {
-                                v.enabled = *on;
-                                cx.notify();
-                            })),
-                    )
-                    .child(row("Comment", &self.note, 260.)),
+                    .child(caption("Notes"))
+                    .child(field("Comment", &self.note)),
             )
             .child(
                 div()

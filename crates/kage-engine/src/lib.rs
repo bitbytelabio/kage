@@ -53,8 +53,8 @@ pub use fingerprint::public::{
     connect_fingerprinted_tls_h2, fingerprinted_h2_send, fingerprinted_h3_send, h3_fingerprint,
 };
 pub use flow::{
-    Flow, FlowDone, FlowRequest, FlowResponse, Headers, RawRequestInfo, SseData, SseEvent,
-    WebSocketData, WebSocketMessage, WsInject,
+    Flow, FlowDone, FlowRequest, FlowResponse, FlowTimings, Headers, RawRequestInfo, SseData,
+    SseEvent, WebSocketData, WebSocketMessage, WsInject,
 };
 pub use pkcs11::{Pkcs11Spec, load_pkcs11_key};
 pub use quic::{QUIC_HELLO_TIMEOUT, QuicClientIo, QuicOutcome, QuicResolveFn};

@@ -119,8 +119,8 @@ pub(crate) async fn serve(
             )
             .add_service(tonic::service::interceptor::InterceptedService::new(
                 kage_rpc::v1::kage_server::KageServer::new(svc)
-                    .max_decoding_message_size(64 << 20)
-                    .max_encoding_message_size(64 << 20),
+                    .max_decoding_message_size(kage_rpc::MAX_MESSAGE)
+                    .max_encoding_message_size(kage_rpc::MAX_MESSAGE),
                 auth,
             ))
             .serve_with_incoming_shutdown(incoming, shutdown.cancelled_owned())

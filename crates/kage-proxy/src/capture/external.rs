@@ -12,7 +12,8 @@ use tracing::error;
 
 use crate::error::{Error, Result};
 use crate::store::{
-    ExchangeEvent, RecordMeta, StoredFp, Traffic, header_lines_map, unix_now, valid_header_name,
+    ExchangeEvent, RecordMeta, RecordTiming, StoredFp, Traffic, header_lines_map, unix_now,
+    valid_header_name,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -159,6 +160,7 @@ impl Traffic {
             annotation: Default::default(),
             proto: proto.clone(),
             ip: String::new(),
+            timing: RecordTiming::default(),
         };
 
         if let Err(err) = self.insert_exchange(

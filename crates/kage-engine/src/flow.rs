@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use http::Uri;
 use kage_http::canonical_key;
@@ -457,6 +457,30 @@ impl SseData {
     }
 }
 
+/// When the proxy reached each step of a flow.
+#[derive(Debug, Clone, Copy)]
+pub struct FlowTimings {
+    /// Request head received from the client.
+    pub start: Instant,
+    /// Request handed to the upstream transport.
+    pub upstream_start: Option<Instant>,
+    /// Upstream response head received.
+    pub response_headers: Option<Instant>,
+    /// Buffered response body complete.
+    pub response_done: Option<Instant>,
+}
+
+impl FlowTimings {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            upstream_start: None,
+            response_headers: None,
+            response_done: None,
+        }
+    }
+}
+
 /// One HTTP request/response, CONNECT, WebSocket, or SSE flow.
 #[derive(Debug)]
 pub struct Flow {
@@ -469,6 +493,7 @@ pub struct Flow {
     pub stream: bool,
     pub use_separate_client: bool,
     pub start_time: SystemTime,
+    pub timings: FlowTimings,
     done: FlowDone,
 }
 
@@ -484,6 +509,7 @@ impl Flow {
             stream: false,
             use_separate_client: false,
             start_time: SystemTime::now(),
+            timings: FlowTimings::new(),
             done: FlowDone::new(),
         }
     }

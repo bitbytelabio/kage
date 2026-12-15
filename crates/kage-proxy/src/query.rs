@@ -92,7 +92,7 @@ impl kage_query::Exchange for QueryRow<'_> {
         &self.meta.content_type
     }
     fn resp_len(&self) -> i64 {
-        i64::from(self.meta.resp_len)
+        self.meta.resp_len
     }
     fn origin(&self) -> &str {
         &self.meta.origin

@@ -90,6 +90,24 @@ sha256() {
   fi
 }
 
+# check_runs BIN: runs BIN --version; dies naming the cause unless it runs on this system.
+check_runs() {
+  if err=$("$1" --version 2>&1 > /dev/null); then return 0; fi
+  say "kage install: $(basename "$1") $version does not run on this system:"
+  printf '%s\n' "$err" | head -n 3 >&2
+  case $err in
+    *GLIBC_*) say "it needs a newer glibc than this system's ($(ldd --version 2>&1 | head -n 1))" ;;
+    *"Permission denied"*) say "$tmp does not allow running programs (noexec?): set TMPDIR to a directory that does" ;;
+  esac
+  missing=$(ldd "$1" 2> /dev/null | grep 'not found' || true)
+  if [ -n "$missing" ]; then
+    say "missing shared libraries:"
+    say "$missing"
+    say "install libxkbcommon-x11-0 libwayland-client0 libvulkan1 libfontconfig1 (Debian/Ubuntu names)"
+  fi
+  exit 1
+}
+
 case $(uname -s) in
   Linux) os=unknown-linux-gnu ;;
   Darwin) os=apple-darwin ;;
@@ -137,6 +155,12 @@ fi
 [ "$(sha256 "$tmp/$asset")" = "$(cut -d' ' -f1 "$tmp/$asset.sha256")" ] || die "checksum mismatch for $asset"
 mkdir "$tmp/x"
 tar -xzf "$tmp/$asset" -C "$tmp/x"
+# Nothing is written under the prefix unless every binary runs here.
+if [ "$mode" = ui ]; then
+  for exe in kage-desktop kaged kage; do check_runs "$tmp/x/kage-desktop-$version-$target/bin/$exe"; done
+else
+  for exe in kage kaged; do check_runs "$tmp/x/$exe"; done
+fi
 
 SUDO=
 if ! mkdir -p "$prefix/bin" 2> /dev/null || [ ! -w "$prefix/bin" ]; then
@@ -169,19 +193,11 @@ if [ "$mode" = ui ]; then
   if command -v gtk-update-icon-cache > /dev/null 2>&1; then
     run gtk-update-icon-cache -q -t "$prefix/share/icons/hicolor" > /dev/null 2>&1 || true
   fi
-  missing=$(ldd "$prefix/bin/kage-desktop" 2> /dev/null | grep 'not found' || true)
-  if [ -n "$missing" ]; then
-    say "warning: kage-desktop is missing shared libraries:"
-    say "$missing"
-    say "install libxkbcommon-x11-0 libwayland-client0 libvulkan1 libfontconfig1 (Debian/Ubuntu names)"
-  fi
 else
   for exe in kage kaged; do
     put "$tmp/x/$exe" "$prefix/bin/$exe" 0755
   done
 fi
-
-"$prefix/bin/kage" --version > /dev/null 2>&1 || die "installed kage does not run here (glibc too old?)"
 
 installed="$prefix/bin/kage, $prefix/bin/kaged"
 [ "$mode" = ui ] && installed="$prefix/bin/kage-desktop, $installed"

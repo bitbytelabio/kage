@@ -591,6 +591,7 @@ pub(crate) async fn forward_flow(
         }
     };
 
+    flow.timings.upstream_start = Some(std::time::Instant::now());
     // 5. Send upstream.
     let upstream_res = if use_separate {
         send_separate_upstream(&core, &conn_ctx, &flow.request, outgoing_req).await
@@ -616,6 +617,7 @@ pub(crate) async fn forward_flow(
             return empty_response(StatusCode::BAD_GATEWAY);
         }
     };
+    flow.timings.response_headers = Some(std::time::Instant::now());
 
     // 6. Populate FlowResponse and run Responseheaders hook.
     if core.upstream_h3() != crate::UpstreamH3::Off
@@ -684,6 +686,7 @@ pub(crate) async fn forward_flow(
         if let Some(resp) = flow.response.as_mut() {
             resp.body = Some(Vec::new());
         }
+        flow.timings.response_done = flow.timings.response_headers;
         if let Some(bp) = &bp
             && bp.response(&mut flow).await == Verdict::Drop
         {
@@ -697,6 +700,7 @@ pub(crate) async fn forward_flow(
                     resp.body = Some(body);
                     resp.trailers = trailers.map(|t| Headers::from_http_headers(&t));
                 }
+                flow.timings.response_done = Some(std::time::Instant::now());
                 if let Some(bp) = &bp
                     && bp.response(&mut flow).await == Verdict::Drop
                 {

@@ -505,7 +505,11 @@ impl Traffic {
                 meta.parent_id,
                 "",
                 rq.proto,
-                meta.ip
+                meta.ip,
+                0i64,
+                -1i64,
+                -1i64,
+                -1i64
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;

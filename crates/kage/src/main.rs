@@ -162,16 +162,24 @@ struct OastListen {
 pub(crate) enum CaCmd {
     /// Where the CA is and whether the OS store browsers read holds it (JSON).
     Status,
-    /// Trust the CA: Linux → the NSS shared DB; macOS → the login Keychain (needs --keychain).
+    /// Trust the CA: Linux → the NSS shared DB, plus the system trust store with --system;
+    /// macOS → the login Keychain (needs --keychain).
     Trust {
         #[arg(long)]
         keychain: bool,
+        /// Linux: also the system trust store (needs root; runs sudo)
+        #[arg(long)]
+        system: bool,
     },
-    /// Remove it: Linux → every kage-ca-* NSS entry, and profile starts stop re-adding it until
-    /// `kage ca trust`; macOS → the Keychain entry (needs --keychain).
+    /// Remove it: Linux → the NSS shared DB, plus the system trust store with --system;
+    /// macOS → the login Keychain (needs --keychain). On Linux, profile starts stop re-adding it
+    /// to NSS until `kage ca trust`.
     Untrust {
         #[arg(long)]
         keychain: bool,
+        /// Linux: also the system trust store (needs root; runs sudo)
+        #[arg(long)]
+        system: bool,
     },
 }
 
@@ -594,9 +602,11 @@ fn read_only_ok(cmd: &Cmd) -> bool {
 
 /// `kage ca [status|trust|untrust]`: the per-user CA, no data directory.
 fn ca(cmd: Option<&CaCmd>) -> Result<u8, RpcError> {
-    if let Some(CaCmd::Trust { keychain } | CaCmd::Untrust { keychain }) = cmd {
+    if let Some(CaCmd::Trust { keychain, system } | CaCmd::Untrust { keychain, system }) = cmd {
         let macos = cfg!(target_os = "macos");
-        let usage = if *keychain && !macos {
+        let usage = if *system && !cfg!(target_os = "linux") {
+            Some("--system is Linux only (macOS: --keychain)")
+        } else if *keychain && !macos {
             Some("--keychain is macOS only")
         } else if macos && !*keychain {
             Some(
@@ -622,23 +632,39 @@ fn ca_run(cmd: Option<&CaCmd>) -> CliResult {
         None => println!("{}", user_ca.cert.display()),
         Some(CaCmd::Status) => println!(
             "{}",
-            serde_json::json!({"cert": user_ca.cert, "sha256": user_ca.sha256, "store": ca::status(&user_ca)})
+            serde_json::json!({"cert": user_ca.cert, "sha256": user_ca.sha256, "store": ca::status(&user_ca), "system": ca::system_status(&user_ca)})
         ),
-        Some(CaCmd::Trust { .. }) => {
+        Some(CaCmd::Trust { system, .. }) => {
             if cfg!(target_os = "linux") {
                 ca::nss_install(&nss_db()?, &user_ca)?;
             } else {
                 ca::keychain_install(&user_ca)?;
             }
-            println!("{}", serde_json::to_string(&ca::status(&user_ca))?);
-        }
-        Some(CaCmd::Untrust { .. }) => {
-            if cfg!(target_os = "linux") {
-                let removed = ca::nss_untrust(&nss_db()?, &user_ca)?;
+            if *system {
+                ca::system_install(&user_ca)?;
                 println!(
                     "{}",
-                    serde_json::json!({"removed": removed, "store": ca::status(&user_ca)})
+                    serde_json::json!({"store": ca::status(&user_ca), "system": ca::system_status(&user_ca)})
                 );
+            } else {
+                println!("{}", serde_json::to_string(&ca::status(&user_ca))?);
+            }
+        }
+        Some(CaCmd::Untrust { system, .. }) => {
+            if cfg!(target_os = "linux") {
+                let removed = ca::nss_untrust(&nss_db()?, &user_ca)?;
+                if *system {
+                    let sys = ca::system_remove_all()?;
+                    println!(
+                        "{}",
+                        serde_json::json!({"removed": removed, "system_removed": sys, "store": ca::status(&user_ca), "system": ca::system_status(&user_ca)})
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::json!({"removed": removed, "store": ca::status(&user_ca)})
+                    );
+                }
             } else {
                 ca::keychain_remove(&user_ca)?;
                 println!("{}", serde_json::to_string(&ca::status(&user_ca))?);

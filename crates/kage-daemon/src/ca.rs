@@ -1,6 +1,9 @@
 //! The per-user Kage CA every project shares, and the OS trust store browsers read: the NSS
 //! shared DB on Linux (installed automatically when a browser starts), the login Keychain on
-//! macOS (only through `kage ca trust --keychain`: every app of the user trusts it).
+//! macOS (only through `kage ca trust --keychain`: every app of the user trusts it). On Linux,
+//! `kage ca trust --system` also opts into the distro's system trust store (anchor dir plus
+//! `update-ca-certificates` / `update-ca-trust`, through sudo), which Go, Rust and OpenSSL programs
+//! read.
 //!
 //! Removal matches Kage's entries by certificate hash (Keychain) or by the `kage-ca-*` NSS
 //! nickname, never by subject name.
@@ -245,15 +248,19 @@ fn kage_nicknames(listing: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in listing.lines() {
         if let Some(nick) = line.split_whitespace().next()
-            && nick.strip_prefix("kage-ca-").is_some_and(|h| {
-                h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            })
+            && is_kage_nickname(nick)
             && !out.iter().any(|n| n == nick)
         {
             out.push(nick.to_owned());
         }
     }
     out
+}
+
+/// Whether `s` is a [`nickname`] Kage mints: `kage-ca-<16 lowercase hex>`.
+fn is_kage_nickname(s: &str) -> bool {
+    s.strip_prefix("kage-ca-")
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// `certutil <cmd> -d sql:<db> -f /dev/null <rest>`, output captured. The empty password file
@@ -290,6 +297,178 @@ fn tool_err(tool: &'static str, e: &std::io::Error) -> TrustError {
     } else {
         TrustError::Failed(format!("run {tool}: {e}"))
     }
+}
+
+// ---------------------------------------------------------------- Linux system store
+
+/// Anchor directories of the distro trust stores (relative to `/`) and the command that rebuilds
+/// the bundle from them, probed in order. Every one accepts a `.crt` file (Debian requires it).
+const SYSTEM_STORES: [(&str, &[&str]); 4] = [
+    (
+        "usr/local/share/ca-certificates",
+        &["update-ca-certificates"],
+    ), // Debian, Ubuntu, Alpine
+    (
+        "etc/pki/ca-trust/source/anchors",
+        &["update-ca-trust", "extract"],
+    ), // Fedora, RHEL
+    (
+        "etc/ca-certificates/trust-source/anchors",
+        &["update-ca-trust", "extract"],
+    ), // Arch
+    ("etc/pki/trust/anchors", &["update-ca-certificates"]), // openSUSE
+];
+
+/// The first [`SYSTEM_STORES`] anchor dir under `root` that exists, with its update command.
+fn system_store_under(root: &Path) -> Option<(PathBuf, &'static [&'static str])> {
+    SYSTEM_STORES.iter().find_map(|(dir, update)| {
+        let p = root.join(dir);
+        p.is_dir().then_some((p, *update))
+    })
+}
+
+fn system_store() -> Option<(PathBuf, &'static [&'static str])> {
+    system_store_under(Path::new("/"))
+}
+
+fn no_system_store() -> TrustError {
+    let dirs: Vec<&str> = SYSTEM_STORES.iter().map(|(d, _)| *d).collect();
+    TrustError::Failed(format!(
+        "no system trust store found (looked for /{})",
+        dirs.join(", /")
+    ))
+}
+
+/// Where [`system_install`] puts the CA; `None` without a system store.
+pub fn system_anchor(ca: &UserCa) -> Option<PathBuf> {
+    system_store().map(|(dir, _)| dir.join(format!("{}.crt", nickname(ca))))
+}
+
+/// Whether the system store's anchor dir holds this CA (byte-identical file).
+pub fn system_installed(ca: &UserCa) -> Result<bool, TrustError> {
+    let Some(anchor) = system_anchor(ca) else {
+        return Ok(false);
+    };
+    if !anchor.exists() {
+        return Ok(false);
+    }
+    Ok(std::fs::read(anchor)? == std::fs::read(&ca.cert)?)
+}
+
+/// Runs `program args` as root: directly when already root, else through `sudo` (which may
+/// prompt on the terminal).
+fn privileged(program: &'static str, args: &[&OsStr]) -> Result<(), TrustError> {
+    let root = nix::unistd::geteuid().is_root();
+    let (shown, mut cmd) = if root {
+        (program, Command::new(program))
+    } else {
+        let mut c = Command::new("sudo");
+        c.arg("--").arg(program);
+        ("sudo", c)
+    };
+    // stdout carries the CLI's JSON: the update tools' progress goes to stderr.
+    let status = cmd
+        .args(args)
+        .stdout(std::io::stderr())
+        .status()
+        .map_err(|e| tool_err(shown, &e))?;
+    if !status.success() {
+        let code = status
+            .code()
+            .map_or_else(|| "a signal".to_owned(), |c| format!("exit {c}"));
+        let mut cmdline = program.to_owned();
+        for a in args {
+            cmdline.push(' ');
+            cmdline.push_str(&a.to_string_lossy());
+        }
+        return Err(TrustError::Failed(format!(
+            "{shown} failed ({code}); run it as root: {cmdline}"
+        )));
+    }
+    Ok(())
+}
+
+/// `kage ca trust --system`: copies the CA into the distro's anchor dir and rebuilds the system
+/// bundle (root; runs sudo). Idempotent.
+pub fn system_install(ca: &UserCa) -> Result<(), TrustError> {
+    let Some((dir, update)) = system_store() else {
+        return Err(no_system_store());
+    };
+    if system_installed(ca)? {
+        return Ok(());
+    }
+    let anchor = dir.join(format!("{}.crt", nickname(ca)));
+    privileged(
+        "install",
+        &[
+            OsStr::new("-m"),
+            OsStr::new("0644"),
+            ca.cert.as_os_str(),
+            anchor.as_os_str(),
+        ],
+    )?;
+    let rest: Vec<&OsStr> = update[1..].iter().map(OsStr::new).collect();
+    privileged(update[0], &rest)?;
+    if !system_installed(ca)? {
+        return Err(TrustError::Failed(
+            "the system trust store still lacks the Kage CA".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `kage ca untrust --system`: deletes every Kage anchor (`kage-ca-<16 hex>.crt`) from the system
+/// store and rebuilds the bundle; returns how many files it removed.
+pub fn system_remove_all() -> Result<usize, TrustError> {
+    let Some((dir, update)) = system_store() else {
+        return Ok(0);
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".crt"))
+            .is_some_and(is_kage_nickname)
+        {
+            paths.push(entry.path());
+        }
+    }
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let mut args: Vec<&OsStr> = vec![OsStr::new("-f")];
+    args.extend(paths.iter().map(|p| p.as_os_str()));
+    privileged("rm", &args)?;
+    let rest: Vec<&OsStr> = update[1..].iter().map(OsStr::new).collect();
+    privileged(update[0], &rest)?;
+    Ok(paths.len())
+}
+
+/// The system store's state for `ca`; `None` off Linux.
+pub fn system_status(ca: &UserCa) -> Option<StoreState> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let Some(anchor) = system_anchor(ca) else {
+        return Some(StoreState {
+            store: "system",
+            location: String::new(),
+            installed: None,
+            error: Some("no system trust store found".into()),
+        });
+    };
+    let (installed, error) = match system_installed(ca) {
+        Ok(b) => (Some(b), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    Some(StoreState {
+        store: "system",
+        location: anchor.display().to_string(),
+        installed,
+        error,
+    })
 }
 
 // ---------------------------------------------------------------- Keychain
@@ -488,6 +667,32 @@ mod tests {
             kage_nicknames(listing),
             ["kage-ca-0123456789abcdef"],
             "only the nicknames Kage mints, each once"
+        );
+        let anchor = |f: &str| f.strip_suffix(".crt").is_some_and(is_kage_nickname);
+        assert!(anchor("kage-ca-0123456789abcdef.crt"));
+        assert!(!anchor("kage-ca-xyz.crt"));
+    }
+
+    #[test]
+    fn system_store_probe_order() {
+        let t = Tmp::new("system-store");
+        let mk = |d: &str| std::fs::create_dir_all(t.0.join(d)).unwrap();
+        mk("etc/pki/ca-trust/source/anchors");
+        mk("etc/pki/trust/anchors");
+        assert_eq!(
+            system_store_under(&t.0),
+            Some((
+                t.0.join("etc/pki/ca-trust/source/anchors"),
+                &["update-ca-trust", "extract"][..]
+            ))
+        );
+        mk("usr/local/share/ca-certificates");
+        assert_eq!(
+            system_store_under(&t.0),
+            Some((
+                t.0.join("usr/local/share/ca-certificates"),
+                &["update-ca-certificates"][..]
+            ))
         );
     }
 

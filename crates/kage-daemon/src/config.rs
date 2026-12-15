@@ -203,6 +203,25 @@ impl Default for BackupConfig {
     }
 }
 
+/// Repeater (`[repeater]`): body caps of one replay, in MiB.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct RepeaterConfig {
+    /// Largest request body a replay sends (default 64).
+    pub max_request_mib: u64,
+    /// Larger response bodies are cut and marked truncated (default 32).
+    pub max_response_mib: u64,
+}
+
+/// The [`kage_proxy::ReplayLimits`] the settings ask for (`c` has its defaults applied).
+pub(crate) fn replay_limits(c: &Config) -> kage_proxy::ReplayLimits {
+    let mib = |v: u64| usize::try_from(v).unwrap_or(usize::MAX >> 20) << 20;
+    kage_proxy::ReplayLimits {
+        body: mib(c.repeater.max_request_mib),
+        response: mib(c.repeater.max_response_mib),
+    }
+}
+
 /// Scan settings (`scan.*`): the scan policy (rules turned off, alert filters, active-scan
 /// strength and the confidence any automated finding needs to be filed) and live passive
 /// scanning.
@@ -243,6 +262,7 @@ pub(crate) struct Config {
     pub net: NetConfig,
     pub scan: ScanConfig,
     pub backup: BackupConfig,
+    pub repeater: RepeaterConfig,
     /// Resource pools by name; `default` always exists.
     pub pools: std::collections::BTreeMap<String, PoolConfig>,
 }
@@ -323,6 +343,12 @@ impl Config {
             self.scan.passive_scope = "all".to_owned();
         }
         self.proxy.capture.get_or_insert(true);
+        if self.repeater.max_request_mib == 0 {
+            self.repeater.max_request_mib = 64;
+        }
+        if self.repeater.max_response_mib == 0 {
+            self.repeater.max_response_mib = 32;
+        }
         self.pools.entry("default".to_owned()).or_default();
     }
 }
@@ -399,6 +425,8 @@ pub(crate) const KEYS: &[&str] = &[
     "scan.passive",
     "scan.passive_scope",
     "proxy.capture",
+    "repeater.max_request_mib",
+    "repeater.max_response_mib",
 ];
 
 /// Settable keys with a JSON value.
@@ -873,6 +901,21 @@ impl ConfigFile {
             "net.invisible" => c.net.invisible = b(value)?,
             "net.upstream" => value.trim().clone_into(&mut c.net.upstream),
             "net.dns_strip_ech" => c.net.dns_strip_ech = b(value)?,
+            "repeater.max_request_mib" | "repeater.max_response_mib" => {
+                let v = value
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|v| (1..=512).contains(v))
+                    .ok_or_else(|| {
+                        CallError::usage(format!("{key} must be an integer from 1 to 512 (MiB)"))
+                    })?;
+                if key == "repeater.max_request_mib" {
+                    c.repeater.max_request_mib = v;
+                } else {
+                    c.repeater.max_response_mib = v;
+                }
+            }
             "backup.interval_min" => {
                 let v: u64 = value.trim().parse().map_err(|_| {
                     CallError::usage("backup.interval_min must be an integer (0 = off)")
@@ -1220,6 +1263,22 @@ mod tests {
         for (k, v) in [("backup.keep", "0"), ("backup.interval_min", "x")] {
             assert!(c.set(k, v).is_err(), "{k}={v}");
         }
+    }
+
+    #[test]
+    fn repeater_limits_settable_within_range() {
+        let d = Dirs::new("repeater");
+        let c = d.load("", "");
+        let r = c.get().repeater;
+        assert_eq!((r.max_request_mib, r.max_response_mib), (64, 32));
+        assert_eq!(replay_limits(&c.get()), kage_proxy::ReplayLimits::default());
+        for v in ["0", "513", "x"] {
+            let err = c.set("repeater.max_response_mib", v).unwrap_err();
+            assert_eq!(err.code, "usage", "{v}: {err}");
+        }
+        c.set("repeater.max_response_mib", "128").unwrap();
+        assert_eq!(c.get().repeater.max_response_mib, 128);
+        assert_eq!(replay_limits(&c.get()).response, 128 << 20);
     }
 
     #[test]

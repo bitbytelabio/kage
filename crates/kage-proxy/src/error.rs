@@ -15,7 +15,7 @@ use reqwest::header::InvalidHeaderValue;
 
 use crate::export::har::HAR_VERSION;
 use crate::listener::transparent::{AF_INET, SOCKADDR_IN_SIZE};
-use crate::repeater::{MAX_REPLAY_BODY, MAX_REPLAY_HEADERS};
+use crate::repeater::MAX_REPLAY_HEADERS;
 use crate::store::MIN_TRIGRAM;
 use crate::store::sqlite_pool::DbError;
 
@@ -328,9 +328,9 @@ pub enum ReplayError {
     /// The request was rejected before anything was sent (HTTP 400).
     #[error("invalid replay request: {0}")]
     Invalid(#[from] InvalidReplay),
-    /// The request body is over [`MAX_REPLAY_BODY`] (HTTP 413).
-    #[error("replay body too large: body is {len} bytes, over the {MAX_REPLAY_BODY}-byte limit")]
-    BodyTooLarge { len: usize },
+    /// The request body is over the configured `repeater.max_request_mib` (HTTP 413).
+    #[error("replay body too large: body is {len} bytes, over the {limit}-byte limit")]
+    BodyTooLarge { len: usize, limit: usize },
     #[error("replay nonce: {source}")]
     Nonce { source: getrandom::Error },
     #[error("replay nonce: invalid header value")]

@@ -96,9 +96,10 @@ pub use query::{
     RowFilter, ScanPage, mask_text,
 };
 pub use repeater::{
-    FingerprintSummary, MAX_REPLAY_BODY, MAX_REPLAY_HEADERS, MAX_REPLAY_RESPONSE, MacroAdmit,
-    MacroBrowser, MacroExpand, MacroGate, REPLAY_NONCE_HEADER, RawEdit, ReplayHeader, ReplayHttp,
-    ReplayMode, ReplayRequest, ReplayResult, WireCheck,
+    DEFAULT_MAX_REPLAY_BODY, DEFAULT_MAX_REPLAY_RESPONSE, FingerprintSummary, MAX_REPLAY_HEADERS,
+    MAX_REPLAY_LIMIT, MacroAdmit, MacroBrowser, MacroExpand, MacroGate, REPLAY_NONCE_HEADER,
+    RawEdit, ReplayHeader, ReplayHttp, ReplayLimits, ReplayMode, ReplayRequest, ReplayResult,
+    WireCheck,
 };
 pub use rewrite::flow::{RewriteStats, RewriteTraceRow, SnapTable};
 pub use rewrite::hooks::{

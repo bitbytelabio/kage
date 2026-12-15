@@ -183,8 +183,8 @@ async fn hello(
         .await?
         .into_inner();
     let api = KageClient::with_interceptor(ch, auth)
-        .max_decoding_message_size(64 << 20)
-        .max_encoding_message_size(64 << 20);
+        .max_decoding_message_size(kage_rpc::MAX_MESSAGE)
+        .max_encoding_message_size(kage_rpc::MAX_MESSAGE);
     Ok((boot, api, hello))
 }
 

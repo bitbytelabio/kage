@@ -19,8 +19,31 @@ use serde::{Deserialize, Serialize};
 use crate::error::{InvalidReplay, ReplayError, ReplayFailure};
 use crate::store::{StoredFp, Traffic, host_only, valid_header_name};
 
-pub const MAX_REPLAY_BODY: usize = 8 * 1024 * 1024;
-pub const MAX_REPLAY_RESPONSE: usize = 2 * 1024 * 1024;
+/// Default `repeater.max_request_mib`.
+pub const DEFAULT_MAX_REPLAY_BODY: usize = 64 << 20;
+/// Default `repeater.max_response_mib`.
+pub const DEFAULT_MAX_REPLAY_RESPONSE: usize = 32 << 20;
+/// Largest value either limit takes (fits kaged's RPC message cap once base64-encoded).
+pub const MAX_REPLAY_LIMIT: usize = 512 << 20;
+
+/// Request and response body caps of one replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayLimits {
+    /// Largest request body (or raw request, less 64 KiB of head) a replay sends.
+    pub body: usize,
+    /// Largest decoded response body a replay keeps; the rest is cut and marked truncated.
+    pub response: usize,
+}
+
+impl Default for ReplayLimits {
+    fn default() -> Self {
+        Self {
+            body: DEFAULT_MAX_REPLAY_BODY,
+            response: DEFAULT_MAX_REPLAY_RESPONSE,
+        }
+    }
+}
+
 pub const MAX_REPLAY_HEADERS: usize = 200;
 pub const REPLAY_NONCE_HEADER: &str = "X-Kage-Replay-Nonce";
 
@@ -695,6 +718,7 @@ impl Traffic {
         req: ReplayRequest,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ReplayResult, ReplayError> {
+        let limits = self.replay_limits();
         let method = req.method.trim();
         if method.is_empty() || method.eq_ignore_ascii_case("CONNECT") {
             return Err(InvalidReplay::MissingMethod.into());
@@ -723,9 +747,10 @@ impl Traffic {
         if target.authority().is_some_and(|a| a.as_str().contains('@')) {
             return Err(InvalidReplay::UserInfo.into());
         }
-        if req.body.len() > MAX_REPLAY_BODY {
+        if req.body.len() > limits.body {
             return Err(ReplayError::BodyTooLarge {
                 len: req.body.len(),
+                limit: limits.body,
             });
         }
         if req.headers.len() > MAX_REPLAY_HEADERS {
@@ -841,9 +866,9 @@ impl Traffic {
             .headers()
             .contains_key(reqwest::header::CONTENT_ENCODING);
         let wire_cap = if compressed {
-            MAX_REPLAY_RESPONSE.saturating_mul(4)
+            limits.response.saturating_mul(4)
         } else {
-            MAX_REPLAY_RESPONSE
+            limits.response
         };
         let read = until(deadline, async {
             let mut data = Vec::new();
@@ -891,18 +916,23 @@ impl Traffic {
             .iter()
             .map(|h| (h.name.clone(), h.value.clone()))
             .collect();
-        let (data, dec_trunc, _) = decode_replay_body(resp.status().as_u16(), &pairs, data);
+        let (data, dec_trunc, _) =
+            decode_replay_body(resp.status().as_u16(), &pairs, data, limits.response);
         truncated |= dec_trunc;
         let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         // Drop any unconsumed nonce (e.g. host entered passthrough mid-flight) so its sender
         // closes immediately instead of stalling until `REPLAY_RECORD_TIMEOUT`.
         drop(_nonce_guard);
+        let status = resp.status();
+        let version = resp.version();
+        // A body cut at the cap still streams through the proxy, which records the exchange only
+        // once that stream ends: drop it before waiting for the record.
+        drop(resp);
         let exchange_id = self.recorded_replay_id(replay_rx).await;
         let recorded = !exchange_id.is_empty();
-        let status = resp.status();
         let raw = format!(
             "{:?} {} {}\n{}\n{}",
-            resp.version(),
+            version,
             status.as_str(),
             status.canonical_reason().unwrap_or_default(),
             hdr_lines,
@@ -918,7 +948,7 @@ impl Traffic {
             body: data,
             exchange_id,
             mode_used: ReplayMode::Proxy,
-            http_version: if resp.version() == reqwest::Version::HTTP_2 {
+            http_version: if version == reqwest::Version::HTTP_2 {
                 ReplayHttp::Http2
             } else {
                 ReplayHttp::Http1
@@ -1224,6 +1254,7 @@ impl Traffic {
         fp: Option<StoredClientFp>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ReplayResult, ReplayError> {
+        let limits = self.replay_limits();
         let target: Uri = req
             .url
             .trim()
@@ -1240,7 +1271,7 @@ impl Traffic {
         if target.authority().is_some_and(|a| a.as_str().contains('@')) {
             return Err(InvalidReplay::UserInfo.into());
         }
-        let wire = build_wire_request(&req, &target, &authority)?;
+        let wire = build_wire_request(&req, &target, &authority, limits.body)?;
         if let Some(check) = &req.wire_check {
             check(&scheme, &authority, &wire.bytes)
                 .map_err(|reason| ReplayError::Blocked { reason })?;
@@ -1312,6 +1343,7 @@ impl Traffic {
                         body,
                         &policy,
                         remaining(),
+                        limits.response,
                     )
                     .await
                     .map_err(|e| fail(ReplayFailure::Wire(e)))?;
@@ -1337,10 +1369,9 @@ impl Traffic {
                     )
                     .await
                     .map_err(wire_fail)?;
-                    let r =
-                        kage_wire::send_h3(conn, &fields, body, remaining(), MAX_REPLAY_RESPONSE)
-                            .await
-                            .map_err(wire_fail)?;
+                    let r = kage_wire::send_h3(conn, &fields, body, remaining(), limits.response)
+                        .await
+                        .map_err(wire_fail)?;
                     (
                         DirectOutcome::multiplexed(
                             ReplayHttp::Http3,
@@ -1422,11 +1453,11 @@ impl Traffic {
                 normalize_multiplexed_fields(&mut fields);
             }
             let (status, headers, data, truncated, decoded) = match &fp {
-                Some(fp) => fp_h2_send(io, fp, &fields, body, remaining())
+                Some(fp) => fp_h2_send(io, fp, &fields, body, remaining(), limits.response)
                     .await
                     .map_err(|e| fail(ReplayFailure::Wire(e)))?,
                 None => {
-                    let r = kage_wire::send_h2(io, &fields, body, remaining(), MAX_REPLAY_RESPONSE)
+                    let r = kage_wire::send_h2(io, &fields, body, remaining(), limits.response)
                         .await
                         .map_err(wire_fail)?;
                     (r.status, r.headers, r.body, r.truncated, r.decoded)
@@ -1435,15 +1466,9 @@ impl Traffic {
             DirectOutcome::multiplexed(ReplayHttp::Http2, status, headers, data, truncated, decoded)
         } else {
             let head_request = wire.method.eq_ignore_ascii_case("HEAD");
-            let r = kage_wire::send_h1(
-                io,
-                &wire.bytes,
-                head_request,
-                remaining(),
-                MAX_REPLAY_RESPONSE,
-            )
-            .await
-            .map_err(wire_fail)?;
+            let r = kage_wire::send_h1(io, &wire.bytes, head_request, remaining(), limits.response)
+                .await
+                .map_err(wire_fail)?;
             DirectOutcome {
                 status: r.status,
                 headers: r.headers,
@@ -1621,13 +1646,17 @@ fn build_wire_request(
     req: &ReplayRequest,
     target: &Uri,
     authority: &str,
+    max_body: usize,
 ) -> Result<WireRequest, ReplayError> {
     let raw_err = |reason: &str| InvalidReplay::RawRequest {
         reason: reason.to_owned(),
     };
     if let Some(raw) = &req.raw {
-        if raw.len() > MAX_REPLAY_BODY + 64 * 1024 {
-            return Err(ReplayError::BodyTooLarge { len: raw.len() });
+        if raw.len() > max_body + 64 * 1024 {
+            return Err(ReplayError::BodyTooLarge {
+                len: raw.len(),
+                limit: max_body,
+            });
         }
         let (start, _, head_end) = kage_wire::http1::split_message(raw)
             .ok_or_else(|| raw_err("no blank line ends the request head"))?;
@@ -1655,9 +1684,10 @@ fn build_wire_request(
         }
         .into());
     }
-    if req.body.len() > MAX_REPLAY_BODY {
+    if req.body.len() > max_body {
         return Err(ReplayError::BodyTooLarge {
             len: req.body.len(),
+            limit: max_body,
         });
     }
     if req.headers.len() > MAX_REPLAY_HEADERS {
@@ -1766,6 +1796,7 @@ async fn fp_h3_send(
     body: &[u8],
     policy: &kage_engine::UpstreamTlsPolicy,
     timeout: Duration,
+    max_response: usize,
 ) -> Result<(H2Outcome, String), String> {
     let req = fields_request(fields, body)?;
     let (parts, data, truncated, ja4) = kage_engine::fingerprinted_h3_send(
@@ -1774,13 +1805,13 @@ async fn fp_h3_send(
         host,
         target,
         req,
-        MAX_REPLAY_RESPONSE,
+        max_response,
         policy,
         timeout,
     )
     .await
     .map_err(|e| e.to_string())?;
-    Ok((decode_parts(&parts, data, truncated), ja4))
+    Ok((decode_parts(&parts, data, truncated, max_response), ja4))
 }
 
 #[cfg(not(feature = "browser-fingerprint"))]
@@ -1794,6 +1825,7 @@ async fn fp_h3_send(
     _body: &[u8],
     _policy: &kage_engine::UpstreamTlsPolicy,
     _timeout: Duration,
+    _max_response: usize,
 ) -> Result<(H2Outcome, String), String> {
     match *fp {}
 }
@@ -1838,28 +1870,33 @@ fn fields_request(
 }
 
 /// `data` with a single gzip/deflate/br/zstd `Content-Encoding` undone, capped at
-/// [`MAX_REPLAY_RESPONSE`] either way (a body read under the larger compressed-wire cap that
+/// `max` either way (a body read under the larger compressed-wire cap that
 /// did not decode is cut too), whether the cap cut it, and whether a coding was removed.
 fn decode_replay_body(
     status: u16,
     headers: &[(String, String)],
     data: Vec<u8>,
+    max: usize,
 ) -> (Vec<u8>, bool, bool) {
     let mut head = format!("HTTP/1.1 {status}\r\n").into_bytes();
     for (n, v) in headers {
         head.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
     }
     head.extend_from_slice(b"\r\n");
-    let (mut body, dec_trunc, decoded) =
-        kage_wire::http1::decode_body_checked(&head, data, MAX_REPLAY_RESPONSE);
-    let cut = body.len() > MAX_REPLAY_RESPONSE;
-    body.truncate(MAX_REPLAY_RESPONSE);
+    let (mut body, dec_trunc, decoded) = kage_wire::http1::decode_body_checked(&head, data, max);
+    let cut = body.len() > max;
+    body.truncate(max);
     (body, dec_trunc || cut, decoded)
 }
 
 /// Status, fields and decoded body of a fingerprinted multiplexed response.
 #[cfg(feature = "browser-fingerprint")]
-fn decode_parts(parts: &http::response::Parts, data: Vec<u8>, mut truncated: bool) -> H2Outcome {
+fn decode_parts(
+    parts: &http::response::Parts,
+    data: Vec<u8>,
+    mut truncated: bool,
+    max: usize,
+) -> H2Outcome {
     let headers: Vec<(String, String)> = parts
         .headers
         .iter()
@@ -1870,7 +1907,7 @@ fn decode_parts(parts: &http::response::Parts, data: Vec<u8>, mut truncated: boo
             )
         })
         .collect();
-    let (data, dec_trunc, decoded) = decode_replay_body(parts.status.as_u16(), &headers, data);
+    let (data, dec_trunc, decoded) = decode_replay_body(parts.status.as_u16(), &headers, data, max);
     truncated |= dec_trunc;
     (parts.status.as_u16(), headers, data, truncated, decoded)
 }
@@ -1971,16 +2008,17 @@ async fn fp_h2_send(
     fields: &[(Vec<u8>, Vec<u8>)],
     body: &[u8],
     timeout: Duration,
+    max_response: usize,
 ) -> Result<H2Outcome, String> {
     let req = fields_request(fields, body)?;
     let (parts, data, truncated) = tokio::time::timeout(
         timeout,
-        kage_engine::fingerprinted_h2_send(io, fp, req, MAX_REPLAY_RESPONSE),
+        kage_engine::fingerprinted_h2_send(io, fp, req, max_response),
     )
     .await
     .map_err(|_| "context deadline exceeded".to_owned())?
     .map_err(|e| e.to_string())?;
-    Ok(decode_parts(&parts, data, truncated))
+    Ok(decode_parts(&parts, data, truncated, max_response))
 }
 
 #[cfg(not(feature = "browser-fingerprint"))]
@@ -1990,6 +2028,7 @@ async fn fp_h2_send(
     _fields: &[(Vec<u8>, Vec<u8>)],
     _body: &[u8],
     _timeout: Duration,
+    _max_response: usize,
 ) -> Result<H2Outcome, String> {
     match *fp {}
 }
@@ -2002,10 +2041,14 @@ mod tests {
     fn an_undecoded_body_read_under_the_compressed_cap_is_cut_to_the_replay_cap() {
         for coding in ["identity", "x-unknown", "gzip"] {
             let headers = vec![("Content-Encoding".to_owned(), coding.to_owned())];
-            let (body, truncated, _) =
-                decode_replay_body(200, &headers, vec![b'a'; MAX_REPLAY_RESPONSE * 3]);
+            let (body, truncated, _) = decode_replay_body(
+                200,
+                &headers,
+                vec![b'a'; DEFAULT_MAX_REPLAY_RESPONSE * 3],
+                DEFAULT_MAX_REPLAY_RESPONSE,
+            );
             assert!(
-                body.len() <= MAX_REPLAY_RESPONSE,
+                body.len() <= DEFAULT_MAX_REPLAY_RESPONSE,
                 "{coding}: {}",
                 body.len()
             );

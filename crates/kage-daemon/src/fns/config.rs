@@ -97,6 +97,10 @@ fn change(d: &Daemon, layer: Layer, key: &str, edit: Edit) -> Result<(), CallErr
         d.traffic
             .set_capture(d.config.get().proxy.capture.unwrap_or(true));
     }
+    if key.starts_with("repeater.") {
+        d.traffic
+            .set_replay_limits(crate::config::replay_limits(&d.config.get()));
+    }
     Ok(())
 }
 

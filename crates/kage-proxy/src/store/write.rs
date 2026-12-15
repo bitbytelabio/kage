@@ -1,9 +1,12 @@
 //! Recording path: the write lock, exchange inserts and body spilling into the blob store.
 
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 
-use kage_engine::{Flow, uri_hostname};
+use kage_engine::{Flow, Headers, uri_hostname};
 use kage_query::url::template_path;
 use kage_rewrite::{self as rewrite, TraceLine};
 use rusqlite::params;
@@ -13,8 +16,8 @@ use tracing::error;
 use super::perms::{create_dir_0700, enforce_mode_0600, enforce_mode_0700};
 use super::schema::{BLOB_PREVIEW, MAX_INDEX_BODY, MAX_INLINE_BODY};
 use super::views::{
-    RequestView, ResponseView, binary_tag, clip_bytes, flow_request_view, flow_response_view,
-    header_lines, is_binary_body, opt_nonempty, request_head, truncate_utf8,
+    RequestView, ResponseView, binary_tag, binary_tag_sized, clip_bytes, header_lines,
+    is_binary_body, opt_nonempty, request_head, truncate_utf8,
 };
 use super::{Traffic, unix_now};
 use crate::encoding::index_body;
@@ -41,6 +44,8 @@ pub(crate) struct RecordMeta {
     pub proto: String,
     /// Address of the upstream server the request went to; empty when unknown.
     pub ip: String,
+    /// Start and phase durations of a proxied exchange (HAR `timings`).
+    pub timing: RecordTiming,
 }
 
 impl Default for RecordMeta {
@@ -54,8 +59,56 @@ impl Default for RecordMeta {
             annotation: Default::default(),
             proto: String::new(),
             ip: String::new(),
+            timing: RecordTiming::default(),
         }
     }
+}
+
+/// When an exchange started (ms since the Unix epoch, 0: unknown) and how long the proxy spent
+/// before sending upstream, waiting for the response head and receiving its body (µs, -1:
+/// unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordTiming {
+    pub started_ms: i64,
+    pub blocked_us: i64,
+    pub wait_us: i64,
+    pub receive_us: i64,
+}
+
+impl Default for RecordTiming {
+    fn default() -> Self {
+        Self {
+            started_ms: 0,
+            blocked_us: -1,
+            wait_us: -1,
+            receive_us: -1,
+        }
+    }
+}
+
+impl RecordTiming {
+    /// The timings the engine measured for `flow` (`receive_us` -1 while a body streams).
+    pub(crate) fn from_flow(flow: &Flow) -> Self {
+        let t = &flow.timings;
+        let span = |a: Option<std::time::Instant>, b: Option<std::time::Instant>| match (a, b) {
+            (Some(a), Some(b)) => micros(b.saturating_duration_since(a)),
+            _ => -1,
+        };
+        Self {
+            started_ms: flow
+                .start_time
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+            blocked_us: span(Some(t.start), t.upstream_start),
+            wait_us: span(t.upstream_start, t.response_headers),
+            receive_us: span(t.response_headers, t.response_done),
+        }
+    }
+}
+
+/// `d` in whole microseconds, saturating.
+pub(crate) fn micros(d: std::time::Duration) -> i64 {
+    i64::try_from(d.as_micros()).unwrap_or(i64::MAX)
 }
 
 /// A client fingerprint row of `client_fingerprints`.
@@ -98,6 +151,40 @@ pub(crate) struct StoredBody {
     pub inline: Option<Vec<u8>>,
     pub hash: String,
     pub index: String,
+}
+
+/// A temp file that is removed on drop unless it was renamed away first.
+#[derive(Debug)]
+pub(crate) struct SpoolTmp(pub PathBuf);
+
+impl Drop for SpoolTmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A body teed to disk while it streamed (`capture::spool`).
+#[derive(Debug)]
+pub(crate) struct SpooledBody {
+    /// Whole body inline (len <= `MAX_INLINE_BODY`) or the preview; `hash` set when `blob`
+    /// holds the body.
+    pub stored: StoredBody,
+    /// zstd blob of the whole body under `_blobs/spool`, moved into the blob store when
+    /// recorded.
+    pub blob: Option<SpoolTmp>,
+    /// Bytes seen on the wire.
+    pub len: i64,
+}
+
+impl SpooledBody {
+    /// A body of `len` bytes of which nothing was kept.
+    pub(crate) fn lost(len: u64) -> Self {
+        Self {
+            stored: StoredBody::default(),
+            blob: None,
+            len: i64::try_from(len).unwrap_or(i64::MAX),
+        }
+    }
 }
 
 /// Send-safe write lock (`Send` guard so `HostDeleteStage` can be held across `.await` points
@@ -152,18 +239,6 @@ impl Traffic {
         format!("{now_unix}-{n:08x}")
     }
 
-    pub(crate) fn record(&self, flow: &Flow, meta: RecordMeta) {
-        let Some(resp) = &flow.response else {
-            return;
-        };
-        self.record_views(
-            flow_request_view(&flow.request),
-            flow_response_view(resp),
-            &[],
-            meta,
-        );
-    }
-
     /// Queues a proxied exchange for the writer thread (write-behind); readers see it after
     /// [`Traffic::flush`].
     pub(crate) fn record_views(
@@ -173,12 +248,47 @@ impl Traffic {
         lines: &[TraceLine],
         meta: RecordMeta,
     ) {
+        self.enqueue_record(rq, rs, lines, meta, None, None);
+    }
+
+    /// [`Traffic::record_views`] of an exchange with a streamed side: that side's body was
+    /// teed to disk (`capture::spool`) and `rq.body` / `rs.body` stay empty.
+    pub(crate) fn record_spooled(
+        &self,
+        rq: RequestView,
+        rs: ResponseView,
+        lines: &[TraceLine],
+        meta: RecordMeta,
+        req: Option<SpooledBody>,
+        resp: Option<SpooledBody>,
+    ) {
+        self.enqueue_record(rq, rs, lines, meta, req, resp);
+    }
+
+    fn enqueue_record(
+        &self,
+        rq: RequestView,
+        rs: ResponseView,
+        lines: &[TraceLine],
+        meta: RecordMeta,
+        req_spool: Option<SpooledBody>,
+        resp_spool: Option<SpooledBody>,
+    ) {
+        // Dropping the spools removes their temp files.
         if meta.origin == crate::origin::PROXY && !self.capture_on() {
             return;
         }
         // Decoded on the hook thread so the single writer does not decompress.
-        let req_index = index_body(&rq.header, &rq.body);
-        let resp_index = index_body(&rs.header, &rs.body);
+        let req_index = if req_spool.is_none() {
+            index_body(&rq.header, &rq.body)
+        } else {
+            None
+        };
+        let resp_index = if resp_spool.is_none() {
+            index_body(&rs.header, &rs.body)
+        } else {
+            None
+        };
         let ts = unix_now();
         let id = self.new_exchange_id(ts);
         let job = WriteJob {
@@ -190,6 +300,8 @@ impl Traffic {
             meta,
             req_index,
             resp_index,
+            req_spool,
+            resp_spool,
         };
         if let Some(job) = self.writer.enqueue(job) {
             self.write_batch(vec![job]);
@@ -291,8 +403,17 @@ impl Traffic {
         let req_head = request_head(rq, &uri);
         let resp_head = format!("HTTP {}\n{}", rs.status, header_lines(&rs.header));
 
-        let mut req_b = self.spill(&rq.body, &rq.header.get("Content-Type"));
-        let mut resp_b = self.spill(&rs.body, &ct);
+        let (mut req_b, req_len) = match &job.req_spool {
+            Some(s) => (self.adopt_spool(s), s.len),
+            None => (
+                self.spill(&rq.body, &rq.header.get("Content-Type")),
+                rq.body.len() as i64,
+            ),
+        };
+        let (mut resp_b, resp_len) = match &job.resp_spool {
+            Some(s) => (self.adopt_spool(s), s.len),
+            None => (self.spill(&rs.body, &ct), rs.body.len() as i64),
+        };
         if let Some(idx) = &job.req_index {
             req_b.index.clone_from(idx);
         }
@@ -319,14 +440,18 @@ impl Traffic {
                 raw_url,
                 rs.status,
                 ct,
-                rq.body.len() as i64,
-                rs.body.len() as i64,
+                req_len,
+                resp_len,
                 meta.origin,
                 meta.tag,
                 meta.parent_id,
                 meta.fp.as_ref().map_or("", |f| f.id.as_str()),
                 proto,
-                meta.ip
+                meta.ip,
+                meta.timing.started_ms,
+                meta.timing.blocked_us,
+                meta.timing.wait_us,
+                meta.timing.receive_us
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;
@@ -401,7 +526,7 @@ impl Traffic {
             url_template: tmpl,
             status: rs.status,
             content_type: ct,
-            resp_len: rs.body.len() as i64,
+            resp_len,
             rewritten: job
                 .lines
                 .iter()
@@ -462,7 +587,11 @@ impl Traffic {
                 meta.parent_id,
                 meta.fp.as_ref().map_or("", |f| f.id.as_str()),
                 proto,
-                meta.ip
+                meta.ip,
+                meta.timing.started_ms,
+                meta.timing.blocked_us,
+                meta.timing.wait_us,
+                meta.timing.receive_us
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;
@@ -585,6 +714,97 @@ impl Traffic {
     pub(crate) fn spill_trace(&self, lines: &[TraceLine]) -> Vec<StoredBody> {
         lines.iter().map(|l| self.spill(&l.after, "")).collect()
     }
+
+    /// Turns the raw spool file `raw` (`len` bytes hashing to `hash`) into what
+    /// [`Traffic::record_spooled`] stores: the body inline when small, else its preview and a
+    /// zstd blob beside `raw`. Blocking, without the write lock.
+    pub(crate) fn prepare_spool(
+        &self,
+        raw: &Path,
+        len: u64,
+        hash: String,
+        header: &Headers,
+    ) -> io::Result<SpooledBody> {
+        if len == 0 {
+            return Ok(SpooledBody::lost(0));
+        }
+        let mut prefix = Vec::new();
+        File::open(raw)?
+            .take(len.min(MAX_INDEX_BODY as u64))
+            .read_to_end(&mut prefix)?;
+        let ct = header.get("Content-Type");
+        let is_text = !is_binary_body(&ct, &prefix);
+        let index = index_body(header, &prefix).unwrap_or_else(|| {
+            if is_text {
+                String::from_utf8_lossy(&prefix).into_owned()
+            } else {
+                String::new()
+            }
+        });
+        let wire_len = i64::try_from(len).unwrap_or(i64::MAX);
+        if len <= MAX_INLINE_BODY as u64 {
+            return Ok(SpooledBody {
+                stored: StoredBody {
+                    inline: Some(prefix),
+                    hash: String::new(),
+                    index,
+                },
+                blob: None,
+                len: wire_len,
+            });
+        }
+        let tmp = SpoolTmp(raw.with_extension("zst.tmp"));
+        crate::listener::raw_tcp::encode_blob(&mut File::open(raw)?, len, &tmp.0)?;
+        let preview = if is_text {
+            truncate_utf8(&prefix, BLOB_PREVIEW).into_bytes()
+        } else {
+            binary_tag_sized(&ct, &prefix, len).into_bytes()
+        };
+        Ok(SpooledBody {
+            stored: StoredBody {
+                inline: Some(preview),
+                hash,
+                index,
+            },
+            blob: Some(tmp),
+            len: wire_len,
+        })
+    }
+
+    /// Moves a prepared spool blob into the blob store (under the write lock, so blob GC never
+    /// sees it unreferenced); the body without its blob when that fails.
+    fn adopt_spool(&self, s: &SpooledBody) -> StoredBody {
+        let hash = &s.stored.hash;
+        let Some(tmp) = s.blob.as_ref().filter(|_| !hash.is_empty()) else {
+            return s.stored.clone();
+        };
+        let unstored = || StoredBody {
+            inline: s.stored.inline.clone(),
+            hash: String::new(),
+            index: s.stored.index.clone(),
+        };
+        let blob_dir = self.dir.join("_blobs").join("sha256").join(&hash[..2]);
+        if let Err(err) = create_dir_0700(&blob_dir) {
+            error!(err = %err, "[traffic] failed to create blob directory");
+            return unstored();
+        }
+        let _ = enforce_mode_0700(&blob_dir);
+        let blob_path = crate::listener::raw_tcp::blob_file(&blob_dir, hash);
+        // Already stored: the temp goes when the spool drops.
+        if !crate::listener::raw_tcp::blob_stored(&blob_dir, hash)
+            && let Err(err) = std::fs::rename(&tmp.0, &blob_path)
+            && !blob_path.exists()
+        {
+            error!(hash = %hash, err = %err, "[traffic] failed to store spooled blob");
+            return unstored();
+        }
+        if blob_path.exists()
+            && let Err(err) = enforce_mode_0600(&blob_path)
+        {
+            error!(hash = %hash, err = %err, "[traffic] failed to restrict blob");
+        }
+        s.stored.clone()
+    }
 }
 
 /// Inserts (or replaces) one `exchanges` row with its provenance columns.
@@ -604,7 +824,7 @@ pub(crate) fn head_proto(head: &str) -> &str {
         .unwrap_or("")
 }
 
-pub(crate) const INSERT_EXCHANGE_SQL: &str = "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,fp_id,proto,ip)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?)";
+pub(crate) const INSERT_EXCHANGE_SQL: &str = "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,fp_id,proto,ip,started_ms,blocked_us,wait_us,receive_us)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?)";
 
 /// Cleans dependent rows if an `id` already exists in `exchanges` before `INSERT OR REPLACE`.
 pub(crate) fn clear_replaced_exchange(

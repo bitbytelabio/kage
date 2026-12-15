@@ -1167,6 +1167,8 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     crate::fns::icpt::install_hooks(&d);
     d.traffic
         .set_capture(d.config.get().proxy.capture.unwrap_or(true));
+    d.traffic
+        .set_replay_limits(crate::config::replay_limits(&d.config.get()));
     if let Err(e) = crate::fns::net::apply(&d) {
         warn!(
             "[kaged] network settings in kage.toml not applied: {}",
@@ -1273,8 +1275,8 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         ))
         .add_service(
             kage_rpc::v1::kage_server::KageServer::new(svc)
-                .max_decoding_message_size(64 << 20)
-                .max_encoding_message_size(64 << 20),
+                .max_decoding_message_size(kage_rpc::MAX_MESSAGE)
+                .max_encoding_message_size(kage_rpc::MAX_MESSAGE),
         )
         .serve_with_incoming_shutdown(incoming, shutdown.clone().cancelled_owned());
     tokio::pin!(res);

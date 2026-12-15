@@ -69,10 +69,14 @@ impl Traffic {
             status: i32,
             content_type: String,
             legacy_path: String,
+            started_ms: i64,
+            blocked_us: i64,
+            wait_us: i64,
+            receive_us: i64,
         }
 
         let sel = format!(
-            "SELECT id,ts,host,method,url,status,content_type,path FROM exchanges{where_clause} ORDER BY ts ASC, id ASC LIMIT ?"
+            "SELECT id,ts,host,method,url,status,content_type,path,started_ms,blocked_us,wait_us,receive_us FROM exchanges{where_clause} ORDER BY ts ASC, id ASC LIMIT ?"
         );
         let mut qargs = args;
         qargs.push(Box::new((opts.max_entries + 1) as i64));
@@ -91,6 +95,10 @@ impl Traffic {
                     status: r.get(5)?,
                     content_type: row_string(r, 6)?,
                     legacy_path: row_string(r, 7)?,
+                    started_ms: r.get(8)?,
+                    blocked_us: r.get(9)?,
+                    wait_us: r.get(10)?,
+                    receive_us: r.get(11)?,
                 });
             }
             Ok(list)
@@ -199,22 +207,33 @@ impl Traffic {
                 body_size: i32::try_from(resp_bytes.len()).unwrap_or(i32::MAX),
             };
 
-            let started = OffsetDateTime::from_unix_timestamp(r.ts)
-                .unwrap_or(OffsetDateTime::UNIX_EPOCH)
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
+            let started = if r.started_ms > 0 {
+                OffsetDateTime::from_unix_timestamp_nanos(i128::from(r.started_ms) * 1_000_000)
+            } else {
+                OffsetDateTime::from_unix_timestamp(r.ts)
+            }
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
 
+            let ms = |us: i64| if us < 0 { -1.0 } else { us as f64 / 1000.0 };
+            // HAR 1.2 requires send, wait and receive >= 0: unmeasured (legacy) rows export 0.
+            let timings = HarTimings {
+                blocked: ms(r.blocked_us),
+                dns: -1.0,
+                connect: -1.0,
+                ssl: -1.0,
+                send: 0.0,
+                wait: ms(r.wait_us).max(0.0),
+                receive: ms(r.receive_us).max(0.0),
+            };
             let entry = HarEntry {
                 started_date_time: started,
-                time: 0.0,
+                time: timings.blocked.max(0.0) + timings.send + timings.wait + timings.receive,
                 request: har_req,
                 response: har_resp,
                 cache: HarCache {},
-                timings: HarTimings {
-                    send: -1.0,
-                    wait: -1.0,
-                    receive: -1.0,
-                },
+                timings,
                 fujin_exchange_id: r.id,
             };
 

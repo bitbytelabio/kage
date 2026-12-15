@@ -1276,7 +1276,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?rev=8879c026b548c25441f83ff58b39d7e22ba1b5b1#8879c026b548c25441f83ff58b39d7e22ba1b5b1"
+source = "git+https://github.com/0x676e67/btls?rev=7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1#7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1"
 dependencies = [
  "bitflags 2.13.2",
  "btls-sys",
@@ -1288,7 +1288,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?rev=8879c026b548c25441f83ff58b39d7e22ba1b5b1#8879c026b548c25441f83ff58b39d7e22ba1b5b1"
+source = "git+https://github.com/0x676e67/btls?rev=7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1#7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1"
 dependencies = [
  "bindgen",
  "cmake",
@@ -11282,7 +11282,7 @@ dependencies = [
 [[package]]
 name = "tokio-btls"
 version = "0.5.6"
-source = "git+https://github.com/0x676e67/btls?rev=8879c026b548c25441f83ff58b39d7e22ba1b5b1#8879c026b548c25441f83ff58b39d7e22ba1b5b1"
+source = "git+https://github.com/0x676e67/btls?rev=7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1#7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1"
 dependencies = [
  "btls",
  "btls-sys",

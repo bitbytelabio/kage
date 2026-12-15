@@ -476,8 +476,8 @@ impl Traffic {
                     row_string(r, 3)?,
                     row_bytes(r, 4)?,
                     row_opt_string(r, 5)?,
-                    r.get::<_, i32>(6)?,
-                    r.get::<_, i32>(7)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             },
         );

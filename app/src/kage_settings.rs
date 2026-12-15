@@ -308,7 +308,7 @@ pub(super) fn parse_list(key: &str, text: &str) -> Result<Value, String> {
 }
 
 /// Text keys of the Kage pages, with their placeholders.
-pub(super) const TEXT_KEYS: [(&str, &str); 15] = [
+pub(super) const TEXT_KEYS: [(&str, &str); 17] = [
     ("proxy.listen", "127.0.0.1:8080"),
     (
         "net.upstream",
@@ -330,6 +330,8 @@ pub(super) const TEXT_KEYS: [(&str, &str); 15] = [
         "0 (off): minutes between automatic backups",
     ),
     ("backup.keep", "10"),
+    ("repeater.max_request_mib", "64"),
+    ("repeater.max_response_mib", "32"),
 ];
 
 /// Keys the daemon keeps in the global file only and never shows (`config.show` → "********"):
@@ -984,6 +986,18 @@ mod view {
                             "pacer.rps",
                             "Requests per second",
                             caption("Per host; 0 = unpaced. Repeater, jobs and checks."),
+                            cx,
+                        ),
+                        self.text_row(
+                            "repeater.max_request_mib",
+                            "Repeater request cap (MiB)",
+                            caption("Largest request body Repeater sends; 1–512."),
+                            cx,
+                        ),
+                        self.text_row(
+                            "repeater.max_response_mib",
+                            "Repeater response cap (MiB)",
+                            caption("Larger response bodies are cut and marked truncated; 1–512."),
                             cx,
                         ),
                         self.list_row(

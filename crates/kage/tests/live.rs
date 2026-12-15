@@ -723,6 +723,7 @@ fn har_spec_and_snippets_through_the_registry() {
             .unwrap()
             .contains("/v1/items")
     );
+    assert!(doc["log"]["entries"][0]["time"].as_f64().unwrap() > 0.0);
 
     let spec = p.root.join("proj/api.json");
     std::fs::write(

@@ -250,6 +250,22 @@ fn ensure_exchanges_meta_columns(conn: &PooledConn) -> Result<(), DbError> {
             "ip",
             "ALTER TABLE exchanges ADD COLUMN ip TEXT NOT NULL DEFAULT ''",
         ),
+        (
+            "started_ms",
+            "ALTER TABLE exchanges ADD COLUMN started_ms INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "blocked_us",
+            "ALTER TABLE exchanges ADD COLUMN blocked_us INTEGER NOT NULL DEFAULT -1",
+        ),
+        (
+            "wait_us",
+            "ALTER TABLE exchanges ADD COLUMN wait_us INTEGER NOT NULL DEFAULT -1",
+        ),
+        (
+            "receive_us",
+            "ALTER TABLE exchanges ADD COLUMN receive_us INTEGER NOT NULL DEFAULT -1",
+        ),
     ] {
         if !existing.contains(name) {
             conn.exec_batch(ddl)?;

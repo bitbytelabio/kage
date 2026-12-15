@@ -12,7 +12,7 @@ use tracing::warn;
 
 use super::Traffic;
 use super::views::{RequestView, ResponseView};
-use super::write::RecordMeta;
+use super::write::{RecordMeta, SpooledBody};
 
 /// Queued exchanges before `record_views` blocks the hook thread (backpressure).
 const QUEUE_CAPACITY: usize = 4096;
@@ -34,6 +34,10 @@ pub(crate) struct WriteJob {
     pub req_index: Option<String>,
     /// Decoded response body text for the full-text index, when it was encoded.
     pub resp_index: Option<String>,
+    /// The request body teed to disk while it streamed (`rq.body` is then empty).
+    pub req_spool: Option<SpooledBody>,
+    /// The response body teed to disk while it streamed (`rs.body` is then empty).
+    pub resp_spool: Option<SpooledBody>,
 }
 
 pub(crate) struct WriteQueue {
