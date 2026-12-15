@@ -196,7 +196,7 @@ impl Crawl {
                     next.set_fragment(None);
                     found.push(next);
                 }
-                let body = String::from_utf8_lossy(&r.body[..r.body.len().min(MAX_PARSE)]);
+                let body = kage_charset::decode(&ct, &r.body[..r.body.len().min(MAX_PARSE)]);
                 found.extend(links(u, &ct, &body));
                 let posts = if self.lim.submit_forms {
                     post_forms(u, &ct, &body)

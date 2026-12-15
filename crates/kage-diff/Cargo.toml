@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Response similarity for replay comparison and authorization checks: masked JSON paths, token shingles"
 
 [dependencies]
+kage-charset = { workspace = true }
 kage-mime = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

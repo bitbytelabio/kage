@@ -203,15 +203,8 @@ pub(super) fn build_outgoing_request(
     }
 
     // Collect hop-by-hop headers nominated in `Connection: ...` per RFC 9110 §7.6.1.
-    let mut nominated_hop: Vec<String> = Vec::new();
-    for raw_conn in req.header.values("Connection") {
-        let s = String::from_utf8_lossy(raw_conn);
-        for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            if !tok.eq_ignore_ascii_case("close") && !tok.eq_ignore_ascii_case("keep-alive") {
-                nominated_hop.push(tok.to_ascii_lowercase());
-            }
-        }
-    }
+    let nominated_hop =
+        kage_http::connection_nominated(req.header.values("Connection").iter().map(Vec::as_slice));
 
     // For buffered bodies on POST/PUT/PATCH, ensure Content-Length is set (even if 0); it keeps
     // the client's position when the client sent one. Skip Content-Length on HTTP/1.1 when

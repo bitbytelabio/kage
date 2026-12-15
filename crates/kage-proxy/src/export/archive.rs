@@ -354,6 +354,12 @@ impl Traffic {
         let mut imported = 0i64;
         for item in snapshot.exchanges.unwrap_or_default() {
             let host = item.host.trim().to_ascii_lowercase();
+            // Archives from older versions carry their templates: group with current ones.
+            let url_template = if item.url.is_empty() {
+                item.url_template.clone()
+            } else {
+                kage_query::url::template_path(kage_query::url::path_query(&item.url).0)
+            };
             let n = tx.exec(
                 "INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?)",
                 params![
@@ -361,7 +367,7 @@ impl Traffic {
                     item.ts,
                     host,
                     item.method,
-                    item.url_template,
+                    url_template,
                     item.url,
                     item.status,
                     item.content_type,
@@ -469,12 +475,12 @@ impl Traffic {
             if kage_mime::is_binary(content_type, &data) {
                 return Ok(String::new());
             }
-            return Ok(String::from_utf8_lossy(&data).into_owned());
+            return Ok(kage_charset::decode(content_type, &data).into_owned());
         }
         if inline.is_empty() || kage_mime::is_binary(content_type, inline) {
             return Ok(String::new());
         }
-        Ok(String::from_utf8_lossy(clip_bytes(inline, MAX_INDEX_BODY)).into_owned())
+        Ok(kage_charset::decode(content_type, clip_bytes(inline, MAX_INDEX_BODY)).into_owned())
     }
 }
 

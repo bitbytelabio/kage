@@ -37,6 +37,7 @@ kage-shardx = { path = "crates/kage-shardx" }
 kage-browser = { path = "crates/kage-browser" }
 kage-sys = { path = "crates/kage-sys" }
 kage-mime = { path = "crates/kage-mime" }
+kage-charset = { path = "crates/kage-charset" }
 # Without `store` only the OTP algorithms build (kage-hook uses them).
 kage-vault = { path = "crates/kage-vault", default-features = false }
 
@@ -165,6 +166,10 @@ blake2 = "0.11"
 crc32fast = "1.5"
 html-escape = "0.3"
 encoding_rs = "0.8"
+# Charset guess for unlabeled non-UTF-8 bodies (kage-charset).
+chardetng = "1"
+# Public Suffix List for cookie domains (kage-session).
+psl = "2.1"
 serde_norway = "0.9"
 rhai = { version = "1.27", default-features = false }
 x509-parser = "0.18"

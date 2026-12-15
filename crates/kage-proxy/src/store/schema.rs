@@ -2,10 +2,12 @@
 
 use std::time::Duration;
 
-use tracing::warn;
+use kage_query::url::{path_query, template_path};
+use rusqlite::params;
+use tracing::{info, warn};
 
 use crate::store::fts_queue::FTS_PENDING_SCHEMA;
-use crate::store::sqlite_pool::{DbError, PooledConn, SqlitePool, row_string};
+use crate::store::sqlite_pool::{DbError, PooledConn, SqlitePool, row_opt_string, row_string};
 
 pub(super) const INDEX_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS exchanges (
@@ -170,6 +172,7 @@ pub(super) fn init_index(db: &SqlitePool) -> Result<(bool, bool), DbError> {
     conn.exec_batch(INDEX_SCHEMA)?;
     ensure_exchange_rewrites_hook_columns(&conn)?;
     ensure_exchanges_meta_columns(&conn)?;
+    backfill_url_templates(&conn)?;
     if let Err(err) = conn.exec_batch(FTS_SCHEMA) {
         warn!(err = %err, "[traffic] full-text index unavailable; body search will be disabled");
         conn.exec_batch(super::agent::AGENT_SCHEMA)?;
@@ -180,6 +183,51 @@ pub(super) fn init_index(db: &SqlitePool) -> Result<(bool, bool), DbError> {
     conn.exec_batch(super::agent::AGENT_SCHEMA)?;
     super::agent::ensure_issue_columns(&conn)?;
     Ok((true, inc_vac))
+}
+
+/// Recomputes `exchanges.url_template` with the current [`template_path`] once per index
+/// (`PRAGMA user_version` 0 → 1): older versions folded word routes such as
+/// `/api/v1/organization-memberships` into `{token}`.
+fn backfill_url_templates(conn: &PooledConn) -> Result<(), DbError> {
+    const BATCH: i64 = 5000;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version >= 1 {
+        return Ok(());
+    }
+    let tx = conn.conn_ref().unchecked_transaction()?;
+    let mut changed = 0usize;
+    let mut last = 0i64;
+    loop {
+        let rows: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT rowid,url,url_template FROM exchanges WHERE rowid>? ORDER BY rowid LIMIT ?",
+            )?;
+            stmt.query_map(params![last, BATCH], |r| {
+                Ok((r.get(0)?, row_string(r, 1)?, row_opt_string(r, 2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        let Some(&(tail, _, _)) = rows.last() else {
+            break;
+        };
+        last = tail;
+        let mut update = tx.prepare("UPDATE exchanges SET url_template=? WHERE rowid=?")?;
+        for (rowid, url, old) in &rows {
+            // A row without a URL (no request target) keeps its empty template.
+            if url.is_empty() {
+                continue;
+            }
+            let tmpl = template_path(path_query(url).0);
+            if old.as_deref() != Some(tmpl.as_str()) {
+                update.execute(params![tmpl, rowid])?;
+                changed += 1;
+            }
+        }
+    }
+    tx.execute_batch("PRAGMA user_version=1")?;
+    tx.commit()?;
+    info!("url_template backfill: {changed} exchanges");
+    Ok(())
 }
 
 fn ensure_exchange_rewrites_hook_columns(conn: &PooledConn) -> Result<(), DbError> {

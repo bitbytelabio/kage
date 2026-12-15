@@ -2,7 +2,8 @@
 //! them and `http_insert(msg, id, payload[, raw])` writes a payload into one, encoded for its
 //! place. Every byte outside the replaced span is kept.
 //!
-//! Points, in order: interesting path segments (`path:<n>`), query pairs (`query:<name>`),
+//! Points, in order: identifier path segments (`path:<n>`: numbers, UUIDs, hex, tokens that do
+//! not read as words, as [`kage_query::url::id_placeholder`] tells), query pairs (`query:<name>`),
 //! a few injectable headers (`header:<Name>`), cookies (`cookie:<name>`), then the body:
 //! urlencoded form pairs (`form:<name>`), JSON leaves (`json:<pointer>`), XML element text,
 //! CDATA and attribute values (`xml:<path>`, e.g. `xml:/soap:Envelope/soap:Body/m:Get/m:id`,
@@ -11,14 +12,11 @@
 //! base64 of either, yields nested points (`query:data>b64>json:/user/id`, `query:x>xml:/a/b`,
 //! `query:SAMLRequest>b64>xml:/samlp:AuthnRequest/@ID`), at most two levels deep.
 
-use std::sync::LazyLock;
-
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode, percent_encode};
-use regex::Regex;
 use rhai::{Array, Dynamic, Engine, EvalAltResult, Map};
 
 use kage_wire::bytes::{find, latin1_decode, wire_bytes};
@@ -46,11 +44,6 @@ const HEADER_NAMES: [&str; 5] = [
     "x-forwarded-for",
     "x-forwarded-host",
 ];
-
-/// Path segments worth fuzzing: numbers, hex or UUID-like ids, long tokens.
-static ID_SEGMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(\d+|[0-9a-fA-F-]{16,}|[A-Za-z0-9_-]{20,})$").expect("static regex")
-});
 
 type Fallible<T> = Result<T, Box<EvalAltResult>>;
 
@@ -361,7 +354,7 @@ fn path_points(b: &[u8], start: usize, end: usize, out: &mut Vec<Point>) {
         if i > seg_start {
             n += 1;
             let raw = latin1_decode(&b[seg_start..i]);
-            if ID_SEGMENT.is_match(&raw) {
+            if kage_query::url::id_placeholder(&raw).is_some() {
                 let value = text_of(&percent_decode(&b[seg_start..i]).collect::<Vec<u8>>());
                 out.push(root_point(
                     format!("path:{n}"),
@@ -1430,6 +1423,17 @@ mod tests {
             .find(|p| p.id == "query:q")
             .expect("query point");
         assert_eq!(q.value, "a b");
+    }
+
+    #[test]
+    fn path_points_skip_word_segments() {
+        let msg = "GET /api/account-verification/12345 HTTP/1.1\r\nHost: t\r\n\r\n";
+        let paths: Vec<(String, String)> = points(msg)
+            .into_iter()
+            .filter(|p| p.id.starts_with("path:"))
+            .map(|p| (p.id, p.value))
+            .collect();
+        assert_eq!(paths, [("path:3".to_owned(), "12345".to_owned())]);
     }
 
     #[test]

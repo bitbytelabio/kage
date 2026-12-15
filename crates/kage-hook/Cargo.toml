@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Sandboxed Rhai tamper hooks for captured proxy traffic"
 
 [dependencies]
+kage-charset = { workspace = true }
 aes = { workspace = true }
 aes-gcm = { workspace = true }
 aws-lc-rs = { workspace = true }

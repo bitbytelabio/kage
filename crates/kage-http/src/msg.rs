@@ -256,12 +256,20 @@ pub fn snippet(text: &str, url: &str, kind: Snippet, update_length: bool) -> Str
     }
     let parsed = parse(text);
     let method = parsed.start.split_whitespace().next().unwrap_or("GET");
-    // A Host that names the URL's authority is implied; another one (a virtual host on an IP
-    // target) is kept.
+    // A single Host that names the URL's authority is implied; another one (a virtual host on
+    // an IP target, a duplicate) is part of the request and is kept.
     let authority = origin(url).split_once("://").map_or("", |(_, a)| a);
-    let headers = parsed.headers.iter().filter(|(k, v)| {
+    let mut hosts = parsed
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let host_redundant = matches!(
+        (hosts.next(), hosts.next()),
+        (Some((_, v)), None) if v.eq_ignore_ascii_case(authority)
+    );
+    let headers = parsed.headers.iter().filter(|(k, _)| {
         !k.eq_ignore_ascii_case("content-length")
-            && !(k.eq_ignore_ascii_case("host") && v.eq_ignore_ascii_case(authority))
+            && !(host_redundant && k.eq_ignore_ascii_case("host"))
     });
     let json = |s: &str| serde_json::to_string(s).unwrap_or_default();
     match kind {
@@ -285,8 +293,16 @@ pub fn snippet(text: &str, url: &str, kind: Snippet, update_length: bool) -> Str
         }
         _ => {
             // A dict holds one value per name: repeated headers are joined (cookies with `; `).
+            // `requests` sends one Host: later ones only show in a comment.
             let mut merged: Vec<(&str, String)> = Vec::new();
+            let mut extra_hosts: Vec<&str> = Vec::new();
             for (k, v) in headers {
+                if k.eq_ignore_ascii_case("host")
+                    && merged.iter().any(|(m, _)| m.eq_ignore_ascii_case("host"))
+                {
+                    extra_hosts.push(v);
+                    continue;
+                }
                 match merged.iter_mut().find(|(m, _)| m.eq_ignore_ascii_case(k)) {
                     Some((m, all)) => {
                         all.push_str(if m.eq_ignore_ascii_case("cookie") {
@@ -299,7 +315,16 @@ pub fn snippet(text: &str, url: &str, kind: Snippet, update_length: bool) -> Str
                     None => merged.push((k, v.clone())),
                 }
             }
-            let mut out = String::from("import requests\n\nheaders = {\n");
+            // The note on extra Hosts goes on line 3: Python reads a PEP 263 `coding:` cookie
+            // in a comment on line 1 or 2, so recorded text there could re-encode the script.
+            let mut out = String::from("import requests\n\n");
+            if !extra_hosts.is_empty() {
+                out.push_str(&format!(
+                    "# kage: requests sends one Host header; the request also had: {}\n",
+                    json(&extra_hosts.join(", "))
+                ));
+            }
+            out.push_str("headers = {\n");
             for (k, v) in merged {
                 // requests encodes str values as Latin-1: bytes carry anything wider.
                 let value = if v.chars().any(|c| u32::from(c) > 0xff) {
@@ -1161,6 +1186,44 @@ mod tests {
             "curl -i -s -k -X 'GET' -H 'Host: vhost.test' 'http://10.0.0.1/'",
             "a virtual host differing from the URL is kept"
         );
+    }
+
+    #[test]
+    fn snippet_host_kept_unless_it_repeats_the_url_authority() {
+        let url = "https://target.com/";
+        let req = |hosts: &[&str]| {
+            let mut t = "GET / HTTP/1.1\n".to_owned();
+            for h in hosts {
+                t.push_str(&format!("Host: {h}\n"));
+            }
+            t
+        };
+        let curl = |hosts: &[&str]| snippet(&req(hosts), url, Snippet::Curl, true);
+        let py = |hosts: &[&str]| snippet(&req(hosts), url, Snippet::Python, true);
+
+        let vhost = ["internal.admin.local"];
+        let out = curl(&vhost);
+        assert!(out.contains("-H 'Host: internal.admin.local'"), "{out}");
+        let out = py(&vhost);
+        assert!(out.contains(r#""Host": "internal.admin.local""#), "{out}");
+
+        let same = ["target.com"];
+        let out = curl(&same);
+        assert!(!out.contains("Host"), "{out}");
+        let out = py(&same);
+        assert!(!out.contains("Host"), "{out}");
+
+        let twice = ["target.com", "target.com"];
+        let out = curl(&twice);
+        assert_eq!(out.matches("-H 'Host: target.com'").count(), 2, "{out}");
+        let out = py(&twice);
+        assert!(
+            out.starts_with(
+                "import requests\n\n# kage: requests sends one Host header; the request also had: \"target.com\"\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches(r#""Host": "target.com""#).count(), 1, "{out}");
     }
 
     #[test]

@@ -788,6 +788,38 @@ fn replace_status_line_sets_the_status() {
 }
 
 #[test]
+fn response_body_action_drops_every_body_dependent_header() {
+    let s = one(
+        PHASE_RESPONSE,
+        Matchers::default(),
+        replace(ACTION_REPLACE_BODY, "hi", "bye", true),
+    );
+    let stale = [
+        "Content-Length",
+        "Etag",
+        "Digest",
+        "Content-Digest",
+        "Repr-Digest",
+    ];
+    let mut resp = response(200, "hi");
+    for name in stale {
+        resp.header.insert(name.to_owned(), vec![b"x".to_vec()]);
+    }
+    let res = s.apply(
+        PHASE_RESPONSE,
+        Input {
+            request: request("GET", "http://a.test/", ""),
+            response: resp,
+            ..Input::default()
+        },
+    );
+    assert_eq!(res.response.body, b"bye");
+    for name in stale {
+        assert!(!res.response.header.contains_key(name), "{name} kept");
+    }
+}
+
+#[test]
 fn apply_ws_respects_direction_and_skips_binary() {
     let s = one(
         PHASE_WS_MESSAGE,

@@ -116,7 +116,14 @@ impl Filter {
     }
 }
 
-fn text(b: &[u8]) -> Dynamic {
+/// A body's first [`MAX_DATA_BYTES`] as text in its charset.
+fn text(content_type: &str, b: &[u8]) -> Dynamic {
+    let b = &b[..b.len().min(MAX_DATA_BYTES)];
+    Dynamic::from(kage_charset::decode(content_type, b).into_owned())
+}
+
+/// A WebSocket text payload's first [`MAX_DATA_BYTES`] (UTF-8, RFC 6455).
+fn utf8_text(b: &[u8]) -> Dynamic {
     let b = &b[..b.len().min(MAX_DATA_BYTES)];
     Dynamic::from(String::from_utf8_lossy(b).into_owned())
 }
@@ -165,7 +172,12 @@ fn flow_map(i: &FilterInput<'_>) -> Map {
     put("path", path.into());
     put("query", query.into());
     put("req_headers", Dynamic::from_map(headers(i.req_headers)));
-    put("req_body", text(i.req_body));
+    let req_ct = i
+        .req_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map_or("", |(_, v)| v.as_str());
+    put("req_body", text(req_ct, i.req_body));
     put("status", i.status.into());
     let ct = i
         .resp_headers
@@ -173,13 +185,13 @@ fn flow_map(i: &FilterInput<'_>) -> Map {
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
-    put("content_type", ct.into());
     put("resp_headers", Dynamic::from_map(headers(i.resp_headers)));
-    put("resp_body", text(i.resp_body));
+    put("resp_body", text(&ct, i.resp_body));
+    put("content_type", ct.into());
     let (from_client, binary, payload) = i.ws.unwrap_or((false, false, &[]));
     put("ws_from_client", from_client.into());
     put("ws_binary", binary.into());
-    put("ws_text", text(payload));
+    put("ws_text", utf8_text(payload));
     m
 }
 

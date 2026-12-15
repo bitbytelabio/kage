@@ -3,6 +3,7 @@
 use std::io::{self, Read};
 use std::time::{Duration, Instant};
 
+use kage_http::coding::{Coding, codings, mid_range};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::bytes::find;
@@ -424,7 +425,8 @@ fn wants_close(head: &[u8]) -> bool {
     has(b"close") || (head.starts_with(b"HTTP/1.0") && !has(b"keep-alive"))
 }
 
-/// Removes a single gzip, deflate or br `Content-Encoding` from `body`, keeping it as is on any error.
+/// Undoes the `Content-Encoding` codings (gzip, deflate, br, zstd; stacked ones outermost-first)
+/// of `body`, keeping it as is on any error or for a 206 slice not starting at byte 0.
 pub fn decode_body(head: &[u8], body: Vec<u8>) -> Vec<u8> {
     decode_body_capped(head, body, MAX_RESPONSE).0
 }
@@ -438,32 +440,38 @@ pub fn decode_body_capped(head: &[u8], body: Vec<u8>, cap: usize) -> (Vec<u8>, b
 /// Like [`decode_body_capped`], also saying whether a coding was removed (`false`: `body` is
 /// returned as received, still encoded when the header names a coding).
 pub fn decode_body_checked(head: &[u8], body: Vec<u8>, cap: usize) -> (Vec<u8>, bool, bool) {
-    let mut single_enc: Option<Vec<u8>> = None;
-    for raw in headers_all(head, "content-encoding") {
-        for tok in raw.split(|&b| b == b',') {
-            let tok = tok.trim_ascii();
-            if tok.is_empty() {
-                continue;
-            }
-            if single_enc.is_some() {
-                // Stacked Content-Encoding: leave untouched.
-                return (body, false, false);
-            }
-            single_enc = Some(tok.to_ascii_lowercase());
-        }
-    }
-    let Some(enc) = single_enc else {
+    let Ok(layers) = codings(headers_all(head, "content-encoding")) else {
         return (body, false, false);
     };
-    let decoded = match enc.as_slice() {
-        b"gzip" | b"x-gzip" => read_capped(flate2::read::MultiGzDecoder::new(body.as_slice()), cap),
-        b"deflate" => read_capped(flate2::read::ZlibDecoder::new(body.as_slice()), cap)
-            .or_else(|| read_capped(flate2::read::DeflateDecoder::new(body.as_slice()), cap)),
-        b"br" => read_capped(
-            brotli_decompressor::Decompressor::new(body.as_slice(), 4096),
-            cap,
-        ),
-        b"zstd" => zstd::stream::read::Decoder::with_buffer(body.as_slice())
+    let status = u16::try_from(status_code(head)).unwrap_or(0);
+    if layers.is_empty() || mid_range(status, headers_all(head, "content-range")) {
+        return (body, false, false);
+    }
+    // Content-Encoding lists codings in application order: undo outermost (last) first.
+    let mut out: Option<Vec<u8>> = None;
+    let mut truncated = false;
+    for &layer in layers.as_slice().iter().rev() {
+        let input = out.as_deref().unwrap_or(&body);
+        let Some((decoded, cut)) = decode_layer(layer, input, cap) else {
+            return (body, false, false);
+        };
+        truncated |= cut;
+        out = Some(decoded);
+    }
+    match out {
+        Some(out) => (out, truncated, true),
+        None => (body, false, false),
+    }
+}
+
+/// Undoes one coding of `input`, at most `cap` decoded bytes; `None` when nothing decodes.
+fn decode_layer(layer: Coding, input: &[u8], cap: usize) -> Option<(Vec<u8>, bool)> {
+    match layer {
+        Coding::Gzip => read_capped(flate2::read::MultiGzDecoder::new(input), cap),
+        Coding::Deflate => read_capped(flate2::read::ZlibDecoder::new(input), cap)
+            .or_else(|| read_capped(flate2::read::DeflateDecoder::new(input), cap)),
+        Coding::Br => read_capped(brotli_decompressor::Decompressor::new(input, 4096), cap),
+        Coding::Zstd => zstd::stream::read::Decoder::with_buffer(input)
             .ok()
             .and_then(|mut d| {
                 // RFC 9659: HTTP zstd windows are at most 8 MiB; a larger one is refused
@@ -471,11 +479,6 @@ pub fn decode_body_checked(head: &[u8], body: Vec<u8>, cap: usize) -> (Vec<u8>, 
                 d.window_log_max(23).ok()?;
                 read_capped(d, cap)
             }),
-        _ => None,
-    };
-    match decoded {
-        Some((out, truncated)) => (out, truncated, true),
-        None => (body, false, false),
     }
 }
 
@@ -720,6 +723,43 @@ mod tests {
         assert!(resp.truncated);
         assert!(!resp.body.is_empty());
         assert!(text.starts_with(&resp.body));
+    }
+
+    #[test]
+    fn decode_undoes_identity_and_stacked_and_skips_mid_ranges() {
+        let gzip = |data: &[u8]| {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+        let gz = gzip(b"payload");
+        let head = b"HTTP/1.1 200 OK\r\nContent-Encoding: identity, gzip\r\n\r\n";
+        assert_eq!(
+            decode_body_checked(head, gz.clone(), 1 << 20),
+            (b"payload".to_vec(), false, true)
+        );
+
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(&gz).unwrap();
+        let stacked = zlib.finish().unwrap();
+        let head = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip, deflate\r\n\r\n";
+        assert_eq!(
+            decode_body_checked(head, stacked, 1 << 20),
+            (b"payload".to_vec(), false, true)
+        );
+
+        let head = b"HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes 5-9/10\r\n\r\n";
+        assert_eq!(
+            decode_body_checked(head, gz.clone(), 1 << 20),
+            (gz.clone(), false, false)
+        );
+        // On a 200 the header means nothing: the body is decoded.
+        let head =
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Range: bytes 5-9/10\r\n\r\n";
+        assert_eq!(
+            decode_body_checked(head, gz, 1 << 20),
+            (b"payload".to_vec(), false, true)
+        );
     }
 
     #[tokio::test]

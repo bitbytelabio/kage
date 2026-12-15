@@ -17,10 +17,10 @@ use super::perms::{create_dir_0700, enforce_mode_0600, enforce_mode_0700};
 use super::schema::{BLOB_PREVIEW, MAX_INDEX_BODY, MAX_INLINE_BODY};
 use super::views::{
     RequestView, ResponseView, binary_tag, binary_tag_sized, clip_bytes, header_lines,
-    opt_nonempty, request_head, truncate_utf8,
+    opt_nonempty, request_head,
 };
 use super::{Traffic, unix_now};
-use crate::encoding::index_body;
+use crate::encoding::{index_body, range_slice};
 use crate::error::{RecordError, RecordStep, Result};
 use crate::rewrite::flow::{applied_rules, write_trace};
 use crate::store::fts_queue::FtsJob;
@@ -284,7 +284,11 @@ impl Traffic {
         } else {
             None
         };
-        let resp_index = if resp_spool.is_none() {
+        // A 206 slice that does not start the representation cannot be decoded: the stored
+        // bytes are indexed as they are.
+        let resp_index = if resp_spool.is_none()
+            && !range_slice(u16::try_from(rs.status).unwrap_or(0), &rs.header)
+        {
             index_body(&rs.header, &rs.body)
         } else {
             None
@@ -657,7 +661,7 @@ impl Traffic {
         }
         let is_text = !kage_mime::is_binary(content_type, body);
         let index_text = if is_text {
-            String::from_utf8_lossy(clip_bytes(body, MAX_INDEX_BODY)).into_owned()
+            kage_charset::decode(content_type, clip_bytes(body, MAX_INDEX_BODY)).into_owned()
         } else {
             String::new()
         };
@@ -699,8 +703,9 @@ impl Traffic {
             error!(hash = %hash, err = %err, "[traffic] failed to restrict blob");
         }
 
+        // The preview keeps the body's bytes: readers decode them in the body's charset.
         let inline = if is_text {
-            truncate_utf8(body, BLOB_PREVIEW).into_bytes()
+            clip_bytes(body, BLOB_PREVIEW).to_vec()
         } else {
             binary_tag(content_type, body).into_bytes()
         };
@@ -736,7 +741,7 @@ impl Traffic {
         let is_text = !kage_mime::is_binary(&ct, &prefix);
         let index = index_body(header, &prefix).unwrap_or_else(|| {
             if is_text {
-                String::from_utf8_lossy(&prefix).into_owned()
+                kage_charset::decode(&ct, &prefix).into_owned()
             } else {
                 String::new()
             }
@@ -756,7 +761,7 @@ impl Traffic {
         let tmp = SpoolTmp(raw.with_extension("zst.tmp"));
         crate::listener::raw_tcp::encode_blob(&mut File::open(raw)?, len, &tmp.0)?;
         let preview = if is_text {
-            truncate_utf8(&prefix, BLOB_PREVIEW).into_bytes()
+            clip_bytes(&prefix, BLOB_PREVIEW).to_vec()
         } else {
             binary_tag_sized(&ct, &prefix, len).into_bytes()
         };

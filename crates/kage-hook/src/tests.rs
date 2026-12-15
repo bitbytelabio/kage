@@ -79,6 +79,31 @@ fn response_hook_sets_status_and_reads_request() {
 }
 
 #[test]
+fn body_text_round_trips_a_shift_jis_body() {
+    let prog = Program::compile(
+        "response",
+        b"fn on_response(req, resp) { resp.body_text = resp.body_text; }",
+    )
+    .expect("compiles");
+    let sjis = kage_charset::Encoding::for_label(b"shift_jis")
+        .expect("shift_jis")
+        .encode("検索テスト")
+        .0
+        .into_owned();
+    let mut resp = Response {
+        status: 200,
+        headers: BTreeMap::from([(
+            "Content-Type".to_owned(),
+            vec!["text/html; charset=Shift_JIS".to_owned()],
+        )]),
+        body: sjis.clone(),
+    };
+    prog.run_response(&request(), &mut resp, None)
+        .expect("runs");
+    assert_eq!(resp.body, sjis);
+}
+
+#[test]
 fn target_write_is_forbidden_even_when_caught() {
     for src in [
         "fn on_request(req) { req.host = \"evil.test\"; }",

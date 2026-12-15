@@ -652,3 +652,20 @@ impl ResponseSender {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_server_settings_never_enable_extended_connect() {
+        let enables = default_server_settings().iter().any(|s| {
+            matches!(s, SettingEntry::Known { id, value }
+                if *id == spec::SETTINGS_ENABLE_CONNECT_PROTOCOL && *value != 0)
+        });
+        assert!(
+            !enables,
+            "kage's HTTP/3 server relays no WebSocket over Extended CONNECT (RFC 9220)"
+        );
+    }
+}

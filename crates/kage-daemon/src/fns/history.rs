@@ -848,7 +848,7 @@ fn regex_match(
         if body.binary {
             continue;
         }
-        let text = String::from_utf8_lossy(&body.data);
+        let text = body.text();
         if let Some(s) = regex_snippet(&mask_text(&text, pairs), re) {
             return Some(s);
         }
@@ -1501,8 +1501,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     ),
                 );
                 let body = cx.d.traffic.read_body(&h.id, side, true, 0, MESSAGE_BODY).map_err(proxy_err)?;
-                let non_utf8 = std::str::from_utf8(&body.data).is_err();
-                let body_text = masked(&cx, String::from_utf8_lossy(&body.data).into_owned());
+                let text = body.text();
+                // The app re-sends the body text as UTF-8 unless told the text is not the
+                // bytes (invalid UTF-8, another charset, a byte-order mark).
+                let non_utf8 = text.as_bytes() != body.data.as_slice();
+                let body_text = masked(&cx, text.into_owned());
                 Ok(json!({
                     "id": h.id,
                     "part": if side == BodySide::Req { "req" } else { "resp" },
@@ -1592,7 +1595,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     None => h.range.unwrap_or((0, MESSAGE_BODY)),
                 };
                 let b = read_body_masked(&cx, &h.id, side, !a.bool("raw")?, off, if len == 0 { MESSAGE_BODY } else { len.min(GREP_BODY) })?;
-                Ok(json!({"data": String::from_utf8_lossy(&b.data), "offset": b.offset, "total": b.total, "binary": b.binary}))
+                Ok(json!({"data": b.text(), "offset": b.offset, "total": b.total, "binary": b.binary}))
             })
         },
     );
@@ -1669,7 +1672,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     let mut found = None;
                     for s in sides {
                         if let Ok(b) = cx.d.traffic.read_body(&m.id, *s, true, 0, MESSAGE_BODY)
-                            && let Some(snip) = snippet(&String::from_utf8_lossy(&b.data), &text)
+                            && let Some(snip) = snippet(&b.text(), &text)
                         {
                             found = Some((s, snip));
                             break;

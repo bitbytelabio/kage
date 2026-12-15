@@ -8,8 +8,42 @@
 
 #![forbid(unsafe_code)]
 
+pub mod coding;
 pub mod hpack;
 pub mod msg;
+
+/// Headers that describe the exact bytes of a message body: Content-Length, Content-Encoding and
+/// ETag (RFC 9110), Content-MD5 (RFC 1864), Digest (RFC 3230), Content-Digest and Repr-Digest
+/// (RFC 9530). They are stale once a tool replaces the body. Title-Case, as header maps key them.
+pub const BODY_DEPENDENT_HEADERS: [&str; 7] = [
+    "Content-Length",
+    "Content-Encoding",
+    "Etag",
+    "Content-Md5",
+    "Digest",
+    "Content-Digest",
+    "Repr-Digest",
+];
+
+/// The field names a `Connection` header nominates as hop-by-hop (RFC 9110 §7.6.1), lowercase:
+/// every comma-separated token of every value (trimmed, empty skipped), except `close` and
+/// `keep-alive`.
+pub fn connection_nominated<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in values {
+        let tokens = value.split(|&b| b == b',').map(<[u8]>::trim_ascii);
+        for tok in tokens {
+            if tok.is_empty()
+                || tok.eq_ignore_ascii_case(b"close")
+                || tok.eq_ignore_ascii_case(b"keep-alive")
+            {
+                continue;
+            }
+            out.push(String::from_utf8_lossy(tok).to_ascii_lowercase());
+        }
+    }
+    out
+}
 
 /// Returns the Title-Case form of the header name `name`: the first letter and every letter
 /// after a `-` are upper-cased, all other letters lower-cased.
@@ -57,7 +91,15 @@ fn is_token_byte(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::canonical_key;
+    use super::{canonical_key, connection_nominated};
+
+    #[test]
+    fn connection_nominates_tokens_but_not_close() {
+        assert_eq!(
+            connection_nominated([b"Upgrade, X-Foo".as_slice(), b"close"]),
+            ["upgrade", "x-foo"]
+        );
+    }
 
     #[test]
     fn lower_case_name_is_title_cased() {

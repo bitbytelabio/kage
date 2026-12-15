@@ -158,10 +158,10 @@ impl Traffic {
     }
 
     pub(crate) fn decoded_response_contains(&self, id: &str, line: &str) -> bool {
-        let Some((_, dec)) = self.decoded_response(id) else {
+        let Some((head, dec)) = self.decoded_response(id) else {
             return false;
         };
-        String::from_utf8_lossy(&dec).contains(line)
+        kage_charset::decode(kage_charset::head_content_type(&head), &dec).contains(line)
     }
 
     fn spilled_response_contains(&self, id: &str, line: &str) -> bool {
@@ -194,7 +194,7 @@ impl Traffic {
         if kage_mime::is_binary(&ct, &buf) {
             return false;
         }
-        String::from_utf8_lossy(&buf).contains(line)
+        kage_charset::decode(&ct, &buf).contains(line)
     }
 
     pub fn decoded_response(&self, id: &str) -> Option<(String, Vec<u8>)> {
@@ -215,7 +215,10 @@ impl Traffic {
                 hdr.add("Content-Encoding", h.value.as_bytes().to_vec());
             }
         }
-        if !hdr.has("Content-Encoding") || kage_mime::is_binary(&ct, &[]) {
+        if !hdr.has("Content-Encoding")
+            || kage_mime::is_binary(&ct, &[])
+            || crate::store::agent::range_slice(&resp_head)
+        {
             return None;
         }
         if let Some(blob_hash) = resp_blob
@@ -508,8 +511,8 @@ impl Traffic {
                 let rb = fs::read(legacy_dir.join("request.http")).unwrap_or_default();
                 let pb = fs::read(legacy_dir.join("response.http")).unwrap_or_default();
                 Ok((
-                    String::from_utf8_lossy(&rb).into_owned(),
-                    String::from_utf8_lossy(&pb).into_owned(),
+                    kage_charset::decode_message(&rb),
+                    kage_charset::decode_message(&pb),
                 ))
             }
             Err(err) => Err(err.into()),

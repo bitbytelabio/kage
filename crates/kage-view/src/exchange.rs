@@ -132,42 +132,6 @@ fn shape_head(head: &str, mode: HeadersMode, reveal: bool) -> String {
     if reveal { head } else { redact_head(&head) }
 }
 
-/// Lossily decodes `bytes` up to `max` rendered UTF-8 bytes, returning `(rendered, raw_consumed)`.
-/// Always consumes at least 1 raw byte when `bytes` is non-empty so pagination with tiny `max < 4`
-/// cannot stall on a multi-byte character or U+FFFD replacement.
-fn clip_lossy_utf8(bytes: &[u8], max: usize) -> (String, usize) {
-    let mut rendered = String::with_capacity(bytes.len().min(max));
-    let mut raw_consumed = 0usize;
-    for chunk in bytes.utf8_chunks() {
-        let valid = chunk.valid();
-        if rendered.len() + valid.len() <= max {
-            rendered.push_str(valid);
-            raw_consumed += valid.len();
-        } else {
-            let mut end = max - rendered.len();
-            while end > 0 && !valid.is_char_boundary(end) {
-                end -= 1;
-            }
-            rendered.push_str(&valid[..end]);
-            raw_consumed += end;
-            break;
-        }
-        let invalid = chunk.invalid();
-        if !invalid.is_empty() {
-            const REPL_LEN: usize = char::REPLACEMENT_CHARACTER.len_utf8();
-            if rendered.len() + REPL_LEN > max {
-                break;
-            }
-            rendered.push(char::REPLACEMENT_CHARACTER);
-            raw_consumed += invalid.len();
-        }
-    }
-    if raw_consumed == 0 && !bytes.is_empty() {
-        raw_consumed = 1;
-    }
-    (rendered, raw_consumed)
-}
-
 /// Renders `v`: a `#` summary line, then one untrusted fence per side present. Every line is
 /// wrapped at [`WRAP_WIDTH`] bytes.
 pub fn render_exchange(v: &ExchangeView, o: &ViewOptions) -> String {
@@ -182,8 +146,14 @@ pub fn render_exchange(v: &ExchangeView, o: &ViewOptions) -> String {
             body.push_str(bin);
             body.push('\n');
         } else if !pv.body.is_empty() {
+            let ct = kage_charset::head_content_type(&pv.head);
             if o.grep.is_some() {
-                body = String::from_utf8_lossy(&pv.body).into_owned();
+                body = if pv.body_offset == 0 {
+                    kage_charset::decode(ct, &pv.body)
+                } else {
+                    kage_charset::decode_part(ct, &pv.body)
+                }
+                .into_owned();
             } else {
                 let whole = pv.body_offset == 0 && pv.body.len() as u64 >= pv.body_total;
                 let pretty = if whole {
@@ -197,7 +167,13 @@ pub fn render_exchange(v: &ExchangeView, o: &ViewOptions) -> String {
                 if let Some(p) = pretty {
                     body = p;
                 } else {
-                    let (rendered, raw_consumed) = clip_lossy_utf8(&pv.body, max);
+                    let encoding = if pv.body_offset == 0 {
+                        kage_charset::body_encoding(ct, &pv.body)
+                    } else {
+                        kage_charset::part_encoding(ct)
+                    };
+                    let (rendered, raw_consumed) =
+                        kage_charset::decode_clipped(encoding, &pv.body, max);
                     body = rendered;
                     let shown_end = pv.body_offset + raw_consumed as u64;
                     if shown_end < pv.body_total {
@@ -389,6 +365,28 @@ mod tests {
         );
     }
 
+    /// [`view`] with a body declared UTF-8, so invalid bytes render as U+FFFD.
+    fn utf8_view(body: &[u8], total: u64) -> ExchangeView {
+        let mut v = view(body, total);
+        if let Some(resp) = v.resp.as_mut() {
+            resp.head = "HTTP 200\nContent-Type: text/plain; charset=utf-8".into();
+        }
+        v
+    }
+
+    #[test]
+    fn body_renders_in_its_charset() {
+        let (sjis, _, _) = kage_charset::Encoding::for_label(b"shift_jis")
+            .expect("shift_jis")
+            .encode("検索テスト");
+        let mut v = view(&sjis, sjis.len() as u64);
+        if let Some(resp) = v.resp.as_mut() {
+            resp.head = "HTTP 200\nContent-Type: text/plain; charset=Shift_JIS".into();
+        }
+        let out = render_exchange(&v, &ViewOptions::default());
+        assert!(out.contains("検索テスト"), "{out}");
+    }
+
     #[test]
     fn non_utf8_clipping_reports_raw_byte_offsets() {
         // 20 invalid bytes expand to 60 UTF-8 bytes of U+FFFD; max=30 fits 10 raw bytes.
@@ -397,21 +395,21 @@ mod tests {
             max: 30,
             ..ViewOptions::default()
         };
-        let out = render_exchange(&view(&raw, raw.len() as u64), &o);
+        let out = render_exchange(&utf8_view(&raw, raw.len() as u64), &o);
         assert!(
             out.contains("resp clipped 10/20B; next: --part resp --range 10:"),
             "{out}"
         );
 
         // Second page at offset 10 finishes the remaining 10 raw bytes with no clipped note.
-        let mut page2 = view(&raw[10..], raw.len() as u64);
+        let mut page2 = utf8_view(&raw[10..], raw.len() as u64);
         page2.resp.as_mut().unwrap().body_offset = 10;
         let out2 = render_exchange(&page2, &o);
         assert!(!out2.contains("clipped"), "{out2}");
 
         // Mixed ASCII + invalid bytes with non-zero body_offset.
         let mixed = b"hi\xff\xfeok";
-        let mut pv = view(mixed, 200);
+        let mut pv = utf8_view(mixed, 200);
         pv.resp.as_mut().unwrap().body_offset = 100;
         let out3 = render_exchange(
             &pv,
@@ -434,7 +432,7 @@ mod tests {
             ..ViewOptions::default()
         };
         let emoji = "😀abc".as_bytes();
-        let out = render_exchange(&view(emoji, emoji.len() as u64), &o);
+        let out = render_exchange(&utf8_view(emoji, emoji.len() as u64), &o);
         assert!(
             out.contains(&format!(
                 "resp clipped 1/{}B; next: --part resp --range 1:",
@@ -444,7 +442,7 @@ mod tests {
         );
 
         let bad = b"\xffabc";
-        let out = render_exchange(&view(bad, bad.len() as u64), &o);
+        let out = render_exchange(&utf8_view(bad, bad.len() as u64), &o);
         assert!(
             out.contains("resp clipped 1/4B; next: --part resp --range 1:"),
             "{out}"

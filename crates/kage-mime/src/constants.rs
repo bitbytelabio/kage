@@ -2171,6 +2171,27 @@ pub const APPLICATION_X_MSGPACK: &str = "application/x-msgpack";
 /// MessagePack (IANA vnd alias)
 pub const APPLICATION_VND_MSGPACK: &str = "application/vnd.msgpack";
 
+/// YAML (canonical, RFC 9512)
+pub const APPLICATION_YAML: &str = "application/yaml";
+
+/// YAML (legacy alias)
+pub const APPLICATION_X_YAML: &str = "application/x-yaml";
+
+/// YAML (legacy alias)
+pub const TEXT_YAML: &str = "text/yaml";
+
+/// YAML (legacy alias)
+pub const TEXT_X_YAML: &str = "text/x-yaml";
+
+/// GraphQL query document
+pub const APPLICATION_GRAPHQL: &str = "application/graphql";
+
+/// HTML form data
+pub const APPLICATION_X_WWW_FORM_URLENCODED: &str = "application/x-www-form-urlencoded";
+
+/// Web app manifest
+pub const APPLICATION_MANIFEST_JSON: &str = "application/manifest+json";
+
 /// JavaScript (legacy alias)
 pub const APPLICATION_X_JAVASCRIPT: &str = "application/x-javascript";
 

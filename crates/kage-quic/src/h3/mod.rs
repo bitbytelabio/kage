@@ -1070,6 +1070,28 @@ mod tests {
                 read_decoder_instruction(&mut srv_dec).await,
                 0x40 | id1 as u8
             );
+
+            // 3. Extended CONNECT (RFC 9220 WebSocket) -> refused like CONNECT.
+            let (mut s2, mut r2) = c_conn.open_bi().await.expect("bi2");
+            let id2 = u64::from(s2.id());
+            let ws_head = qpack::encode_fields(
+                &[
+                    (b":method".to_vec(), b"CONNECT".to_vec()),
+                    (b":protocol".to_vec(), b"websocket".to_vec()),
+                    (b":scheme".to_vec(), b"https".to_vec()),
+                    (b":authority".to_vec(), b"localhost".to_vec()),
+                    (b":path".to_vec(), b"/chat".to_vec()),
+                ],
+                false,
+            );
+            s2.write_all(&frame::frame(frame::HEADERS, &ws_head))
+                .await
+                .expect("write extended connect");
+            let _ = r2.read_to_end(1024).await;
+            assert_eq!(
+                read_decoder_instruction(&mut srv_dec).await,
+                0x40 | id2 as u8
+            );
         }
     }
 }

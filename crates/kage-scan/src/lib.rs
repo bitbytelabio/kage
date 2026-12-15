@@ -675,11 +675,17 @@ fn exchange_map(i: &ScanInput<'_>) -> Map {
     let req_body = &i.req_body[..i.req_body.len().min(MAX_BODY_BYTES)];
     let resp_body = &i.resp_body[..i.resp_body.len().min(MAX_BODY_BYTES)];
     m.insert("req_head".into(), text(i.req_head));
-    m.insert("req_body".into(), text(&String::from_utf8_lossy(req_body)));
+    m.insert(
+        "req_body".into(),
+        text(&kage_charset::decode(
+            kage_charset::head_content_type(i.req_head),
+            req_body,
+        )),
+    );
     m.insert("resp_head".into(), text(i.resp_head));
     m.insert(
         "resp_body".into(),
-        text(&String::from_utf8_lossy(resp_body)),
+        text(&kage_charset::decode(i.content_type, resp_body)),
     );
     m
 }
@@ -1350,6 +1356,20 @@ mod tests {
     }
 
     const HEAD: &str = "HTTP 200\nContent-Type: application/json\n";
+
+    #[test]
+    fn exchange_map_decodes_bodies_in_their_charset() {
+        let i = ScanInput {
+            content_type: "text/plain; charset=windows-1252",
+            ..input("HTTP 200\n", b"caf\xe9")
+        };
+        let m = exchange_map(&i);
+        let body = m["resp_body"]
+            .clone()
+            .into_immutable_string()
+            .expect("text");
+        assert_eq!(body.as_str(), "café");
+    }
 
     #[test]
     fn aws_key() {

@@ -121,9 +121,19 @@ fn stream1_fields(
             .iter()
             .all(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
     let mut te_emitted = false;
+    // RFC 9110 §7.6.1: fields the client's `Connection` nominates are hop-by-hop too.
+    let nominated = kage_http::connection_nominated(
+        headers
+            .get_all(http::header::CONNECTION)
+            .iter()
+            .map(|v| v.as_bytes()),
+    );
     for (name, value) in headers {
         let name = name.as_str();
         if DROPPED.contains(&name) {
+            continue;
+        }
+        if name != "te" && nominated.iter().any(|n| n == name) {
             continue;
         }
         if name == "te" {
@@ -386,6 +396,26 @@ mod tests {
         };
         assert_eq!(scheme("https://a.test/x"), b"https");
         assert_eq!(scheme("/x"), b"http");
+    }
+
+    #[test]
+    fn stream1_drops_connection_nominated_headers() {
+        let mut h = http::HeaderMap::new();
+        h.insert(http::header::HOST, "a.test".parse().expect("host"));
+        h.insert(
+            http::header::CONNECTION,
+            "Upgrade, HTTP2-Settings, X-Foo"
+                .parse()
+                .expect("connection"),
+        );
+        h.insert("x-foo", "1".parse().expect("x-foo"));
+        h.insert("x-keep", "2".parse().expect("x-keep"));
+        h.insert(http::header::TE, "trailers".parse().expect("te"));
+        let fields = stream1_fields("GET", &"/x".parse().expect("uri"), &h).expect("fields");
+        let has = |k: &[u8], v: &[u8]| fields.iter().any(|(fk, fv)| fk == k && fv == v);
+        assert!(has(b"x-keep", b"2"), "{fields:?}");
+        assert!(has(b"te", b"trailers"), "{fields:?}");
+        assert!(!fields.iter().any(|(k, _)| k == b"x-foo"), "{fields:?}");
     }
 
     #[tokio::test]

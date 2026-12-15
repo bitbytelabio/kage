@@ -12,6 +12,7 @@ description = "kage proxy: MITM recording, SQLite/FTS5 history, blobs, HAR, arch
 browser-fingerprint = ["kage-engine/browser-fingerprint"]
 
 [dependencies]
+kage-charset = { workspace = true }
 kage-mime = { workspace = true }
 kage-query = { workspace = true }
 arc-swap = { workspace = true }

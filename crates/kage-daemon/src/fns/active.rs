@@ -264,7 +264,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 },
             )
             .await?;
-            let body = String::from_utf8_lossy(&r.body[..r.body.len().min(MAX_PROBE_BODY)]).into_owned();
+            let content_type = r
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+                .map_or("", |h| h.value.as_str());
+            let body =
+                kage_charset::decode(content_type, &r.body[..r.body.len().min(MAX_PROBE_BODY)]).into_owned();
             let headers: Vec<Value> = r.headers.iter().take(100).map(|h| json!([h.name, h.value])).collect();
             Ok(json!({
                 "status": r.status,

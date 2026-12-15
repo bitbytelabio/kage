@@ -66,8 +66,14 @@ impl PersonaState {
     /// whether the jar changed.
     pub fn learn_set_cookies(&mut self, url: &Url, set_cookie_values: &[&str]) -> bool {
         let mut changed = false;
+        let insecure = !secure_origin(url);
         for raw in set_cookie_values {
-            if let Some((c, delete)) = parse_set_cookie(raw, url) {
+            if let Some((c, delete)) = parse_set_cookie(raw, url, CookieUse::Jar) {
+                // RFC 6265bis §5.7 "leave secure cookies alone": an insecure origin neither
+                // overwrites nor deletes a Secure cookie of the same name and scope.
+                if insecure && self.cookies.iter().any(|k| shadows_secure(k, &c)) {
+                    continue;
+                }
                 if delete {
                     let before = self.cookies.len();
                     self.cookies.retain(|k| {
@@ -407,7 +413,8 @@ impl Indicator {
             return false;
         }
         if let Some(p) = &self.body
-            && !Regex::new(p).is_ok_and(|re| re.is_match(&String::from_utf8_lossy(body)))
+            && !Regex::new(p)
+                .is_ok_and(|re| re.is_match(&kage_charset::decode(content_type(headers), body)))
         {
             return false;
         }
@@ -454,6 +461,14 @@ impl RefreshMacro {
     }
 }
 
+/// The Content-Type of response `headers` (`""` when none).
+fn content_type(headers: &[(String, String)]) -> &str {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map_or("", |(_, v)| v.as_str())
+}
+
 /// The value `from` selects in a response (see [`ExtractFrom`]).
 pub fn read_value(
     from: &ExtractFrom,
@@ -468,7 +483,7 @@ pub fn read_value(
                 .iter()
                 .filter(|(h, _)| h.eq_ignore_ascii_case("set-cookie"))
             {
-                let Some((c, delete)) = parse_set_cookie(v, url) else {
+                let Some((c, delete)) = parse_set_cookie(v, url, CookieUse::Extract) else {
                     continue;
                 };
                 if c.name != *name {
@@ -487,7 +502,7 @@ pub fn read_value(
             .map(|(_, v)| v.clone()),
         ExtractFrom::BodyRegex { pattern } => {
             let re = Regex::new(pattern).map_err(|e| format!("body_regex: {e}"))?;
-            re.captures(&String::from_utf8_lossy(body))
+            re.captures(&kage_charset::decode(content_type(headers), body))
                 .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
         }
         ExtractFrom::JsonPointer { pointer } => serde_json::from_slice::<serde_json::Value>(body)
@@ -790,7 +805,8 @@ impl Registry {
         };
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         let req_path = url.path();
-        let https = url.scheme() == "https";
+        // As `cookie_header`: Secure cookies are sendable to https and loopback hosts.
+        let https = secure_origin(url);
         let now = now_unix();
         let mut state = slot.state.write().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
@@ -1181,8 +1197,64 @@ fn is_ip_host(host: &str) -> bool {
     bare.parse::<std::net::IpAddr>().is_ok()
 }
 
+/// Whether `domain` is a public suffix (Mozilla Public Suffix List; an unlisted TLD such as
+/// `localhost` or `internal` is one through the list's `*` rule).
+fn is_public_suffix(domain: &str) -> bool {
+    psl::suffix(domain.as_bytes()).is_some_and(|s| s.as_bytes().len() == domain.len())
+}
+
+/// Whether `url` is a secure origin for cookies: `https`, or a loopback host (`localhost`,
+/// `*.localhost`, a loopback IP), as browsers treat it.
+fn secure_origin(url: &Url) -> bool {
+    if url.scheme() == "https" {
+        return true;
+    }
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            d.eq_ignore_ascii_case("localhost")
+                || (d.len() > ".localhost".len()
+                    && d.as_bytes()[d.len() - ".localhost".len()..]
+                        .eq_ignore_ascii_case(b".localhost"))
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Whether a cookie from an origin that is `secure` (or not) may be stored (RFC 6265bis §5.7):
+/// `Secure` needs a secure origin, and the name prefixes add their own rules: `__Secure-`
+/// needs `Secure`; `__Host-` also no `Domain` and `Path=/`; `__Http-` `Secure` and `HttpOnly`;
+/// `__Host-Http-` both. Prefixes match in any ASCII case.
+fn prefix_rules_hold(c: &cookie::Cookie<'_>, secure: bool) -> bool {
+    let is_secure = c.secure() == Some(true);
+    if is_secure && !secure {
+        return false;
+    }
+    let name = c.name().as_bytes();
+    let has = |p: &[u8]| name.len() >= p.len() && name[..p.len()].eq_ignore_ascii_case(p);
+    let secure_ok = is_secure && secure;
+    let host_ok = secure_ok && c.domain().is_none() && c.path() == Some("/");
+    let http_only = c.http_only() == Some(true);
+    let broken = (has(b"__Secure-") && !secure_ok)
+        || (has(b"__Host-") && !host_ok)
+        || (has(b"__Http-") && !(secure_ok && http_only))
+        || (has(b"__Host-Http-") && !(host_ok && http_only));
+    !broken
+}
+
+/// What a parsed `Set-Cookie` is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CookieUse {
+    /// The persona's jar, which stores like a browser: `Secure` and the name prefixes need a
+    /// secure origin ([`prefix_rules_hold`]).
+    Jar,
+    /// A login macro's explicit `set_cookie` extraction: the value as the server sent it.
+    Extract,
+}
+
 /// The cookie of a `Set-Cookie` value from `url`, and whether it deletes the stored one.
-fn parse_set_cookie(raw: &str, url: &Url) -> Option<(SessionCookie, bool)> {
+fn parse_set_cookie(raw: &str, url: &Url, use_: CookieUse) -> Option<(SessionCookie, bool)> {
     let parsed = cookie::Cookie::parse(raw.trim().to_owned()).ok()?;
     if parsed.name().is_empty() {
         return None;
@@ -1199,8 +1271,9 @@ fn parse_set_cookie(raw: &str, url: &Url) -> Option<(SessionCookie, bool)> {
                 } else {
                     return None;
                 }
-            } else if !d.contains('.') {
-                // Reject single-label TLD cookie scopes (e.g. Domain=com) unless exact host-only match.
+            } else if is_public_suffix(&d) {
+                // A public suffix (`com`, `co.uk`, `github.io`) scopes a cookie to every site
+                // under it: only its own host may set it, host-only (RFC 6265 §5.3 step 5).
                 if d == host {
                     (host, true)
                 } else {
@@ -1215,6 +1288,9 @@ fn parse_set_cookie(raw: &str, url: &Url) -> Option<(SessionCookie, bool)> {
         }
         None => (host, true),
     };
+    if use_ == CookieUse::Jar && !prefix_rules_hold(&parsed, secure_origin(url)) {
+        return None;
+    }
     let path = match parsed.path() {
         Some(p) if p.starts_with('/') => p.to_owned(),
         _ => default_path(url.path()),
@@ -1249,6 +1325,18 @@ fn default_path(path: &str) -> String {
     }
 }
 
+/// Whether stored cookie `k` is a Secure cookie that new cookie `c` would overwrite: same
+/// name, domains matching either way, and `k`'s path matching `c`'s.
+fn shadows_secure(k: &SessionCookie, c: &SessionCookie) -> bool {
+    let under = |a: &str, b: &str| {
+        a.len() > b.len() && a.ends_with(b) && a.as_bytes()[a.len() - b.len() - 1] == b'.'
+    };
+    k.secure
+        && k.name == c.name
+        && (k.domain == c.domain || under(&k.domain, &c.domain) || under(&c.domain, &k.domain))
+        && path_matches(&k.path, &c.path)
+}
+
 fn domain_matches(c: &SessionCookie, host: &str) -> bool {
     if c.host_only || is_ip_host(host) || is_ip_host(&c.domain) {
         return host == c.domain;
@@ -1275,7 +1363,8 @@ fn sendable(c: &SessionCookie, host: &str, path: &str, https: bool, now: i64) ->
 /// The `Cookie` header value for `url`: matching, unexpired cookies, longest path first.
 fn cookie_header(jar: &[SessionCookie], url: &Url) -> Option<String> {
     let host = url.host_str()?.to_ascii_lowercase();
-    let https = url.scheme() == "https";
+    // Secure cookies go where they may be stored from: https and loopback hosts.
+    let https = secure_origin(url);
     let now = now_unix();
     let mut sent: Vec<&SessionCookie> = jar
         .iter()
@@ -1298,6 +1387,19 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    #[test]
+    fn indicator_reads_the_body_in_its_charset() {
+        let i = Indicator {
+            body: Some("café".into()),
+            ..Indicator::default()
+        };
+        let headers = [(
+            "Content-Type".to_owned(),
+            "text/plain; charset=windows-1252".to_owned(),
+        )];
+        assert!(i.matches(200, &headers, b"caf\xe9"));
+    }
 
     #[test]
     fn indicators_and_macro_variables() {
@@ -1401,6 +1503,64 @@ mod tests {
             Some("dom=v")
         );
         assert_eq!(cookie_header(&jar, &url("http://other.test/")), None);
+    }
+
+    /// The jar after `from` sent each of `set_cookies`.
+    fn jar_after(from: &str, set_cookies: &[&str]) -> Vec<SessionCookie> {
+        let mut st = PersonaState::default();
+        st.learn_set_cookies(&url(from), set_cookies);
+        st.cookies
+    }
+
+    #[test]
+    fn public_suffix_domains_are_refused() {
+        assert!(jar_after("https://a.example.co.uk/", &["x=1; Domain=co.uk"]).is_empty());
+        assert!(jar_after("https://user.github.io/", &["x=1; Domain=github.io"]).is_empty());
+        let jar = jar_after("https://user.github.io/", &["x=1; Domain=user.github.io"]);
+        assert_eq!(jar.len(), 1);
+        assert!(!jar[0].host_only);
+        let jar = jar_after("https://github.io/", &["x=1; Domain=github.io"]);
+        assert_eq!(jar.len(), 1);
+        assert!(jar[0].host_only);
+    }
+
+    #[test]
+    fn cookie_name_prefixes_and_secure_origins() {
+        let https = "https://example.com/";
+        let http = "http://example.com/";
+        let stored = |from: &str, c: &str| !jar_after(from, &[c]).is_empty();
+        for (c, want) in [
+            ("__Host-sid=1; Secure; Path=/", true),
+            ("__Host-sid=1; Secure; Path=/; Domain=example.com", false),
+            ("__Host-sid=1; Secure; Path=/app", false),
+            ("__Host-sid=1; Path=/", false),
+            ("__secure-x=1", false),
+            ("__secure-x=1; Secure", true),
+            ("__Http-x=1; Secure", false),
+            ("__Http-x=1; Secure; HttpOnly", true),
+            ("__Host-Http-x=1; Secure; Path=/", false),
+            ("__Host-Http-x=1; Secure; Path=/; HttpOnly", true),
+        ] {
+            assert_eq!(stored(https, c), want, "{c}");
+        }
+        assert!(!stored(http, "__Host-sid=1; Secure; Path=/"));
+        assert!(!stored(http, "a=1; Secure"));
+        assert!(stored("http://localhost/", "a=1; Secure"));
+        assert!(stored("http://127.0.0.1/", "a=1; Secure"));
+        // A Secure cookie stored from loopback goes back to it.
+        let local = jar_after("http://localhost/", &["a=1; Secure"]);
+        assert_eq!(
+            cookie_header(&local, &url("http://localhost/x")).as_deref(),
+            Some("a=1")
+        );
+
+        // An insecure origin leaves a Secure cookie of the same name alone.
+        let mut st = PersonaState::default();
+        st.learn_set_cookies(&url(https), &["sid=old; Secure"]);
+        assert!(!st.learn_set_cookies(&url(http), &["sid=new"]));
+        assert!(!st.learn_set_cookies(&url(http), &["sid=; Max-Age=0"]));
+        assert_eq!(st.cookies.len(), 1);
+        assert_eq!(st.cookies[0].value, "old");
     }
 
     #[test]
@@ -1801,6 +1961,20 @@ mod tests {
             .unwrap()
             .as_deref(),
             Some("fresh")
+        );
+
+        // An explicit extraction takes a Secure cookie an http:// login sets; only the jar
+        // applies the secure-origin rules.
+        assert_eq!(
+            read_value(
+                &from,
+                &sc(&["sid=lab; Path=/; Secure"]),
+                b"",
+                &url("http://lab.test/login")
+            )
+            .unwrap()
+            .as_deref(),
+            Some("lab")
         );
 
         // Deleting one (domain, path) leaves another live scope intact.

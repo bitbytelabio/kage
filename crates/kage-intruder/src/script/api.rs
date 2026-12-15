@@ -938,9 +938,7 @@ fn register_request(engine: &mut Engine) {
             r.with(|r| latin1_decode(r.response.as_deref().unwrap_or_default()))
         })
         .register_get("response_text", |r: &mut ReqHandle| {
-            r.with(|r| {
-                String::from_utf8_lossy(r.response.as_deref().unwrap_or_default()).into_owned()
-            })
+            r.with(|r| kage_charset::decode_message(r.response.as_deref().unwrap_or_default()))
         })
         .register_get("response_bytes", |r: &mut ReqHandle| -> Blob {
             r.with(|r| r.response.clone().unwrap_or_default())

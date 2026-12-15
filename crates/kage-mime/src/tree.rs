@@ -4157,6 +4157,7 @@ static JSON: MimeType = MimeType::new(
     &[&GEOJSON, &NDJSON, &HAR, &GLTF],
 )
 .with_aliases(&[TEXT_JSON, APPLICATION_X_JSON]) // [kage-mime] legacy aliases
+.with_extension_aliases(&[".map"]) // [kage-mime] source maps
 .with_parent(&UTF8);
 
 // [kage-mime] Declared-only types: HTTP Content-Types kage classifies but that have no signature.
@@ -4184,8 +4185,45 @@ static MSGPACK: MimeType = MimeType::new(
 .with_aliases(&[APPLICATION_X_MSGPACK, APPLICATION_VND_MSGPACK])
 .with_kind(MimeKind::APPLICATION);
 
+static YAML: MimeType = MimeType::new(APPLICATION_YAML, "YAML", ".yaml", |_| false, &[])
+    .with_aliases(&[APPLICATION_X_YAML, TEXT_YAML, TEXT_X_YAML])
+    .with_extension_aliases(&[".yml"])
+    .with_kind(MimeKind::TEXT);
+
+static GRAPHQL: MimeType =
+    MimeType::new(APPLICATION_GRAPHQL, "GraphQL", ".graphql", |_| false, &[])
+        .with_extension_aliases(&[".gql"])
+        .with_kind(MimeKind::TEXT);
+
+static FORM_URLENCODED: MimeType = MimeType::new(
+    APPLICATION_X_WWW_FORM_URLENCODED,
+    "HTML form data",
+    "",
+    |_| false,
+    &[],
+)
+.with_kind(MimeKind::TEXT);
+
+static WEBMANIFEST: MimeType = MimeType::new(
+    APPLICATION_MANIFEST_JSON,
+    "Web App Manifest",
+    ".webmanifest",
+    |_| false,
+    &[],
+)
+.with_parent(&JSON)
+.with_kind(MimeKind::TEXT);
+
 /// [kage-mime] The declared-only types, in index order.
-pub(crate) static DECLARED_ONLY: [&MimeType; 3] = [&CSS, &PROTOBUF, &MSGPACK];
+pub(crate) static DECLARED_ONLY: [&MimeType; 7] = [
+    &CSS,
+    &PROTOBUF,
+    &MSGPACK,
+    &YAML,
+    &GRAPHQL,
+    &FORM_URLENCODED,
+    &WEBMANIFEST,
+];
 
 static GEOJSON: MimeType =
     MimeType::new(APPLICATION_GEO_JSON, "Geo JSON", ".geojson", geojson, &[]).with_parent(&JSON);

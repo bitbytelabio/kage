@@ -213,6 +213,14 @@ pub(crate) struct RepeaterConfig {
     pub max_response_mib: u64,
 }
 
+/// Authorization probes (`authz.*`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct AuthzConfig {
+    /// Extra credential header names, stripped from the unauthenticated probe.
+    pub cred_headers: Vec<String>,
+}
+
 /// The [`kage_proxy::ReplayLimits`] the settings ask for (`c` has its defaults applied).
 pub(crate) fn replay_limits(c: &Config) -> kage_proxy::ReplayLimits {
     let mib = |v: u64| usize::try_from(v).unwrap_or(usize::MAX >> 20) << 20;
@@ -263,6 +271,7 @@ pub(crate) struct Config {
     pub scan: ScanConfig,
     pub backup: BackupConfig,
     pub repeater: RepeaterConfig,
+    pub authz: AuthzConfig,
     /// Resource pools by name; `default` always exists.
     pub pools: std::collections::BTreeMap<String, PoolConfig>,
 }
@@ -439,6 +448,7 @@ pub(crate) const LIST_KEYS: &[&str] = &[
     "net.dns_overrides",
     "scan.disabled",
     "scan.filters",
+    "authz.cred_headers",
     "pools",
 ];
 
@@ -574,6 +584,7 @@ fn set_json(
         "net.dns_overrides" => c.net.dns_overrides = dns_overrides(v)?,
         "scan.disabled" => c.scan.policy.disabled = from(key, v)?,
         "scan.filters" => c.scan.policy.filters = from(key, v)?,
+        "authz.cred_headers" => c.authz.cred_headers = cred_headers(v)?,
         "pools" => {
             let pools: PoolMap = from(key, v)?;
             crate::fns::pool::check_pools(&pools)?;
@@ -597,6 +608,28 @@ fn set_json(
 }
 
 type PoolMap = std::collections::BTreeMap<String, PoolConfig>;
+
+/// `authz.cred_headers`: a list of header names (RFC 9110 tokens).
+fn cred_headers(v: &serde_json::Value) -> Result<Vec<String>, CallError> {
+    let items = v
+        .as_array()
+        .ok_or_else(|| CallError::usage("authz.cred_headers must be a list"))?;
+    items
+        .iter()
+        .map(|it| {
+            let s = it.as_str().ok_or_else(|| {
+                CallError::usage(format!("authz.cred_headers entry {it} is not a string"))
+            })?;
+            let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+            if s.is_empty() || !s.bytes().all(tchar) {
+                return Err(CallError::usage(format!(
+                    "authz.cred_headers entry {s:?} is not a header name"
+                )));
+            }
+            Ok(s.to_owned())
+        })
+        .collect()
+}
 
 /// `net.dns_overrides` entries: `{name, ip}` maps or `"NAME => IP"` text.
 fn dns_overrides(v: &serde_json::Value) -> Result<Vec<DnsOverrideConfig>, CallError> {
@@ -1188,6 +1221,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.get().scan.policy.disabled, ["x"]);
+    }
+
+    #[test]
+    fn authz_cred_headers_take_header_names() {
+        let d = Dirs::new("authz-cred");
+        let c = d.load("", "");
+        c.commit(
+            Layer::Project,
+            "authz.cred_headers",
+            &Edit::Json(json!(["X-Corp-Key"])),
+        )
+        .unwrap();
+        assert_eq!(c.get().authz.cred_headers, ["X-Corp-Key"]);
+        let err = c
+            .commit(
+                Layer::Project,
+                "authz.cred_headers",
+                &Edit::Json(json!(["bad name"])),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("not a header name"), "{err}");
     }
 
     #[test]

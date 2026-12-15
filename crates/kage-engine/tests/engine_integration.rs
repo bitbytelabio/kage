@@ -2676,6 +2676,68 @@ async fn https_mitm_h2_preserves_grpc_trailers() {
     origin_task.abort();
 }
 
+/// The MITM never offers RFC 8441 Extended CONNECT (WebSocket over HTTP/2) to the client, even
+/// when the origin does: kage relays WebSocket only over HTTP/1.1 Upgrade.
+#[tokio::test]
+async fn https_mitm_h2_never_advertises_extended_connect() {
+    let (origin_tls, _) = make_self_signed_origin_tls("localhost", &[b"h2"]);
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(origin_tls);
+    let origin_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = origin_listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(
+                        b"ok",
+                    ))))
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .enable_connect_protocol()
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+
+    let proxy = Arc::new(Proxy::new(ProxyOptions::default()).unwrap());
+    let (proxy_addr, proxy_task) = start_proxy(Arc::clone(&proxy)).await;
+    let ca_pem = proxy.ca().root_cert_pem().into_bytes();
+
+    let (tunnel, head) = connect_tunnel(proxy_addr, &origin_addr.to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let mut cfg = (*tls_client_config_for_ca_pem(&ca_pem)).clone();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tunnel)
+        .await
+        .unwrap();
+    let (send_request, conn) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    // One answered request: the server SETTINGS are applied by then.
+    let mut send_request = send_request.ready().await.expect("ready");
+    let req = Request::get(format!("https://localhost:{}/", origin_addr.port()))
+        .body(())
+        .unwrap();
+    let (resp, _) = send_request.send_request(req, true).expect("send");
+    let resp = resp.await.expect("response");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        !send_request.is_extended_connect_protocol_enabled(),
+        "the MITM must not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL"
+    );
+
+    proxy.close();
+    let _ = proxy_task.await;
+    origin_task.abort();
+}
+
 /// An HTTP/1.1 origin answering `host=<Host> path=<path>`.
 async fn spawn_echo_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let l = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");

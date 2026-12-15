@@ -930,13 +930,17 @@ impl Traffic {
         drop(resp);
         let exchange_id = self.recorded_replay_id(replay_rx).await;
         let recorded = !exchange_id.is_empty();
+        let content_type = pairs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map_or("", |(_, v)| v.as_str());
         let raw = format!(
             "{:?} {} {}\n{}\n{}",
             version,
             status.as_str(),
             status.canonical_reason().unwrap_or_default(),
             hdr_lines,
-            String::from_utf8_lossy(&data)
+            kage_charset::decode(content_type, &data)
         );
         Ok(ReplayResult {
             status: i32::from(status.as_u16()),
@@ -1511,7 +1515,7 @@ impl Traffic {
                     value: v.clone(),
                 })
                 .collect(),
-            raw: String::from_utf8_lossy(&outcome.raw).into_owned(),
+            raw: kage_charset::decode_message(&outcome.raw),
             duration_ms,
             truncated: outcome.truncated,
             recorded: !exchange_id.is_empty(),

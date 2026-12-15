@@ -30,7 +30,12 @@ Code edits carry a `[kage-mime]` marker.
    - declared-only nodes with no signature, never returned by `detect`: `CSS` (`text/css`),
      `PROTOBUF` (`application/x-protobuf` + `application/protobuf`,
      `application/vnd.google.protobuf`), `MSGPACK` (`application/msgpack` +
-     `application/x-msgpack`, `application/vnd.msgpack`), listed in `DECLARED_ONLY`;
+     `application/x-msgpack`, `application/vnd.msgpack`), `YAML` (`application/yaml` +
+     `application/x-yaml`, `text/yaml`, `text/x-yaml`; `.yaml`, `.yml`), `GRAPHQL`
+     (`application/graphql`; `.graphql`, `.gql`), `FORM_URLENCODED`
+     (`application/x-www-form-urlencoded`, text) and `WEBMANIFEST`
+     (`application/manifest+json`, `.webmanifest`, `parent: &JSON`), listed in `DECLARED_ONLY`;
+   - `JSON` extension alias `.map` (source maps);
    - `JAVASCRIPT` aliases `application/x-javascript`, `text/ecmascript`,
      `application/ecmascript`, `text/x-javascript`; extension aliases `.mjs`, `.cjs`;
    - `JSON` aliases `text/json`, `application/x-json`; `JSON_FEED` gets `parent: &JSON`;
@@ -45,7 +50,8 @@ Code edits carry a `[kage-mime]` marker.
 6. **HTTP layer** (`src/http.rs`, kage-only): `lookup` (Content-Type essence, aliases, RFC 6838
    `+suffix`), `by_extension`, `is_binary` (declared type + body head) and `sniff_content_type`
    (conservative, Go `DetectContentType`-like), over an index built once from `visit` plus
-   `DECLARED_ONLY`.
+   `DECLARED_ONLY`. `is_binary` counts UTF-16 as text (a UTF-16 byte-order mark, or a
+   `charset` naming UTF-16): kage-charset decodes it.
 7. **Lint fixes** (Rust 1.100 clippy), in place: `is_multiple_of` instead of `% n == 0`,
    collapsed nested `if`s, `as_chunks::<8>()` instead of `chunks_exact(8)` in `find_byte`. No
    `#[allow]` was needed.

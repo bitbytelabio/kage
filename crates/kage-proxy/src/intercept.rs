@@ -270,18 +270,20 @@ impl Edit {
         })
     }
 
-    /// The stale headers a changed body drops: all of [`STALE_ON_BODY`], except
-    /// `Content-Length` when the edit keeps the typed one.
+    /// The stale headers a changed body drops: all of [`kage_http::BODY_DEPENDENT_HEADERS`],
+    /// except `Content-Length` when the edit keeps the typed one and `Content-Encoding` when
+    /// the edited headers set their own.
     fn stale(&self) -> impl Iterator<Item = &'static str> {
         let keep = self.keep_length;
-        STALE_ON_BODY
-            .iter()
-            .copied()
-            .filter(move |h| !(keep && *h == "Content-Length"))
+        let caller_set_ce = self.sets_encoding();
+        kage_http::BODY_DEPENDENT_HEADERS
+            .into_iter()
+            .filter(move |&h| {
+                !((keep && h == "Content-Length") || (caller_set_ce && h == "Content-Encoding"))
+            })
     }
 
     fn apply(self, flow: &mut Flow, phase: InterceptPhase) {
-        let caller_set_ce = self.sets_encoding();
         let stale: Vec<&str> = self.stale().collect();
         match phase {
             InterceptPhase::Ws => {}
@@ -331,9 +333,6 @@ impl Edit {
                     for h in &stale {
                         r.header.del(h);
                     }
-                    if !caller_set_ce {
-                        r.header.del("Content-Encoding");
-                    }
                 }
             }
             InterceptPhase::Response => {
@@ -354,24 +353,11 @@ impl Edit {
                     for h in &stale {
                         r.header.del(h);
                     }
-                    if !caller_set_ce {
-                        r.header.del("Content-Encoding");
-                    }
-                    r.header.del("ETag");
                 }
             }
         }
     }
 }
-
-/// Headers describing a body that an edit replaced.
-const STALE_ON_BODY: &[&str] = &[
-    "Content-Length",
-    "Content-Md5",
-    "Digest",
-    "Content-Digest",
-    "Repr-Digest",
-];
 
 /// How often an item is re-filtered when its owners changed while it was being filtered.
 const MAX_REFILTER: usize = 4;
@@ -1321,6 +1307,10 @@ fn decode_for_hold(flow: &mut Flow, phase: InterceptPhase) -> Option<Encoded> {
         InterceptPhase::Request => (&flow.request.header, &mut flow.request.body),
         InterceptPhase::Response => {
             let r = flow.response.as_mut()?;
+            // A 206 slice not starting the representation cannot be decoded.
+            if crate::encoding::range_slice(r.status_code, &r.header) {
+                return None;
+            }
             (&r.header, r.body.as_mut()?)
         }
         InterceptPhase::Ws => return None,
@@ -1559,6 +1549,8 @@ mod tests {
         h.set("Host", "a.test");
         h.set("Content-Length", "99");
         h.set("Digest", "sha-256=x");
+        h.set("Content-Digest", "sha-256=:x:");
+        h.set("Repr-Digest", "sha-256=:x:");
         let mut req = kage_engine::FlowRequest::new(
             "POST".to_owned(),
             "http://a.test/x".parse().expect("uri"),
@@ -1723,6 +1715,28 @@ mod tests {
     }
 
     #[test]
+    fn held_range_slice_stays_encoded_but_a_200_decodes() {
+        let gz = crate::encoding::encode_body(&[b"gzip".to_vec()], b"plain").expect("gzip");
+        let held = |status: u16| {
+            let mut flow = held_flow();
+            let resp = flow.response.as_mut().expect("response");
+            resp.status_code = status;
+            resp.header.set("Content-Encoding", "gzip");
+            resp.header.set("Content-Range", "bytes 100-199/1000");
+            resp.body = Some(gz.clone());
+            let encoded = decode_for_hold(&mut flow, InterceptPhase::Response);
+            let body = flow.response.and_then(|r| r.body).expect("body");
+            (encoded.is_some(), body)
+        };
+        assert_eq!(held(206), (false, gz.clone()), "a mid-representation slice");
+        assert_eq!(
+            held(200),
+            (true, b"plain".to_vec()),
+            "Content-Range means nothing"
+        );
+    }
+
+    #[test]
     fn intercept_unchanged_body_keeps_its_framing_headers() {
         let mut flow = held_flow();
         body_edit("abc").apply(&mut flow, InterceptPhase::Request);
@@ -1810,11 +1824,20 @@ mod tests {
         body_edit("abcd").apply(&mut flow, InterceptPhase::Request);
         body_edit("abcd").apply(&mut flow, InterceptPhase::Response);
         assert_eq!(flow.request.body, b"abcd");
-        let stale = |h: &Headers| ["Content-Length", "Digest", "ETag"].map(|k| h.has(k));
-        assert_eq!(stale(&flow.request.header), [false; 3], "request");
+        let stale = |h: &Headers| {
+            [
+                "Content-Length",
+                "Digest",
+                "Content-Digest",
+                "Repr-Digest",
+                "ETag",
+            ]
+            .map(|k| h.has(k))
+        };
+        assert_eq!(stale(&flow.request.header), [false; 5], "request");
         let resp = flow.response.as_ref().expect("response");
         assert_eq!(resp.body.as_deref(), Some(&b"abcd"[..]));
-        assert_eq!(stale(&resp.header), [false; 3], "response");
+        assert_eq!(stale(&resp.header), [false; 5], "response");
     }
 
     #[test]

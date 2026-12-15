@@ -80,10 +80,6 @@ pub(crate) struct CannedResponse {
     pub(crate) body: Vec<u8>,
 }
 
-/// Headers that no longer describe a body once a rule rewrote it; a body action drops them.
-pub const BODY_DEPENDENT_HEADERS: [&str; 4] =
-    ["Content-Length", "Etag", "Content-Md5", "Content-Encoding"];
-
 /// Matches a header by name. An empty `value_regex` tests presence; otherwise one value of the
 /// header must match.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -7,16 +7,15 @@ use std::sync::Arc;
 
 use http::Uri;
 use http::uri::{InvalidUriParts, Parts, PathAndQuery};
-use kage_http::canonical_key;
+use kage_http::{BODY_DEPENDENT_HEADERS, canonical_key};
 use regex::bytes::Regex;
 
 use crate::rule::{
     ACTION_ADD_HEADER, ACTION_DELETE_HEADER, ACTION_REPLACE_BODY, ACTION_REPLACE_FIRST_LINE,
     ACTION_REPLACE_HEADER, ACTION_REPLACE_STATUS_LINE, ACTION_REPLACE_URL, ACTION_RESPOND,
     ACTION_SET_BODY, ACTION_SET_HEADER, ACTION_SET_METHOD, ACTION_SET_PATH_QUERY,
-    ACTION_SET_STATUS, ACTION_SET_TARGET, BODY_DEPENDENT_HEADERS, CannedResponse, Class,
-    CompiledAction, CompiledRule, MAX_BODY_SIZE, MAX_EXPANSION, PHASE_REQUEST, action_class,
-    is_valid_token,
+    ACTION_SET_STATUS, ACTION_SET_TARGET, CannedResponse, Class, CompiledAction, CompiledRule,
+    MAX_BODY_SIZE, MAX_EXPANSION, PHASE_REQUEST, action_class, is_valid_token,
 };
 use crate::trace::{self, TraceLine};
 use crate::{Set, body_allowed, parse_path_query};

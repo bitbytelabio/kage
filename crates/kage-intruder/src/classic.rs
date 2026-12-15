@@ -237,14 +237,15 @@ pub fn grep_extract(response: &str, grep: &[Regex], extract: &[Regex], redirects
     v.to_string()
 }
 
-/// Intruder rows hold the response as Latin-1 text: back to bytes, then read as UTF-8 so
-/// patterns with non-ASCII characters match.
-pub fn latin1_to_utf8(s: &str) -> String {
+/// Intruder rows hold the raw response as Latin-1 text: back to bytes, then read as a message
+/// whose body is in its Content-Type's charset ([`kage_charset::decode_message`]), so patterns
+/// with non-ASCII characters match.
+pub fn row_text(s: &str) -> String {
     let bytes: Vec<u8> = s
         .chars()
         .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
         .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+    kage_charset::decode_message(&bytes)
 }
 
 /// The Rhai script of a marker attack: a threaded engine queues `target.req` once per line
@@ -405,10 +406,14 @@ mod tests {
     }
 
     #[test]
-    fn latin1_rows_read_as_utf8() {
+    fn latin1_rows_read_in_their_charset() {
         // `é` in UTF-8 is C3 A9, held as the Latin-1 chars Ã and ©.
-        assert_eq!(latin1_to_utf8("caf\u{c3}\u{a9}"), "café");
-        assert_eq!(latin1_to_utf8("\u{263a}"), "?");
+        assert_eq!(row_text("caf\u{c3}\u{a9}"), "café");
+        assert_eq!(row_text("\u{263a}"), "?");
+        // `é` in windows-1252 is E9.
+        let row =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=windows-1252\r\n\r\ncaf\u{e9}";
+        assert!(row_text(row).ends_with("\r\n\r\ncafé"), "{}", row_text(row));
     }
 
     #[test]

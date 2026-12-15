@@ -12,11 +12,51 @@ use serde::{Deserialize, Serialize};
 pub const CRED_HEADERS: &[&str] = &[
     "cookie",
     "authorization",
+    "proxy-authorization",
+    "x-authorization",
+    "dpop",
+    "token",
+    "session",
+    "session-id",
+    "x-auth-key",
+    "x-rapidapi-key",
+    "x-csrftoken",
+    "api-key",
+    "apikey",
     "x-api-key",
+    "x-apikey",
     "x-auth-token",
+    "x-access-token",
+    "x-session-token",
+    "x-session-id",
     "x-csrf-token",
     "x-xsrf-token",
+    "csrf-token",
+    "xsrf-token",
+    "x-amz-security-token",
+    "x-hasura-admin-secret",
+    "ocp-apim-subscription-key",
+    "x-functions-key",
+    "private-token",
 ];
+
+/// Suffixes that mark a credential header (lowercase).
+pub const CRED_SUFFIXES: &[&str] = &[
+    "-token",
+    "-api-key",
+    "-apikey",
+    "-auth",
+    "-jwt",
+    "-session",
+    "-session-id",
+    "-sessionid",
+    "-secret",
+    "-subscription-key",
+    "-access-key",
+];
+
+/// Prefixes never credential headers (`Sec-WebSocket-Key`, `Accept-*`, CORS headers).
+const NOT_CRED_PREFIXES: &[&str] = &["sec-", "accept-", "access-control-"];
 
 /// Below this similarity to the owner's answer, the identity got something else.
 pub const ENFORCED_BELOW: f64 = 0.5;
@@ -26,22 +66,33 @@ pub const BYPASS_FROM: f64 = 0.85;
 static LOGIN_LOCATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)login|signin|auth").expect("valid literal regex"));
 
-/// Whether header `name` carries credentials (any case).
+/// Whether header `name` carries credentials (any case): in [`CRED_HEADERS`], in `extra`
+/// (`authz.cred_headers`), or ending in a [`CRED_SUFFIXES`] suffix without a
+/// `sec-`/`accept-`/`access-control-` prefix. `extra` wins over those exclusions.
 #[must_use]
-pub fn is_cred_header(name: &str) -> bool {
+pub fn is_cred_header(name: &str, extra: &[String]) -> bool {
+    let has_suffix = |s: &&str| {
+        name.len() > s.len()
+            && name.as_bytes()[name.len() - s.len()..].eq_ignore_ascii_case(s.as_bytes())
+    };
+    let has_prefix = |p: &&str| {
+        name.len() >= p.len() && name.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+    };
     CRED_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
+        || extra.iter().any(|h| h.eq_ignore_ascii_case(name))
+        || (CRED_SUFFIXES.iter().any(has_suffix) && !NOT_CRED_PREFIXES.iter().any(has_prefix))
 }
 
-/// Whether the request headers `h` carry credentials.
+/// Whether the request headers `h` carry credentials ([`is_cred_header`]).
 #[must_use]
-pub fn had_creds(h: &[(String, String)]) -> bool {
-    h.iter().any(|(k, _)| is_cred_header(k))
+pub fn had_creds(h: &[(String, String)], extra: &[String]) -> bool {
+    h.iter().any(|(k, _)| is_cred_header(k, extra))
 }
 
-/// Removes the credential headers from `h`, so the recorded identity's credentials never leak
-/// into another identity's probe.
-pub fn strip_creds(h: &mut Vec<(String, String)>) {
-    h.retain(|(k, _)| !is_cred_header(k));
+/// Removes the credential headers ([`is_cred_header`]) from `h`, so the recorded identity's
+/// credentials never leak into another identity's probe.
+pub fn strip_creds(h: &mut Vec<(String, String)>, extra: &[String]) {
+    h.retain(|(k, _)| !is_cred_header(k, extra));
 }
 
 /// Whether an answer redirects to a login page: a 3xx whose `Location` mentions login,
@@ -303,12 +354,51 @@ mod tests {
             ("X-CSRF-Token".to_owned(), "t".to_owned()),
             ("Accept".to_owned(), "*/*".to_owned()),
         ];
-        assert!(is_cred_header("AUTHORIZATION"));
-        assert!(!is_cred_header("accept"));
-        assert!(had_creds(&h));
-        strip_creds(&mut h);
+        assert!(is_cred_header("AUTHORIZATION", &[]));
+        assert!(!is_cred_header("accept", &[]));
+        assert!(had_creds(&h, &[]));
+        strip_creds(&mut h, &[]);
         assert_eq!(h, [("Accept".to_owned(), "*/*".to_owned())]);
-        assert!(!had_creds(&h));
+        assert!(!had_creds(&h, &[]));
+    }
+
+    #[test]
+    fn credential_headers_by_name_suffix_and_config() {
+        for name in [
+            "X-Access-Token",
+            "api-key",
+            "DPoP",
+            "X-Corp-JWT",
+            "x-amz-security-token",
+            "X-Supabase-Auth",
+            "X-Authorization",
+            "X-Auth-Key",
+            "X-RapidAPI-Key",
+            "X-CSRFToken",
+            "Token",
+        ] {
+            assert!(is_cred_header(name, &[]), "{name}");
+        }
+        for name in [
+            "sec-websocket-key",
+            "accept-encoding",
+            "x-request-id",
+            "x-idempotency-key",
+            "x-custom",
+        ] {
+            assert!(!is_cred_header(name, &[]), "{name}");
+        }
+        assert!(is_cred_header("x-custom", &["X-Custom".into()]));
+
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let mut h = vec![
+            pair("cookie", "s=1"),
+            pair("x-access-token", "t"),
+            pair("x-trace", "1"),
+        ];
+        strip_creds(&mut h, &[]);
+        assert_eq!(h, [pair("x-trace", "1")]);
+        assert!(had_creds(&[pair("api-key", "k")], &[]));
     }
 
     #[test]

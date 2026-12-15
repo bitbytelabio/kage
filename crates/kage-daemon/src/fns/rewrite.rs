@@ -2,6 +2,7 @@
 //! in `state.sqlite`, compiled into one snapshot each and installed on the proxy at start and
 //! after every edit. Every rule or hook application is traced per exchange (`rewrite.trace`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -616,8 +617,20 @@ fn input_of(
     ))
 }
 
-fn clip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(&b[..b.len().min(1024)]).into_owned();
+/// The Content-Type of a rewrite header map (`""` when none).
+fn content_type(h: &kage_rewrite::Header) -> Cow<'_, str> {
+    h.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .and_then(|(_, vs)| vs.first())
+        .map_or(Cow::Borrowed(""), |v| String::from_utf8_lossy(v))
+}
+
+/// The Content-Type a WebSocket text message has (RFC 6455: UTF-8).
+const WS_TEXT: &str = "text/plain; charset=utf-8";
+
+/// The first 1024 bytes of a body as text in its charset, and its size when longer.
+fn clip(content_type: &str, b: &[u8]) -> String {
+    let s = kage_charset::decode(content_type, &b[..b.len().min(1024)]).into_owned();
     if b.len() > 1024 {
         format!("{s}…[{} bytes]", b.len())
     } else {
@@ -663,7 +676,7 @@ fn apply_json(
         }
         v["headers"] = header_delta(&req.header, &r.request.header);
         if r.request.body != req.body {
-            v["body"] = json!(clip(&r.request.body));
+            v["body"] = json!(clip(&content_type(&r.request.header), &r.request.body));
         }
         if let Some(c) = &r.respond {
             let headers: Vec<Value> = c
@@ -683,7 +696,7 @@ fn apply_json(
         }
         v["headers"] = header_delta(&resp.header, &r.response.header);
         if r.response.body != resp.body {
-            v["body"] = json!(clip(&r.response.body));
+            v["body"] = json!(clip(&content_type(&r.response.header), &r.response.body));
         }
     }
     v
@@ -994,7 +1007,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         "phase": PHASE_WS_MESSAGE,
                         "changed": r.is_some(),
                         "direction": if from_client { "c2s" } else { "s2c" },
-                        "message": clip(r.as_deref().unwrap_or(&body)),
+                        "message": clip(WS_TEXT, r.as_deref().unwrap_or(&body)),
                         "trace": [],
                     }));
                 }
@@ -1188,7 +1201,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     let r = dry_run_ws_hook(&def, &req, from_client, binary, &body, &key).map_err(|e| CallError::usage(e.to_string()))?;
                     let mut out = json!({"phase": PHASE_WS_MESSAGE, "changed": r.changed, "dropped": r.dropped});
                     if r.changed && !r.dropped {
-                        out["message"] = json!(clip(&r.body));
+                        out["message"] = json!(clip(WS_TEXT, &r.body));
                     }
                     return Ok(out);
                 }

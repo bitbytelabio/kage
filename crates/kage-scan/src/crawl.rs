@@ -15,11 +15,12 @@ pub const DEFAULT_AVOID: &str =
 /// Response bytes parsed for links.
 pub const MAX_PARSE: usize = 2 << 20;
 
-/// Extensions fetched by nobody: their content has no links.
+/// Extensions fetched by nobody: their content has no links. SVG is XML that links (`href`,
+/// `xlink:href`, `<script>`), so it is fetched.
 pub const SKIP_EXT: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "css", "woff", "woff2", "ttf", "otf",
-    "eot", "mp4", "webm", "mp3", "wav", "avi", "mov", "zip", "gz", "tar", "7z", "rar", "exe",
-    "dmg", "iso", "pdf",
+    "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "css", "woff", "woff2", "ttf", "otf", "eot",
+    "mp4", "webm", "mp3", "wav", "avi", "mov", "zip", "gz", "tar", "7z", "rar", "exe", "dmg",
+    "iso", "pdf",
 ];
 
 static ATTR: LazyLock<Regex> = LazyLock::new(|| {
@@ -31,9 +32,13 @@ static INPUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<(?:input|select|textarea)\b([^>]*)>").expect("input regex")
 });
 static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(name|value|method|action|type)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#)
-        .expect("named regex")
+    Regex::new(
+        r#"(?i)\b(name|value|method|action|type|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#,
+    )
+    .expect("named regex")
 });
+static BASE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<base\b([^>]*)>").expect("base regex"));
 static JS_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"["'`]((?:https?://[^"'`\s]+)|(?:/[A-Za-z0-9_\-./]*[A-Za-z0-9_\-/](?:\?[^"'`\s]*)?))["'`]"#).expect("js regex")
 });
@@ -62,13 +67,28 @@ fn html_unescape(s: &str) -> String {
         .replace("&gt;", ">")
 }
 
+/// The document base of an HTML page: the first `<base href>` resolved against `page`, when it
+/// is http(s); else `page`.
+fn document_base(page: &Url, body: &str) -> Url {
+    BASE.captures(body)
+        .and_then(|c| {
+            attr_map(&c[1])
+                .into_iter()
+                .find_map(|(k, v)| (k == "href").then_some(v))
+        })
+        .and_then(|href| page.join(href.trim()).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .unwrap_or_else(|| page.clone())
+}
+
 /// The absolute http(s) URLs a response links to (fragments dropped): robots.txt `Allow`,
 /// `Disallow` and `Sitemap` lines, sitemap `<loc>`s, path literals of scripts and JSON, and
-/// for HTML the link attributes plus each GET form's target with its named fields at their
-/// default values. Pass at most [`MAX_PARSE`] bytes of `body`.
+/// for HTML (and SVG) the link attributes plus each GET form's target with its named fields at
+/// their default values, resolved against the page's `<base href>`. Pass at most
+/// [`MAX_PARSE`] bytes of `body`.
 pub fn links(base: &Url, content_type: &str, body: &str) -> Vec<Url> {
     let mut out = Vec::new();
-    let mut push = |raw: &str| {
+    let mut push = |base: &Url, raw: &str| {
         let raw = html_unescape(raw.trim());
         if raw.is_empty()
             || raw.starts_with('#')
@@ -92,7 +112,7 @@ pub fn links(base: &Url, content_type: &str, body: &str) -> Vec<Url> {
             if let Some((k, v)) = line.split_once(':') {
                 let k = k.trim().to_ascii_lowercase();
                 if matches!(k.as_str(), "allow" | "disallow" | "sitemap") {
-                    push(v.trim().trim_end_matches('*').trim_end_matches('$'));
+                    push(base, v.trim().trim_end_matches('*').trim_end_matches('$'));
                 }
             }
         }
@@ -100,7 +120,7 @@ pub fn links(base: &Url, content_type: &str, body: &str) -> Vec<Url> {
     }
     if path.ends_with(".xml") || ct.contains("xml") && body.contains("<loc>") {
         for c in LOC.captures_iter(body) {
-            push(&c[1]);
+            push(base, &c[1]);
         }
         return out;
     }
@@ -109,13 +129,16 @@ pub fn links(base: &Url, content_type: &str, body: &str) -> Vec<Url> {
             let p = &c[1];
             // Paths that look like files or routes, not "/" alone or regex fragments.
             if p.len() > 1 && !p.contains("//") || p.starts_with("http") {
-                push(p);
+                push(base, p);
             }
         }
         return out;
     }
+    // Only markup has a `<base>`: a script string holding one never moves its paths.
+    let doc = document_base(base, body);
     for c in ATTR.captures_iter(body) {
         push(
+            &doc,
             c.get(1)
                 .or_else(|| c.get(2))
                 .or_else(|| c.get(3))
@@ -129,7 +152,7 @@ pub fn links(base: &Url, content_type: &str, body: &str) -> Vec<Url> {
         if !get("method").is_none_or(|m| m.eq_ignore_ascii_case("get")) {
             continue;
         }
-        let Ok(mut u) = base.join(&get("action").unwrap_or_default()) else {
+        let Ok(mut u) = doc.join(&get("action").unwrap_or_default()) else {
             continue;
         };
         let mut pairs: Vec<(String, String)> = Vec::new();
@@ -177,13 +200,14 @@ pub fn post_forms(base: &Url, content_type: &str, body: &str) -> Vec<(Url, Strin
         return Vec::new();
     }
     let mut out = Vec::new();
+    let doc = document_base(base, body);
     for f in FORM.captures_iter(body) {
         let attrs = attr_map(&f[1]);
         let get = |k: &str| attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         if !get("method").is_some_and(|m| m.eq_ignore_ascii_case("post")) {
             continue;
         }
-        let Ok(mut u) = base.join(&get("action").unwrap_or_default()) else {
+        let Ok(mut u) = doc.join(&get("action").unwrap_or_default()) else {
             continue;
         };
         if !matches!(u.scheme(), "http" | "https") {
@@ -391,5 +415,39 @@ mod tests {
             "mail=kage%40example.com&pw=Kage-Test-1%21&plan=pro&bio=test"
         );
         assert!(post_forms(&base, "application/json", html).is_empty());
+    }
+
+    #[test]
+    fn base_href_moves_relative_links_and_forms() {
+        let page = Url::parse("https://t.test/app/page").unwrap();
+        let html = r#"<base href="/portal/"><a href="users">u</a><form action="search"><input name="q"></form>"#;
+        assert_eq!(
+            strs(links(&page, "text/html", html)),
+            [
+                "https://t.test/portal/",
+                "https://t.test/portal/users",
+                "https://t.test/portal/search",
+                "https://t.test/portal/search?q=test"
+            ]
+        );
+        let js_base = r#"<base href="javascript:alert(1)"><a href="x">"#;
+        assert_eq!(
+            strs(links(&page, "text/html", js_base)),
+            ["https://t.test/app/x"]
+        );
+        let post = r#"<base href="/portal/"><form method=post action="signup"></form>"#;
+        let forms = post_forms(&page, "text/html", post);
+        assert_eq!(forms[0].0.as_str(), "https://t.test/portal/signup");
+    }
+
+    #[test]
+    fn svg_is_crawled_for_links() {
+        let svg = Url::parse("https://t.test/i/logo.svg").unwrap();
+        assert!(!skipped_ext(&svg));
+        let body = r#"<svg><a xlink:href="/x"/><script href="/s.js"/></svg>"#;
+        assert_eq!(
+            strs(links(&svg, "image/svg+xml", body)),
+            ["https://t.test/x", "https://t.test/s.js"]
+        );
     }
 }

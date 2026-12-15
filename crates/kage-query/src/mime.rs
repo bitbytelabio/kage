@@ -157,8 +157,13 @@ mod tests {
         assert_eq!(mime_class("image/x-unknown", ""), Mime::Images);
         assert_eq!(
             mime_class("application/x-www-form-urlencoded", ""),
-            Mime::OtherBinary
+            Mime::OtherText
         );
+        assert_eq!(mime_class("application/x-yaml", ""), Mime::OtherText);
+        assert_eq!(mime_class("", "https://a/openapi.yml"), Mime::OtherText);
+        assert_eq!(mime_class("", "https://a/app.js.map"), Mime::Json);
+        assert_eq!(mime_class("application/graphql", ""), Mime::OtherText);
+        assert_eq!(mime_class("", "https://a/site.webmanifest"), Mime::Json);
         assert_eq!(Mime::from_name("Images"), Some(Mime::Images));
         assert_eq!(Mime::from_name("font"), Some(Mime::Fonts));
         assert_eq!(Mime::from_name("nope"), None);

@@ -11,15 +11,15 @@ use kage_hook::{
     Headers as VmHeaders, Program, Request as VmRequest, Response as VmResponse,
     WsMessage as VmWsMessage,
 };
-use kage_http::canonical_key;
+use kage_http::{BODY_DEPENDENT_HEADERS, canonical_key};
 use kage_rewrite::{
-    ApplyResult, BODY_DEPENDENT_HEADERS, CompiledMatchers, ERR_CLASS_INVALID_URL, Header, Input,
-    LastError, MAX_BODY_SIZE, Matchers, OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED,
-    PHASE_REQUEST, PHASE_RESPONSE, PHASE_WS_MESSAGE, REASON_BINARY, REASON_BODY_TOO_LARGE,
-    REASON_CONTENT_ENCODING, REASON_NO_BODY_ALLOWED, REASON_STREAM, Request, Response,
-    SOURCE_KIND_HOOK, TraceLine, body_allowed, compile_matchers, fingerprint,
-    has_connection_header, header_get, header_target, header_value, header_values, is_valid_token,
-    parse_path_query, request_uri, sha256_hex, with_path_and_query,
+    ApplyResult, CompiledMatchers, ERR_CLASS_INVALID_URL, Header, Input, LastError, MAX_BODY_SIZE,
+    Matchers, OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED, PHASE_REQUEST, PHASE_RESPONSE,
+    PHASE_WS_MESSAGE, REASON_BINARY, REASON_BODY_TOO_LARGE, REASON_CONTENT_ENCODING,
+    REASON_NO_BODY_ALLOWED, REASON_STREAM, Request, Response, SOURCE_KIND_HOOK, TraceLine,
+    body_allowed, compile_matchers, fingerprint, has_connection_header, header_get, header_target,
+    header_value, header_values, is_valid_token, parse_path_query, request_uri, sha256_hex,
+    with_path_and_query,
 };
 use serde::Serialize;
 
@@ -971,5 +971,44 @@ mod tests {
             "first remaining response line must carry rule_snapshot"
         );
         assert!(r2.lines[1].rule_snapshot.is_empty());
+    }
+
+    #[test]
+    fn hook_body_change_drops_content_digest() {
+        let hook = HookDef {
+            id: 1,
+            name: "resp-body".into(),
+            phase: PHASE_RESPONSE.into(),
+            enabled: true,
+            priority: 1,
+            source: r#"fn on_response(req, resp) { resp.body = "new-resp"; }"#.into(),
+            version: 1,
+            ..HookDef::default()
+        };
+        let (set, errs) = compile_hooks(&[hook], &[0u8; 32]);
+        assert!(errs.is_empty(), "hook compile errors: {errs:?}");
+        let resp = Response {
+            status: 200,
+            header: BTreeMap::from([("Content-Digest".to_owned(), vec![b"sha-256=:x:".to_vec()])]),
+            body: b"old-resp".to_vec(),
+        };
+        let r = set.apply(
+            PHASE_RESPONSE,
+            Input {
+                request: Request {
+                    method: "GET".into(),
+                    url: "https://a.test/x".parse().expect("uri"),
+                    header: BTreeMap::new(),
+                    body: Vec::new(),
+                },
+                response: resp,
+                stream: false,
+                is_binary: None,
+                in_scope: Some(true),
+            },
+            None,
+        );
+        assert_eq!(r.response.body, b"new-resp");
+        assert!(!r.response.header.contains_key("Content-Digest"));
     }
 }

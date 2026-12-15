@@ -17,7 +17,9 @@ browser-fingerprint = ["kage-engine/browser-fingerprint"]
 cheatsheets = ["dep:kage-scan"]
 
 [dependencies]
+kage-charset = { workspace = true }
 kage-http = { workspace = true }
+kage-query = { workspace = true }
 kage-proxy = { workspace = true, optional = true }
 kage-scan = { workspace = true, optional = true }
 kage-hook = { workspace = true }

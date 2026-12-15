@@ -286,7 +286,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                 row,
             );
             let extra = classic::grep_extract(
-                &classic::latin1_to_utf8(row.response.as_deref().unwrap_or_default()),
+                &classic::row_text(row.response.as_deref().unwrap_or_default()),
                 &grep,
                 &extract,
                 row.hops.len(),
@@ -1717,7 +1717,8 @@ async fn probe_owner(
         tokio::task::spawn_blocking(move || build_draft(&cx3, &Args::new("authz", &v))).await
     };
     let Ok(Ok(base)) = draft else { return out };
-    let had_creds = authz::had_creds(&base.headers);
+    let extra = cx.d.config.get().authz.cred_headers;
+    let had_creds = authz::had_creds(&base.headers, &extra);
     let mut none_same = false;
     for ident in who {
         if live.cancel.is_cancelled() {
@@ -1742,7 +1743,7 @@ async fn probe_owner(
         }
         let mut dr = base.clone();
         // Credentials of the recorded identity never leak into another identity's probe.
-        authz::strip_creds(&mut dr.headers);
+        authz::strip_creds(&mut dr.headers, &extra);
         let persona = (ident != "none").then(|| ident.clone());
         let res = send_draft(
             cx,

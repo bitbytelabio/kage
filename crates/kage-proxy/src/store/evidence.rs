@@ -111,6 +111,7 @@ impl Traffic {
             }
         }
         if h.has("Content-Encoding")
+            && !crate::store::agent::range_slice(&view.resp_head)
             && let Some(decoded) = crate::encoding::decode_body(&h, &view.resp_body, max_body)
         {
             view.resp_body = decoded;

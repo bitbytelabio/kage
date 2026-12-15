@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Agent views of captured traffic: clipping, grep, ranges, line wrapping, untrusted fences, header redaction, secret masks, the kage:// handle grammar, body pretty-printing, the message inspector and hex views"
 
 [dependencies]
+kage-charset = { workspace = true }
 base64 = { workspace = true }
 kage-http = { workspace = true }
 kage-mime = { workspace = true }

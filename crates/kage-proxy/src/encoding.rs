@@ -7,8 +7,9 @@ use std::io::{self, Read};
 use brotli_decompressor::Decompressor as BrotliDecoder;
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use kage_engine::Headers;
+use kage_http::coding::{Coding, CodingError, Codings, codings, mid_range};
 
-use crate::store::MAX_INDEX_BODY;
+use crate::store::{MAX_DECODED_TOTAL, MAX_INDEX_BODY};
 
 /// Why a body could not be decoded exactly.
 #[derive(Debug, thiserror::Error)]
@@ -40,67 +41,47 @@ pub struct Decoded {
     pub truncated: bool,
 }
 
-/// Undoes a single `Content-Encoding` layer (`gzip`, `x-gzip`, `deflate`, `br`)
-/// and returns at most `limit` decoded bytes.
+/// Undoes the `Content-Encoding` codings of `header` (`gzip`, `x-gzip`, `deflate`, `br`, `zstd`;
+/// stacked codings outermost-first, `identity` skipped) and returns at most `limit` decoded
+/// bytes.
 ///
 /// Behavior:
-/// - Returns `None` when unencoded, `"identity"`, stacked (`","`), unsupported, or empty body.
-/// - For `"deflate"`, tries zlib (RFC 9110) first and falls back to raw deflate if the zlib
-///   header fails to parse (note `flate2::read::ZlibDecoder` parses header lazily on first read).
+/// - Returns `None` when unencoded, unsupported, more than
+///   [`MAX_LAYERS`](kage_http::coding::MAX_LAYERS) codings, or an empty body. A response that
+///   is a byte range not starting the representation is the caller's to skip
+///   ([`range_slice`]).
+/// - `deflate` is zlib (RFC 9110), or raw deflate when the body has no zlib header.
+/// - Each layer under the outermost reads at most twice `limit` (at least 128 KiB) of the layer
+///   above, so stacked codings cannot spin on input that decodes to nothing.
 /// - Keeps partial decoded bytes produced before a truncation or corruption error (`Some(out)`
 ///   when `!out.is_empty()`).
 pub fn decode_body(header: &Headers, body: &[u8], limit: usize) -> Option<Vec<u8>> {
-    let read = |r: &mut dyn Read| read_bounded_partial(r, limit);
     if body.is_empty() {
         return None;
     }
-    // Inspect every `Content-Encoding` header line and every comma-separated coding token.
-    // Stacked codings (whether comma-separated or split across multiple header lines) are
-    // refused so we never partially decode or misinterpret a multi-layer payload.
-    let mut single_enc: Option<String> = None;
-    for raw_val in header.values("Content-Encoding") {
-        let s = String::from_utf8_lossy(raw_val);
-        for tok in s.split(',') {
-            let tok = tok.trim();
-            if tok.is_empty() {
-                continue;
-            }
-            if single_enc.is_some() {
-                return None;
-            }
-            single_enc = Some(tok.to_ascii_lowercase());
-        }
-    }
-    let enc = single_enc?;
-    if enc == "identity" {
+    let layers = codings(header.values("Content-Encoding").iter().map(Vec::as_slice)).ok()?;
+    if layers.is_empty() {
         return None;
     }
-
-    match enc.as_str() {
-        "gzip" | "x-gzip" => {
-            // Check the gzip magic header (0x1f 0x8b) before streaming, so non-gzip input fails
-            // immediately.
-            if body.len() < 2 || body[0] != 0x1f || body[1] != 0x8b {
-                return None;
-            }
-            read(&mut MultiGzDecoder::new(body))
-        }
-        "deflate" => {
-            // Try zlib first; if header validation fails on the first read (0 bytes produced),
-            // fall back to raw deflate (RFC 1951).
-            if let Some(out) = read(&mut ZlibDecoder::new(body)) {
-                return Some(out);
-            }
-            read(&mut DeflateDecoder::new(body))
-        }
-        "br" => read(&mut BrotliDecoder::new(body, 4096)),
-        "zstd" => {
-            let mut d = zstd::stream::read::Decoder::with_buffer(body).ok()?;
-            d.window_log_max(ZSTD_WINDOW_LOG_MAX).ok()?;
-            read(&mut d)
-        }
-        _ => None,
+    // A gzip stream announces itself (0x1f 0x8b): anything else fails before streaming.
+    if layers.as_slice().last() == Some(&Coding::Gzip) && !body.starts_with(&[0x1f, 0x8b]) {
+        return None;
     }
+    let layer_cap = u64::try_from(limit.max(1 << 16))
+        .unwrap_or(u64::MAX)
+        .saturating_mul(2);
+    let mut r = decoding_reader_of(&layers, Box::new(body), layer_cap).ok()?;
+    read_bounded_partial(&mut *r, limit)
+}
+
+/// Whether a response with `status` and `header` is a byte range of its encoded representation
+/// that does not start at byte 0 ([`kage_http::coding::mid_range`]: only a 206 carries one):
+/// its `Content-Encoding` cannot be undone, so it is kept as received.
+pub(crate) fn range_slice(status: u16, header: &Headers) -> bool {
+    mid_range(
+        status,
+        header.values("Content-Range").iter().map(Vec::as_slice),
+    )
 }
 
 /// Largest zstd window decoded (2^23 = 8 MiB, the HTTP limit of RFC 9659): a frame asking for
@@ -116,25 +97,14 @@ const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 pub fn content_coding<'a>(
     values: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<Option<&'static str>, DecodeError> {
-    let mut coding = None;
-    for value in values {
-        for tok in String::from_utf8_lossy(value).split(',') {
-            let tok = tok.trim().to_ascii_lowercase();
-            let layer = match tok.as_str() {
-                "" | "identity" => continue,
-                "gzip" | "x-gzip" => "gzip",
-                "deflate" => "deflate",
-                "br" => "br",
-                "zstd" => "zstd",
-                _ => return Err(DecodeError::Unsupported(tok)),
-            };
-            if coding.is_some() {
-                return Err(DecodeError::Stacked);
-            }
-            coding = Some(layer);
-        }
+    let layers = codings(values).map_err(|e| match e {
+        CodingError::Unsupported(tok) => DecodeError::Unsupported(tok),
+        CodingError::TooMany => DecodeError::Stacked,
+    })?;
+    if layers.len() > 1 {
+        return Err(DecodeError::Stacked);
     }
-    Ok(coding)
+    Ok(layers.as_slice().first().map(|c| c.name()))
 }
 
 /// Undoes one `coding` layer (`gzip`, `x-gzip`, `deflate`, `br`, `zstd`, as [`content_coding`]
@@ -340,20 +310,17 @@ pub fn index_body(header: &Headers, body: &[u8]) -> Option<String> {
     if kage_mime::is_binary(&ct, &dec) {
         return Some(String::new());
     }
-    Some(String::from_utf8_lossy(&dec).into_owned())
+    Some(kage_charset::decode(&ct, &dec).into_owned())
 }
 
-/// Most stacked `Content-Encoding` layers decoded in one stream.
-const MAX_ENCODING_LAYERS: usize = 4;
-
-/// Wraps `src` in a single content decoder; gives `src` back when `coding` is unsupported.
-fn decoding_layer(
-    coding: &str,
-    src: Box<dyn Read + Send>,
-) -> Result<Box<dyn Read + Send>, Box<dyn Read + Send>> {
+/// Wraps `src` in a single content decoder; gives `src` back when the decoder cannot be made.
+fn decoding_layer<'a>(
+    coding: Coding,
+    src: Box<dyn Read + Send + 'a>,
+) -> Result<Box<dyn Read + Send + 'a>, Box<dyn Read + Send + 'a>> {
     match coding {
-        "gzip" | "x-gzip" => Ok(Box::new(MultiGzDecoder::new(src))),
-        "deflate" => {
+        Coding::Gzip => Ok(Box::new(MultiGzDecoder::new(src))),
+        Coding::Deflate => {
             // "deflate" is zlib (RFC 9110), but servers also send raw deflate: peek the zlib header.
             let mut src = std::io::BufReader::new(src);
             let zlib = match std::io::BufRead::fill_buf(&mut src) {
@@ -368,8 +335,8 @@ fn decoding_layer(
                 Ok(Box::new(DeflateDecoder::new(src)))
             }
         }
-        "br" => Ok(Box::new(BrotliDecoder::new(src, 4096))),
-        "zstd" => {
+        Coding::Br => Ok(Box::new(BrotliDecoder::new(src, 4096))),
+        Coding::Zstd => {
             // The decoder takes `src`: whether one can be made is asked first, so a failure
             // still gives the stream back.
             if zstd::stream::raw::Decoder::new().is_err() {
@@ -384,35 +351,41 @@ fn decoding_layer(
                 Err(e) => Ok(Box::new(FailedRead(e.to_string()))),
             }
         }
-        _ => Err(src),
     }
 }
 
 /// A streaming decoder undoing one or more stacked `Content-Encoding` codings (`gzip`, `x-gzip`,
-/// `deflate` (zlib or raw), `br`, `zstd`, ignoring `identity`, up to 4 layers, decoded
-/// outermost-first per RFC 9110) over `src`; gives `src` back when nothing applies or an
-/// unsupported layer is present.
-pub fn decoding_reader(
+/// `deflate` (zlib or raw), `br`, `zstd`, ignoring `identity`, up to
+/// [`MAX_LAYERS`](kage_http::coding::MAX_LAYERS) layers, decoded outermost-first per RFC 9110)
+/// over `src`; gives `src` back when nothing applies or an unsupported layer is present.
+/// A layer under the outermost reads at most [`MAX_DECODED_TOTAL`] bytes of the one above.
+pub fn decoding_reader<'a>(
     coding: &str,
-    mut src: Box<dyn Read + Send>,
-) -> Result<Box<dyn Read + Send>, Box<dyn Read + Send>> {
-    let layers: Vec<String> = coding
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "identity")
-        .collect();
-    if layers.is_empty() || layers.len() > MAX_ENCODING_LAYERS {
-        return Err(src);
+    src: Box<dyn Read + Send + 'a>,
+) -> Result<Box<dyn Read + Send + 'a>, Box<dyn Read + Send + 'a>> {
+    match codings(std::iter::once(coding.as_bytes())) {
+        Ok(layers) if !layers.is_empty() => decoding_reader_of(&layers, src, MAX_DECODED_TOTAL),
+        _ => Err(src),
     }
-    // Validate every layer before wrapping `src` so a bad later layer returns `src` untouched.
-    if layers
-        .iter()
-        .any(|c| !matches!(c.as_str(), "gzip" | "x-gzip" | "deflate" | "br" | "zstd"))
-    {
-        return Err(src);
-    }
+}
+
+/// [`decoding_reader`] over already parsed `layers`; every layer under the outermost reads at
+/// most `layer_cap` bytes of the layer above. An inner decoder can consume input without
+/// producing any (empty deflate blocks, empty gzip members): uncapped, a small stacked body
+/// would keep it busy on gigabytes from the layer above.
+fn decoding_reader_of<'a>(
+    layers: &Codings,
+    mut src: Box<dyn Read + Send + 'a>,
+    layer_cap: u64,
+) -> Result<Box<dyn Read + Send + 'a>, Box<dyn Read + Send + 'a>> {
     // Content-Encoding lists codings in application order: undo outermost (last) first.
-    for (i, layer) in layers.iter().rev().enumerate() {
+    for (i, &layer) in layers.as_slice().iter().rev().enumerate() {
+        if i > 0 {
+            src = Box::new(LayerCap {
+                inner: src,
+                left: layer_cap,
+            });
+        }
         src = match decoding_layer(layer, src) {
             Ok(s) => s,
             // Nothing applied yet: `src` is the body as stored.
@@ -421,12 +394,39 @@ pub fn decoding_reader(
             // instead of passing it off as either.
             Err(_) => {
                 return Ok(Box::new(FailedRead(format!(
-                    "Content-Encoding layer {layer} could not be decoded"
+                    "Content-Encoding layer {} could not be decoded",
+                    layer.name()
                 ))));
             }
         };
     }
     Ok(src)
+}
+
+/// The output of one decoded layer, failing once it passes `left` bytes.
+struct LayerCap<'a> {
+    inner: Box<dyn Read + Send + 'a>,
+    left: u64,
+}
+
+impl Read for LayerCap<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            // At the cap: only the end of the layer is still fine.
+            return match self.inner.read(&mut [0u8; 1])? {
+                0 => Ok(0),
+                _ => Err(io::Error::other(
+                    "a stacked Content-Encoding layer decodes past its cap",
+                )),
+            };
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..want])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
 }
 
 /// A reader that fails with its message.
@@ -632,6 +632,57 @@ mod tests {
         assert_matches!(
             decode_body_exact(&encoded(&["br, gzip"]), &BR_UNIT_COST, CAP),
             Err(DecodeError::Stacked)
+        );
+    }
+
+    #[test]
+    fn decode_body_undoes_identity_and_stacked_layers() {
+        let gz = gzip_body(HTML.as_bytes());
+        assert_eq!(
+            decode_body(&encoded(&["identity, gzip"]), &gz, CAP).as_deref(),
+            Some(HTML.as_bytes())
+        );
+        let stacked = encode_body(&[b"gzip".to_vec(), b"br".to_vec()], b"stacked").expect("enc");
+        assert_eq!(
+            decode_body(&encoded(&["gzip, br"]), &stacked, CAP).as_deref(),
+            Some(b"stacked".as_slice())
+        );
+    }
+
+    #[test]
+    fn decode_skips_a_range_not_starting_at_zero() {
+        let gz = gzip_body(HTML.as_bytes());
+        let ranged = |range: &str| {
+            let mut h = encoded(&["gzip"]);
+            h.add("Content-Range", range);
+            h
+        };
+        assert!(range_slice(206, &ranged("bytes 100-199/1000")));
+        assert!(!range_slice(206, &ranged("bytes 0-99/1000")));
+        assert!(!range_slice(206, &encoded(&["gzip"])));
+        // Only a 206 carries a range: on a 200 the header hides nothing.
+        let fake = ranged("bytes 100-199/1000");
+        assert!(!range_slice(200, &fake));
+        assert_eq!(
+            decode_body(&fake, &gz, CAP).as_deref(),
+            Some(HTML.as_bytes())
+        );
+    }
+
+    #[test]
+    fn stacked_layers_stop_at_the_layer_cap() {
+        // Raw deflate: 300 KB of empty stored blocks (no output at all), then "late".
+        let mut inner = [0u8, 0, 0, 0xff, 0xff].repeat(60_000);
+        inner.extend_from_slice(&[0x01, 0x04, 0x00, 0xfb, 0xff]);
+        inner.extend_from_slice(b"late");
+        let body = gzip_body(&inner);
+        let h = encoded(&["deflate, gzip"]);
+        // 300 KB of the gzip layer is past the 128 KiB a 1 KiB read allows the deflate layer.
+        assert_eq!(decode_body(&h, &body, 1024), None);
+        // A limit that covers the inner layer reaches the data.
+        assert_eq!(
+            decode_body(&h, &body, 1 << 20).as_deref(),
+            Some(b"late".as_slice())
         );
     }
 

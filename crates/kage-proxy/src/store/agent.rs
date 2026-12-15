@@ -192,6 +192,18 @@ pub struct BodyRead {
     pub binary: bool,
 }
 
+impl BodyRead {
+    /// `data` as text in its charset ([`kage_charset::decode`] for a read from byte 0,
+    /// [`kage_charset::decode_part`] for a window further in).
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        if self.offset == 0 {
+            kage_charset::decode(&self.content_type, &self.data)
+        } else {
+            kage_charset::decode_part(&self.content_type, &self.data)
+        }
+    }
+}
+
 /// Where a spilled body lives on disk (the same-host `BlobRef` fast path).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BlobLocation {
@@ -234,6 +246,29 @@ pub(crate) fn head_headers_joined(head: &str, name: &str) -> String {
         .filter(|v| !v.is_empty())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The status of a stored response head (`HTTP 206` or `HTTP/1.1 206 …`); 0 for a request
+/// head or one that does not parse.
+pub(crate) fn head_status(head: &str) -> u16 {
+    let mut start = head.lines().next().unwrap_or_default().split_whitespace();
+    match (start.next(), start.next()) {
+        (Some(proto), Some(code)) if proto.starts_with("HTTP") => code.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Whether a stored head is a 206 whose `Content-Range` lines mark a slice of the encoded
+/// representation that does not start at byte 0 ([`kage_http::coding::mid_range`]): its coding
+/// cannot be undone.
+pub(crate) fn range_slice(head: &str) -> bool {
+    let values = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(n, _)| n.trim().eq_ignore_ascii_case("Content-Range"))
+        .map(|(_, v)| v.trim().as_bytes());
+    kage_http::coding::mid_range(head_status(head), values)
 }
 
 pub(crate) fn parse_cursor(c: &str) -> Result<(i64, String)> {
@@ -625,6 +660,7 @@ impl Traffic {
         let (reader, decoded): (Box<dyn Read + Send>, bool) = if decode
             && !content_encoding.is_empty()
             && !content_encoding.eq_ignore_ascii_case("identity")
+            && !range_slice(&head)
         {
             match decoding_reader(&content_encoding, src) {
                 Ok(r) => (r, true),
@@ -756,7 +792,12 @@ impl Traffic {
         Ok(Some(BlobLocation {
             path,
             compression,
-            content_encoding: head_headers_joined(&head, "Content-Encoding"),
+            // A mid-representation slice is served as stored: the CLI must not decode it.
+            content_encoding: if range_slice(&head) {
+                String::new()
+            } else {
+                head_headers_joined(&head, "Content-Encoding")
+            },
             hash,
             plaintext_size: u64::try_from(size).unwrap_or(0),
         }))

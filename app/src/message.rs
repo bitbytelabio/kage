@@ -2252,7 +2252,12 @@ impl MessageView {
                     Ok(bytes) => {
                         let mut full = (*msg).clone();
                         full.body_total = full.body_total.max(bytes.len() as u64);
-                        full.body = String::from_utf8_lossy(&bytes).into_owned();
+                        let content_type = msg
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                            .map_or("", |(_, v)| v.as_str());
+                        full.body = kage_charset::decode(content_type, &bytes).into_owned();
                         full.truncated = false;
                         view.msg = Some(Arc::new(full));
                         view.full = true;

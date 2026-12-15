@@ -186,7 +186,7 @@ async fn widgets(cx: &Cx, a: &Args<'_>) -> Result<(Vec<Widget>, String), CallErr
             .traffic
             .read_body(&id, BodySide::Resp, true, 0, 4 << 20)
             .map_err(proxy_err)?;
-        Ok((detect(&String::from_utf8_lossy(&body.data)), meta.url))
+        Ok((detect(&body.text()), meta.url))
     })
     .await
     .map_err(|e| CallError::runtime(e.to_string()))?

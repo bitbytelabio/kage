@@ -415,7 +415,10 @@ pub(super) fn assemble_raw(head: &str, body: &[u8], blob: Option<&str>, total: i
     let mut out = String::with_capacity(head.len() + body.len() + 64);
     out.push_str(head);
     out.push('\n');
-    out.push_str(&String::from_utf8_lossy(body));
+    out.push_str(&kage_charset::decode(
+        kage_charset::head_content_type(head),
+        body,
+    ));
     if let Some(h) = blob
         && !h.is_empty()
     {

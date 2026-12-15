@@ -64,6 +64,7 @@ nix = { workspace = true, features = ["net", "socket"] }
 workspace = true
 
 [dev-dependencies]
+h2 = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 loona-hpack = { workspace = true }

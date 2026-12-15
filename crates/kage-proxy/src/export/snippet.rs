@@ -39,9 +39,9 @@ impl FromStr for SnippetFormat {
     }
 }
 
-/// Headers the HTTP client recomputes, left out of curl and Python snippets.
-const CLIENT_SET_HEADERS: [&str; 6] = [
-    "host",
+/// Headers the HTTP client recomputes, left out of curl and Python snippets. `Host` is left out
+/// only when it repeats the URL authority ([`host_redundant`]).
+const CLIENT_SET_HEADERS: [&str; 5] = [
     "content-length",
     "transfer-encoding",
     "connection",
@@ -73,10 +73,11 @@ impl Traffic {
         }
         let parsed = parse_head(&view.req_head, &view.method, &uri);
         let body = &view.req_body;
+        let authority = uri.authority().map_or("", |a| a.as_str());
         Ok(Some(match format {
             SnippetFormat::Http => render_http(&parsed, &uri, body),
-            SnippetFormat::Curl => render_curl(&parsed, &view.url, body),
-            SnippetFormat::Python => render_python(&parsed, &view.url, body),
+            SnippetFormat::Curl => render_curl(&parsed, &view.url, authority, body),
+            SnippetFormat::Python => render_python(&parsed, &view.url, authority, body),
         }))
     }
 }
@@ -117,6 +118,19 @@ fn client_set(name: &str) -> bool {
     CLIENT_SET_HEADERS
         .iter()
         .any(|h| name.eq_ignore_ascii_case(h))
+}
+
+/// Whether the client would send the same `Host` itself: exactly one `Host` line whose value is
+/// the URL `authority` (ASCII case-insensitive). Any other `Host` (a virtual host, a duplicate)
+/// is part of the request under test and stays in the snippet.
+fn host_redundant(headers: &[(String, String)], authority: &str) -> bool {
+    let mut hosts = headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("host"));
+    matches!(
+        (hosts.next(), hosts.next()),
+        (Some((_, v)), None) if v.eq_ignore_ascii_case(authority)
+    )
 }
 
 fn render_http(p: &Parsed, uri: &Uri, body: &[u8]) -> String {
@@ -170,7 +184,7 @@ fn sh_ansi_quote(b: &[u8]) -> String {
     out
 }
 
-fn render_curl(p: &Parsed, url: &str, body: &[u8]) -> String {
+fn render_curl(p: &Parsed, url: &str, authority: &str, body: &[u8]) -> String {
     // A stored method is an HTTP token, which may still hold shell metacharacters.
     let method = if p
         .method
@@ -183,8 +197,9 @@ fn render_curl(p: &Parsed, url: &str, body: &[u8]) -> String {
     };
     // -g: `[]` and `{}` in the URL are literal, not curl globs.
     let mut out = format!("curl -g -i -s -k -X {method} {}", sh_quote(url));
+    let skip_host = host_redundant(&p.headers, authority);
     for (name, value) in &p.headers {
-        if client_set(name) {
+        if client_set(name) || (skip_host && name.eq_ignore_ascii_case("host")) {
             continue;
         }
         let _ = write!(out, " \\\n  -H {}", sh_quote(&format!("{name}: {value}")));
@@ -245,12 +260,24 @@ fn py_bytes(b: &[u8]) -> String {
     out
 }
 
-fn render_python(p: &Parsed, url: &str, body: &[u8]) -> String {
-    // Repeated names merge into one entry, in first-seen order.
+fn render_python(p: &Parsed, url: &str, authority: &str, body: &[u8]) -> String {
+    // Repeated names merge into one entry, in first-seen order; `requests` sends one `Host`,
+    // so later ones only show in a comment.
+    let skip_host = host_redundant(&p.headers, authority);
     let mut merged: Vec<(String, String)> = Vec::new();
+    let mut extra_hosts: Vec<&str> = Vec::new();
     for (name, value) in &p.headers {
         if client_set(name) {
             continue;
+        }
+        if name.eq_ignore_ascii_case("host") {
+            if skip_host {
+                continue;
+            }
+            if merged.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) {
+                extra_hosts.push(value);
+                continue;
+            }
         }
         match merged
             .iter_mut()
@@ -267,7 +294,17 @@ fn render_python(p: &Parsed, url: &str, body: &[u8]) -> String {
             None => merged.push((name.clone(), value.clone())),
         }
     }
-    let mut out = String::from("import requests\n\nresp = requests.request(\n");
+    // The note on extra Hosts goes on line 3: Python reads a PEP 263 `coding:` cookie in a
+    // comment on line 1 or 2, so recorded text there could re-encode the whole script.
+    let mut out = String::from("import requests\n\n");
+    if !extra_hosts.is_empty() {
+        let _ = writeln!(
+            out,
+            "# kage: requests sends one Host header; the request also had: {}",
+            py_str(&extra_hosts.join(", "))
+        );
+    }
+    out.push_str("resp = requests.request(\n");
     let _ = writeln!(out, "    {},", py_str(&p.method));
     let _ = writeln!(out, "    {},", py_str(url));
     if merged.is_empty() {
@@ -298,17 +335,64 @@ mod tests {
             target: String::new(),
             headers: Vec::new(),
         };
-        let out = render_curl(&p, "http://h/[a]", b"a\0b%'\\");
+        let out = render_curl(&p, "http://h/[a]", "h", b"a\0b%'\\");
         assert!(
             out.starts_with("printf -- 'a\\000b%%'\\''\\\\' | curl -g "),
             "{out}"
         );
         assert!(out.contains("--data-binary @-"), "{out}");
-        let dash = render_curl(&p, "http://h/", b"-n\0x");
+        let dash = render_curl(&p, "http://h/", "h", b"-n\0x");
         assert!(
             dash.starts_with("printf -- '-n\\000x' | curl -g "),
             "{dash}"
         );
-        assert!(render_curl(&p, "http://h/", b"x").starts_with("curl -g -i -s -k"));
+        assert!(render_curl(&p, "http://h/", "h", b"x").starts_with("curl -g -i -s -k"));
+    }
+
+    #[test]
+    fn host_kept_unless_it_repeats_the_url_authority() {
+        let with_hosts = |hosts: &[&str]| Parsed {
+            method: "GET".to_owned(),
+            target: "/".to_owned(),
+            headers: hosts
+                .iter()
+                .map(|h| ("Host".to_owned(), (*h).to_owned()))
+                .collect(),
+        };
+        let url = "https://target.com/";
+        let curl = |hosts: &[&str]| render_curl(&with_hosts(hosts), url, "target.com", b"");
+        let py = |hosts: &[&str]| render_python(&with_hosts(hosts), url, "target.com", b"");
+
+        let vhost = ["internal.admin.local"];
+        assert!(
+            curl(&vhost).contains("-H 'Host: internal.admin.local'"),
+            "{}",
+            curl(&vhost)
+        );
+        assert!(
+            py(&vhost).contains(r#""Host": "internal.admin.local""#),
+            "{}",
+            py(&vhost)
+        );
+
+        let same = ["target.com"];
+        assert!(!curl(&same).contains("Host"), "{}", curl(&same));
+        assert!(!py(&same).contains("Host"), "{}", py(&same));
+
+        let twice = ["target.com", "target.com"];
+        assert_eq!(
+            curl(&twice).matches("-H 'Host: target.com'").count(),
+            2,
+            "{}",
+            curl(&twice)
+        );
+        let out = py(&twice);
+        assert!(
+            out.starts_with(
+                "import requests\n\n# kage: requests sends one Host header; the request also had: \"target.com\"\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches(r#""Host": "target.com""#).count(), 1, "{out}");
     }
 }

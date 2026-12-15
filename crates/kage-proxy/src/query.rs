@@ -203,9 +203,7 @@ impl Traffic {
             if body.binary {
                 continue;
             }
-            if d.regex
-                .is_match(&mask_text(&String::from_utf8_lossy(&body.data), mask))
-            {
+            if d.regex.is_match(&mask_text(&body.text(), mask)) {
                 return true;
             }
         }

@@ -456,7 +456,11 @@ const NOTABLE: &[&str] = &[
 
 /// The response fingerprint: title, redirect, cookie names, word count, notable headers.
 pub(crate) fn fingerprint(headers: &[(String, String)], body: &[u8]) -> Value {
-    let text = String::from_utf8_lossy(body);
+    let content_type = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map_or("", |(_, v)| v.as_str());
+    let text = kage_charset::decode(content_type, body);
     let mut cookies: Vec<String> = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
@@ -1586,7 +1590,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if let Some(unit) = unit {
                     let body = |id: &str| -> Result<String, CallError> {
                         let b = cx.d.traffic.read_body(id, side, true, 0, DIFF_BODY).map_err(proxy_err)?;
-                        Ok(String::from_utf8_lossy(&b.data).into_owned())
+                        Ok(b.text().into_owned())
                     };
                     let td = kage_diff::text::text_diff(&body(&ia)?, &body(&ib)?, unit, context, 50);
                     out["text"] = serde_json::to_value(&td).unwrap_or_default();

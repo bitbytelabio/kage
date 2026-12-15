@@ -209,11 +209,14 @@ fn declared(content_type: &[u8]) -> Declared {
 /// Whether a body is binary, from its declared `Content-Type` (may be empty) and its head (only
 /// the first [`READ_LIMIT`] bytes are read).
 ///
-/// A type the table knows as binary is binary whatever the bytes. Otherwise a WHATWG binary data
-/// byte makes it binary and UTF-8 (a character cut at the window end allowed) makes it text; other
-/// 8-bit bytes are text only under a declared text type, and never with a UTF-16 byte-order mark.
+/// A type the table knows as binary is binary whatever the bytes. A UTF-16 body (a UTF-16
+/// byte-order mark, or a UTF-16 `charset`) is judged by its code units: text unless one is a
+/// WHATWG binary data character or an unpaired surrogate. Otherwise a WHATWG binary data byte
+/// makes it binary and UTF-8 (a character cut at the window end allowed) makes it text; other
+/// 8-bit bytes are text only under a declared text type.
 pub fn is_binary(content_type: impl AsRef<[u8]>, head: &[u8]) -> bool {
-    let declared = declared(content_type.as_ref());
+    let content_type = content_type.as_ref();
+    let declared = declared(content_type);
     if declared == Declared::Binary {
         return true;
     }
@@ -221,13 +224,83 @@ pub fn is_binary(content_type: impl AsRef<[u8]>, head: &[u8]) -> bool {
     if head.is_empty() {
         return false;
     }
+    // UTF-16 text is full of NUL bytes: its code units decide (kage-charset decodes it).
+    let utf16 = match utf16_root(head) {
+        Some(_) => Some((head[0] == 0xff, &head[2..])),
+        None => declared_utf16(content_type).map(|le| (le, head)),
+    };
+    if let Some((le, units)) = utf16 {
+        return !utf16_text(units, le);
+    }
     if head.iter().any(|&b| is_binary_data_byte(b)) {
         return true;
     }
     if is_utf8_prefix(head) {
         return false;
     }
-    declared != Declared::Text || utf16_root(head).is_some()
+    declared != Declared::Text
+}
+
+/// Whether `units` (UTF-16, little-endian when `le`) read as text: no WHATWG binary data
+/// character and no unpaired surrogate. A unit or surrogate pair cut at the end is allowed.
+fn utf16_text(units: &[u8], le: bool) -> bool {
+    let (chunks, _) = units.as_chunks::<2>();
+    let mut high = false;
+    for &pair in chunks {
+        let u = if le {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        };
+        let is_low = (0xdc00..=0xdfff).contains(&u);
+        if high != is_low {
+            return false;
+        }
+        high = (0xd800..=0xdbff).contains(&u);
+        if u8::try_from(u).is_ok_and(is_binary_data_byte) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The byte order the `charset` parameter of `content_type` (quotes stripped, any ASCII case)
+/// names when it is a WHATWG label of UTF-16: `Some(true)` for UTF-16LE, `Some(false)` for
+/// UTF-16BE.
+fn declared_utf16(content_type: &[u8]) -> Option<bool> {
+    const LE: [&[u8]; 7] = [
+        b"utf-16",
+        b"utf-16le",
+        b"unicode",
+        b"unicodefeff",
+        b"ucs-2",
+        b"csunicode",
+        b"iso-10646-ucs-2",
+    ];
+    const BE: [&[u8]; 2] = [b"utf-16be", b"unicodefffe"];
+    let params = content_type.split(|&b| b == b';').skip(1);
+    for param in params {
+        let Some(eq) = param.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        if !param[..eq].trim_ascii().eq_ignore_ascii_case(b"charset") {
+            continue;
+        }
+        let value = param[eq + 1..].trim_ascii();
+        let value = value
+            .strip_prefix(b"\"")
+            .and_then(|v| v.strip_suffix(b"\""))
+            .unwrap_or(value);
+        let is = |labels: &[&[u8]]| labels.iter().any(|l| value.eq_ignore_ascii_case(l));
+        return if is(&LE) {
+            Some(true)
+        } else if is(&BE) {
+            Some(false)
+        } else {
+            None
+        };
+    }
+    None
 }
 
 /// The `Content-Type` for an undeclared body, from its head (only the first [`READ_LIMIT`] bytes
@@ -285,8 +358,17 @@ mod tests {
         let mut cut = vec![b'a'; READ_LIMIT - 1];
         cut.extend_from_slice("é".as_bytes());
         assert!(!is_binary("", &cut));
-        assert!(is_binary("text/plain", b"\xff\xfeh\0i\0"));
-        assert!(is_binary("text/plain", b"\xff\xfe\x2d\x4e\x87\x65"));
+        assert!(!is_binary("text/plain", b"\xff\xfeh\0i\0"));
+        assert!(!is_binary("text/plain", b"\xff\xfe\x2d\x4e\x87\x65"));
+        assert!(!is_binary("text/html; charset=UTF-16LE", b"<\0p\0>\0"));
+        assert!(!is_binary("text/html; charset=\"utf-16\"", b"\0<\0p\0>"));
+        assert!(is_binary("application/pdf", b"\xff\xfeh\0"));
+        // UTF-32LE shares the FF FE mark: its NUL units are binary.
+        assert!(is_binary("", b"\xff\xfe\0\0<\0\0\0"));
+        // An unpaired surrogate is not text; a pair cut at the window end is.
+        assert!(is_binary("text/plain", b"\xff\xfe\x00\xd8x\0"));
+        assert!(!is_binary("text/plain", b"\xff\xfex\0\x3d\xd8"));
+        assert!(!is_binary("text/plain; charset=utf-16be", b"\0<\0p\0>"));
         assert!(!is_binary("", b""));
         assert!(!is_binary("application/x-unknown", b"hello"));
         assert!(!is_binary("text/x-3d-model", b"3DGeometry"));

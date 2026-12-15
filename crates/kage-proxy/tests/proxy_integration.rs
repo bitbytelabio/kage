@@ -203,6 +203,70 @@ fn fingerprint_store_gains_quic_columns() {
 }
 
 #[test]
+fn reopening_an_old_index_backfills_url_templates() {
+    let tmp = TempDir::new("tmpl-backfill");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let id = tr
+        .record_raw(RawExchange {
+            method: "GET".into(),
+            url: "https://h.test/api/v1/organization-memberships".into(),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    tr.close().expect("close");
+    drop(tr);
+    // An index written by a version that folded word routes into `{token}`.
+    let db = Connection::open(tmp.path().join("_index/index.sqlite")).expect("sqlite");
+    db.execute_batch("UPDATE exchanges SET url_template='/api/v1/{token}'; PRAGMA user_version=0;")
+        .expect("old templates");
+    drop(db);
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("reopen");
+    assert_eq!(
+        tr.meta(&id).expect("meta").url_template,
+        "/api/v1/organization-memberships"
+    );
+    tr.close().expect("close");
+}
+
+#[test]
+fn shift_jis_body_is_searched_and_read_as_text() {
+    let tmp = TempDir::new("sjis-body");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let sjis = kage_charset::Encoding::for_label(b"shift_jis")
+        .expect("shift_jis")
+        .encode("<p>検索テスト</p>")
+        .0
+        .into_owned();
+    let id = tr
+        .record_raw(RawExchange {
+            method: "GET".into(),
+            url: "https://jp.test/sjis".into(),
+            status: 200,
+            response_headers: vec![("Content-Type".into(), "text/html; charset=Shift_JIS".into())],
+            response_body: sjis,
+            ..RawExchange::default()
+        })
+        .expect("record");
+    let (rows, total) = tr
+        .page(
+            &PageQuery {
+                body: "検索テスト".into(),
+                ..PageQuery::default()
+            },
+            0,
+            10,
+        )
+        .expect("page");
+    assert_eq!(total, 1);
+    assert_eq!(rows[0].id, id);
+    let body = tr
+        .read_body(&id, BodySide::Resp, true, 0, 0)
+        .expect("read body");
+    assert!(body.text().contains("検索テスト"), "{}", body.text());
+    tr.close().expect("close");
+}
+
+#[test]
 fn sqlite_opens_legacy_index_and_reads_all_tables() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/artex_index");
     assert!(
@@ -455,7 +519,7 @@ fn encoding_gzip_multistream_deflate_zlib_raw_brotli_and_limits() {
         Some(b"compressed".as_slice())
     );
 
-    // Stacked encoding rejected
+    // Stacked layers are undone outermost-first: br over a gzip stream fails.
     h.set("Content-Encoding", "gzip, br");
     assert!(decode_body(&h, &gz, 1024).is_none());
 

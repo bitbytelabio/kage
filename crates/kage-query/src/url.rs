@@ -1,6 +1,8 @@
 //! Allocation-free URL parts for absolute URLs as history records them, and the path
 //! templates the exchange index groups endpoints by.
 
+use std::borrow::Cow;
+
 /// `host[:port]` of an absolute URL.
 pub fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
@@ -65,38 +67,89 @@ fn is_hex(s: &[u8]) -> bool {
     s.len() >= 16 && s.iter().all(u8::is_ascii_hexdigit)
 }
 
-/// `reLong` (`^[A-Za-z0-9_-]{24,}$`).
-fn is_long(s: &[u8]) -> bool {
-    s.len() >= 24
-        && s.iter()
-            .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+/// Whether `part` (a piece of a segment between `-`/`_`) reads as a word: all lowercase
+/// letters; all uppercase letters; camelCase/PascalCase (letters only, no two uppercase in a
+/// row, last letter lowercase); lowercase letters then 1-2 digits (`oauth2`, `v10`); or 1-3
+/// digits.
+fn is_word(part: &[u8]) -> bool {
+    if part.is_empty() {
+        return false;
+    }
+    if part.iter().all(u8::is_ascii_lowercase) || part.iter().all(u8::is_ascii_uppercase) {
+        return true;
+    }
+    if part.iter().all(u8::is_ascii_alphabetic) {
+        let no_upper_run = part
+            .windows(2)
+            .all(|w| !(w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase()));
+        return no_upper_run && part.last().is_some_and(u8::is_ascii_lowercase);
+    }
+    if part.len() <= 3 && part.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    let letters = part.iter().take_while(|b| b.is_ascii_lowercase()).count();
+    let digits = part.len() - letters;
+    letters > 0 && (1..=2).contains(&digits) && part[letters..].iter().all(u8::is_ascii_digit)
 }
 
-/// Collapses high-cardinality path segments into placeholders so instances do
-/// not flood the graph (`/user/123` → `/user/{id}`): digits → `{id}`, a UUID → `{uuid}`, 16+ hex
-/// digits → `{hex}`, 24+ word characters or dashes → `{token}`. The classes are ASCII, so a
-/// byte test per segment decides.
+/// Whether segment `s` is built from words (`organization-memberships`, `getUserSettings`).
+/// Empty pieces are skipped.
+fn is_wordy(s: &[u8]) -> bool {
+    s.split(|&b| b == b'-' || b == b'_')
+        .filter(|p| !p.is_empty())
+        .all(is_word)
+}
+
+/// `{token}`: 20+ of `[A-Za-z0-9_-]` that is not wordy.
+fn is_token(s: &[u8]) -> bool {
+    s.len() >= 20
+        && s.iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+        && !is_wordy(s)
+}
+
+/// The placeholder for an identifier segment: `{id}` (digits), `{uuid}`, `{hex}` (16+ hex
+/// digits), `{token}` (20+ word characters or dashes that do not read as words); `None` for a
+/// name.
+pub fn id_placeholder(seg: &str) -> Option<&'static str> {
+    let b = seg.as_bytes();
+    if is_numeric(b) {
+        Some("{id}")
+    } else if is_uuid(b) {
+        Some("{uuid}")
+    } else if is_hex(b) {
+        Some("{hex}")
+    } else if is_token(b) {
+        Some("{token}")
+    } else {
+        None
+    }
+}
+
+/// Collapses high-cardinality path segments into placeholders so instances do not flood the
+/// graph (`/user/123` → `/user/{id}`), per [`id_placeholder`]. An identifier with a short file
+/// extension keeps it (`/u/123.json` → `/u/{id}.json`). Segments made of words
+/// (`organization-memberships`) stay. The classes are ASCII, so a byte test per segment
+/// decides.
 pub fn template_path(path: &str) -> String {
     if path.is_empty() {
         return "/".to_string();
     }
-    let segs: Vec<&str> = path
+    let segs: Vec<Cow<'_, str>> = path
         .split('/')
-        .map(|s| {
-            let b = s.as_bytes();
-            if b.is_empty() {
-                s
-            } else if is_numeric(b) {
-                "{id}"
-            } else if is_uuid(b) {
-                "{uuid}"
-            } else if is_hex(b) {
-                "{hex}"
-            } else if is_long(b) {
-                "{token}"
-            } else {
-                s
+        .map(|seg| {
+            if let Some(p) = id_placeholder(seg) {
+                return Cow::Borrowed(p);
             }
+            if let Some((stem, ext)) = seg.rsplit_once('.')
+                && !stem.is_empty()
+                && (1..=5).contains(&ext.len())
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                && let Some(p) = id_placeholder(stem)
+            {
+                return Cow::Owned(format!("{p}.{ext}"));
+            }
+            Cow::Borrowed(seg)
         })
         .collect();
     segs.join("/")
@@ -139,9 +192,46 @@ mod tests {
     fn templates_hex_and_tokens() {
         assert_eq!(
             template_path("/blob/0123456789abcdef/s/abcdefghijklmnopqrstuvwx_-"),
-            "/blob/{hex}/s/{token}"
+            "/blob/{hex}/s/abcdefghijklmnopqrstuvwx_-"
         );
         assert_eq!(template_path(""), "/");
         assert_eq!(template_path("/a//b/"), "/a//b/");
+    }
+
+    #[test]
+    fn templates_keep_word_routes_and_group_ids() {
+        for (path, want) in [
+            (
+                "/api/v1/organization-memberships",
+                "/api/v1/organization-memberships",
+            ),
+            (
+                "/api/v1/notification_preferences",
+                "/api/v1/notification_preferences",
+            ),
+            (
+                "/api/v1/customer-payment-methods",
+                "/api/v1/customer-payment-methods",
+            ),
+            (
+                "/api/getOrganizationMembershipsList",
+                "/api/getOrganizationMembershipsList",
+            ),
+            (
+                "/oauth2-authorization-callbacks",
+                "/oauth2-authorization-callbacks",
+            ),
+            ("/account-verification", "/account-verification"),
+            ("/s/V1StGXR8_Z5jdHi6B-myT", "/s/{token}"),
+            ("/t/01ARZ3NDEKTSV4RRFFQ69G5FAV", "/t/{token}"),
+            (
+                "/files/550e8400-e29b-41d4-a716-446655440000.json",
+                "/files/{uuid}.json",
+            ),
+            ("/u/123.json", "/u/{id}.json"),
+            ("/app.min.js", "/app.min.js"),
+        ] {
+            assert_eq!(template_path(path), want, "{path}");
+        }
     }
 }

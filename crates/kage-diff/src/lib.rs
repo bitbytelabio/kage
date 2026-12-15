@@ -85,12 +85,12 @@ pub fn compare(a: &Resp<'_>, b: &Resp<'_>) -> DiffReport {
                 0.5 * jaccard(&pa, &pb) + 0.5 * jaccard(&va, &vb)
             }
             BodyKind::Html => jaccard(
-                &shingles(&html_tokens(a.body)),
-                &shingles(&html_tokens(b.body)),
+                &shingles(&html_tokens(a.content_type, a.body)),
+                &shingles(&html_tokens(b.content_type, b.body)),
             ),
             BodyKind::Text => jaccard(
-                &shingles(&text_tokens(a.body)),
-                &shingles(&text_tokens(b.body)),
+                &shingles(&text_tokens(a.content_type, a.body)),
+                &shingles(&text_tokens(b.content_type, b.body)),
             ),
         }
     };
@@ -208,9 +208,10 @@ static HTML_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 static WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\p{L}\p{N}_]+").expect("valid literal regex"));
 
-/// Tag names (`<div>`, `</div>`) and the words of the text between tags.
-fn html_tokens(body: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(body);
+/// Tag names (`<div>`, `</div>`) and the words of the text between tags, the body read in its
+/// charset.
+fn html_tokens(content_type: &str, body: &[u8]) -> Vec<String> {
+    let text = kage_charset::decode(content_type, body);
     let mut out = Vec::new();
     for c in HTML_TOKEN.captures_iter(&text) {
         if let Some(tag) = c.get(2) {
@@ -221,16 +222,20 @@ fn html_tokens(body: &[u8]) -> Vec<String> {
             };
             out.push(format!("<{slash}{}>", tag.as_str().to_ascii_lowercase()));
         } else if let Some(t) = c.get(3) {
-            out.extend(text_tokens(t.as_str().as_bytes()));
+            out.extend(word_tokens(t.as_str()));
         }
     }
     out
 }
 
+/// The words of a body read in its charset ([`word_tokens`]).
+fn text_tokens(content_type: &str, body: &[u8]) -> Vec<String> {
+    word_tokens(&kage_charset::decode(content_type, body))
+}
+
 /// Words, numbers masked to `0`.
-fn text_tokens(body: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(body);
-    WORD.find_iter(&text)
+fn word_tokens(text: &str) -> Vec<String> {
+    WORD.find_iter(text)
         .map(|m| {
             let w = m.as_str();
             if w.chars().all(|c| c.is_ascii_digit()) {

@@ -220,14 +220,31 @@ fn register_request(engine: &mut Engine) {
             },
         )
         .register_get("body_text", |h: &mut ReqHandle| -> String {
-            h.read(|r| String::from_utf8_lossy(&r.body).into_owned())
+            h.read(|r| kage_charset::decode(content_type(&r.headers), &r.body).into_owned())
         })
         .register_set(
             "body_text",
             |h: &mut ReqHandle, v: ImmutableString| -> Fallible<()> {
-                h.write("body_text", |r| r.body = v.as_bytes().to_vec())
+                h.write("body_text", |r| {
+                    r.body = encode_like(&r.headers, &r.body, &v);
+                })
             },
         );
+}
+
+/// The Content-Type of hook `headers` (`""` when none).
+fn content_type(headers: &Headers) -> &str {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .and_then(|(_, vs)| vs.first())
+        .map_or("", String::as_str)
+}
+
+/// `text` in the charset the current `body` is in, so `body_text` writes back what it read.
+fn encode_like(headers: &Headers, body: &[u8], text: &str) -> Vec<u8> {
+    let encoding = kage_charset::body_encoding(content_type(headers), body);
+    kage_charset::encode(encoding, text).into_owned()
 }
 
 fn register_response(engine: &mut Engine) {
@@ -248,10 +265,10 @@ fn register_response(engine: &mut Engine) {
             h.write(|r| r.body = v.as_bytes().to_vec());
         })
         .register_get("body_text", |h: &mut RespHandle| -> String {
-            h.read(|r| String::from_utf8_lossy(&r.body).into_owned())
+            h.read(|r| kage_charset::decode(content_type(&r.headers), &r.body).into_owned())
         })
         .register_set("body_text", |h: &mut RespHandle, v: ImmutableString| {
-            h.write(|r| r.body = v.as_bytes().to_vec());
+            h.write(|r| r.body = encode_like(&r.headers, &r.body, &v));
         });
 }
 

@@ -1520,6 +1520,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "chardetng"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13de944a44b5064ee5d3a5ceccc49a41bfec50f2580e66f82e87703acdb88b53"
+dependencies = [
+ "cfg-if",
+ "encoding_rs",
+ "memchr",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5896,6 +5907,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kage-charset"
+version = "4.0.0"
+dependencies = [
+ "chardetng",
+ "encoding_rs",
+]
+
+[[package]]
 name = "kage-daemon"
 version = "4.0.0"
 dependencies = [
@@ -5909,6 +5928,7 @@ dependencies = [
  "kage-api",
  "kage-assist",
  "kage-browser",
+ "kage-charset",
  "kage-diff",
  "kage-engine",
  "kage-hook",
@@ -5962,6 +5982,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "jiff 1.1.1",
+ "kage-charset",
  "kage-diff",
  "kage-hook",
  "kage-http",
@@ -5986,6 +6007,7 @@ dependencies = [
 name = "kage-diff"
 version = "4.0.0"
 dependencies = [
+ "kage-charset",
  "kage-mime",
  "regex",
  "serde",
@@ -6068,6 +6090,7 @@ dependencies = [
  "hmac 0.13.0",
  "html-escape",
  "idna",
+ "kage-charset",
  "kage-http",
  "kage-vault",
  "md-5 0.11.0",
@@ -6111,10 +6134,12 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "kage-charset",
  "kage-engine",
  "kage-hook",
  "kage-http",
  "kage-proxy",
+ "kage-query",
  "kage-quic",
  "kage-scan",
  "kage-scope",
@@ -6189,6 +6214,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff 1.1.1",
+ "kage-charset",
  "kage-engine",
  "kage-hook",
  "kage-http",
@@ -6306,6 +6332,7 @@ dependencies = [
 name = "kage-scan"
 version = "4.0.0"
 dependencies = [
+ "kage-charset",
  "kage-hook",
  "regex",
  "rhai",
@@ -6349,7 +6376,9 @@ name = "kage-session"
 version = "4.0.0"
 dependencies = [
  "cookie",
+ "kage-charset",
  "kage-query",
+ "psl",
  "regex",
  "serde",
  "serde_json",
@@ -6418,6 +6447,7 @@ version = "4.0.0"
 dependencies = [
  "base64 0.23.1",
  "hex",
+ "kage-charset",
  "kage-http",
  "kage-mime",
  "kage-query",
@@ -8998,6 +9028,21 @@ dependencies = [
  "prost-types",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "psl"
+version = "2.1.279"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88286b9288524f2cdb712ba7ad86955745bab536a600e93adde907f7a2abcc22"
+dependencies = [
+ "psl-types",
+]
+
+[[package]]
+name = "psl-types"
+version = "2.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
 name = "psm"

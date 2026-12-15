@@ -1015,7 +1015,11 @@ impl Extract {
                 .find(|(k, _)| k.eq_ignore_ascii_case(h))
                 .map(|(_, v)| v.clone())?
         } else {
-            String::from_utf8_lossy(body).into_owned()
+            let content_type = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map_or("", |(_, v)| v.as_str());
+            kage_charset::decode(content_type, body).into_owned()
         };
         if let Some(p) = &self.json {
             let v: Value = serde_json::from_str(&text).ok()?;
