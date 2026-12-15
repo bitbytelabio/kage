@@ -42,8 +42,10 @@ pub enum Error {
     /// Any other non-2xx answer, with the start of its body.
     #[error("server returned {status}: {body}")]
     Status { status: u16, body: String },
-    /// Transport failure; the URL (which carries the poll secret) is removed.
-    #[error("http: {0}")]
+    /// Transport failure; the URL (which carries the poll secret) is removed. The message
+    /// carries the source chain, so the cause (DNS, connect, TLS) is not reduced to reqwest's
+    /// outermost "error sending request".
+    #[error("http: {}", error_chain(.0))]
     Http(reqwest::Error),
     #[error("decode: {0}")]
     Decode(String),
@@ -55,6 +57,22 @@ impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
         Self::Http(e.without_url())
     }
+}
+
+/// `e` and its sources on one line, skipping a source already contained in the text.
+fn error_chain(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    use std::fmt::Write as _;
+    let mut msg = e.to_string();
+    let mut src = e.source();
+    while let Some(s) = src {
+        let text = s.to_string();
+        if !msg.contains(&text) {
+            let _ = write!(msg, ": {text}");
+        }
+        src = s.source();
+    }
+    msg
 }
 
 /// Largest poll or registration response body read, in bytes.

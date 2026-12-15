@@ -161,7 +161,11 @@ async fn unreachable_server_is_http_error() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let mut cfg = Config::new(url);
     cfg.timeout = std::time::Duration::from_secs(2);
-    assert_matches!(Session::register(&cfg).await, Err(Error::Http(_)));
+    let err = Session::register(&cfg).await.expect_err("closed port");
+    assert_matches!(err, Error::Http(_));
+    // The connect cause must reach the message, not only "error sending request".
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("refused"), "{msg}");
 }
 
 #[tokio::test]

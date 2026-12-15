@@ -133,6 +133,77 @@ impl Drop for HostDeleteStage<'_> {
     }
 }
 
+/// Exchanges deleted per write-lock hold by [`ArchiveHostDelete::finish`].
+const ARCHIVE_DELETE_BATCH: usize = 500;
+
+/// Exact-host deletion of a task archive: journaled under `_delete_staging` (legacy host trees
+/// already moved there) but not yet applied to the index, holding no lock. Commit the archive,
+/// then call [`Self::finish`]; if the archive fails call [`Self::abort`]. Dropped without either,
+/// the journal stays and [`Traffic::recover_host_delete_stages`] resolves it from the archive state.
+#[derive(Debug)]
+pub struct ArchiveHostDelete {
+    hosts: Vec<String>,
+    stage_dir: Option<PathBuf>,
+    moves: Vec<StagedTrafficPath>,
+}
+
+impl ArchiveHostDelete {
+    /// Moves the staged legacy trees back and removes the journal; the index was never touched.
+    pub fn abort(self) -> Result<()> {
+        match restore_trees(self.stage_dir.as_deref(), &self.moves) {
+            Ok(()) => Ok(()),
+            Err(errs) => Error::from_all(errs),
+        }
+    }
+
+    /// Deletes the hosts' exchanges in batches of [`ARCHIVE_DELETE_BATCH`], each under its own
+    /// short write-lock hold so recording keeps flowing, then reaps the staged trees and runs
+    /// blob GC. Returns the rows deleted. On error the journal stays, so startup recovery
+    /// finishes the deletion.
+    pub fn finish(self, traffic: &Traffic) -> Result<i64> {
+        traffic.flush();
+        let mut ids: Vec<String> = Vec::new();
+        for chunk in self.hosts.chunks(500) {
+            let sql = format!(
+                "SELECT id FROM exchanges WHERE lower(host) IN ({})",
+                vec!["?"; chunk.len()].join(",")
+            );
+            let args: Vec<&dyn ToSql> = chunk.iter().map(|h| h as &dyn ToSql).collect();
+            traffic.db.with_conn(|c| {
+                let mut stmt = c.prepare(&sql)?;
+                let mut rows = stmt.query(args.as_slice())?;
+                while let Some(r) = rows.next()? {
+                    ids.push(row_string(r, 0)?);
+                }
+                Ok(())
+            })?;
+        }
+        let mut deleted = 0i64;
+        for chunk in ids.chunks(ARCHIVE_DELETE_BATCH) {
+            let clause = format!("id IN ({})", vec!["?"; chunk.len()].join(","));
+            let args: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
+            let _w = traffic.wmu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tx = traffic.db.begin()?;
+            let n = traffic.delete_where(&mut tx, &clause, &args)?;
+            tx.commit()
+                .map_err(|source| CleanupError::CommitIndexDeletion { source })?;
+            if n > 0 {
+                traffic.scope_rows_deleted();
+            }
+            deleted += n;
+        }
+        if let Some(sd) = self.stage_dir {
+            traffic.reap_stage(sd);
+        }
+        traffic.reclaim();
+        let _w = traffic.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        traffic
+            .gc_blobs()
+            .map_err(|source| CleanupError::ReclaimBlob { source })?;
+        Ok(deleted)
+    }
+}
+
 impl Traffic {
     /// Removes every recorded exchange whose host contains `host` (substring LIKE).
     pub fn delete_host(&self, host: &str) -> Result<i64> {
@@ -233,44 +304,12 @@ impl Traffic {
 
     /// Prepares a reversible exact-host deletion stage.
     pub fn stage_delete_hosts_exact<'a>(&'a self, hosts: &[String]) -> Result<HostDeleteStage<'a>> {
-        self.stage_delete_hosts_exact_inner(hosts, 0, 0)
-    }
-
-    /// Prepares a reversible exact-host deletion stage linked to a task archive.
-    pub fn stage_delete_hosts_exact_for_archive<'a>(
-        &'a self,
-        hosts: &[String],
-        archive_id: i64,
-        task_id: i64,
-    ) -> Result<HostDeleteStage<'a>> {
-        if archive_id <= 0 || task_id <= 0 {
-            return Err(CleanupError::InvalidArchiveIds.into());
-        }
-        self.stage_delete_hosts_exact_inner(hosts, archive_id, task_id)
-    }
-
-    fn stage_delete_hosts_exact_inner<'a>(
-        &'a self,
-        hosts: &[String],
-        archive_id: i64,
-        task_id: i64,
-    ) -> Result<HostDeleteStage<'a>> {
         self.flush();
         let wmu_guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
-        let mut unique = Vec::with_capacity(hosts.len());
-        let mut seen = HashSet::with_capacity(hosts.len());
-        for h in hosts {
-            let norm = h.trim().to_ascii_lowercase();
-            if !norm.is_empty() && seen.insert(norm.clone()) {
-                unique.push(norm);
-            }
-        }
+        let unique = normalize_exact_hosts(hosts);
         // Only the trees of hosts the index records: a caller's name never maps to a
         // directory by itself (the store may share its root with the project's files).
-        let mut legacy = Vec::new();
-        for h in &unique {
-            legacy.extend(self.host_trees("lower(host)=?", &[h as &dyn ToSql])?);
-        }
+        let legacy = self.host_trees_in(&unique)?;
 
         let mut tx = self.db.begin()?;
         let mut deleted = 0i64;
@@ -279,14 +318,13 @@ impl Traffic {
             deleted += n;
         }
 
-        let (stage_dir, moves) =
-            match self.stage_trees_for_archive(&legacy, &unique, archive_id, task_id) {
-                Ok(v) => v,
-                Err((err, sd, mv)) => {
-                    let _ = tx.rollback();
-                    return Err(with_restore_errors(err, restore_trees(sd.as_deref(), &mv)));
-                }
-            };
+        let (stage_dir, moves) = match self.stage_trees_for_archive(&legacy, &unique, 0, 0) {
+            Ok(v) => v,
+            Err((err, sd, mv)) => {
+                let _ = tx.rollback();
+                return Err(with_restore_errors(err, restore_trees(sd.as_deref(), &mv)));
+            }
+        };
 
         Ok(HostDeleteStage {
             traffic: self,
@@ -297,6 +335,31 @@ impl Traffic {
             deleted,
             done: false,
         })
+    }
+
+    /// Journals an exact-host deletion linked to a task archive without touching the index;
+    /// the write lock is held only while the legacy trees move into the stage.
+    pub fn prepare_archive_host_delete(
+        &self,
+        hosts: &[String],
+        archive_id: i64,
+        task_id: i64,
+    ) -> Result<ArchiveHostDelete> {
+        if archive_id <= 0 || task_id <= 0 {
+            return Err(CleanupError::InvalidArchiveIds.into());
+        }
+        let unique = normalize_exact_hosts(hosts);
+        // Only the trees of hosts the index records (see `stage_delete_hosts_exact`).
+        let legacy = self.host_trees_in(&unique)?;
+        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        match self.stage_trees_for_archive(&legacy, &unique, archive_id, task_id) {
+            Ok((stage_dir, moves)) => Ok(ArchiveHostDelete {
+                hosts: unique,
+                stage_dir,
+                moves,
+            }),
+            Err((err, sd, mv)) => Err(with_restore_errors(err, restore_trees(sd.as_deref(), &mv))),
+        }
     }
 
     /// Resolves filesystem moves & archive journals left under `_delete_staging` after a crash.
@@ -555,6 +618,18 @@ impl Traffic {
             }
             Ok(dirs)
         })
+    }
+
+    /// The legacy trees of the recorded hosts among `hosts` (lowercase), one index scan per
+    /// 500 hosts.
+    fn host_trees_in(&self, hosts: &[String]) -> Result<Vec<PathBuf>, DbError> {
+        let mut dirs = Vec::new();
+        for chunk in hosts.chunks(500) {
+            let clause = format!("lower(host) IN ({})", vec!["?"; chunk.len()].join(","));
+            let args: Vec<&dyn ToSql> = chunk.iter().map(|h| h as &dyn ToSql).collect();
+            dirs.extend(self.host_trees(&clause, &args)?);
+        }
+        Ok(dirs)
     }
 
     /// The legacy trees of every recorded host. Taken from the index, never from a directory
@@ -906,6 +981,20 @@ fn walk_legacy_refs(dir: &Path, root: &Path, re: &regex::bytes::Regex, refs: &mu
     }
 }
 
+/// `hosts` trimmed and ASCII-lowercased (as SQLite `lower()`), empty ones dropped, first
+/// occurrence kept.
+fn normalize_exact_hosts(hosts: &[String]) -> Vec<String> {
+    let mut unique = Vec::with_capacity(hosts.len());
+    let mut seen = HashSet::with_capacity(hosts.len());
+    for h in hosts {
+        let norm = h.trim().to_ascii_lowercase();
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            unique.push(norm);
+        }
+    }
+    unique
+}
+
 fn sanitize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -1089,10 +1178,14 @@ fn with_restore_errors(err: impl Into<Error>, restored: Result<(), Vec<Error>>) 
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, mpsc};
     use std::thread;
+    use std::time::Duration;
 
     use kage_scope::{ScopeFile, ScopeRules};
+
+    use crate::error::BoxError;
 
     use crate::{BodySide, PageQuery, RawExchange, ScopeFilter, Traffic, TrafficOptions};
 
@@ -1180,6 +1273,154 @@ mod tests {
             .expect("list");
         assert_eq!(page.total, kept.len() as i64);
 
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store in a fresh temp dir with 3 exchanges on `a.test` and 1 on `b.test`.
+    fn seeded(name: &str) -> (Arc<Traffic>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-{name}-{}-{}",
+            std::process::id(),
+            crate::store::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        for url in [
+            "https://a.test/0",
+            "https://a.test/1",
+            "https://a.test/2",
+            "https://b.test/0",
+        ] {
+            record(&tr, url);
+        }
+        (tr, dir)
+    }
+
+    fn record(tr: &Traffic, url: &str) {
+        tr.record_raw(RawExchange {
+            method: "GET".into(),
+            url: url.into(),
+            status: 200,
+            ..RawExchange::default()
+        })
+        .expect("record");
+    }
+
+    fn has_rows(tr: &Traffic, host: &str) -> bool {
+        !tr.hosts_have_no_exchanges(&[host.into()]).expect("count")
+    }
+
+    fn staging_entries(dir: &Path) -> Vec<PathBuf> {
+        match std::fs::read_dir(dir.join("_delete_staging")) {
+            Ok(rd) => rd.map(|e| e.expect("entry").path()).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => panic!("read _delete_staging: {e}"),
+        }
+    }
+
+    #[test]
+    fn archive_host_delete_holds_no_write_lock_until_finish() {
+        let (tr, dir) = seeded("arch-del");
+        let p = tr
+            .prepare_archive_host_delete(&[" A.test ".into()], 7, 9)
+            .expect("prepare");
+        let staged = staging_entries(&dir);
+        assert_eq!(staged.len(), 1, "{staged:?}");
+        assert!(
+            staged[0]
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("hosts-"))
+        );
+        let journal = std::fs::read_to_string(staged[0].join("journal.json")).expect("journal");
+        assert!(
+            journal.contains(r#""archive_id":7,"task_id":9,"hosts":["a.test"]"#),
+            "{journal}"
+        );
+
+        // Recording goes on while the deletion is pending.
+        let (tx, rx) = mpsc::channel();
+        let tr_w = Arc::clone(&tr);
+        thread::spawn(move || {
+            record(&tr_w, "https://b.test/1");
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("recording blocked by a pending archive delete");
+        assert!(has_rows(&tr, "a.test"));
+
+        assert_eq!(p.finish(&tr).expect("finish"), 3);
+        assert!(!has_rows(&tr, "a.test"));
+        assert!(has_rows(&tr, "b.test"));
+        tr.close().expect("close");
+        assert!(staging_entries(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_host_delete_abort_keeps_rows_and_journal_goes() {
+        let (tr, dir) = seeded("arch-abort");
+        let p = tr
+            .prepare_archive_host_delete(&["a.test".into()], 7, 9)
+            .expect("prepare");
+        p.abort().expect("abort");
+        let ids = tr
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT count(*) FROM exchanges WHERE lower(host)='a.test'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("count");
+        assert_eq!(ids, 3);
+        assert!(staging_entries(&dir).is_empty());
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_host_delete_left_journal_is_recovered() {
+        for committed in [true, false] {
+            let (tr, dir) = seeded(&format!("arch-recover-{committed}"));
+            let p = tr
+                .prepare_archive_host_delete(&["a.test".into()], 7, 9)
+                .expect("prepare");
+            drop(p);
+            assert_eq!(staging_entries(&dir).len(), 1);
+            tr.recover_host_delete_stages(Some(|a: i64, t: i64| {
+                assert_eq!((a, t), (7, 9));
+                Ok::<_, BoxError>(committed)
+            }))
+            .expect("recover");
+            assert_eq!(has_rows(&tr, "a.test"), !committed);
+            assert!(has_rows(&tr, "b.test"));
+            assert!(staging_entries(&dir).is_empty());
+            tr.close().expect("close");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn export_hosts_runs_while_write_lock_held() {
+        let (tr, dir) = seeded("export-nolock");
+        tr.flush();
+        let out = dir.join("export-out");
+        let g = tr.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = mpsc::channel();
+        let tr_e = Arc::clone(&tr);
+        let out_e = out.clone();
+        thread::spawn(move || {
+            let _ = tx.send(
+                tr_e.export_hosts(&["a.test".into()], &out_e)
+                    .map_err(|e| e.to_string()),
+            );
+        });
+        let res = rx.recv_timeout(Duration::from_secs(5));
+        drop(g);
+        assert_eq!(res, Ok(Ok(3)));
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -385,19 +385,75 @@ pub async fn resolve_route(
         .collect())
 }
 
+/// Head start of the system lookup in [`lookup_host`] before [`SystemResolver`] races it.
+const SYSTEM_LOOKUP_HEAD_START: Duration = Duration::from_millis(300);
+
+/// `tokio::net::lookup_host` that survives one failing address family: when the system
+/// lookup has not answered within [`SYSTEM_LOOKUP_HEAD_START`], [`SystemResolver`] races it
+/// and the first success wins; when both fail, the system error is returned.
+///
+/// musl's `getaddrinfo` (static builds) fails the whole lookup with `EAI_AGAIN` ("Try again"),
+/// after retrying for its full 5 s timeout, when either the A or the AAAA answer is SERVFAIL —
+/// e.g. an Interactsh server answering AAAA with an A record, which Google Public DNS rejects
+/// — while the other family resolves. hickory keeps the family that answered.
+pub async fn lookup_host(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let system = tokio::net::lookup_host((host, port));
+    tokio::pin!(system);
+    tokio::select! {
+        res = &mut system => match res {
+            Ok(addrs) => return Ok(addrs.collect()),
+            Err(err) => return fallback_or(host, port, err).await,
+        },
+        () = tokio::time::sleep(SYSTEM_LOOKUP_HEAD_START) => {}
+    }
+    // Built per call (no cache, cheap): its connections belong to the caller's runtime.
+    let fallback = SystemResolver::new().lookup_ips(host.to_owned());
+    tokio::pin!(fallback);
+    tokio::select! {
+        res = &mut system => match res {
+            Ok(addrs) => Ok(addrs.collect()),
+            Err(err) => match fallback.await {
+                Ok(ips) if !ips.is_empty() => Ok(socket_addrs(ips, port)),
+                _ => Err(err),
+            },
+        },
+        res = &mut fallback => match res {
+            Ok(ips) if !ips.is_empty() => Ok(socket_addrs(ips, port)),
+            _ => system.await.map(Iterator::collect),
+        },
+    }
+}
+
+/// [`SystemResolver`]'s answer for `host`, or `err` when it has none.
+async fn fallback_or(
+    host: &str,
+    port: u16,
+    err: std::io::Error,
+) -> std::io::Result<Vec<SocketAddr>> {
+    match SystemResolver::new().lookup_ips(host.to_owned()).await {
+        Ok(ips) if !ips.is_empty() => Ok(socket_addrs(ips, port)),
+        _ => Err(err),
+    }
+}
+
+fn socket_addrs(ips: Vec<IpAddr>, port: u16) -> Vec<SocketAddr> {
+    ips.into_iter()
+        .map(|ip| SocketAddr::new(unmap_ip(ip), port))
+        .collect()
+}
+
 async fn system_lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, DnsError> {
     if !host.contains('%')
         && let Some(ip) = parse_netip_addr(host)
     {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    let addrs = lookup_host(host, port)
         .await
         .map_err(|source| DnsError::System {
             host: host.to_string(),
             source,
-        })?
-        .collect();
+        })?;
     if addrs.is_empty() {
         return Err(DnsError::NotFound {
             host: host.to_string(),

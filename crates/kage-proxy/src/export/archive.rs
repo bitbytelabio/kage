@@ -115,7 +115,7 @@ impl Traffic {
             return Ok(0);
         }
         create_dir_0700(&dir.join("blobs"))?;
-        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        // No writer lock: WAL readers + content-addressed blobs; a concurrent delete fails the export.
 
         let unique = unique_archive_hosts(hosts);
         if unique.is_empty() {
@@ -189,7 +189,9 @@ impl Traffic {
     }
 
     /// The snapshot of the exchanges matching `cond` (a `WHERE` predicate over `exchanges`).
-    /// The caller holds the writer lock.
+    /// `export_all`/`export_ids` call it under the writer lock; `export_hosts` reads without it,
+    /// so a concurrent deletion of the same hosts can fail the export (`NoRows` on a body)
+    /// instead of stalling recording.
     fn export_matching(&self, cond: &str, args: &[&dyn ToSql], dir: &Path) -> Result<i64> {
         let sql = format!(
             "SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id\nFROM exchanges WHERE {cond} ORDER BY ts,id"

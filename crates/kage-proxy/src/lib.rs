@@ -105,7 +105,7 @@ pub use rewrite::hooks::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_PHASE_HOOK_TIMEOUT, HookDef, HookSet, WsApply, compile_hooks,
     dry_run_hook, dry_run_ws_hook, validate_hook_def,
 };
-pub use store::cleanup::HostDeleteStage;
+pub use store::cleanup::{ArchiveHostDelete, HostDeleteStage};
 pub use store::evidence::{EvidenceExchange, ProbeResponse, ScanView};
 pub use store::sqlite_pool::{DbError, PooledConn, SqlitePool, TextBytes, TxGuard};
 pub use store::{

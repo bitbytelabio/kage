@@ -23,7 +23,7 @@ pub use reserved::{
 };
 pub use resolve::{
     DnsError, LookupError, RESOLVE_CACHE_TTL, RESOLVE_TIMEOUT, Resolution, ResolveCache, Resolver,
-    SystemResolver, resolve_route, subset,
+    SystemResolver, lookup_host, resolve_route, subset,
 };
 pub use rules::{HostVerdict, RuleError, ScopeCheck, ScopeFile, ScopeRules};
 pub use target::{
