@@ -257,7 +257,7 @@ jobs:
           set -euo pipefail
           "target/$TARGET/release/kage-desktop" --version | grep -Fx "Kage Proxy $VERSION"
           "target/$TARGET/release/kage" --version | grep -Fx "kage $VERSION"
-          "target/$TARGET/release/kage" fp profiles | grep -q .
+          test -n "$("target/$TARGET/release/kage" fp profiles)"
           test -x "target/$TARGET/release/kaged"
 
       - name: Import the Developer ID identity
