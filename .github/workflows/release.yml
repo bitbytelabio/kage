@@ -12,6 +12,10 @@ on:
         description: Exact version (e.g. 3.0.0 or 4.0.0-beta.4); overrides bump
         type: string
         default: ""
+      republish:
+        description: Rebuild and upload the assets of the existing tag v<version>; no bump, commit or tag
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,8 +53,13 @@ jobs:
         env:
           BUMP: ${{ inputs.bump }}
           VERSION_INPUT: ${{ inputs.version }}
+          REPUBLISH: ${{ inputs.republish }}
         run: |
           set -euo pipefail
+          if [ "$REPUBLISH" = true ] && [ -z "$VERSION_INPUT" ]; then
+            echo "::error::republish needs version: the existing release to rebuild"
+            exit 1
+          fi
           current=$(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "kage") | .version' | head -1)
           if [ -n "$VERSION_INPUT" ]; then
@@ -75,7 +84,12 @@ jobs:
             fi
           fi
           if git rev-parse -q --verify "refs/tags/v$new" >/dev/null; then
-            echo "::error::tag v$new already exists"
+            if [ "$REPUBLISH" != true ]; then
+              echo "::error::tag v$new already exists"
+              exit 1
+            fi
+          elif [ "$REPUBLISH" = true ]; then
+            echo "::error::tag v$new does not exist; nothing to republish"
             exit 1
           fi
           echo "current $current -> $new"
@@ -87,6 +101,7 @@ jobs:
           fi
 
       - name: Bump workspace version
+        if: ${{ !inputs.republish }}
         env:
           NEW: ${{ steps.version.outputs.new }}
         run: |
@@ -96,6 +111,7 @@ jobs:
           git diff --stat
 
       - name: Import the release signing key
+        if: ${{ !inputs.republish }}
         env:
           RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
           RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
@@ -125,6 +141,7 @@ jobs:
           git config tag.gpgSign true
 
       - name: Commit, tag, push
+        if: ${{ !inputs.republish }}
         env:
           GH_TOKEN: ${{ github.token }}
           NEW: ${{ steps.version.outputs.new }}
@@ -139,6 +156,7 @@ jobs:
           git push origin "v$NEW"
 
       - name: Create GitHub Release
+        if: ${{ !inputs.republish }}
         env:
           GH_TOKEN: ${{ github.token }}
           NEW: ${{ steps.version.outputs.new }}
@@ -210,6 +228,9 @@ jobs:
   # release only through linux-publish, after linux-compat installed them on each supported distro.
   cli-linux:
     needs: release
+    defaults:
+      run:
+        shell: bash # the container's default sh (dash) has no pipefail
     strategy:
       fail-fast: false
       matrix:
@@ -401,6 +422,9 @@ jobs:
   # icon (.github/scripts/package-linux-desktop.sh). X11 and Wayland.
   desktop-linux:
     needs: release
+    defaults:
+      run:
+        shell: bash # the container's default sh (dash) has no pipefail
     strategy:
       fail-fast: false
       matrix:
