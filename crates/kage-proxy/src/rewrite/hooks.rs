@@ -1011,4 +1011,52 @@ mod tests {
         assert_eq!(r.response.body, b"new-resp");
         assert!(!r.response.header.contains_key("Content-Digest"));
     }
+
+    #[test]
+    fn hook_may_rewrite_host_header() {
+        let hook = HookDef {
+            id: 1,
+            name: "rewrite-host".into(),
+            phase: PHASE_REQUEST.into(),
+            enabled: true,
+            priority: 1,
+            source: r#"fn on_request(req) { req.set_header("Host", "bar.example.org"); }"#.into(),
+            version: 1,
+            ..HookDef::default()
+        };
+        let (set, errs) = compile_hooks(&[hook], &[0u8; 32]);
+        assert!(errs.is_empty(), "hook compile errors: {errs:?}");
+        let r = set.apply(
+            PHASE_REQUEST,
+            Input {
+                request: Request {
+                    method: "GET".into(),
+                    url: "https://foo.example.org/x".parse().expect("uri"),
+                    header: BTreeMap::from([(
+                        "Host".to_owned(),
+                        vec![b"foo.example.org".to_vec()],
+                    )]),
+                    body: Vec::new(),
+                },
+                response: Response::default(),
+                stream: false,
+                is_binary: None,
+                in_scope: Some(true),
+            },
+            None,
+        );
+        assert!(
+            !r.lines.iter().any(|l| l.reason == "forbidden_header"),
+            "{:?}",
+            r.lines
+        );
+        assert!(r.changed);
+        assert_eq!(r.request.header["Host"], vec![b"bar.example.org".to_vec()]);
+        assert_eq!(
+            r.request.url.to_string(),
+            "https://foo.example.org/x",
+            "the dial target stays the URL"
+        );
+        assert!(r.lines.iter().any(|l| l.field == "header:Host"));
+    }
 }

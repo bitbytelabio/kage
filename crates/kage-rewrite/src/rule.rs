@@ -471,8 +471,9 @@ fn required_pattern(expr: &str, literal: bool) -> Result<Regex, ActionError> {
         .map_err(Into::into)
 }
 
-/// Refuses the headers a rule must not write — the framing and destination ones the HTTP stack
-/// owns, and the hop-by-hop ones — and returns the canonical name.
+/// Refuses the headers a rule must not write — the framing ones the HTTP stack owns and the
+/// hop-by-hop ones — and returns the canonical name. `Host` is writable: it changes the header
+/// sent, never the server dialed.
 pub fn header_target(name: &str) -> Result<String, ActionError> {
     if !is_valid_token(name) {
         return Err(ActionError::InvalidHeaderName);
@@ -480,8 +481,7 @@ pub fn header_target(name: &str) -> Result<String, ActionError> {
     let c = canonical_key(name);
     if matches!(
         c.as_str(),
-        "Host"
-            | "Content-Length"
+        "Content-Length"
             | "Transfer-Encoding"
             | "Connection"
             | "Keep-Alive"

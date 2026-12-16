@@ -134,12 +134,12 @@ fn validate_reports_action_and_field() {
         PHASE_REQUEST,
         0,
         Matchers::default(),
-        vec![set_header("x", "v"), set_header("host", "v")],
+        vec![set_header("x", "v"), set_header("content-length", "v")],
     );
-    let err = validate(&r).expect_err("Host is not rewritable");
+    let err = validate(&r).expect_err("Content-Length is not rewritable");
     assert_eq!(
         err.to_string(),
-        "action 2 (set_header): header Host cannot be rewritten"
+        "action 2 (set_header): header Content-Length cannot be rewritten"
     );
     assert!(matches!(
         err,
@@ -147,7 +147,7 @@ fn validate_reports_action_and_field() {
             index: 2,
             source: ActionError::HeaderNotRewritable { ref name },
             ..
-        } if name == "Host"
+        } if name == "Content-Length"
     ));
     let m = Matchers {
         status: vec!["4ab".to_owned()],
@@ -171,6 +171,14 @@ fn validate_reports_action_and_field() {
             ..
         }))
     ));
+    validate(&rule(
+        1,
+        PHASE_REQUEST,
+        0,
+        Matchers::default(),
+        vec![set_header("host", "bar.test")],
+    ))
+    .expect("Host is rewritable");
 }
 
 #[test]

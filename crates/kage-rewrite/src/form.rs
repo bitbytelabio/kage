@@ -57,6 +57,10 @@ pub const PRESETS: &[(&str, &str)] = &[
         r#"{"name": "Set User-Agent", "enabled": true, "phase": "request", "matchers": {}, "actions": [{"type": "set_header", "name": "User-Agent", "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"}]}"#,
     ),
     (
+        "Rewrite Host header",
+        r#"{"name": "Rewrite Host header", "enabled": false, "phase": "request", "matchers": {"host": "foo.example.org"}, "actions": [{"type": "set_header", "name": "Host", "value": "bar.example.org"}]}"#,
+    ),
+    (
         "Disable caching",
         r#"{"name": "Disable caching", "enabled": true, "phase": "request", "matchers": {}, "actions": [{"type": "delete_header", "name": "If-None-Match"}, {"type": "delete_header", "name": "If-Modified-Since"}, {"type": "set_header", "name": "Cache-Control", "value": "no-cache"}]}"#,
     ),

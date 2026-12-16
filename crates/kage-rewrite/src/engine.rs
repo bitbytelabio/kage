@@ -720,7 +720,7 @@ impl Work<'_, '_, '_> {
                 );
                 self.push(a, line);
                 self.ov.url = Some(nu);
-                // Engine-internal: Host follows the new authority (header_target refuses it).
+                // Host follows the new authority.
                 let host = authority.as_str().as_bytes().to_vec();
                 self.header_mut().insert(canonical_key("host"), vec![host]);
             }

@@ -2887,19 +2887,25 @@ fn record_raw_keeps_binary_bodies_and_returns_id() {
 
 // ---------------------------------------------------------------- Intercept
 
-/// Origin answering `path=<path> edit=<X-Edit header>`; `/gz` answers gzip-encoded.
+/// Origin answering `path=<path> edit=<X-Edit header>`; `/host` answers `host=<Host header>`;
+/// `/gz` answers gzip-encoded.
 async fn spawn_echo_origin(tls: bool) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
     let addr = ln.local_addr().expect("origin addr");
     let acceptor = TlsAcceptor::from(make_localhost_tls());
     let svc = service_fn(|req: Request<Incoming>| async move {
         let path = req.uri().path().to_owned();
-        let edit = req
-            .headers()
-            .get("x-edit")
-            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-            .unwrap_or_default();
-        let resp = if path == "/gz" {
+        let header = |name: &str| {
+            req.headers()
+                .get(name)
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                .unwrap_or_default()
+        };
+        let edit = header("x-edit");
+        let resp = if path == "/host" {
+            let host = header("host");
+            build_resp("text/plain", None, Bytes::from(format!("host={host}")))
+        } else if path == "/gz" {
             let mut enc = GzEncoder::new(Vec::new(), Compression::default());
             enc.write_all(b"plain-gz").expect("gzip");
             build_resp(
@@ -4810,6 +4816,44 @@ async fn ws_echo_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         }
     });
     (addr, task)
+}
+
+#[tokio::test]
+async fn tamper_hook_rewrites_host_header_keeps_target() {
+    let tmp = TempDir::new("hook-host");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let def = HookDef {
+        id: 1,
+        name: "rewrite-host".to_owned(),
+        enabled: true,
+        phase: "request".to_owned(),
+        matchers: Matchers::default(),
+        source: r#"fn on_request(req) { req.set_header("Host", "bar.example.org"); }"#.to_owned(),
+        ..HookDef::default()
+    };
+    let (hs, errs) = compile_hooks(&[def], b"k");
+    assert!(errs.is_empty(), "{errs:?}");
+    tr.set_tamper_hooks(Some(Arc::new(hs)));
+
+    for tls in [false, true] {
+        let (origin, origin_task) = spawn_echo_origin(tls).await;
+        let url = if tls {
+            format!("https://localhost:{}/host", origin.port())
+        } else {
+            format!("http://127.0.0.1:{}/host", origin.port())
+        };
+        let resp = proxy_client(&tr).get(&url).send().await.expect("send");
+        assert_eq!(resp.status(), 200, "{url}");
+        assert_eq!(
+            resp.text().await.expect("body"),
+            "host=bar.example.org",
+            "{url}: the edited Host reaches the original origin"
+        );
+        origin_task.abort();
+    }
+
+    proxy_task.abort();
+    tr.close().expect("close");
 }
 
 #[tokio::test]

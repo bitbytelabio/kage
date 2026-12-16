@@ -40,6 +40,7 @@ pub const EXAMPLES: &[Example] = &[
         "request",
         "no-compression"
     ),
+    example!("Rewrite Host header", "request", "rewrite-host"),
     example!("Add spoofed CORS origin", "request", "spoof-origin"),
     example!("Spoof client IP", "request", "spoof-client-ip"),
     example!("Ignore cookies", "response", "ignore-cookies"),

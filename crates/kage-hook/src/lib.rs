@@ -16,6 +16,10 @@
 //!   `set_header(name, value)`, `add_header(name, value)` and `del_header(name)`. Lookups ignore
 //!   case; written names are Title-Cased.
 //!
+//! Setting the `Host` header changes only the header sent (HTTP/2 and HTTP/3 send it as
+//! `:authority`); the request still goes to `req.host`. HTTP/2 clients send no `Host` header, so
+//! match on `req.host` rather than `get_header("Host")`.
+//!
 //! The request is read-only in the response phase. A forbidden write throws, and fails the run
 //! with [`RunError::ForbiddenMutation`] even when the script catches it.
 //!

@@ -1231,6 +1231,20 @@ fn bundled_request_examples_rewrite_headers() {
 }
 
 #[test]
+fn rewrite_host_example_sets_host_for_matching_target() {
+    let prog = example("Rewrite Host header");
+    let mut req = request();
+    prog.run_request(&mut req, None).expect("runs");
+    assert!(
+        !req.headers.contains_key("Host"),
+        "example.test is not the target"
+    );
+    req.host = "foo.example.org".to_owned();
+    prog.run_request(&mut req, None).expect("runs");
+    assert_eq!(req.headers["Host"], ["bar.example.org"]);
+}
+
+#[test]
 fn unhide_hidden_fields_rewrites_html_only() {
     let prog = example("Unhide hidden form fields");
     let html = r#"<form><INPUT name="csrf" type='hidden' value="t"><input type=hidden id=x><input type="password"></form>"#;
