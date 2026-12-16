@@ -59,6 +59,7 @@ mod compress;
 mod crypto;
 mod engine;
 mod error;
+pub mod examples;
 mod filter;
 mod handles;
 mod message;

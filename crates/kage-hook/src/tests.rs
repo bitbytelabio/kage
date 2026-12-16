@@ -1178,3 +1178,81 @@ fn local_rpc_is_off_by_default() {
         .expect_err("no local_rpc outside the hook engine");
     assert_matches!(*err, rhai::EvalAltResult::ErrorFunctionNotFound(..));
 }
+
+fn example(name: &str) -> Program {
+    let ex = crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == name)
+        .expect("bundled");
+    Program::compile(ex.phase, ex.source.as_bytes()).expect("compiles")
+}
+
+#[test]
+fn bundled_examples_compile_and_are_described() {
+    for ex in crate::examples::EXAMPLES {
+        Program::compile(ex.phase, ex.source.as_bytes())
+            .unwrap_or_else(|e| panic!("{}: {e}", ex.name));
+        assert!(
+            ex.source.starts_with("// "),
+            "{} lacks a description",
+            ex.name
+        );
+        assert!(!ex.description().is_empty());
+    }
+}
+
+#[test]
+fn bundled_request_examples_rewrite_headers() {
+    let mut req = request();
+    req.headers.extend([
+        ("User-Agent".to_owned(), vec!["curl/8".to_owned()]),
+        ("If-None-Match".to_owned(), vec!["\"abc\"".to_owned()]),
+        ("If-Modified-Since".to_owned(), vec!["Mon".to_owned()]),
+        ("Accept-Encoding".to_owned(), vec!["gzip, br".to_owned()]),
+    ]);
+    for name in [
+        "Emulate iOS",
+        "Require non-cached response",
+        "Require non-compressed responses",
+        "Spoof client IP",
+    ] {
+        example(name).run_request(&mut req, None).expect(name);
+    }
+    assert!(req.headers["User-Agent"][0].contains("iPhone"));
+    assert_eq!(req.headers["X-Forwarded-For"], ["127.0.0.1"]);
+    for gone in ["If-None-Match", "If-Modified-Since", "Accept-Encoding"] {
+        assert!(!req.headers.contains_key(gone), "{gone} kept");
+    }
+    assert_eq!(
+        req.headers["Content-Type"],
+        ["text/plain"],
+        "others untouched"
+    );
+}
+
+#[test]
+fn unhide_hidden_fields_rewrites_html_only() {
+    let prog = example("Unhide hidden form fields");
+    let html = r#"<form><INPUT name="csrf" type='hidden' value="t"><input type=hidden id=x><input type="password"></form>"#;
+    let mut resp = Response {
+        status: 200,
+        headers: BTreeMap::from([(
+            "Content-Type".to_owned(),
+            vec!["text/html; charset=utf-8".to_owned()],
+        )]),
+        body: html.as_bytes().to_vec(),
+    };
+    prog.run_response(&request(), &mut resp, None)
+        .expect("runs");
+    assert_eq!(
+        String::from_utf8(resp.body).unwrap(),
+        r#"<form><INPUT name="csrf" type="text" value="t"><input type="text" id=x><input type="password"></form>"#
+    );
+
+    let mut json = response();
+    json.body = br#"{"type":"hidden"}"#.to_vec();
+    let before = json.clone();
+    prog.run_response(&request(), &mut json, None)
+        .expect("runs");
+    assert_eq!(json.body, before.body, "non-HTML bodies are left alone");
+}

@@ -10,7 +10,7 @@ use gpui::{
         checkbox::Checkbox,
         h_flex, h_resizable,
         input::{Editor, EditorState, InputState},
-        menu::PopupMenuItem,
+        menu::{DropdownMenu, PopupMenuItem},
         resizable_panel,
         scroll::ScrollableElement,
         table::{TableEvent, TableState},
@@ -19,6 +19,7 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_hook::examples::EXAMPLES;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -678,6 +679,20 @@ impl HooksView {
         cx.notify();
     }
 
+    /// Starts a new hook from bundled example `i`.
+    fn load_example(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ex) = EXAMPLES.get(i) else {
+            return;
+        };
+        self.new_hook(window, cx);
+        self.phase = PHASES.iter().position(|(_, p)| *p == ex.phase).unwrap_or(0);
+        fill(&self.name, ex.name, window, cx);
+        fill(&self.note, ex.description(), window, cx);
+        self.source
+            .update(cx, |e, cx| e.set_value(ex.source, window, cx));
+        cx.notify();
+    }
+
     fn load_hook(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(h) = self.hooks.get(key).cloned() else {
             return;
@@ -996,6 +1011,27 @@ impl HooksView {
                         cx,
                     ))
                     .child(div().flex_1())
+                    .child({
+                        let view = cx.weak_entity();
+                        widgets::button("hook-templates", "Templates", cx)
+                            .ghost()
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for (i, ex) in EXAMPLES.iter().enumerate() {
+                                    if i > 0 && EXAMPLES[i - 1].phase != ex.phase {
+                                        menu = menu.separator();
+                                    }
+                                    let view = view.clone();
+                                    menu = menu.item(PopupMenuItem::new(ex.name).on_click(
+                                        move |_, window, cx| {
+                                            let _ = view
+                                                .update(cx, |v, cx| v.load_example(i, window, cx));
+                                        },
+                                    ));
+                                }
+                                menu
+                            })
+                    })
                     .child(
                         widgets::button("hook-new", "New", cx)
                             .ghost()
