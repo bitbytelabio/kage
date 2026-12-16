@@ -5799,7 +5799,7 @@ dependencies = [
 
 [[package]]
 name = "kage"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5838,7 +5838,7 @@ dependencies = [
 
 [[package]]
 name = "kage-api"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5874,7 +5874,7 @@ dependencies = [
 
 [[package]]
 name = "kage-assist"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "mail-parser",
  "regex",
@@ -5888,7 +5888,7 @@ dependencies = [
 
 [[package]]
 name = "kage-browser"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5908,7 +5908,7 @@ dependencies = [
 
 [[package]]
 name = "kage-charset"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -5916,7 +5916,7 @@ dependencies = [
 
 [[package]]
 name = "kage-daemon"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -5974,7 +5974,7 @@ dependencies = [
 
 [[package]]
 name = "kage-desktop"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6005,7 +6005,7 @@ dependencies = [
 
 [[package]]
 name = "kage-diff"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "kage-charset",
  "kage-mime",
@@ -6017,7 +6017,7 @@ dependencies = [
 
 [[package]]
 name = "kage-engine"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -6067,7 +6067,7 @@ dependencies = [
 
 [[package]]
 name = "kage-hook"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -6113,7 +6113,7 @@ dependencies = [
 
 [[package]]
 name = "kage-http"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "loona-hpack",
  "percent-encoding",
@@ -6122,7 +6122,7 @@ dependencies = [
 
 [[package]]
 name = "kage-intruder"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6166,11 +6166,11 @@ dependencies = [
 
 [[package]]
 name = "kage-mime"
-version = "4.1.0"
+version = "4.1.1"
 
 [[package]]
 name = "kage-oast"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "aes 0.9.4",
  "base64 0.23.1",
@@ -6196,7 +6196,7 @@ dependencies = [
 
 [[package]]
 name = "kage-proxy"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -6257,7 +6257,7 @@ dependencies = [
 
 [[package]]
 name = "kage-query"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "kage-mime",
  "pest",
@@ -6269,7 +6269,7 @@ dependencies = [
 
 [[package]]
 name = "kage-quic"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -6294,7 +6294,7 @@ dependencies = [
 
 [[package]]
 name = "kage-rewrite"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "base64 0.23.1",
  "hmac 0.13.0",
@@ -6311,7 +6311,7 @@ dependencies = [
 
 [[package]]
 name = "kage-rpc"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "hex",
  "hyper-util",
@@ -6330,7 +6330,7 @@ dependencies = [
 
 [[package]]
 name = "kage-scan"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "kage-charset",
  "kage-hook",
@@ -6343,7 +6343,7 @@ dependencies = [
 
 [[package]]
 name = "kage-scope"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "futures-util",
  "hickory-resolver",
@@ -6357,7 +6357,7 @@ dependencies = [
 
 [[package]]
 name = "kage-script"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "base64 0.23.1",
  "form_urlencoded",
@@ -6373,7 +6373,7 @@ dependencies = [
 
 [[package]]
 name = "kage-session"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "cookie",
  "kage-charset",
@@ -6389,7 +6389,7 @@ dependencies = [
 
 [[package]]
 name = "kage-shardx"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -6407,14 +6407,14 @@ dependencies = [
 
 [[package]]
 name = "kage-sys"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "nix 0.32.0",
 ]
 
 [[package]]
 name = "kage-vault"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "age",
  "aws-lc-rs",
@@ -6443,7 +6443,7 @@ dependencies = [
 
 [[package]]
 name = "kage-view"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "base64 0.23.1",
  "hex",
@@ -6462,7 +6462,7 @@ dependencies = [
 
 [[package]]
 name = "kage-wire"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "brotli-decompressor",
  "bytes",
