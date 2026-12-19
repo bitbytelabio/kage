@@ -27,10 +27,9 @@ pub(crate) struct OastConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub(crate) struct FumiConfig {
-    /// Pull API base URL; also `KAGE_FUMI_URL`.
+    /// Pull API base URL (default `https://fumi.bitbytelab.dev`); global layer only
+    /// (`~/.kage/config.toml`), also `KAGE_FUMI_URL`.
     pub url: String,
-    /// Catch-all domain Kage mints addresses under (`k-<random>@<domain>`).
-    pub domain: String,
     /// fumi Pull API token; global layer only (`~/.kage/config.toml`), never returned by
     /// `config.show`.
     pub token: String,
@@ -301,9 +300,6 @@ impl Config {
         if let Some(v) = get_env("KAGE_FUMI_URL") {
             c.fumi.url = v;
         }
-        if let Some(v) = get_env("KAGE_FUMI_DOMAIN") {
-            c.fumi.domain = v;
-        }
         if let Some(v) = get_env("KAGE_CAPTCHA_API") {
             c.captcha.api = v;
         }
@@ -325,9 +321,6 @@ impl Config {
         }
         if self.fumi.url.is_empty() {
             self.fumi.url = "https://fumi.bitbytelab.dev".to_owned();
-        }
-        if self.fumi.domain.is_empty() {
-            self.fumi.domain = "bitbytelab.dev".to_owned();
         }
         if self.browser.engine.is_empty() {
             self.browser.engine = "shardx-cdn".to_owned();
@@ -415,7 +408,6 @@ pub(crate) const KEYS: &[&str] = &[
     "oast.poll_secs",
     "oast.token",
     "fumi.url",
-    "fumi.domain",
     "fumi.token",
     "browser.engine",
     "browser.widevine",
@@ -457,6 +449,10 @@ pub(crate) const RESTART_KEYS: &[&str] = &["proxy.listen"];
 
 /// Keys kept only in the global file and hidden from `config.show` (shown as [`REDACTED`]).
 pub(crate) const SECRET_KEYS: &[&str] = &["oast.token", "fumi.token", "captcha.api_key"];
+/// Keys kept only in the global file (the secret keys, and operator infrastructure the
+/// settings pages do not show): a project file never supplies them.
+pub(crate) const GLOBAL_KEYS: &[&str] =
+    &["oast.token", "fumi.token", "captcha.api_key", "fumi.url"];
 /// What `config.show` returns for a set secret key.
 pub(crate) const REDACTED: &str = "********";
 
@@ -498,7 +494,7 @@ fn merged(global: &toml::Table, project: &toml::Table) -> Result<Config, String>
     let mut t = global.clone();
     // A hand-edited project file never supplies a global-only key.
     let mut p = project.clone();
-    for k in SECRET_KEYS {
+    for k in GLOBAL_KEYS {
         remove_path(&mut p, k);
     }
     overlay(&mut t, &p);
@@ -776,7 +772,7 @@ impl ConfigFile {
         if !known {
             return Err(unknown_key(key));
         }
-        if layer == Layer::Project && SECRET_KEYS.contains(&key) {
+        if layer == Layer::Project && GLOBAL_KEYS.contains(&key) {
             return Err(CallError::usage(format!(
                 "{key} is global only: set it with layer=global (~/.kage/config.toml)"
             )));
@@ -920,8 +916,7 @@ impl ConfigFile {
                 };
                 *slot = v.to_owned();
             }
-            "fumi.url" => c.fumi.url = value.to_owned(),
-            "fumi.domain" => c.fumi.domain = value.to_owned(),
+            "fumi.url" => value.trim().clone_into(&mut c.fumi.url),
             "browser.engine" => c.browser.engine = value.to_owned(),
             "browser.widevine" => c.browser.widevine = b(value)?,
             "captcha.api" => c.captcha.api = value.to_owned(),
@@ -1043,7 +1038,6 @@ impl ConfigFile {
                 env("KAGE_OAST_SERVER").or_else(|| env("INTERACTSH_SERVER")),
             ),
             ("fumi.url", env("KAGE_FUMI_URL")),
-            ("fumi.domain", env("KAGE_FUMI_DOMAIN")),
             ("captcha.api", env("KAGE_CAPTCHA_API")),
         ]
         .into_iter()
@@ -1143,6 +1137,32 @@ mod tests {
             assert_eq!(err.code, "usage", "{key}: {err}");
             assert_eq!(value(&c, key), "t1");
         }
+    }
+
+    #[test]
+    fn fumi_url_is_global_only_and_defaults() {
+        let d = Dirs::new("fumi-url");
+        let c = d.load("", "[fumi]\nurl = \"https://proj.example\"\n");
+        assert_eq!(c.get().fumi.url, "https://fumi.bitbytelab.dev");
+        let err = c
+            .commit(
+                Layer::Project,
+                "fumi.url",
+                &Edit::Set("https://p.example".into()),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "usage", "{err}");
+        c.commit(
+            Layer::Global,
+            "fumi.url",
+            &Edit::Set(" https://g.example ".into()),
+        )
+        .unwrap();
+        assert_eq!(c.get().fumi.url, "https://g.example");
+        assert_eq!(
+            Dirs::table(d.global())["fumi"]["url"].as_str(),
+            Some("https://g.example")
+        );
     }
 
     #[test]

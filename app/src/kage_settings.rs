@@ -308,7 +308,7 @@ pub(super) fn parse_list(key: &str, text: &str) -> Result<Value, String> {
 }
 
 /// Text keys of the Kage pages, with their placeholders.
-pub(super) const TEXT_KEYS: [(&str, &str); 17] = [
+pub(super) const TEXT_KEYS: [(&str, &str); 15] = [
     ("proxy.listen", "127.0.0.1:8080"),
     (
         "net.upstream",
@@ -318,8 +318,6 @@ pub(super) const TEXT_KEYS: [(&str, &str); 17] = [
     ("oast.server", "self-hosted Interactsh: host or https://…"),
     ("oast.token", "Interactsh API key (write-only)"),
     ("oast.poll_secs", "5"),
-    ("fumi.url", "https://fumi.bitbytelab.dev"),
-    ("fumi.domain", "bitbytelab.dev"),
     ("fumi.token", "fumi API token (write-only)"),
     ("captcha.api", "https://api.2captcha.com"),
     ("captcha.api_key", "2Captcha API key (write-only)"),
@@ -1059,8 +1057,6 @@ mod view {
                 Page::MailCaptcha => (
                     "Mail & Captcha",
                     vec![
-                        self.text_row("fumi.url", "Mail API", None, cx),
-                        self.text_row("fumi.domain", "Mail domain", None, cx),
                         self.text_row(
                             "fumi.token",
                             "Mail API token",
@@ -1210,15 +1206,15 @@ mod tests {
         let cfg = KageConfig {
             global: json!({"oast": {"server": "g", "poll_secs": 9}}),
             project: json!({"oast": {"server": "p"}}),
-            env: vec!["fumi.url".into()],
+            env: vec!["captcha.api".into()],
             ..Default::default()
         };
         assert_eq!(cfg.source(Layer::Project, "oast.server"), Source::Project);
         assert_eq!(cfg.source(Layer::Project, "oast.poll_secs"), Source::Global);
-        assert_eq!(cfg.source(Layer::Project, "fumi.url"), Source::Env);
+        assert_eq!(cfg.source(Layer::Project, "captcha.api"), Source::Env);
         assert_eq!(cfg.source(Layer::Project, "captcha.cap"), Source::Default);
         assert_eq!(cfg.source(Layer::Global, "oast.server"), Source::Global);
-        assert_eq!(cfg.source(Layer::Global, "fumi.url"), Source::Default);
+        assert_eq!(cfg.source(Layer::Global, "captcha.api"), Source::Default);
         assert!(cfg.is_set(Layer::Project, "oast.server"));
         assert!(!cfg.is_set(Layer::Project, "oast.poll_secs"));
     }

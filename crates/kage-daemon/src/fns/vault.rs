@@ -464,29 +464,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .call(cx.clone(), "browser.new", json!({"name": pn, "account": name}))
                     .await
             {
+                // The mailbox made for the account goes too (on fumi as well).
+                if let Some(bx) = created_box {
+                    let reg = cx.d.registry();
+                    if reg.call(cx.clone(), "mail.rm", json!({"box": bx})).await.is_err() {
+                        let _ = reg
+                            .call(cx.clone(), "mail.rm", json!({"box": bx, "local": true}))
+                            .await;
+                    }
+                }
                 let d = std::sync::Arc::clone(&cx.d);
                 let n = name.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Some(bx) = created_box {
-                        let c = d.state.conn();
-                        let nonce: Option<String> = c
-                            .query_row(
-                                "SELECT nonce FROM mail_boxes WHERE id=?",
-                                rusqlite::params![bx],
-                                |r| r.get(0),
-                            )
-                            .ok();
-                        let _ = c.execute("DELETE FROM mail_boxes WHERE id=?", rusqlite::params![bx]);
-                        if let Some(nonce) = nonce.filter(|s| !s.is_empty()) {
-                            let _ = c.execute(
-                                "DELETE FROM oast_probes WHERE nonce=?",
-                                rusqlite::params![nonce],
-                            );
-                        }
-                    }
-                    let _ = d.vault.account_rm(&n);
-                })
-                .await;
+                let _ = tokio::task::spawn_blocking(move || d.vault.account_rm(&n)).await;
                 return Err(e);
             }
             if want_new_mailbox || want_new_profile {
@@ -962,7 +951,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("vault.import", Effect::Mutates)
             .vaults_secrets()
-            .doc("Imports accounts from another tool. `fujin`: CSVs exported with psql `\\copy (SELECT * FROM test_accounts) TO 'test_accounts.csv' CSV HEADER` (and task_accounts, mailboxes); sealed `enc:v1:` values open with FUJIN's key (file, hex/base64, or FUJIN_SECRET_KEY). Accounts keep password, TOTP, role and mailbox (fumi addresses; Interactsh mailboxes as restorable sessions). Existing names are skipped.")
+            .doc("Imports accounts from another tool. `fujin`: CSVs exported with psql `\\copy (SELECT * FROM test_accounts) TO 'test_accounts.csv' CSV HEADER` (and task_accounts, mailboxes); sealed `enc:v1:` values open with FUJIN's key (file, hex/base64, or FUJIN_SECRET_KEY). Accounts keep password, TOTP, role and mailbox (fumi addresses, registered with fumi on the next pull: one FUJIN's fumi consumer owns keeps its mail there; Interactsh mailboxes as restorable sessions). Existing names are skipped.")
             .arg("from", "string", "fujin")
             .returns("map")
             .opts(&[
@@ -1540,12 +1529,9 @@ mod tests {
         assert_eq!(err.code, "exists");
         assert!(env.d.vault.account_get("carol@t.com").is_err());
 
-        // mailbox: "new" links mail_boxes.account = name (using fumi token so no OAST network).
-        env.d
-            .vault
-            .secret_set(None, "tool", "fumi.token", b"tok", &json!({}))
-            .unwrap();
-        env.d.config.set("fumi.domain", "mail.test").unwrap();
+        // mailbox: "new" links mail_boxes.account = name (a fake fumi, so no OAST network).
+        let fumi = super::super::mail::tests::FakeFumi::start().await;
+        fumi.configure(&env);
         let dave = env
             .call("account.new", json!({"name": "dave", "mailbox": "new"}))
             .await
@@ -1590,6 +1576,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(leftover_boxes, 0);
+        assert_eq!(
+            fumi.state.lock().unwrap().boxes.len(),
+            1,
+            "eve's fumi mailbox is unregistered again"
+        );
     }
 
     #[tokio::test]

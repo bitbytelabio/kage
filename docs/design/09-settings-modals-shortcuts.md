@@ -77,7 +77,7 @@ Modeled directly on Burp 2026 (`21-settings.png`) with an Islands Dark container
   - Vault status (`Unlocked` / `Sealed`), Seal/Unseal actions, Session Reveal Policy (`Ask / Audited per-call` | `Never allow reveals [vault.reveal=never]`).
   - Read-only **Host File Confinement Box (DR-3)** displaying the resolved project root path where all file inputs/exports are confined and noting that internal `kage-data/_*`, `kage.toml`, `scope.toml`, `links.toml`, and user CA files are always off-limits.
 - **`Assist (Mail & Captcha)`**:
-  - `fumi` Pull API URL (`fumi.url`), Catch-all domain (`fumi.domain`), Token vault status (`secret: fumi.token`).
+  - `fumi` token (`fumi.token`, or the vault secret `fumi.token`). The Pull API URL (`fumi.url`, default `https://fumi.bitbytelab.dev`) is not shown: change it in `~/.kage/config.toml` (`[fumi] url = …`, global only) or with `KAGE_FUMI_URL`.
   - 2Captcha API base (`captcha.api`), Daily project cap (`captcha.cap`, default `50`), API Key vault status (`secret: 2captcha.api_key`).
 - **`Sharing (.kpack & Linked Projects)`**:
   - **`.kpack` Export Wizard**: Choose Hosts / Exchange IDs, Include Issues, Include Scope, Include Account Metadata, optional **`Include encrypted secrets (age passphrase)`** checkbox.

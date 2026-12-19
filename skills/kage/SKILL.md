@@ -91,7 +91,7 @@ Long work goes to jobs: `kage job start script --source @FILE`.
 | authz matrix | `kage authz matrix --from ID1,ID2 --personas alice,bob` (or `--accounts`); verdicts denied/same/public/differs; live: `kage job start authz_live --personas alice,bob [--host H] [--methods GET,POST]` replays new traffic as each persona until `kage job cancel N` (not allowed in `kage plan`) |
 | findings | `kage issue ls [--severity medium]`, `issue show N`, `issue add TITLE --severity high --exchange ID [--cwe 79]`, `issue set N --state confirmed`; `kage issue report --format sarif\|json\|md\|html\|pdf --out F [--browser PROFILE]` (pdf needs `--out`) |
 | out-of-band | `kage oast new [--label L]`, `kage oast poll [PROBE] --wait 30`; `kage oast get HIT_ID` (whole request + response); `{{oast}}` in any sent request |
-| mail | `kage mail new [--provider fumi\|oast] [--account A]`, `kage mail wait BOX --subject RE --timeout 50`, `kage mail read MSG` |
+| mail | `kage mail new [--provider fumi\|oast] [--address ALIAS] [--account A]` (fumi registers the address; an alias off fumi's domains receives forwarded bug-bounty mail), `kage mail wait BOX --subject RE --timeout 50`, `kage mail read MSG`, `kage mail rm BOX` |
 | accounts | `kage account new alice --target t.com --gen-password 24`, `account show alice`, `account totp alice` |
 | secrets | `kage secret set LABEL VALUE`; `{{secret:LABEL}}` and `{{acct:alice.password}}` in sends; `kage vault audit` |
 | passkeys | `kage passkey new alice --rp t.com`, `passkey sign alice --rp t.com --origin https://t.com --challenge B64` |

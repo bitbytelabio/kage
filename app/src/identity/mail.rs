@@ -27,7 +27,7 @@ use super::super::{
     shared::{self, Debounce, Items, ToolEvent},
     widgets,
 };
-use super::{editor_box, names, side};
+use super::{confirm_box, editor_box, names, side};
 
 const PROVIDERS: [&str; 3] = ["Auto", "fumi", "oast"];
 /// Messages fetched per page (`mail.ls`, newest first).
@@ -100,6 +100,8 @@ pub(in crate::desktop) struct MailPanel {
     /// 0 = no account, else the index into `accounts` plus one.
     account_ix: usize,
     label: Entity<InputState>,
+    /// New mailbox: a full address (fumi), e.g. a bug-bounty alias.
+    address: Entity<InputState>,
     text: Entity<EditorState>,
     list_task: Option<Task<()>>,
     msgs_task: Option<Task<()>>,
@@ -111,8 +113,8 @@ pub(in crate::desktop) struct MailPanel {
     wait_from: Entity<InputState>,
     wait_subject: Entity<InputState>,
     wait_task: Option<Task<()>>,
-    /// The message list shows fumi mail outside Kage mailboxes (`mail.ls all`).
-    unmatched: bool,
+    /// The mailbox (handle) whose Delete awaits confirmation.
+    confirm_delete: Option<String>,
     error: Option<String>,
     list_error: Option<String>,
     debounce: Debounce,
@@ -170,7 +172,7 @@ impl MailPanel {
                     {
                         view.selected_box = Some(b.handle.clone());
                         view.wait_task = None;
-                        view.unmatched = false;
+                        view.confirm_delete = None;
                         view.messages.clear();
                         view.selected_msg = None;
                         view.message = None;
@@ -209,6 +211,7 @@ impl MailPanel {
             provider: 0,
             account_ix: 0,
             label: field("Label (optional)", window, cx),
+            address: field("Address (optional)", window, cx),
             text: cx.new(|cx| EditorState::new(window, cx).soft_wrap(true)),
             list_task: None,
             msgs_task: None,
@@ -218,7 +221,7 @@ impl MailPanel {
             wait_from: field("From regex", window, cx),
             wait_subject: field("Subject regex", window, cx),
             wait_task: None,
-            unmatched: false,
+            confirm_delete: None,
             error: None,
             list_error: None,
             debounce: Debounce::default(),
@@ -254,13 +257,14 @@ impl MailPanel {
         self.action_task = None;
         self.check_task = None;
         self.wait_task = None;
-        self.unmatched = false;
+        self.confirm_delete = None;
         self.error = None;
         self.list_error = None;
         self.debounce.cancel();
         fill(&self.wait_from, "", window, cx);
         fill(&self.wait_subject, "", window, cx);
         fill(&self.label, "", window, cx);
+        fill(&self.address, "", window, cx);
         self.text.update(cx, |s, cx| s.set_value("", window, cx));
         self.rebuild_boxes(cx);
         self.rebuild_messages(window, cx);
@@ -327,18 +331,15 @@ impl MailPanel {
             .and_then(|h| self.boxes.iter().position(|b| &b.handle == h))
             .or_else(|| (!self.boxes.is_empty()).then_some(0));
         let selected = key.map(|k| self.boxes[k].handle.clone());
-        // Unmatched mail keeps its list ("all" is no mailbox row).
-        if !self.unmatched {
-            if selected != self.selected_box {
-                self.messages.clear();
-                self.selected_msg = None;
-                self.message = None;
-                self.read_task = None;
-                self.next_before = None;
-            }
-            // Set before the table selects, so its SelectRow event is a no-op.
-            self.selected_box = selected;
+        if selected != self.selected_box {
+            self.messages.clear();
+            self.selected_msg = None;
+            self.message = None;
+            self.read_task = None;
+            self.next_before = None;
         }
+        // Set before the table selects, so its SelectRow event is a no-op.
+        self.selected_box = selected;
         self.box_table.update(cx, |t, cx| {
             t.delegate_mut().set_rows(rows);
             match key.and_then(|key| t.delegate().index_of(key)) {
@@ -393,17 +394,12 @@ impl MailPanel {
         cx.notify();
     }
 
-    /// The selected mailbox's stored messages (no polling), or the stored unmatched mail.
+    /// The selected mailbox's stored messages (no polling).
     fn load_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(handle) = self.selected_box.clone() else {
             return;
         };
-        let unmatched = self.unmatched;
-        let args = if unmatched {
-            json!({"all": true, "cached": true, "newest": true, "limit": MESSAGES})
-        } else {
-            json!({"box": handle, "cached": true, "newest": true, "limit": MESSAGES})
-        };
+        let args = json!({"box": handle, "cached": true, "newest": true, "limit": MESSAGES});
         self.msgs_task = Some(shared::request(
             window,
             cx,
@@ -412,7 +408,7 @@ impl MailPanel {
             args,
             move |view: &mut Self, result: Result<MessagePage, String>, window, cx| {
                 view.msgs_task = None;
-                if view.selected_box.as_ref() != Some(&handle) || view.unmatched != unmatched {
+                if view.selected_box.as_ref() != Some(&handle) {
                     return;
                 }
                 match result {
@@ -442,12 +438,7 @@ impl MailPanel {
         let Some(before) = self.next_before else {
             return;
         };
-        let unmatched = self.unmatched;
-        let args = if unmatched {
-            json!({"all": true, "cached": true, "newest": true, "before": before, "limit": MESSAGES})
-        } else {
-            json!({"box": handle, "cached": true, "newest": true, "before": before, "limit": MESSAGES})
-        };
+        let args = json!({"box": handle, "cached": true, "newest": true, "before": before, "limit": MESSAGES});
         self.msgs_task = Some(shared::request(
             window,
             cx,
@@ -456,7 +447,7 @@ impl MailPanel {
             args,
             move |view: &mut Self, result: Result<MessagePage, String>, window, cx| {
                 view.msgs_task = None;
-                if view.selected_box.as_ref() != Some(&handle) || view.unmatched != unmatched {
+                if view.selected_box.as_ref() != Some(&handle) {
                     return;
                 }
                 match result {
@@ -517,6 +508,10 @@ impl MailPanel {
         if !label.is_empty() {
             args["label"] = json!(label);
         }
+        let address = self.address.read(cx).value().trim().to_owned();
+        if !address.is_empty() {
+            args["address"] = json!(address);
+        }
         if let Some(account) = self
             .account_ix
             .checked_sub(1)
@@ -535,16 +530,11 @@ impl MailPanel {
                 view.action_task = None;
                 match result {
                     Ok(reply) => {
-                        let mut line = format!(
+                        cx.emit(ToolEvent::Info(format!(
                             "Created mailbox {}",
                             reply["address"].as_str().unwrap_or_default()
-                        );
-                        if let Some(warning) = reply["warning"].as_str() {
-                            line.push_str(&format!(" · {warning}"));
-                        }
-                        cx.emit(ToolEvent::Info(line));
+                        )));
                         if let Some(h) = reply["h"].as_str() {
-                            view.unmatched = false;
                             view.wait_task = None;
                             view.messages.clear();
                             view.selected_msg = None;
@@ -555,6 +545,7 @@ impl MailPanel {
                             view.rebuild_messages(window, cx);
                         }
                         fill(&view.label, "", window, cx);
+                        fill(&view.address, "", window, cx);
                         view.refresh(window, cx);
                     }
                     Err(e) => {
@@ -567,7 +558,7 @@ impl MailPanel {
         cx.notify();
     }
 
-    /// Polls the provider for the selected mailbox, or fumi for unmatched mail (one request).
+    /// Polls the provider for the selected mailbox (one request).
     fn check_mail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(handle) = self.selected_box.clone() else {
             return;
@@ -575,12 +566,7 @@ impl MailPanel {
         if self.check_task.is_some() {
             return;
         }
-        let unmatched = self.unmatched;
-        let args = if unmatched {
-            json!({"all": true, "newest": true, "limit": MESSAGES})
-        } else {
-            json!({"box": handle, "newest": true, "limit": MESSAGES})
-        };
+        let args = json!({"box": handle, "newest": true, "limit": MESSAGES});
         self.error = None;
         self.check_task = Some(shared::request(
             window,
@@ -592,9 +578,7 @@ impl MailPanel {
                 view.check_task = None;
                 match result {
                     Ok(list) => {
-                        if view.selected_box.as_ref() == Some(&handle)
-                            && view.unmatched == unmatched
-                        {
+                        if view.selected_box.as_ref() == Some(&handle) {
                             view.messages = list.items;
                             view.next_before = list
                                 .meta
@@ -616,26 +600,46 @@ impl MailPanel {
         cx.notify();
     }
 
-    /// Unmatched mail: fumi mail not addressed to a Kage mailbox, polled once.
-    fn show_unmatched(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.unmatched = on;
-        self.wait_task = None;
-        self.messages.clear();
-        self.selected_msg = None;
-        self.message = None;
-        self.read_task = None;
-        self.next_before = None;
-        if on {
-            self.selected_box = Some("all".into());
-            self.box_table.update(cx, |t, cx| t.clear_selection(cx));
-            self.rebuild_messages(window, cx);
-            self.check_mail(window, cx);
-        } else {
-            self.selected_box = None;
-            self.rebuild_boxes(cx);
-            self.rebuild_messages(window, cx);
-            self.load_messages(window, cx);
+    /// Deletes a mailbox (`mail.rm`: on fumi too) with its messages.
+    fn delete_box(&mut self, handle: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
+        if self.action_task.is_some() {
+            return;
         }
+        self.error = None;
+        self.action_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "mail.rm",
+            json!({"box": handle}),
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.action_task = None;
+                match result {
+                    Ok(reply) => {
+                        cx.emit(ToolEvent::Info(format!(
+                            "Deleted mailbox {}",
+                            reply["address"].as_str().unwrap_or_default()
+                        )));
+                        if view.selected_box.as_ref() == Some(&handle) {
+                            view.wait_task = None;
+                            view.selected_box = None;
+                            view.messages.clear();
+                            view.selected_msg = None;
+                            view.message = None;
+                            view.read_task = None;
+                            view.next_before = None;
+                            view.rebuild_messages(window, cx);
+                        }
+                        view.refresh(window, cx);
+                    }
+                    Err(e) => {
+                        view.error = Some(e.clone());
+                        cx.emit(ToolEvent::Error(e));
+                    }
+                }
+            },
+        ));
         cx.notify();
     }
 
@@ -646,7 +650,7 @@ impl MailPanel {
             cx.notify();
             return;
         }
-        let Some(handle) = self.selected_box.clone().filter(|_| !self.unmatched) else {
+        let Some(handle) = self.selected_box.clone() else {
             return;
         };
         let mut args = json!({"box": handle, "timeout": 50});
@@ -723,6 +727,11 @@ impl MailPanel {
                     .w(px(160.))
                     .child(widgets::input(&self.label, "Mailbox label", cx)),
             )
+            .child(
+                div()
+                    .w(px(220.))
+                    .child(widgets::input(&self.address, "Mailbox address", cx)),
+            )
             .child(widgets::label("Account", cx))
             .child(widgets::choice_list(
                 "mail-account",
@@ -744,14 +753,6 @@ impl MailPanel {
             )
             .child(div().flex_1())
             .child(
-                widgets::toggle("mail-unmatched", self.unmatched, cx)
-                    .label("Unmatched mail")
-                    .tooltip("fumi mail not addressed to a Kage mailbox")
-                    .on_click(cx.listener(|view, on: &bool, window, cx| {
-                        view.show_unmatched(*on, window, cx)
-                    })),
-            )
-            .child(
                 widgets::button("mail-check", "Check mail", cx)
                     .icon(IconName::RefreshCw)
                     .loading(checking)
@@ -759,6 +760,46 @@ impl MailPanel {
                     .tooltip("Poll the provider for this mailbox (1 request)")
                     .on_click(cx.listener(|view, _, window, cx| view.check_mail(window, cx))),
             )
+            .child(
+                widgets::button("mail-delete", "Delete…", cx)
+                    .danger()
+                    .icon(IconName::Delete)
+                    .disabled(busy || self.selected_box.is_none())
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.confirm_delete = view.selected_box.clone();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// Delete confirmation for the selected mailbox.
+    fn confirm_bar(&self, cx: &Context<Self>) -> Option<Div> {
+        let handle = self
+            .confirm_delete
+            .clone()
+            .filter(|h| self.selected_box.as_ref() == Some(h))?;
+        let address = self
+            .boxes
+            .iter()
+            .find(|b| b.handle == handle)
+            .map_or_else(|| handle.clone(), |b| b.address.clone());
+        Some(div().px_3().py_1().child(confirm_box(
+            format!("Delete mailbox \u{201c}{address}\u{201d}?"),
+            "Its messages are deleted too. A fumi address is released on fumi: new mail to it is refused.",
+            widgets::button("mail-delete-cancel", "Cancel", cx).on_click(cx.listener(
+                |view, _, _, cx| {
+                    view.confirm_delete = None;
+                    cx.notify();
+                },
+            )),
+            widgets::button("mail-delete-confirm", "Delete", cx)
+                .danger()
+                .disabled(self.action_task.is_some())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.delete_box(handle.clone(), window, cx)
+                })),
+            cx,
+        )))
     }
 
     /// Wait for mail: From/Subject regexes and the Wait toggle.
@@ -787,7 +828,7 @@ impl MailPanel {
                 )
                 .loading(waiting)
                 .selected(waiting)
-                .disabled(!waiting && (self.selected_box.is_none() || self.unmatched))
+                .disabled(!waiting && self.selected_box.is_none())
                 .tooltip("Poll until a matching message arrives (50 s per round)")
                 .on_click(cx.listener(|view, _, window, cx| view.wait(window, cx))),
             )
@@ -886,7 +927,7 @@ impl Render for MailPanel {
                     "Select a message."
                 }),
         };
-        let body: AnyElement = if self.boxes.is_empty() && !self.unmatched {
+        let body: AnyElement = if self.boxes.is_empty() {
             widgets::empty(
                 "No mailboxes",
                 "Create one with New mailbox; fumi needs a token (Settings › Mail & Captcha, or the fumi.token secret).",
@@ -933,6 +974,7 @@ impl Render for MailPanel {
             .size_full()
             .min_h_0()
             .child(self.toolbar(cx))
+            .children(self.confirm_bar(cx))
             .child(self.wait_bar(cx))
             .when_some(self.list_error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))

@@ -1,9 +1,12 @@
-//! `mail.*`: test inboxes on fumi (the user's catch-all Pull API) or Interactsh SMTP.
+//! `mail.*`: test inboxes on fumi (the user's mail Pull API, API v3: Kage registers each
+//! mailbox it creates) or Interactsh SMTP.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kage_assist::mail::{Fumi, FumiMessage, links_and_codes, parse};
+use kage_assist::mail::{
+    FUMI_API, Fumi, FumiError, FumiHealth, FumiMessage, NewFumiMailbox, links_and_codes, parse,
+};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{Handle, Kind, fence};
 use rusqlite::{OptionalExtension, params};
@@ -160,17 +163,150 @@ pub(crate) fn ingest_oast_hit(d: &Daemon, h: &Hit) {
     }
 }
 
+fn fumi_unconfigured() -> CallError {
+    CallError::new("fumi_unconfigured", "no fumi token", 2).with_hint(
+        "kage config set fumi.token TOKEN --layer global (or kage secret set fumi.token TOKEN, or KAGE_FUMI_TOKEN)",
+    )
+}
+
+fn fumi_err(e: FumiError) -> CallError {
+    let hint = match &e {
+        FumiError::Status { status: 401, .. } => Some("fumi rejected the token: check fumi.token"),
+        _ if e.code() == Some("consumer_token_required") => {
+            Some("fumi.token must be a fumi consumer token, not the admin API_TOKEN")
+        }
+        _ => None,
+    };
+    let err = CallError::runtime(e.to_string());
+    match hint {
+        Some(h) => err.with_hint(h),
+        None => err,
+    }
+}
+
+/// The fumi client: `fumi.url` (global settings), dialed only at its vetted addresses (DR-2).
+async fn fumi_client(
+    d: &Arc<Daemon>,
+    rules: Option<&kage_scope::ScopeRules>,
+) -> Result<Fumi, CallError> {
+    let d2 = Arc::clone(d);
+    let token = tokio::task::spawn_blocking(move || fumi_token(&d2))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(fumi_unconfigured)?;
+    let url = d.config.get().fumi.url;
+    let pin = crate::egress::infra_pin(rules, &url).await?;
+    Ok(Fumi::new(&url, &token).pinned(&pin.host, &pin.addrs))
+}
+
+/// `GET /v1/health`; refuses a fumi older than [`FUMI_API`] and a token without a consumer.
+async fn fumi_health(f: &Fumi) -> Result<FumiHealth, CallError> {
+    let h = f.health().await.map_err(fumi_err)?;
+    if h.api < FUMI_API {
+        return Err(CallError::new(
+            "fumi_outdated",
+            format!("fumi speaks API {}, Kage needs {FUMI_API}", h.api),
+            2,
+        )
+        .with_hint("update the fumi worker"));
+    }
+    if h.consumer.is_empty() {
+        return Err(CallError::runtime("the fumi token has no consumer")
+            .with_hint("fumi.token must be a fumi consumer token, not the admin API_TOKEN"));
+    }
+    Ok(h)
+}
+
+/// Registers a mailbox with fumi: `address` (an alias off fumi's receiving domains gets
+/// `sink`, so forwarded mail reaches it), or a fresh `k-<random>` address on fumi's default
+/// domain. Returns the address and whether fumi created it now.
+async fn fumi_register(
+    f: &Fumi,
+    h: &FumiHealth,
+    address: Option<&str>,
+) -> Result<(String, bool), FumiError> {
+    let local = format!("k-{}", rand_hex(5));
+    let new = match address {
+        Some(a) => NewFumiMailbox {
+            address: Some(a),
+            sink: !h.receives(a),
+            ..NewFumiMailbox::default()
+        },
+        None => NewFumiMailbox {
+            local_part: Some(&local),
+            ..NewFumiMailbox::default()
+        },
+    };
+    f.create_mailbox(&new)
+        .await
+        .map(|(m, created)| (m.address, created))
+}
+
+/// kv flag: every local fumi mailbox is registered with fumi. Cleared when mailboxes are
+/// imported; absent on a project from before fumi API v3.
+const FUMI_REGISTERED: &str = "fumi.registered";
+
+/// Registers the local fumi mailboxes once (`POST /v1/mailboxes` is idempotent): fumi delivers
+/// mail only to registered mailboxes. An address another consumer owns (e.g. a mailbox
+/// imported from FUJIN) stays local, without mail.
+async fn register_local(d: &Arc<Daemon>, f: &Fumi, h: &FumiHealth) -> Result<(), CallError> {
+    if d.state.kv_get(FUMI_REGISTERED).is_some() {
+        return Ok(());
+    }
+    let addrs: Vec<String> = {
+        let c = d.state.conn();
+        let mut stmt = c
+            .prepare("SELECT address FROM mail_boxes WHERE provider='fumi'")
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(db_err)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_err)?
+    };
+    for a in &addrs {
+        match fumi_register(f, h, Some(a)).await {
+            Ok(_) => {}
+            Err(e) if e.code() == Some("mailbox_exists") => {}
+            Err(e) if e.code() == Some("address_taken") => {
+                tracing::warn!(
+                    "fumi: {a} belongs to another fumi consumer; its mail does not reach Kage"
+                );
+            }
+            // Refused for this address only (invalid, domain not allowed, limit reached).
+            Err(
+                e @ FumiError::Status {
+                    status: 400 | 404 | 409 | 413,
+                    ..
+                },
+            ) => {
+                tracing::warn!("fumi: register {a}: {e}");
+            }
+            Err(e) => return Err(fumi_err(e)),
+        }
+    }
+    d.state.kv_set(FUMI_REGISTERED, "1")
+}
+
+/// Stores one mail in the Kage mailbox fumi delivered it to; a mail for a mailbox Kage no
+/// longer has is dropped (it is acknowledged with the rest).
 fn store_fumi(d: &Daemon, m: &FumiMessage) -> Result<(), CallError> {
-    let to = m.envelope_to.to_ascii_lowercase();
-    let box_id: String = d
+    let box_id: Option<String> = d
         .state
         .conn()
         .query_row(
             "SELECT id FROM mail_boxes WHERE provider='fumi' AND lower(address)=?",
-            params![to],
+            params![m.mailbox.to_ascii_lowercase()],
             |r| r.get(0),
         )
-        .unwrap_or_else(|_| "all".to_owned());
+        .optional()
+        .map_err(db_err)?;
+    let Some(box_id) = box_id else {
+        tracing::debug!(
+            "fumi: mail {} for unknown mailbox {:?} dropped",
+            m.id,
+            m.mailbox
+        );
+        return Ok(());
+    };
     let text = if m.text_body.trim().is_empty() {
         kage_assist::mail::html_text(&m.html_body)
     } else {
@@ -197,7 +333,7 @@ fn store_fumi(d: &Daemon, m: &FumiMessage) -> Result<(), CallError> {
         &box_id,
         &format!("fumi:{}", m.id),
         &m.from_addr,
-        &m.envelope_to,
+        &m.mailbox,
         &m.subject,
         &text,
         &codes,
@@ -226,45 +362,19 @@ fn store_batch(
     (msgs.len(), last, None)
 }
 
-/// Pulls new fumi mail once. Read-only (own cursor, never DELETE) unless the server reports
-/// `api >= 2`, then per-consumer cursor plus `POST /v1/ack`. Returns `(new, degraded)`.
+/// Pulls this consumer's new fumi mail once (from its cursor), stores it, and acknowledges
+/// up to the last mail stored, which deletes it on fumi. Returns how many mails were pulled.
 pub(crate) async fn fetch_fumi(
     d: &Arc<Daemon>,
     rules: Option<&kage_scope::ScopeRules>,
-) -> Result<(usize, bool), CallError> {
-    let d2 = Arc::clone(d);
-    let token = tokio::task::spawn_blocking(move || fumi_token(&d2))
-        .await
-        .ok()
-        .flatten();
-    let Some(token) = token else {
-        return Err(CallError::new("fumi_unconfigured", "no fumi token", 2)
-            .with_hint("kage config set fumi.token TOKEN --layer global (or kage secret set fumi.token TOKEN, or KAGE_FUMI_TOKEN)"));
-    };
-    let cfg = d.config.get().fumi;
-    // Operator infrastructure (DR-2): resolved once, vetted, and dialed only there.
-    let pin = crate::egress::infra_pin(rules, &cfg.url).await?;
-    let f = Fumi::new(&cfg.url, &token).pinned(&pin.host, &pin.addrs);
-    let api = f.health().await.map(|h| h.api).unwrap_or(0);
-    let v2 = api >= 2;
-    // A multi-consumer fumi: this consumer sees all mail (the `{}` recipient filter), once.
-    if v2 && d.state.kv_get("fumi.filter").is_none() {
-        f.set_filter(&json!({}))
-            .await
-            .map_err(|e| CallError::runtime(e.to_string()))?;
-        d.state.kv_set("fumi.filter", "{}")?;
-    }
-    let mut cursor: i64 = d
-        .state
-        .kv_get("fumi.cursor")
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
+) -> Result<usize, CallError> {
+    let f = fumi_client(d, rules).await?;
+    let h = fumi_health(&f).await?;
+    register_local(d, &f, &h).await?;
     let mut n = 0;
     for _ in 0..20 {
-        let page = f
-            .list(if v2 { None } else { Some(cursor) }, 100, None, None)
-            .await
-            .map_err(|e| CallError::runtime(e.to_string()))?;
+        // Unfiltered: an ack covers every mailbox of this consumer.
+        let page = f.list(None, 100, None, None).await.map_err(fumi_err)?;
         let more = page.has_more;
         let d2 = Arc::clone(d);
         // Only mail durably in `mail_messages` is acked: fumi never returns acked mail.
@@ -274,13 +384,7 @@ pub(crate) async fn fetch_fumi(
                 .map_err(|e| CallError::runtime(e.to_string()))?;
         n += stored;
         if let Some(last) = last {
-            cursor = cursor.max(last);
-            d.state.kv_set("fumi.cursor", &cursor.to_string())?;
-            if v2 {
-                f.ack(last)
-                    .await
-                    .map_err(|e| CallError::runtime(e.to_string()))?;
-            }
+            f.ack(last).await.map_err(fumi_err)?;
         }
         if let Some(e) = err {
             return Err(e);
@@ -289,7 +393,7 @@ pub(crate) async fn fetch_fumi(
             break;
         }
     }
-    Ok((n, !v2))
+    Ok(n)
 }
 
 fn box_of(raw: &str) -> Result<(String, Option<i64>), CallError> {
@@ -311,11 +415,8 @@ fn boxes(d: &Daemon) -> Result<Vec<Value>, CallError> {
     rows.collect::<rusqlite::Result<_>>().map_err(db_err)
 }
 
-/// Refuses a mailbox id with no `mail_boxes` row (`all`, the fumi catch-all, always exists).
+/// Refuses a mailbox id with no `mail_boxes` row.
 fn box_exists(d: &Daemon, id: &str) -> Result<(), CallError> {
-    if id == "all" {
-        return Ok(());
-    }
     d.state
         .conn()
         .query_row("SELECT 1 FROM mail_boxes WHERE id=?", params![id], |_| {
@@ -434,14 +535,20 @@ fn messages(d: &Daemon, box_id: &str, after: i64, limit: usize) -> Result<Vec<Va
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("mail.new", Effect::Mutates)
-            .doc("A test mailbox: fumi (`k-<random>@<fumi.domain>`, needs a fumi token: config fumi.token, secret fumi.token or KAGE_FUMI_TOKEN) or oast (Interactsh SMTP on a probe domain). Linked to an account when given. `{{mail:BOX}}` expands to its address.")
+            .doc("A test mailbox: fumi (registered with fumi: `k-<random>` on fumi's default domain, or `address`, e.g. a bug-bounty alias, which then receives the mail forwarded to fumi; needs a fumi token: config fumi.token, secret fumi.token or KAGE_FUMI_TOKEN) or oast (Interactsh SMTP on a probe domain). Linked to an account when given. `{{mail:BOX}}` expands to its address.")
             .returns("map")
-            .opts(&[("provider", "string", "fumi or oast (default: fumi when a token is set, else oast)"), ("label", "string", "label"), ("account", "string", "account to link")])
+            .opts(&[
+                ("provider", "string", "fumi or oast (default: fumi when a token is set, else oast)"),
+                ("address", "string", "full address (fumi only), e.g. a bug-bounty alias"),
+                ("label", "string", "label"),
+                ("account", "string", "account to link"),
+            ])
             .enum_values("provider", &["fumi", "oast"]),
         |cx: Cx, v| async move {
             let a = Args::new("mail.new", &v);
             let account = a.str_or("account", "");
             let label = a.str_or("label", "");
+            let address = a.str("address").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
             let d = Arc::clone(&cx.d);
             let acc_check = account.clone();
             let has_fumi = tokio::task::spawn_blocking(move || -> Result<bool, CallError> {
@@ -456,29 +563,54 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             })
             .await
             .map_err(|e| CallError::runtime(e.to_string()))??;
-            let provider = a.str("provider").unwrap_or_else(|| if has_fumi { "fumi".to_owned() } else { "oast".to_owned() });
+            let provider = a.str("provider").unwrap_or_else(|| if has_fumi || address.is_some() { "fumi".to_owned() } else { "oast".to_owned() });
             if provider != "fumi" && provider != "oast" {
                 return Err(CallError::usage(format!("provider must be fumi or oast, got {provider:?}")));
             }
             if provider == "fumi" && !has_fumi {
-                return Err(CallError::new("fumi_unconfigured", "no fumi token", 2).with_hint("kage config set fumi.token TOKEN --layer global (or kage secret set fumi.token TOKEN, or KAGE_FUMI_TOKEN), or --provider oast"));
+                return Err(fumi_unconfigured());
             }
-            let local = format!("k-{}", rand_hex(5));
+            if provider == "oast" && address.is_some() {
+                return Err(CallError::usage("address is for fumi mailboxes; an oast mailbox gets a probe address"));
+            }
+            // A fumi mailbox registered by this call: deleted again when the call fails.
+            let mut registered: Option<Fumi> = None;
             let (address, nonce) = match provider.as_str() {
-                "fumi" => (format!("{local}@{}", cx.d.config.get().fumi.domain), String::new()),
+                "fumi" => {
+                    let f = fumi_client(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await?;
+                    let h = fumi_health(&f).await?;
+                    let (addr, created) = fumi_register(&f, &h, address.as_deref())
+                        .await
+                        .map_err(|e| match e.code() {
+                            Some("address_taken") => CallError::new("exists", format!("{} belongs to another fumi consumer", address.as_deref().unwrap_or("the address")), 2),
+                            _ => fumi_err(e),
+                        })?;
+                    if created {
+                        registered = Some(f);
+                    }
+                    (addr, String::new())
+                }
                 "oast" => {
                     super::http::spend_async(&cx, 1).await?;
                     let t = super::expand::token(&cx).await;
                     let (nonce, domain) = cx.d.oast.probe(&cx, &label, "mail", t).await?;
-                    (format!("{local}@{domain}"), nonce)
+                    (format!("k-{}@{domain}", rand_hex(5)), nonce)
                 }
                 _ => unreachable!("provider validated above"),
             };
+            let unregister = async |f: Option<Fumi>| {
+                if let Some(f) = f
+                    && let Err(e) = f.delete_mailbox(&address).await
+                {
+                    tracing::warn!("fumi: unregister {address}: {e}");
+                }
+            };
             let id = format!("b{}", rand_hex(3));
-            if let Err(e) = cx.d.state.conn().execute(
+            let inserted = cx.d.state.conn().execute(
                 "INSERT INTO mail_boxes(id,provider,address,label,account,session,nonce,created) VALUES(?,?,?,?,?,?,?,?)",
                 params![id, provider, address, label, account, cx.s.id, nonce, now()],
-            ) {
+            );
+            if let Err(e) = inserted {
                 if !nonce.is_empty() {
                     let _ = cx
                         .d
@@ -486,6 +618,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         .conn()
                         .execute("DELETE FROM oast_probes WHERE nonce=?", params![nonce]);
                 }
+                unregister(registered).await;
                 return Err(db_err(e));
             }
             if !account.is_empty() {
@@ -509,20 +642,90 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .map_err(|e| CallError::runtime(e.to_string()))
                 .and_then(|r| r);
                 if let Err(e) = link_res {
-                    let c = cx.d.state.conn();
-                    let _ = c.execute("DELETE FROM mail_boxes WHERE id=?", params![id]);
-                    if !nonce.is_empty() {
-                        let _ = c.execute("DELETE FROM oast_probes WHERE nonce=?", params![nonce]);
+                    {
+                        let c = cx.d.state.conn();
+                        let _ = c.execute("DELETE FROM mail_boxes WHERE id=?", params![id]);
+                        if !nonce.is_empty() {
+                            let _ = c.execute("DELETE FROM oast_probes WHERE nonce=?", params![nonce]);
+                        }
                     }
+                    unregister(registered).await;
                     return Err(e);
                 }
             }
-            let mut out = json!({"box": id, "h": format!("kage://mail/{id}"), "address": address, "provider": provider});
-            if provider == "fumi" {
-                let d = Arc::clone(&cx.d);
-                if let Ok((_, true)) = fetch_fumi(&d, crate::egress::enforced_rules(&cx).as_ref()).await {
-                    out["warning"] = json!("fumi: api<2, degraded (another consumer may delete mail first)");
+            Ok(json!({"box": id, "h": format!("kage://mail/{id}"), "address": address, "provider": provider}))
+        },
+    );
+    r.register(
+        FnDesc::new("mail.rm", Effect::Mutates)
+            .doc("Deletes a mailbox, its stored messages and its account links; a fumi mailbox is deleted on fumi too (its address is released and new mail to it is refused).")
+            .arg("box", "string", "mailbox id or kage://mail/ handle")
+            .returns("map")
+            .opts(&[("local", "bool", "fumi: delete only the Kage mailbox, e.g. without a fumi token (fumi keeps the address)")]),
+        |cx: Cx, v| async move {
+            let a = Args::new("mail.rm", &v);
+            let (id, _) = box_of(&a.req_str("box")?)?;
+            let row: Option<(String, String, String)> = cx
+                .d
+                .state
+                .conn()
+                .query_row(
+                    "SELECT provider,address,nonce FROM mail_boxes WHERE id=?",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let (provider, address, nonce) =
+                row.ok_or_else(|| CallError::not_found(format!("no mailbox {id}")))?;
+            let mut fumi_deleted = None;
+            if provider == "fumi" && !a.bool("local")? {
+                let f = fumi_client(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await?;
+                fumi_deleted = Some(f.delete_mailbox(&address).await.map_err(fumi_err)?);
+            }
+            let d = Arc::clone(&cx.d);
+            let session = cx.s.id.clone();
+            let id2 = id.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), CallError> {
+                {
+                    let c = d.state.conn();
+                    c.execute("DELETE FROM mail_messages WHERE box=?", params![id2])
+                        .map_err(db_err)?;
+                    c.execute("DELETE FROM mail_boxes WHERE id=?", params![id2])
+                        .map_err(db_err)?;
+                    if !nonce.is_empty() {
+                        c.execute("DELETE FROM oast_probes WHERE nonce=?", params![nonce])
+                            .map_err(db_err)?;
+                    }
                 }
+                let linked = d
+                    .vault
+                    .account_ls(&kage_vault::AccountFilter::default())
+                    .map_err(super::vault::vault_err)?;
+                for acc in linked.iter().filter(|acc| acc.mailbox == id2) {
+                    d.vault
+                        .account_set(
+                            &acc.name,
+                            &kage_vault::AccountPatch {
+                                mailbox: Some(String::new()),
+                                ..kage_vault::AccountPatch::default()
+                            },
+                        )
+                        .map_err(super::vault::vault_err)?;
+                }
+                d.events.emit(
+                    "mail",
+                    &session,
+                    &format!("{} removed", Handle::new(Kind::Mail, id2.clone())),
+                    json!({"box": id2, "removed": true}),
+                );
+                Ok(())
+            })
+            .await
+            .map_err(|e| CallError::runtime(e.to_string()))??;
+            let mut out = json!({"box": id, "address": address, "deleted": true});
+            if let Some(on_fumi) = fumi_deleted {
+                out["fumi"] = json!(if on_fumi { "deleted" } else { "absent" });
             }
             Ok(out)
         },
@@ -531,19 +734,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("mail.ls", Effect::Reads)
             .dynamic_effect(|args| {
                 let a = Args::new("mail.ls", args);
-                if a.flag("cached") {
+                if a.flag("cached") || a.str("box").is_none() {
                     Effect::Reads
-                } else if a.flag("all") || a.str("box").is_some() {
-                    Effect::Mutates
                 } else {
-                    Effect::Reads
+                    Effect::Mutates
                 }
             })
-            .doc("Mailboxes, or the messages of one (subject, from, codes, links). `all` lists fumi mail not addressed to a Kage mailbox (sink forwards included). With `cached=true`, reads stored messages without polling (read-only).")
+            .doc("Mailboxes, or the messages of one (subject, from, codes, links). With `cached=true`, reads stored messages without polling (read-only).")
             .opt_arg("box", "string", "mailbox id or kage://mail/ handle")
             .returns("map")
             .opts(&[
-                ("all", "bool", "fumi mail outside Kage mailboxes"),
                 ("after", "int", "messages with id > after"),
                 ("before", "int", "messages with id < before (newest first)"),
                 ("newest", "bool", "return newest messages first (default false)"),
@@ -557,14 +757,6 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let after = a.i64_or("after", 0)?;
             let before = a.i64("before")?;
             let newest = a.bool("newest")?;
-            if a.bool("all")? {
-                if !cached && !cx.s.ro {
-                    super::http::spend_async(&cx, 1).await?;
-                    fetch_fumi(&cx.d, crate::egress::enforced_rules(&cx).as_ref()).await?;
-                }
-                let (items, has_more) = messages_page(&cx.d, "all", after, before, newest, limit)?;
-                return Ok(json!({"items": items, "meta": {"has_more": has_more}}));
-            }
             match a.str("box") {
                 None => Ok(json!({"items": boxes(&cx.d)?})),
                 Some(b) => {
@@ -678,8 +870,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
 }
 
-/// Registers mailboxes imported from FUJIN: fumi addresses as `fumi` boxes, Interactsh ones as
-/// `oast-import` boxes whose session state lives in the vault (secret `oast.session:<box>`).
+/// Registers mailboxes imported from FUJIN: fumi addresses as `fumi` boxes (registered with
+/// fumi on the next pull; an address FUJIN's fumi consumer owns keeps delivering there),
+/// Interactsh ones as `oast-import` boxes whose session state lives in the vault (secret
+/// `oast.session:<box>`).
 pub(crate) fn register_imported(
     d: &Daemon,
     session: &str,
@@ -748,6 +942,9 @@ pub(crate) fn register_imported(
                         params![id, provider, b.address, label, account, session, now()],
                     )
                     .map_err(db_err)?;
+                if provider == "fumi" {
+                    d.state.kv_del(FUMI_REGISTERED)?;
+                }
                 id
             }
         };
@@ -849,12 +1046,6 @@ async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
     if cx.s.ro {
         return Ok(());
     }
-    // `all` is the fumi catch-all (sink forwards), not a `mail_boxes` row.
-    if id == "all" {
-        return fetch_fumi(&cx.d, crate::egress::enforced_rules(cx).as_ref())
-            .await
-            .map(drop);
-    }
     let provider: String =
         cx.d.state
             .conn()
@@ -880,9 +1071,331 @@ async fn poll_box(cx: &Cx, id: &str) -> Result<(), CallError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::Mutex;
+
     use super::super::persona::tests::TestEnv;
     use super::*;
+
+    /// What the fake fumi holds.
+    #[derive(Default)]
+    pub(crate) struct FakeState {
+        /// API generation `GET /v1/health` reports.
+        pub api: i64,
+        /// Registered mailboxes: address → sink.
+        pub boxes: std::collections::BTreeMap<String, bool>,
+        /// Addresses another consumer owns.
+        pub taken: Vec<String>,
+        /// Unacknowledged mail.
+        pub mail: Vec<Value>,
+        /// Request lines with their bodies, in order.
+        pub seen: Vec<String>,
+    }
+
+    /// A fumi API v3 server (receiving domain `mail.test`, consumer `kage`).
+    pub(crate) struct FakeFumi {
+        pub url: String,
+        pub state: Arc<Mutex<FakeState>>,
+    }
+
+    impl FakeFumi {
+        pub(crate) async fn start() -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let url = format!("http://{}", l.local_addr().expect("addr"));
+            let state = Arc::new(Mutex::new(FakeState {
+                api: FUMI_API,
+                ..FakeState::default()
+            }));
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                while let Ok((mut c, _)) = l.accept().await {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    // Head, then a body of Content-Length bytes.
+                    let (head, body) = loop {
+                        let Ok(n) = c.read(&mut buf).await else {
+                            break (String::new(), String::new());
+                        };
+                        if n == 0 {
+                            break (String::new(), String::new());
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&req).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break (head.to_owned(), body.to_owned());
+                            }
+                        }
+                    };
+                    let line = head.lines().next().unwrap_or_default().to_owned();
+                    let (status, reply) = Self::answer(&st, &line, &body);
+                    let reply = reply.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = c.write_all(resp.as_bytes()).await;
+                    let _ = c.shutdown().await;
+                }
+            });
+            Self { url, state }
+        }
+
+        fn answer(st: &Mutex<FakeState>, line: &str, body: &str) -> (&'static str, Value) {
+            let mut s = st.lock().expect("fake state");
+            s.seen.push(format!("{line} {body}"));
+            let mut parts = line.split(' ');
+            let (method, target) = (
+                parts.next().unwrap_or_default(),
+                parts.next().unwrap_or_default(),
+            );
+            let path = target.split('?').next().unwrap_or_default();
+            match (method, path) {
+                ("GET", "/v1/health") => (
+                    "200 OK",
+                    json!({"ok": true, "service": "fumi", "api": s.api, "features": ["mailboxes", "sink", "ack", "domains"], "domains": ["mail.test"], "timestamp": 1, "consumer": "kage", "consumer_pending": s.mail.len()}),
+                ),
+                ("POST", "/v1/mailboxes") => {
+                    let b: Value = serde_json::from_str(body).unwrap_or_default();
+                    let address = match b["address"].as_str() {
+                        Some(a) => a.to_ascii_lowercase(),
+                        None => format!("{}@mail.test", b["local_part"].as_str().unwrap_or("rnd")),
+                    };
+                    let sink = b["sink"].as_bool().unwrap_or(false);
+                    if s.taken.contains(&address) {
+                        return (
+                            "409 Conflict",
+                            json!({"error": "address_taken", "message": "owned by another consumer"}),
+                        );
+                    }
+                    let created = s.boxes.insert(address.clone(), sink).is_none();
+                    (
+                        if created { "201 Created" } else { "200 OK" },
+                        json!({"address": address, "sink": sink, "created_at": 1}),
+                    )
+                }
+                ("DELETE", p) if p.starts_with("/v1/mailboxes/") => {
+                    let address = p.trim_start_matches("/v1/mailboxes/").replace("%40", "@");
+                    if s.boxes.remove(&address).is_some() {
+                        s.mail.retain(|m| m["mailbox"] != address.as_str());
+                        ("200 OK", json!({"deleted": address}))
+                    } else {
+                        (
+                            "404 Not Found",
+                            json!({"error": "mailbox_not_found", "message": "no such mailbox"}),
+                        )
+                    }
+                }
+                ("GET", "/v1/messages") => (
+                    "200 OK",
+                    json!({"messages": s.mail, "next_cursor": s.mail.last().map(|m| m["id"].clone()), "has_more": false}),
+                ),
+                ("POST", "/v1/ack") => {
+                    let up_to = serde_json::from_str::<Value>(body).unwrap_or_default()["up_to_id"]
+                        .as_i64()
+                        .unwrap_or(0);
+                    s.mail.retain(|m| m["id"].as_i64().unwrap_or(0) > up_to);
+                    ("200 OK", json!({"cursor": up_to}))
+                }
+                _ => (
+                    "404 Not Found",
+                    json!({"error": "not_found", "message": "no route"}),
+                ),
+            }
+        }
+
+        /// Points `env` at this fumi with a consumer token.
+        pub(crate) fn configure(&self, env: &TestEnv) {
+            env.d
+                .vault
+                .secret_set(None, "tool", "fumi.token", b"tok", &json!({}))
+                .expect("token");
+            env.d
+                .config
+                .commit(
+                    crate::config::Layer::Global,
+                    "fumi.url",
+                    &crate::config::Edit::Set(self.url.clone()),
+                )
+                .expect("fumi.url");
+        }
+
+        pub(crate) fn seen(&self) -> Vec<String> {
+            self.state.lock().expect("fake state").seen.clone()
+        }
+    }
+
+    fn fumi_mail(id: i64, mailbox: &str, subject: &str) -> Value {
+        json!({"id": id, "mailbox": mailbox, "flow": "catchall", "envelope_to": mailbox, "from_addr": "no-reply@app.test", "subject": subject, "text_body": format!("{subject}: code 482913"), "otps": ["482913"], "links": [], "received_at": 1})
+    }
+
+    #[tokio::test]
+    async fn fumi_mailboxes_register_pull_and_delete() {
+        let env = TestEnv::new("mail-fumi-v3");
+        let fake = FakeFumi::start().await;
+        fake.configure(&env);
+        env.call("account.new", json!({"name": "a1"}))
+            .await
+            .unwrap();
+
+        let b = env
+            .call("mail.new", json!({"account": "a1"}))
+            .await
+            .unwrap();
+        assert_eq!(b["provider"], "fumi");
+        let addr = b["address"].as_str().unwrap().to_owned();
+        assert!(
+            addr.starts_with("k-") && addr.ends_with("@mail.test"),
+            "{addr}"
+        );
+        assert_eq!(fake.state.lock().unwrap().boxes.get(&addr), Some(&false));
+        assert_eq!(env.d.vault.account_get("a1").unwrap().email, addr);
+
+        // An alias off fumi's receiving domains receives forwarded mail: `sink`.
+        let alias = env
+            .call("mail.new", json!({"address": "Me+T1@WeAreHackerOne.com"}))
+            .await
+            .unwrap();
+        assert_eq!(alias["address"], "me+t1@wearehackerone.com");
+        assert_eq!(
+            fake.state
+                .lock()
+                .unwrap()
+                .boxes
+                .get("me+t1@wearehackerone.com"),
+            Some(&true)
+        );
+        fake.state.lock().unwrap().taken.push("x@mail.test".into());
+        let err = env
+            .call("mail.new", json!({"address": "x@mail.test"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "exists", "{err:?}");
+        let err = env
+            .call(
+                "mail.new",
+                json!({"provider": "oast", "address": "y@mail.test"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert_eq!(env.d.state.count("SELECT COUNT(*) FROM mail_boxes"), 2);
+
+        {
+            let mut s = fake.state.lock().unwrap();
+            s.mail.push(fumi_mail(7, &addr, "Verify"));
+            s.mail.push(fumi_mail(8, "gone@mail.test", "Lost"));
+        }
+        let page = env.call("mail.ls", json!({"box": b["box"]})).await.unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{page}");
+        assert_eq!(items[0]["subject"], "Verify");
+        assert_eq!(items[0]["to"], addr.as_str());
+        assert_eq!(items[0]["codes"], json!(["482913"]));
+        // Both acknowledged: the mail for a mailbox Kage does not have is dropped.
+        assert!(fake.state.lock().unwrap().mail.is_empty());
+        assert!(
+            fake.seen()
+                .iter()
+                .any(|l| l.starts_with("POST /v1/ack ") && l.ends_with(r#"{"up_to_id":8}"#))
+        );
+
+        let rm = env.call("mail.rm", json!({"box": b["h"]})).await.unwrap();
+        assert_eq!(rm["fumi"], "deleted");
+        assert!(!fake.state.lock().unwrap().boxes.contains_key(&addr));
+        assert_eq!(env.d.state.count("SELECT COUNT(*) FROM mail_boxes"), 1);
+        assert_eq!(env.d.state.count("SELECT COUNT(*) FROM mail_messages"), 0);
+        assert_eq!(env.d.vault.account_get("a1").unwrap().mailbox, "");
+        let err = env
+            .call("mail.rm", json!({"box": b["box"]}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "not_found");
+
+        fake.state.lock().unwrap().api = 2;
+        let err = env.call("mail.new", json!({})).await.unwrap_err();
+        assert_eq!(err.code, "fumi_outdated", "{err:?}");
+        assert!(
+            fake.seen().iter().all(|l| !l.starts_with("PUT ")),
+            "no recipient filter any more"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_fumi_mailboxes_register_once() {
+        let env = TestEnv::new("mail-fumi-register");
+        let fake = FakeFumi::start().await;
+        fake.configure(&env);
+        fake.state
+            .lock()
+            .unwrap()
+            .taken
+            .push("fujin@mail.test".into());
+        for (id, address) in [
+            ("b1", "old@mail.test"),
+            ("b2", "fujin@mail.test"),
+            ("b3", "me@bugcrowdninja.com"),
+        ] {
+            env.d
+                .state
+                .conn()
+                .execute(
+                    "INSERT INTO mail_boxes(id,provider,address,label,account,session,nonce,created) VALUES(?,'fumi',?,'','','s','',1)",
+                    params![id, address],
+                )
+                .unwrap();
+        }
+        fetch_fumi(&env.d, None).await.unwrap();
+        let registers = |f: &FakeFumi| {
+            f.seen()
+                .iter()
+                .filter(|l| l.starts_with("POST /v1/mailboxes "))
+                .count()
+        };
+        assert_eq!(registers(&fake), 3);
+        {
+            let s = fake.state.lock().unwrap();
+            assert_eq!(s.boxes.get("old@mail.test"), Some(&false));
+            assert_eq!(s.boxes.get("me@bugcrowdninja.com"), Some(&true));
+            assert!(!s.boxes.contains_key("fujin@mail.test"));
+        }
+        fetch_fumi(&env.d, None).await.unwrap();
+        assert_eq!(registers(&fake), 3, "registered once");
+
+        // An import queues a new registration round.
+        let imported = kage_vault::import::ImportedMailbox {
+            fujin_id: "5".into(),
+            provider: "fumi".into(),
+            address: "new@mail.test".into(),
+            server: String::new(),
+            endpoint: String::new(),
+            correlation_id: String::new(),
+            secret_key: String::new(),
+            private_key: String::new(),
+            accounts: Vec::new(),
+        };
+        register_imported(&env.d, "s1", &[imported]).unwrap();
+        fetch_fumi(&env.d, None).await.unwrap();
+        assert_eq!(registers(&fake), 7);
+        assert!(
+            fake.state
+                .lock()
+                .unwrap()
+                .boxes
+                .contains_key("new@mail.test")
+        );
+    }
 
     fn msgs(ids: &[i64]) -> Vec<FumiMessage> {
         ids.iter()

@@ -156,11 +156,17 @@ pub fn parse(raw: &[u8], max_text: usize) -> Mail {
     }
 }
 
+/// The fumi API generation this client speaks: mail goes only to mailboxes a consumer
+/// registered (`POST /v1/mailboxes`), each owned by that consumer.
+pub const FUMI_API: i64 = 3;
+
 /// One message of the fumi Pull API.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FumiMessage {
     pub id: i64,
+    /// The registered mailbox this copy belongs to.
+    pub mailbox: String,
     /// `catchall` or `sink`.
     pub flow: String,
     pub envelope_to: String,
@@ -176,6 +182,8 @@ pub struct FumiMessage {
     pub links: Vec<String>,
     pub otps: Vec<String>,
     pub received_at: Value,
+    /// Bytes of the original `.eml` ([`Fumi::raw`]); `None` when fumi could not keep it.
+    pub raw_size: Option<i64>,
 }
 
 /// A page of fumi messages.
@@ -193,13 +201,51 @@ pub struct FumiPage {
 pub struct FumiHealth {
     pub ok: bool,
     pub service: String,
-    pub pending: i64,
-    /// `>= 2`: per-consumer cursors and acknowledgements (the multi-consumer spec).
+    /// API generation; [`FUMI_API`] = consumer-owned mailboxes.
     pub api: i64,
     pub features: Vec<String>,
+    /// Receiving domains, sorted; empty = any domain.
+    pub domains: Vec<String>,
+    /// Admin token only: all stored messages.
+    pub pending: i64,
+    /// Consumer token only.
     pub consumer: String,
     /// Messages still unacknowledged by this consumer.
     pub consumer_pending: i64,
+}
+
+impl FumiHealth {
+    /// Whether fumi receives mail for `address` itself (catch-all). An address elsewhere, such
+    /// as a bug-bounty alias, reaches fumi only as forwarded mail: its mailbox needs `sink`.
+    pub fn receives(&self, address: &str) -> bool {
+        let domain = address.rsplit_once('@').map_or(address, |(_, d)| d);
+        self.domains.is_empty() || self.domains.iter().any(|d| d.eq_ignore_ascii_case(domain))
+    }
+}
+
+/// A registered fumi mailbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FumiMailbox {
+    pub address: String,
+    /// Receives forwarded bug-bounty mail addressed to it.
+    pub sink: bool,
+    pub created_at: Value,
+}
+
+/// What `POST /v1/mailboxes` registers: a full `address`, or `local_part` on `domain` (fumi's
+/// first receiving domain when `None`); neither = a random local part.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct NewFumiMailbox<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_part: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<&'a str>,
+    /// Receive forwarded mail for the address (required off fumi's receiving domains).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sink: bool,
 }
 
 /// fumi errors (the token never appears in them).
@@ -207,11 +253,27 @@ pub struct FumiHealth {
 pub enum FumiError {
     #[error("fumi: {0}")]
     Http(String),
-    #[error("fumi: HTTP {status}: {body}")]
-    Status { status: u16, body: String },
+    /// A non-2xx answer; `code` is fumi's `error` code (empty when the body was not a fumi
+    /// error), `message` its detail or the start of the body.
+    #[error("fumi: HTTP {status}{}: {message}", if code.is_empty() { String::new() } else { format!(" {code}") })]
+    Status {
+        status: u16,
+        code: String,
+        message: String,
+    },
 }
 
-/// The fumi Pull API client. It never calls the destructive `DELETE /v1/messages`.
+impl FumiError {
+    /// fumi's machine-readable error code (`address_taken`, `mailbox_not_found`, …).
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Status { code, .. } if !code.is_empty() => Some(code),
+            _ => None,
+        }
+    }
+}
+
+/// The fumi Pull API client.
 #[derive(Debug, Clone)]
 pub struct Fumi {
     base: String,
@@ -225,7 +287,7 @@ pub struct Fumi {
 const MAX_FUMI_BODY: usize = 16 << 20;
 
 /// The fumi HTTP client; with `pin`, `host` resolves only to those addresses. Redirects are
-/// never followed so a 302 from `fumi.url` cannot reach an unpinned or private host (DR-2).
+/// never followed so a 302 from the fumi URL cannot reach an unpinned or private host (DR-2).
 fn fumi_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -235,6 +297,10 @@ fn fumi_http(pin: Option<(&str, &[std::net::SocketAddr])>) -> Result<reqwest::Cl
         b = b.resolve_to_addrs(host, addrs);
     }
     b.build().map_err(|e| format!("HTTP client: {e}"))
+}
+
+fn http_err(e: reqwest::Error) -> FumiError {
+    FumiError::Http(e.without_url().to_string())
 }
 
 impl Fumi {
@@ -257,31 +323,29 @@ impl Fumi {
         self.http.as_ref().map_err(|e| FumiError::Http(e.clone()))
     }
 
-    async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, FumiError> {
-        let mut url = url::Url::parse(&format!("{}{path}", self.base))
+    /// `base` + `/v1/<segments>`, each segment percent-encoded.
+    fn url(&self, segments: &[&str]) -> Result<url::Url, FumiError> {
+        let mut url = url::Url::parse(&format!("{}/v1", self.base))
             .map_err(|e| FumiError::Http(format!("url: {e}")))?;
-        if !query.is_empty() {
-            url.query_pairs_mut()
-                .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
-        }
-        let resp = self
-            .client()?
-            .get(url)
+        url.path_segments_mut()
+            .map_err(|()| FumiError::Http("url: cannot be a base".to_owned()))?
+            .extend(segments);
+        Ok(url)
+    }
+
+    /// Sends `req` with the token; returns the status and the body (at most [`MAX_FUMI_BODY`]).
+    async fn send(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>), FumiError> {
+        let mut resp = req
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| FumiError::Http(e.without_url().to_string()))?;
-        Self::json(resp).await
-    }
-
-    async fn json(mut resp: reqwest::Response) -> Result<Value, FumiError> {
+            .map_err(http_err)?;
         let status = resp.status();
         let mut bytes = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| FumiError::Http(e.without_url().to_string()))?
-        {
+        while let Some(chunk) = resp.chunk().await.map_err(http_err)? {
             if bytes.len().saturating_add(chunk.len()) > MAX_FUMI_BODY {
                 return Err(FumiError::Http(format!(
                     "response exceeds {MAX_FUMI_BODY} bytes"
@@ -289,69 +353,127 @@ impl Fumi {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8_lossy(&bytes);
-        if !status.is_success() {
-            return Err(FumiError::Status {
-                status: status.as_u16(),
-                body: body.chars().take(300).collect(),
-            });
+        Ok((status, bytes))
+    }
+
+    /// The error of a non-2xx answer: fumi's `{"error", "message"}`, else the body's start.
+    fn status_error(status: reqwest::StatusCode, body: &[u8]) -> FumiError {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let text = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(300).collect())
+        };
+        let (code, message) = match text("error") {
+            Some(code) => (code, text("message").unwrap_or_default()),
+            None => (
+                String::new(),
+                String::from_utf8_lossy(body).chars().take(300).collect(),
+            ),
+        };
+        FumiError::Status {
+            status: status.as_u16(),
+            code,
+            message,
         }
-        serde_json::from_str(&body).map_err(|e| FumiError::Http(format!("bad JSON: {e}")))
+    }
+
+    /// Sends `req` and decodes a 2xx JSON answer; also returns the status.
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::StatusCode, T), FumiError> {
+        let (status, body) = self.send(req).await?;
+        if !status.is_success() {
+            return Err(Self::status_error(status, &body));
+        }
+        serde_json::from_slice(&body)
+            .map(|v| (status, v))
+            .map_err(|e| FumiError::Http(format!("bad JSON: {e}")))
     }
 
     pub async fn health(&self) -> Result<FumiHealth, FumiError> {
-        let v = self.get("/v1/health", &[]).await?;
-        serde_json::from_value(v).map_err(|e| FumiError::Http(e.to_string()))
+        let req = self.client()?.get(self.url(&["health"])?);
+        self.call(req).await.map(|(_, h)| h)
     }
 
-    /// Messages after `after_id` (non-destructive). With `api >= 2` and no `after_id` the
-    /// server uses the consumer's cursor; `to` and `flow` narrow the page.
+    /// This consumer's unacknowledged mail after `after_id` (the consumer cursor when `None`),
+    /// oldest first; `mailbox` and `flow` narrow the page.
     pub async fn list(
         &self,
         after_id: Option<i64>,
         limit: u32,
-        to: Option<&str>,
+        mailbox: Option<&str>,
         flow: Option<&str>,
     ) -> Result<FumiPage, FumiError> {
-        let mut q: Vec<(&str, String)> = vec![("limit", limit.clamp(1, 100).to_string())];
-        if let Some(a) = after_id {
-            q.push(("after_id", a.to_string()));
+        let mut url = self.url(&["messages"])?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("limit", &limit.clamp(1, 100).to_string());
+            if let Some(a) = after_id {
+                q.append_pair("after_id", &a.to_string());
+            }
+            if let Some(m) = mailbox {
+                q.append_pair("mailbox", m);
+            }
+            if let Some(f) = flow {
+                q.append_pair("flow", f);
+            }
         }
-        if let Some(t) = to {
-            q.push(("to", t.to_owned()));
-        }
-        if let Some(f) = flow {
-            q.push(("flow", f.to_owned()));
-        }
-        let v = self.get("/v1/messages", &q).await?;
-        serde_json::from_value(v).map_err(|e| FumiError::Http(e.to_string()))
+        let req = self.client()?.get(url);
+        self.call(req).await.map(|(_, p)| p)
     }
 
-    /// Moves this consumer's cursor (spec `POST /v1/ack`; never deletes for others).
-    pub async fn ack(&self, up_to_id: i64) -> Result<i64, FumiError> {
-        let resp = self
+    /// The original `.eml` of an unacknowledged message; `None` when fumi has none for it
+    /// (`raw_not_found`, or the message is gone).
+    pub async fn raw(&self, id: i64) -> Result<Option<Vec<u8>>, FumiError> {
+        let req = self
             .client()?
-            .post(format!("{}/v1/ack", self.base))
-            .bearer_auth(&self.token)
-            .json(&serde_json::json!({"up_to_id": up_to_id}))
-            .send()
-            .await
-            .map_err(|e| FumiError::Http(e.without_url().to_string()))?;
-        let v = Self::json(resp).await?;
+            .get(self.url(&["messages", &id.to_string(), "raw"])?);
+        let (status, body) = self.send(req).await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(Self::status_error(status, &body));
+        }
+        Ok(Some(body))
+    }
+
+    /// Moves this consumer's cursor to `up_to_id` and deletes its mail up to there, in every
+    /// mailbox: only ack ids read from an unfiltered [`Self::list`].
+    pub async fn ack(&self, up_to_id: i64) -> Result<i64, FumiError> {
+        let req = self
+            .client()?
+            .post(self.url(&["ack"])?)
+            .json(&serde_json::json!({"up_to_id": up_to_id}));
+        let (_, v): (_, Value) = self.call(req).await?;
         Ok(v.get("cursor").and_then(Value::as_i64).unwrap_or(up_to_id))
     }
 
-    /// Sets this consumer's recipient filter (spec `PUT /v1/consumer`); `{}` = all mail.
-    pub async fn set_filter(&self, filter: &Value) -> Result<Value, FumiError> {
-        let resp = self
-            .client()?
-            .put(format!("{}/v1/consumer", self.base))
-            .bearer_auth(&self.token)
-            .json(&serde_json::json!({"to_filter": filter}))
-            .send()
+    /// Registers a mailbox for this consumer; also returns whether it is new (`201`; `200`
+    /// = this consumer already had it). `address_taken`: another consumer owns the address.
+    pub async fn create_mailbox(
+        &self,
+        new: &NewFumiMailbox<'_>,
+    ) -> Result<(FumiMailbox, bool), FumiError> {
+        let req = self.client()?.post(self.url(&["mailboxes"])?).json(new);
+        self.call(req)
             .await
-            .map_err(|e| FumiError::Http(e.without_url().to_string()))?;
-        Self::json(resp).await
+            .map(|(status, m)| (m, status == reqwest::StatusCode::CREATED))
+    }
+
+    /// Deletes this consumer's mailbox and its mail; `false` when there was none.
+    pub async fn delete_mailbox(&self, address: &str) -> Result<bool, FumiError> {
+        let req = self.client()?.delete(self.url(&["mailboxes", address])?);
+        let (status, body) = self.send(req).await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            return Err(Self::status_error(status, &body));
+        }
+        Ok(true)
     }
 }
 
@@ -467,7 +589,7 @@ Content-Type: text/html; charset=utf-8\r\n\
     }
 
     #[tokio::test]
-    async fn fumi_client_reads_without_deleting() {
+    async fn fumi_client_speaks_api_v3() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -479,30 +601,110 @@ Content-Type: text/html; charset=utf-8\r\n\
                 let mut buf = vec![0u8; 4096];
                 let n = c.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                s2.lock()
-                    .unwrap()
-                    .push(req.lines().next().unwrap_or_default().to_owned());
-                let body = if req.starts_with("GET /v1/health") {
-                    r#"{"ok":true,"service":"fumi","pending":1,"timestamp":1}"#.to_owned()
-                } else {
-                    r#"{"messages":[{"id":5,"flow":"sink","envelope_to":"k-1@x.dev","subject":"Code 1234","otps":["1234"],"links":[]}],"next_cursor":5,"has_more":false}"#.to_owned()
+                let line = req.lines().next().unwrap_or_default().to_owned();
+                let body_in = req.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned();
+                s2.lock().unwrap().push(format!("{line} {body_in}"));
+                let (status, ctype, body) = match line.split(' ').take(2).collect::<Vec<_>>()[..] {
+                    ["GET", "/v1/health"] => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"ok":true,"service":"fumi","api":3,"features":["mailboxes"],"domains":["bitbytelab.dev"],"timestamp":1,"consumer":"kage","consumer_pending":1}"#,
+                    ),
+                    ["GET", p] if p.starts_with("/v1/messages?") => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"messages":[{"id":5,"mailbox":"k-1@bitbytelab.dev","flow":"catchall","envelope_to":"k-1@bitbytelab.dev","subject":"Code 1234","otps":["1234"],"links":[],"raw_size":12}],"next_cursor":5,"has_more":false}"#,
+                    ),
+                    ["GET", "/v1/messages/5/raw"] => {
+                        ("200 OK", "message/rfc822", "Subject: x\r\n\r\n")
+                    }
+                    ["GET", "/v1/messages/6/raw"] => (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":"raw_not_found","message":"no original"}"#,
+                    ),
+                    ["POST", "/v1/mailboxes"] if body_in.contains("taken") => (
+                        "409 Conflict",
+                        "application/json",
+                        r#"{"error":"address_taken","message":"owned by another consumer"}"#,
+                    ),
+                    ["POST", "/v1/mailboxes"] => (
+                        "201 Created",
+                        "application/json",
+                        r#"{"address":"k-1@bitbytelab.dev","sink":false,"created_at":1}"#,
+                    ),
+                    ["DELETE", "/v1/mailboxes/k-1@bitbytelab.dev"] => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"deleted":"k-1@bitbytelab.dev"}"#,
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":"mailbox_not_found","message":"no such mailbox"}"#,
+                    ),
                 };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 c.write_all(resp.as_bytes()).await.unwrap();
             }
         });
-        let f = Fumi::new(&format!("http://{addr}"), "tok");
+        let f = Fumi::new(&format!("http://{addr}/"), "tok");
         let h = f.health().await.unwrap();
-        assert_eq!((h.api, h.service.as_str()), (0, "fumi"));
-        let p = f.list(Some(0), 50, None, None).await.unwrap();
-        assert_eq!(p.messages[0].otps, ["1234"]);
+        assert_eq!((h.api, h.consumer.as_str()), (FUMI_API, "kage"));
+        assert!(h.receives("a@BitByteLab.dev"));
+        assert!(!h.receives("me+x@wearehackerone.com"));
+        assert!(FumiHealth::default().receives("a@any.example"));
+
+        let p = f
+            .list(None, 500, Some("k-1@bitbytelab.dev"), None)
+            .await
+            .unwrap();
+        assert_eq!(p.messages[0].mailbox, "k-1@bitbytelab.dev");
+        assert_eq!(p.messages[0].raw_size, Some(12));
+        assert_eq!(
+            f.raw(5).await.unwrap().as_deref(),
+            Some(&b"Subject: x\r\n\r\n"[..])
+        );
+        assert_eq!(f.raw(6).await.unwrap(), None);
+
+        let (m, created) = f
+            .create_mailbox(&NewFumiMailbox {
+                local_part: Some("k-1"),
+                ..NewFumiMailbox::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (m.address.as_str(), m.sink, created),
+            ("k-1@bitbytelab.dev", false, true)
+        );
+        let e = f
+            .create_mailbox(&NewFumiMailbox {
+                address: Some("taken@bitbytelab.dev"),
+                sink: true,
+                ..NewFumiMailbox::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Some("address_taken"));
+        assert_eq!(
+            e.to_string(),
+            "fumi: HTTP 409 address_taken: owned by another consumer"
+        );
+        assert!(f.delete_mailbox("k-1@bitbytelab.dev").await.unwrap());
+        assert!(!f.delete_mailbox("gone@bitbytelab.dev").await.unwrap());
+
         let lines = seen.lock().unwrap().clone();
-        assert!(lines.iter().all(|l| !l.starts_with("DELETE")), "{lines:?}");
         assert!(
-            lines[1].starts_with("GET /v1/messages?limit=50&after_id=0"),
+            lines[1].starts_with("GET /v1/messages?limit=100&mailbox=k-1%40bitbytelab.dev "),
+            "{lines:?}"
+        );
+        assert!(lines[4].ends_with(r#"{"local_part":"k-1"}"#), "{lines:?}");
+        assert!(
+            lines[5].ends_with(r#"{"address":"taken@bitbytelab.dev","sink":true}"#),
             "{lines:?}"
         );
     }

@@ -729,7 +729,8 @@ fn remote_flag_uses_the_control_port() {
 fn captcha_and_fumi_mail_against_fakes() {
     let p = Project::new("assist");
     let address = Arc::new(Mutex::new(String::new()));
-    let a2 = Arc::clone(&address);
+    let acked = Arc::new(Mutex::new(false));
+    let (a2, acked2) = (Arc::clone(&address), Arc::clone(&acked));
     let fake = Target::start(move |r| {
         let path = r.line.split(' ').nth(1).unwrap_or_default();
         let body = match path {
@@ -737,9 +738,36 @@ fn captcha_and_fumi_mail_against_fakes() {
             "/getTaskResult" => {
                 json!({"errorId": 0, "status": "ready", "solution": {"token": "TOKEN-1"}, "cost": "0.00145"})
             }
-            "/v1/health" => json!({"ok": true, "service": "fumi", "pending": 1}),
+            "/v1/health" => {
+                json!({"ok": true, "service": "fumi", "api": 3, "features": ["mailboxes"], "domains": ["mail.test"], "timestamp": 1, "consumer": "kage", "consumer_pending": 1})
+            }
+            "/v1/mailboxes" => {
+                let req: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                let addr = match req["address"].as_str() {
+                    Some(a) => a.to_owned(),
+                    None => format!(
+                        "{}@mail.test",
+                        req["local_part"].as_str().unwrap_or_default()
+                    ),
+                };
+                *a2.lock().unwrap() = addr.clone();
+                return (
+                    201,
+                    "application/json",
+                    json!({"address": addr, "sink": false, "created_at": 1}).to_string(),
+                );
+            }
+            "/v1/ack" => {
+                *acked2.lock().unwrap() = true;
+                json!({"cursor": 5})
+            }
             p if p.starts_with("/v1/messages") => {
-                json!({"messages": [{"id": 5, "flow": "catchall", "envelope_to": *a2.lock().unwrap(), "from_addr": "no-reply@app.test", "subject": "Verify your account", "text_body": "Your code is 482913 https://app.test/v?t=1", "otps": ["482913"], "links": []}], "next_cursor": 5, "has_more": false})
+                let messages = if *acked2.lock().unwrap() {
+                    json!([])
+                } else {
+                    json!([{"id": 5, "mailbox": *a2.lock().unwrap(), "flow": "catchall", "envelope_to": *a2.lock().unwrap(), "from_addr": "no-reply@app.test", "subject": "Verify your account", "text_body": "Your code is 482913 https://app.test/v?t=1", "otps": ["482913"], "links": []}])
+                };
+                json!({"messages": messages, "next_cursor": 5, "has_more": false})
             }
             _ => json!({"errorId": 1, "errorCode": "ERROR_UNKNOWN"}),
         };
@@ -799,14 +827,26 @@ fn captcha_and_fumi_mail_against_fakes() {
         .find(|r| r.line.contains("/createTask"));
     assert!(create.is_some());
 
-    p.ok("t", &["config", "set", "fumi.url", &fake.url("")]);
-    p.ok("t", &["config", "set", "fumi.domain", "mail.test"]);
+    p.ok(
+        "t",
+        &[
+            "config",
+            "set",
+            "fumi.url",
+            &fake.url(""),
+            "--layer",
+            "global",
+        ],
+    );
     p.ok(
         "t",
         &["secret", "set", "fumi.token", "fumi-tok", "--kind", "tool"],
     );
     let b = p.json("t", &["mail", "new", "--provider", "fumi"]);
-    *address.lock().unwrap() = b["address"].as_str().unwrap().to_owned();
+    assert_eq!(
+        b["address"].as_str(),
+        Some(address.lock().unwrap().as_str())
+    );
     let m = p.json(
         "t",
         &[
@@ -830,9 +870,9 @@ fn captcha_and_fumi_mail_against_fakes() {
     assert!(
         reqs.iter()
             .filter(|r| r.line.contains("/v1/"))
-            .all(|r| r.header("authorization") == Some("Bearer fumi-tok")
-                && !r.line.starts_with("DELETE"))
+            .all(|r| r.header("authorization") == Some("Bearer fumi-tok"))
     );
+    assert!(*acked.lock().unwrap(), "stored mail is acknowledged");
 }
 
 #[test]

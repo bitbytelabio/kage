@@ -1059,7 +1059,10 @@ pub(super) mod tests {
             std::fs::create_dir_all(&dir).expect("mkdir");
             let paths = kage_rpc::paths::DaemonPaths::new(&dir);
             std::fs::create_dir_all(&paths.dir).expect("mkdir _kaged");
-            let config = Arc::new(crate::config::ConfigFile::load(dir.join("kage.toml"), None));
+            let config = Arc::new(crate::config::ConfigFile::load(
+                dir.join("kage.toml"),
+                Some(dir.join("global").join("config.toml")),
+            ));
             let topts = kage_proxy::TrafficOptions::new("127.0.0.1:0".to_owned());
             let traffic = kage_proxy::Traffic::open(&dir, topts).expect("open traffic");
             let scope = crate::scope::ScopeMgr::load(dir.join("scope.toml"), Arc::clone(&traffic));

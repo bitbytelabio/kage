@@ -56,7 +56,7 @@ const PAGES: [(Page, &str, &str, &str); 11] = [
         Page::MailCaptcha,
         "Mail & Captcha",
         "Kage",
-        "fumi mail domain token fumi.token captcha 2captcha api key captcha.api_key cap",
+        "fumi mail token fumi.token captcha 2captcha api key captcha.api_key cap",
     ),
     (
         Page::Browser,

@@ -4,8 +4,8 @@
 //!   detection in HTML (sitekeys of reCAPTCHA, Turnstile, FunCaptcha, GeeTest v4, …) and the
 //!   task objects for token and image captchas.
 //! - [`mail`]: parsing of received mail into text, links and likely verification codes, and a
-//!   client of the fumi Pull API (read-only cursor mode, or per-consumer acknowledgements
-//!   when the server reports `api >= 2`).
+//!   client of the fumi Pull API v3 (consumer-owned mailboxes, a per-consumer cursor and
+//!   acknowledgements, the original `.eml` of each mail).
 
 #![forbid(unsafe_code)]
 
