@@ -4,7 +4,7 @@ Fork of `noruma-shardx` (MIT, see `LICENSE`), itself a fork of ProxyShard's Shar
 
 | Base | Value |
 |---|---|
-| noruma commit | `526d65d` (`crates/noruma-shardx`; identical to FUJIN's vendored copy) |
+| noruma commit | `526d65d` (`crates/noruma-shardx`; identical to SATO's vendored copy) |
 | ShardX SDK | `2.1.8` (`SDK_VERSION`) |
 | Engine | `CHROMIUM_VERSION = 158.0.8127.88` |
 
@@ -38,4 +38,4 @@ Fork of `noruma-shardx` (MIT, see `LICENSE`), itself a fork of ProxyShard's Shar
   running, fresh installs are refused).
 - Diff noruma-shardx (and ProxyShard `sdks/rust`) from the base above to the new head, port the
   changes to the kept files only, re-apply the patches above, then update the base table.
-- No reverse flow: fixes here are not pushed to noruma; FUJIN keeps using noruma-shardx.
+- No reverse flow: fixes here are not pushed to noruma; SATO keeps using noruma-shardx.

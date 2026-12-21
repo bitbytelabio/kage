@@ -1,6 +1,6 @@
-//! `kage vault import fujin`: accounts from CSV files the user exported from FUJIN's Postgres
+//! `kage vault import sato`: accounts from CSV files the user exported from SATO's Postgres
 //! with stock `psql \copy … CSV HEADER` (migrations 0042/0043 column layout). Sealed values
-//! (`enc:v1:`) are opened with FUJIN's key; legacy plaintext passes through. No FUJIN code or
+//! (`enc:v1:`) are opened with SATO's key; legacy plaintext passes through. No SATO code or
 //! database driver is involved.
 
 use std::collections::{HashMap, HashSet};
@@ -70,10 +70,10 @@ fn records(text: &str) -> Vec<HashMap<String, String>> {
         .collect()
 }
 
-/// A FUJIN mailbox the daemon registers (fumi address, or a restorable Interactsh session).
+/// A SATO mailbox the daemon registers (fumi address, or a restorable Interactsh session).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ImportedMailbox {
-    pub fujin_id: String,
+    pub sato_id: String,
     pub provider: String,
     pub address: String,
     pub server: String,
@@ -96,9 +96,9 @@ pub struct ImportReport {
     pub mailboxes: Vec<ImportedMailbox>,
 }
 
-/// The FUJIN export to import.
+/// The SATO export to import.
 #[derive(Debug, Default)]
-pub struct FujinExport<'a> {
+pub struct SatoExport<'a> {
     pub accounts_csv: &'a str,
     pub task_accounts_csv: Option<&'a str>,
     pub mailboxes_csv: Option<&'a str>,
@@ -111,7 +111,7 @@ fn open(key: Option<&SealKey>, aad: &str, v: &str) -> Result<String> {
         return Ok(v.to_owned());
     }
     let k = key.ok_or_else(|| {
-        VaultError::Invalid(format!("a sealed {aad} value needs FUJIN's key (--key)"))
+        VaultError::Invalid(format!("a sealed {aad} value needs SATO's key (--key)"))
     })?;
     let plain = k.open(aad, v)?;
     String::from_utf8(plain).map_err(|_| VaultError::Invalid(format!("{aad}: not UTF-8")))
@@ -136,9 +136,9 @@ fn account_name(username: &str, domain: &str) -> String {
 }
 
 impl Vault {
-    /// Imports FUJIN test accounts (+ password, TOTP, mailbox links). Existing names are
+    /// Imports SATO test accounts (+ password, TOTP, mailbox links). Existing names are
     /// skipped, never overwritten.
-    pub fn import_fujin(&self, x: &FujinExport<'_>, key: Option<&SealKey>) -> Result<ImportReport> {
+    pub fn import_sato(&self, x: &SatoExport<'_>, key: Option<&SealKey>) -> Result<ImportReport> {
         let only: Option<HashSet<String>> = match (x.task, x.task_accounts_csv) {
             (Some(t), Some(csv)) => Some(
                 records(csv)
@@ -160,7 +160,7 @@ impl Vault {
                 boxes.insert(
                     id.clone(),
                     ImportedMailbox {
-                        fujin_id: id,
+                        sato_id: id,
                         provider: if g("provider").is_empty() {
                             "oast".into()
                         } else {
@@ -242,8 +242,8 @@ impl Vault {
                 email,
                 role: g("role"),
                 notes,
-                source: "import:fujin".to_owned(),
-                tags: vec![format!("fujin:{}", g("id"))],
+                source: "import:sato".to_owned(),
+                tags: vec![format!("sato:{}", g("id"))],
                 ..Account::default()
             };
             let created = self.with_tx(|tx| {
@@ -258,7 +258,7 @@ impl Vault {
                         "password",
                         "password",
                         pw.as_bytes(),
-                        &json!({"source": "import:fujin"}),
+                        &json!({"source": "import:sato"}),
                     )?;
                 }
                 if let Some(spec) = &otp_spec {
@@ -320,8 +320,8 @@ mod tests {
         let tasks = "task_id,account_id,created_at\n5,7,now\n5,8,now\n6,9,now\n";
         let boxes = "id,server,endpoint,correlation_id,secret_key,private_key,domain,address,label,created_task_id,last_error,created_at,updated_at,provider\n3,,,,,,,k-1@mail.t,,,,,,fumi\n";
         let rep = v
-            .import_fujin(
-                &FujinExport {
+            .import_sato(
+                &SatoExport {
                     accounts_csv: &accounts,
                     task_accounts_csv: Some(tasks),
                     mailboxes_csv: Some(boxes),
@@ -335,7 +335,7 @@ mod tests {
         let a = v.account_get("alice@t.com").unwrap();
         assert_eq!(
             (a.role.as_str(), a.email.as_str(), a.source.as_str()),
-            ("admin", "k-1@mail.t", "import:fujin")
+            ("admin", "k-1@mail.t", "import:sato")
         );
         assert!(a.notes.contains("login: https://t.com/login"));
         let (_, p) = v.secret_get(Some("alice@t.com"), None, "password").unwrap();
@@ -344,10 +344,10 @@ mod tests {
         assert_eq!(p, b"plain");
         let dave = format!("id,domain,username,password\n10,t.com,dave,{pw}\n");
         assert!(
-            v.import_fujin(
-                &FujinExport {
+            v.import_sato(
+                &SatoExport {
                     accounts_csv: &dave,
-                    ..FujinExport::default()
+                    ..SatoExport::default()
                 },
                 None
             )
@@ -359,10 +359,10 @@ mod tests {
             "nothing half-imported"
         );
         let again = v
-            .import_fujin(
-                &FujinExport {
+            .import_sato(
+                &SatoExport {
                     accounts_csv: &accounts,
-                    ..FujinExport::default()
+                    ..SatoExport::default()
                 },
                 Some(&key),
             )
@@ -383,11 +383,11 @@ mod tests {
         let bad_seed = "id,domain,username,password,totp_secret,totp_period,mailbox_id\n\
                         1,t.com,eve,pw1,!!!,30,3\n";
         assert!(matches!(
-            v.import_fujin(
-                &FujinExport {
+            v.import_sato(
+                &SatoExport {
                     accounts_csv: bad_seed,
                     mailboxes_csv: Some(boxes),
-                    ..FujinExport::default()
+                    ..SatoExport::default()
                 },
                 None
             ),
@@ -399,11 +399,11 @@ mod tests {
         let bad_period = "id,domain,username,password,totp_secret,totp_period,mailbox_id\n\
                           1,t.com,eve,pw1,GEZDGNBVGY3TQOJQ,0,3\n";
         assert!(matches!(
-            v.import_fujin(
-                &FujinExport {
+            v.import_sato(
+                &SatoExport {
                     accounts_csv: bad_period,
                     mailboxes_csv: Some(boxes),
-                    ..FujinExport::default()
+                    ..SatoExport::default()
                 },
                 None
             ),
@@ -415,11 +415,11 @@ mod tests {
         let fixed = "id,domain,username,password,totp_secret,totp_period,mailbox_id\n\
                      1,t.com,eve,pw1,GEZDGNBVGY3TQOJQ,30,3\n";
         let rep = v
-            .import_fujin(
-                &FujinExport {
+            .import_sato(
+                &SatoExport {
                     accounts_csv: fixed,
                     mailboxes_csv: Some(boxes),
-                    ..FujinExport::default()
+                    ..SatoExport::default()
                 },
                 None,
             )
@@ -438,10 +438,10 @@ mod tests {
         let frank = "id,domain,username,password,totp_secret,totp_period\n\
                      2,t.com,frank,pw2,GEZDGNBVGY3TQOJQ,30\n";
         assert!(matches!(
-            locked.import_fujin(
-                &FujinExport {
+            locked.import_sato(
+                &SatoExport {
                     accounts_csv: frank,
-                    ..FujinExport::default()
+                    ..SatoExport::default()
                 },
                 None
             ),

@@ -436,7 +436,7 @@ fn parse_har_entry(entry: &HarEntry) -> Result<ParsedHarExchange, HarEntryError>
         &req_body,
         &resp_body,
     );
-    let preserved = entry.fujin_exchange_id.trim();
+    let preserved = entry.sato_exchange_id.trim();
     if valid_legacy_exchange_id(preserved) {
         id = preserved.to_owned();
     }
@@ -682,7 +682,7 @@ mod tests {
                     "time": null,
                     "cache": null,
                     "timings": {"send": null, "wait": null, "receive": null},
-                    "_fujinExchangeId": null,
+                    "_satoExchangeId": null,
                     "request": {
                         "method": "POST",
                         "url": "https://null.test/submit",

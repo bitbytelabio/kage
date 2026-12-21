@@ -1,5 +1,5 @@
 //! Optional at-rest sealing: `"enc:v1:" + base64(nonce12 ‖ ciphertext ‖ tag)`, AES-256-GCM with
-//! AAD `"<table>.<column>"` (the format FUJIN uses, so its values decrypt here too).
+//! AAD `"<table>.<column>"` (the format SATO uses, so its values decrypt here too).
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use base64::Engine as _;

@@ -6,7 +6,7 @@
 //! - `passkey`: the software passkey authenticator as pure functions over a
 //!   `PasskeyRecord`, whose every byte can be overridden.
 //! - `store` (all of the above): the SQLite vault (`Vault`) of accounts, secrets, OTP seeds,
-//!   recovery codes and passkeys; audit, optional AES-256-GCM sealing, the FUJIN import and
+//!   recovery codes and passkeys; audit, optional AES-256-GCM sealing, the SATO import and
 //!   `{{acct:…}}` / `{{secret:…}}` resolution. `bundle`: `.kpack` account bundles.
 //!
 //! Raw read, write and forge access to everything stored is a feature: this is a test

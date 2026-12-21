@@ -197,11 +197,11 @@ pub(in crate::desktop) struct AccountsPanel {
     /// Edit OTP: open, and its inputs (`OTP_FIELDS` order).
     otp_edit: bool,
     otp_fields: Vec<Entity<InputState>>,
-    /// Import FUJIN: open, its file fields (`FUJIN_FILES` order), key and task.
-    fujin: bool,
-    fujin_files: Vec<Entity<InputState>>,
-    fujin_key: Entity<InputState>,
-    fujin_task: Entity<InputState>,
+    /// Import SATO: open, its file fields (`SATO_FILES` order), key and task.
+    sato: bool,
+    sato_files: Vec<Entity<InputState>>,
+    sato_key: Entity<InputState>,
+    sato_task: Entity<InputState>,
     file_task: Option<Task<()>>,
     debounce: Debounce,
     _subscriptions: Vec<Subscription>,
@@ -218,8 +218,8 @@ const OTP_FIELDS: [(&str, &str, bool); 7] = [
     ("secret", "New base32 secret", false),
 ];
 
-/// `vault.import from=fujin` file fields: (key, label).
-const FUJIN_FILES: [(&str, &str); 3] = [
+/// `vault.import from=sato` file fields: (key, label).
+const SATO_FILES: [(&str, &str); 3] = [
     ("accounts", "test_accounts.csv *"),
     ("task_accounts", "task_accounts.csv"),
     ("mailboxes", "mailboxes.csv"),
@@ -281,7 +281,7 @@ impl AccountsPanel {
                     view.detail = None;
                     view.form = None;
                     view.otp_edit = false;
-                    view.fujin = false;
+                    view.sato = false;
                     view.confirm_delete = None;
                     for f in view.otp_fields.clone() {
                         fill(&f, "", window, cx);
@@ -342,17 +342,17 @@ impl AccountsPanel {
                     }
                 })
                 .collect(),
-            fujin: false,
-            fujin_files: FUJIN_FILES
+            sato: false,
+            sato_files: SATO_FILES
                 .iter()
                 .map(|(_, label)| field(label, window, cx))
                 .collect(),
-            fujin_key: secret_field(
-                "secret.key path or the key (default FUJIN_SECRET_KEY)",
+            sato_key: secret_field(
+                "secret.key path or the key (default SATO_SECRET_KEY)",
                 window,
                 cx,
             ),
-            fujin_task: field("Only this FUJIN task id", window, cx),
+            sato_task: field("Only this SATO task id", window, cx),
             file_task: None,
             debounce: Debounce::default(),
             _subscriptions: subscriptions,
@@ -382,15 +382,15 @@ impl AccountsPanel {
         self.confirm_delete = None;
         self.form = None;
         self.otp_edit = false;
-        self.fujin = false;
+        self.sato = false;
         self.file_task = None;
         self.debounce.cancel();
         for f in self
             .inputs()
             .into_iter()
             .chain(self.otp_fields.clone())
-            .chain(self.fujin_files.clone())
-            .chain([self.fujin_key.clone(), self.fujin_task.clone()])
+            .chain(self.sato_files.clone())
+            .chain([self.sato_key.clone(), self.sato_task.clone()])
         {
             fill(&f, "", window, cx);
         }
@@ -740,8 +740,8 @@ impl AccountsPanel {
         }
     }
 
-    /// Picks a FUJIN CSV inside the project (DR-3) into file field `i`.
-    fn pick_fujin(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Picks a SATO CSV inside the project (DR-3) into file field `i`.
+    fn pick_sato(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(data) = cx.global::<shared::Shared>().data.clone() else {
             return;
         };
@@ -757,7 +757,7 @@ impl AccountsPanel {
                 };
                 match super::super::net_settings::project_relative(&root, &path) {
                     Ok(rel) => {
-                        if let Some(f) = view.fujin_files.get(i) {
+                        if let Some(f) = view.sato_files.get(i) {
                             fill(f, rel, window, cx);
                         }
                     }
@@ -767,9 +767,9 @@ impl AccountsPanel {
         ));
     }
 
-    fn import_fujin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut args = json!({"from": "fujin"});
-        for ((key, _), f) in FUJIN_FILES.iter().zip(&self.fujin_files) {
+    fn import_sato(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut args = json!({"from": "sato"});
+        for ((key, _), f) in SATO_FILES.iter().zip(&self.sato_files) {
             let v = f.read(cx).value().trim().to_owned();
             if !v.is_empty() {
                 args[*key] = json!(v);
@@ -778,11 +778,11 @@ impl AccountsPanel {
         if args.get("accounts").is_none() {
             return self.fail("Choose test_accounts.csv.", cx);
         }
-        let key = self.fujin_key.read(cx).value().trim().to_owned();
+        let key = self.sato_key.read(cx).value().trim().to_owned();
         if !key.is_empty() {
             args["key"] = json!(key);
         }
-        let task = self.fujin_task.read(cx).value().trim().to_owned();
+        let task = self.sato_task.read(cx).value().trim().to_owned();
         if !task.is_empty() {
             match task.parse::<i64>() {
                 Ok(n) => args["task"] = json!(n),
@@ -793,29 +793,29 @@ impl AccountsPanel {
             "vault.import",
             args,
             |view, reply, _, cx| {
-                view.fujin = false;
-                cx.emit(ToolEvent::Info(format!("FUJIN import: {reply}")));
+                view.sato = false;
+                cx.emit(ToolEvent::Info(format!("SATO import: {reply}")));
             },
             window,
             cx,
         );
     }
 
-    fn fujin_panel(&self, cx: &Context<Self>) -> Div {
+    fn sato_panel(&self, cx: &Context<Self>) -> Div {
         let busy = self.action_task.is_some();
         v_flex()
             .gap_3()
             .child(
                 h_flex()
                     .gap_1()
-                    .child(widgets::heading("Import FUJIN accounts", cx))
+                    .child(widgets::heading("Import SATO accounts", cx))
                     .child(widgets::help_text(
-                        "fujin-help",
-                        "FUJIN import",
+                        "sato-help",
+                        "SATO import",
                         "Files must be inside the project folder. Existing account names are skipped.",
                     )),
             )
-            .children(FUJIN_FILES.iter().zip(&self.fujin_files).enumerate().map(
+            .children(SATO_FILES.iter().zip(&self.sato_files).enumerate().map(
                 |(i, ((_, label), f))| {
                     group(
                         label,
@@ -823,10 +823,10 @@ impl AccountsPanel {
                             .gap_2()
                             .child(div().flex_1().child(widgets::input(f, label, cx)))
                             .child(
-                                widgets::button(("fujin-pick", i), "Choose…", cx)
+                                widgets::button(("sato-pick", i), "Choose…", cx)
                                     .ghost()
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.pick_fujin(i, window, cx)
+                                        view.pick_sato(i, window, cx)
                                     })),
                             ),
                         cx,
@@ -835,29 +835,29 @@ impl AccountsPanel {
             ))
             .child(group(
                 "Key",
-                widgets::input(&self.fujin_key, "FUJIN key", cx).mask_toggle(),
+                widgets::input(&self.sato_key, "SATO key", cx).mask_toggle(),
                 cx,
             ))
             .child(group(
                 "Task",
-                widgets::input(&self.fujin_task, "FUJIN task", cx),
+                widgets::input(&self.sato_task, "SATO task", cx),
                 cx,
             ))
             .child(
                 h_flex()
                     .gap_2()
                     .child(
-                        widgets::button("fujin-import", "Import", cx)
+                        widgets::button("sato-import", "Import", cx)
                             .primary()
                             .disabled(busy)
                             .on_click(
-                                cx.listener(|view, _, window, cx| view.import_fujin(window, cx)),
+                                cx.listener(|view, _, window, cx| view.import_sato(window, cx)),
                             ),
                     )
                     .child(
-                        widgets::button("fujin-cancel", "Cancel", cx).on_click(cx.listener(
+                        widgets::button("sato-cancel", "Cancel", cx).on_click(cx.listener(
                             |view, _, _, cx| {
-                                view.fujin = false;
+                                view.sato = false;
                                 cx.notify();
                             },
                         )),
@@ -941,7 +941,7 @@ impl AccountsPanel {
             mailbox: false,
         });
         self.otp_edit = false;
-        self.fujin = false;
+        self.sato = false;
         self.confirm_delete = None;
         for f in self.inputs() {
             fill(&f, "", window, cx);
@@ -955,7 +955,7 @@ impl AccountsPanel {
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(a) = self.detail.clone() else { return };
         self.otp_edit = false;
-        self.fujin = false;
+        self.sato = false;
         self.confirm_delete = None;
         let values = [
             (&self.f_target, a.target),
@@ -1105,11 +1105,11 @@ impl AccountsPanel {
                     .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
             )
             .child(
-                widgets::button("account-fujin", "Import FUJIN…", cx)
+                widgets::button("account-sato", "Import SATO…", cx)
                     .ghost()
                     .on_click(cx.listener(|view, _, _, cx| {
-                        view.fujin = !view.fujin;
-                        if view.fujin {
+                        view.sato = !view.sato;
+                        if view.sato {
                             view.form = None;
                             view.otp_edit = false;
                             view.confirm_delete = None;
@@ -1455,7 +1455,7 @@ impl Render for AccountsPanel {
             .as_ref()
             .filter(|d| self.selected.as_ref() == Some(&d.name));
         let side_content = match (&self.form, detail) {
-            _ if self.fujin => self.fujin_panel(cx),
+            _ if self.sato => self.sato_panel(cx),
             (Some(form), _) => self.form(form, cx),
             (None, Some(a)) => self.detail(a, cx),
             (None, None) => {

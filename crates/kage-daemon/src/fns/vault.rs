@@ -120,9 +120,9 @@ fn patch_of(a: &Args<'_>) -> AccountPatch {
 
 /// Largest `--qr` image file.
 const MAX_QR_IMAGE: u64 = 4 << 20;
-/// Largest FUJIN CSV export.
-const MAX_FUJIN_CSV: u64 = 64 << 20;
-/// Largest FUJIN `secret.key` file.
+/// Largest SATO CSV export.
+const MAX_SATO_CSV: u64 = 64 << 20;
+/// Largest SATO `secret.key` file.
 const MAX_KEY_FILE: u64 = 4096;
 
 /// OTP spec from `uri`, `qr` (base64 image or a file in the project), or `secret` + parameters.
@@ -951,32 +951,32 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("vault.import", Effect::Mutates)
             .vaults_secrets()
-            .doc("Imports accounts from another tool. `fujin`: CSVs exported with psql `\\copy (SELECT * FROM test_accounts) TO 'test_accounts.csv' CSV HEADER` (and task_accounts, mailboxes); sealed `enc:v1:` values open with FUJIN's key (file, hex/base64, or FUJIN_SECRET_KEY). Accounts keep password, TOTP, role and mailbox (fumi addresses, registered with fumi on the next pull: one FUJIN's fumi consumer owns keeps its mail there; Interactsh mailboxes as restorable sessions). Existing names are skipped.")
-            .arg("from", "string", "fujin")
+            .doc("Imports accounts from another tool. `sato`: CSVs exported with psql `\\copy (SELECT * FROM test_accounts) TO 'test_accounts.csv' CSV HEADER` (and task_accounts, mailboxes); sealed `enc:v1:` values open with SATO's key (file, hex/base64, or SATO_SECRET_KEY). Accounts keep password, TOTP, role and mailbox (fumi addresses, registered with fumi on the next pull: one SATO's fumi consumer owns keeps its mail there; Interactsh mailboxes as restorable sessions). Existing names are skipped.")
+            .arg("from", "string", "sato")
             .returns("map")
             .opts(&[
                 ("accounts", "path", "test_accounts.csv"),
                 ("task_accounts", "path", "task_accounts.csv"),
                 ("mailboxes", "path", "mailboxes.csv"),
-                ("key", "file_or_text", "secret.key path, or the key itself (default FUJIN_SECRET_KEY)"),
-                ("task", "int", "only accounts of this FUJIN task"),
+                ("key", "file_or_text", "secret.key path, or the key itself (default SATO_SECRET_KEY)"),
+                ("task", "int", "only accounts of this SATO task"),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("vault.import", &v);
-                if a.req_str("from")? != "fujin" {
-                    return Err(CallError::usage("vault import supports: fujin"));
+                if a.req_str("from")? != "sato" {
+                    return Err(CallError::usage("vault import supports: sato"));
                 }
                 let read = |k: &str| -> Result<Option<String>, CallError> {
                     a.str(k)
                         .map(|p| {
-                            crate::confine::read_confined(&cx.d, &p, MAX_FUJIN_CSV, k)
+                            crate::confine::read_confined(&cx.d, &p, MAX_SATO_CSV, k)
                                 .and_then(|(_, b)| String::from_utf8(b).map_err(|_| CallError::usage(format!("{k} {p}: not UTF-8"))))
                         })
                         .transpose()
                 };
                 let accounts = read("accounts")?.ok_or_else(|| CallError::usage("missing --accounts test_accounts.csv"))?;
-                let key_src = a.str("key").or_else(|| std::env::var("FUJIN_SECRET_KEY").ok());
+                let key_src = a.str("key").or_else(|| std::env::var("SATO_SECRET_KEY").ok());
                 let key = match key_src {
                     None => None,
                     Some(k) => {
@@ -984,20 +984,20 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                             Some(b) => String::from_utf8_lossy(&b).into_owned(),
                             None => k,
                         };
-                        Some(kage_vault::seal::SealKey::parse(&text).map_err(|_| CallError::usage("the FUJIN key must be 32 bytes, hex or base64"))?)
+                        Some(kage_vault::seal::SealKey::parse(&text).map_err(|_| CallError::usage("the SATO key must be 32 bytes, hex or base64"))?)
                     }
                 };
                 let (ta, mb) = (read("task_accounts")?, read("mailboxes")?);
                 let rep = cx
                     .d
                     .vault
-                    .import_fujin(
-                        &kage_vault::import::FujinExport { accounts_csv: &accounts, task_accounts_csv: ta.as_deref(), mailboxes_csv: mb.as_deref(), task: a.i64("task")? },
+                    .import_sato(
+                        &kage_vault::import::SatoExport { accounts_csv: &accounts, task_accounts_csv: ta.as_deref(), mailboxes_csv: mb.as_deref(), task: a.i64("task")? },
                         key.as_ref(),
                     )
                     .map_err(vault_err)?;
                 let boxes = super::mail::register_imported(&cx.d, &cx.s.id, &rep.mailboxes)?;
-                let _ = cx.d.vault.audit(&cx.s.id, "import", "fujin", false);
+                let _ = cx.d.vault.audit(&cx.s.id, "import", "sato", false);
                 Ok(json!({"accounts": rep.accounts, "skipped": rep.skipped, "mailboxes": boxes}))
             })
         },

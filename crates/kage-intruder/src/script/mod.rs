@@ -68,7 +68,7 @@ pub trait SendSlots: Send + Sync {
 /// line and headers), e.g. to back off a host that answers 429.
 pub type OnResponse = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 
-/// The identity a run sends as (a FUJIN task persona).
+/// The identity a run sends as (a SATO task persona).
 pub trait RunPersona: Send + Sync {
     /// Rewrites each request as it is queued or sent, after payload substitution and before
     /// `CheckRequest`, with the engine endpoint's scheme; an error fails that call.

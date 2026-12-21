@@ -62,7 +62,7 @@ Consolidates Kage's operational identity, browser, API catalog, and assist asset
 
 ### 2.1 Sub-Tab 1: `Vault & Accounts` (`account.*`, `secret.*`, `otp.*`, `passkey.*`, `vault.*`)
 - **Top Status Banner**:
-  - **Unlocked**: Subtle bar showing `🔓 Vault Unlocked · 6 Accounts · 4 Secrets · 3 Passkeys` + **`+ New Account`**, **`+ New Secret`**, **`Import (FUJIN / .kpack)`**, **`Audit Log`**, **`🔒 Seal Vault`**.
+  - **Unlocked**: Subtle bar showing `🔓 Vault Unlocked · 6 Accounts · 4 Secrets · 3 Passkeys` + **`+ New Account`**, **`+ New Secret`**, **`Import (SATO / .kpack)`**, **`Audit Log`**, **`🔒 Seal Vault`**.
   - **Sealed**: Prominent amber guardrail banner: *"Vault is sealed — secret resolution, OTP generation, and passkey signing are paused"* + **`Unlock Vault…`** button (passphrase/key input dialog).
 - **Split Master-Detail Layout (`h_resizable`, `42% | 58%`)**:
   - **Left Island (Segmented Switch: `Accounts` | `Secrets` | `Vault Audit`)**:

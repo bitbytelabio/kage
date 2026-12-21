@@ -122,12 +122,12 @@ pub struct HarEntry {
     #[serde(default, deserialize_with = "null_as_default")]
     pub timings: HarTimings,
     #[serde(
-        rename = "_fujinExchangeId",
+        rename = "_satoExchangeId",
         default,
         deserialize_with = "null_as_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub fujin_exchange_id: String,
+    pub sato_exchange_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

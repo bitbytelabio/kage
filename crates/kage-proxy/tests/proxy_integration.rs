@@ -2103,7 +2103,7 @@ fn har_and_archive_roundtrip_and_caps() {
     let tr2 = Traffic::open(tmp2.path(), TrafficOptions::new("")).expect("open 2");
 
     let har_doc = r#"{"log":{"version":"1.2","entries":[
-      {"startedDateTime":"2026-01-02T03:04:05Z","request":{"method":"POST","url":"https://u:pw@arch.test/api?k=1","httpVersion":"HTTP/1.1","headers":[{"name":"X-A","value":"1"}],"postData":{"text":"body1"}},"response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":[{"name":"Content-Type","value":"text/plain"}],"content":{"size":4,"mimeType":"text/plain","text":"AAH+/w==","encoding":"base64"}},"_fujinExchangeId":"custom-ex-1"}
+      {"startedDateTime":"2026-01-02T03:04:05Z","request":{"method":"POST","url":"https://u:pw@arch.test/api?k=1","httpVersion":"HTTP/1.1","headers":[{"name":"X-A","value":"1"}],"postData":{"text":"body1"}},"response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":[{"name":"Content-Type","value":"text/plain"}],"content":{"size":4,"mimeType":"text/plain","text":"AAH+/w==","encoding":"base64"}},"_satoExchangeId":"custom-ex-1"}
     ]}}"#;
     let imp1 = tr1
         .import_har(har_doc.as_bytes(), HarImportOptions::default())
@@ -2975,7 +2975,7 @@ async fn wait_held_response(tr: &Traffic) -> Vec<Arc<InterceptItem>> {
 fn tagged(tr: &Traffic, tag: &str) -> reqwest::Client {
     let proxy = tr
         .proxy_addr()
-        .replacen("http://", &format!("http://fujin-pace:{tag}@"), 1);
+        .replacen("http://", &format!("http://sato-pace:{tag}@"), 1);
     client_via(tr, &proxy)
 }
 

@@ -234,7 +234,7 @@ impl Traffic {
                 response: har_resp,
                 cache: HarCache {},
                 timings,
-                fujin_exchange_id: r.id,
+                sato_exchange_id: r.id,
             };
 
             let entry_json = serde_json::to_vec(&entry).map_err(Error::EncodeHarEntry)?;

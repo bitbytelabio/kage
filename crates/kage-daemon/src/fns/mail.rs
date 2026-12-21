@@ -249,7 +249,7 @@ const FUMI_REGISTERED: &str = "fumi.registered";
 
 /// Registers the local fumi mailboxes once (`POST /v1/mailboxes` is idempotent): fumi delivers
 /// mail only to registered mailboxes. An address another consumer owns (e.g. a mailbox
-/// imported from FUJIN) stays local, without mail.
+/// imported from SATO) stays local, without mail.
 async fn register_local(d: &Arc<Daemon>, f: &Fumi, h: &FumiHealth) -> Result<(), CallError> {
     if d.state.kv_get(FUMI_REGISTERED).is_some() {
         return Ok(());
@@ -870,8 +870,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
 }
 
-/// Registers mailboxes imported from FUJIN: fumi addresses as `fumi` boxes (registered with
-/// fumi on the next pull; an address FUJIN's fumi consumer owns keeps delivering there),
+/// Registers mailboxes imported from SATO: fumi addresses as `fumi` boxes (registered with
+/// fumi on the next pull; an address SATO's fumi consumer owns keeps delivering there),
 /// Interactsh ones as `oast-import` boxes whose session state lives in the vault (secret
 /// `oast.session:<box>`).
 pub(crate) fn register_imported(
@@ -886,11 +886,11 @@ pub(crate) fn register_imported(
         } else {
             "oast-import"
         };
-        let label = format!("fujin:{}", b.fujin_id);
+        let label = format!("sato:{}", b.sato_id);
         let addr_lower = b.address.to_ascii_lowercase();
         let existing: Option<String> = {
             let c = d.state.conn();
-            if !addr_lower.is_empty() && !b.fujin_id.is_empty() {
+            if !addr_lower.is_empty() && !b.sato_id.is_empty() {
                 c.query_row(
                     "SELECT id FROM mail_boxes WHERE provider=?1 AND (lower(address)=?2 OR label=?3) ORDER BY created ASC LIMIT 1",
                     params![provider, addr_lower, label],
@@ -906,7 +906,7 @@ pub(crate) fn register_imported(
                 )
                 .optional()
                 .map_err(db_err)?
-            } else if !b.fujin_id.is_empty() {
+            } else if !b.sato_id.is_empty() {
                 c.query_row(
                     "SELECT id FROM mail_boxes WHERE provider=?1 AND label=?2 ORDER BY created ASC LIMIT 1",
                     params![provider, label],
@@ -930,7 +930,7 @@ pub(crate) fn register_imported(
                             "tool",
                             &format!("oast.session:{id}"),
                             state.to_string().as_bytes(),
-                            &json!({"source": "import:fujin"}),
+                            &json!({"source": "import:sato"}),
                         )
                         .map_err(super::vault::vault_err)?;
                 }
@@ -1341,10 +1341,10 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .taken
-            .push("fujin@mail.test".into());
+            .push("sato@mail.test".into());
         for (id, address) in [
             ("b1", "old@mail.test"),
-            ("b2", "fujin@mail.test"),
+            ("b2", "sato@mail.test"),
             ("b3", "me@bugcrowdninja.com"),
         ] {
             env.d
@@ -1368,14 +1368,14 @@ pub(crate) mod tests {
             let s = fake.state.lock().unwrap();
             assert_eq!(s.boxes.get("old@mail.test"), Some(&false));
             assert_eq!(s.boxes.get("me@bugcrowdninja.com"), Some(&true));
-            assert!(!s.boxes.contains_key("fujin@mail.test"));
+            assert!(!s.boxes.contains_key("sato@mail.test"));
         }
         fetch_fumi(&env.d, None).await.unwrap();
         assert_eq!(registers(&fake), 3, "registered once");
 
         // An import queues a new registration round.
         let imported = kage_vault::import::ImportedMailbox {
-            fujin_id: "5".into(),
+            sato_id: "5".into(),
             provider: "fumi".into(),
             address: "new@mail.test".into(),
             server: String::new(),
@@ -1615,7 +1615,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let b1 = kage_vault::import::ImportedMailbox {
-            fujin_id: "42".into(),
+            sato_id: "42".into(),
             provider: "fumi".into(),
             address: "Shared@Mail.Test".into(),
             server: String::new(),
@@ -1627,7 +1627,7 @@ pub(crate) mod tests {
         };
         let r1 = register_imported(&env.d, "s1", &[b1]).unwrap();
         let b2 = kage_vault::import::ImportedMailbox {
-            fujin_id: "99".into(),
+            sato_id: "99".into(),
             provider: "fumi".into(),
             address: "shared@mail.test".into(),
             server: String::new(),
@@ -1645,9 +1645,9 @@ pub(crate) mod tests {
             env.d.vault.account_get("a2").unwrap().mailbox
         );
 
-        // Also test oast-import dedup by label (fujin:<id>) does not mint a duplicate secret.
+        // Also test oast-import dedup by label (sato:<id>) does not mint a duplicate secret.
         let o1 = kage_vault::import::ImportedMailbox {
-            fujin_id: "77".into(),
+            sato_id: "77".into(),
             provider: "interactsh".into(),
             address: "x@oast.test".into(),
             server: "https://oast.test".into(),

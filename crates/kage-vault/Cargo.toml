@@ -20,7 +20,7 @@ template = ["dep:regex", "dep:kage-view"]
 passkey = ["dep:aws-lc-rs", "dep:ciborium", "dep:coset", "dep:base64", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:getrandom"]
 # `.kpack` account bundles.
 bundle = ["store", "dep:age"]
-# The SQLite vault with sealing and the FUJIN import.
+# The SQLite vault with sealing and the SATO import.
 store = ["otpauth", "qr", "template", "passkey", "dep:rusqlite", "dep:hex"]
 
 [dependencies]

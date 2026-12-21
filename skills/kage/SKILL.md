@@ -176,6 +176,6 @@ Each persisted line ends in `seq=N`; `kage watch --since N` resumes after a rest
   `kage browser webauthn P --bad-uv` / `--bogus-signature`, then `--reset`.
 - **Other projects**: `kage link add ../projB --as b`, then `kage --project b ls` or
   `kage show kage://@b/ex/ID` (read-only); copy with `kage pack` or `kage account share A --to b`.
-- **FUJIN accounts**: `psql \copy (SELECT * FROM test_accounts) TO 'a.csv' CSV HEADER`, then
-  `kage vault import fujin --accounts a.csv --mailboxes m.csv --key secret.key`.
+- **SATO accounts**: `psql \copy (SELECT * FROM test_accounts) TO 'a.csv' CSV HEADER`, then
+  `kage vault import sato --accounts a.csv --mailboxes m.csv --key secret.key`.
 
