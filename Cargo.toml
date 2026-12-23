@@ -5,7 +5,7 @@ default-members = ["crates/*"]
 exclude = ["crates/kage-rewrite/fuzz"]
 
 [workspace.package]
-version = "4.1.1"
+version = "4.1.2"
 edition = "2024"
 rust-version = "1.100"
 publish = false
