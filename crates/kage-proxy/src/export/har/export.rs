@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 
 use base64::Engine as _;
-use rusqlite::{ToSql, params};
+use rusqlite::{Connection, ToSql, params};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -15,7 +15,8 @@ use super::{
     HarRequest, HarResponse, HarTimings, redact_url_userinfo,
 };
 use crate::error::{Error, Result};
-use crate::store::sqlite_pool::{DbError, row_bytes, row_opt_string, row_string};
+use crate::store::sqlite_pool::{DbError, TxGuard, row_bytes, row_opt_string, row_string};
+use crate::store::versions::{META_COLS, Marks};
 use crate::store::{PageQuery, Traffic, valid_header_name};
 
 type LoadedExchange = (String, Vec<u8>, String, Vec<u8>);
@@ -55,7 +56,9 @@ impl Traffic {
 
         let (where_clause, args) = self.page_where(f);
         let arg_refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
-        let total_matched: i32 = self.db.query_row(
+        // One transaction: every entry as one commit left it.
+        let tx = self.db.begin_read()?;
+        let total_matched: i32 = tx.query_row(
             &format!("SELECT COUNT(*) FROM exchanges{where_clause}"),
             arg_refs.as_slice(),
             |r| r.get(0),
@@ -73,16 +76,17 @@ impl Traffic {
             blocked_us: i64,
             wait_us: i64,
             receive_us: i64,
+            marks: Marks,
         }
 
         let sel = format!(
-            "SELECT id,ts,host,method,url,status,content_type,path,started_ms,blocked_us,wait_us,receive_us FROM exchanges{where_clause} ORDER BY ts ASC, id ASC LIMIT ?"
+            "SELECT {META_COLS},started_ms,blocked_us,wait_us,receive_us FROM exchanges{where_clause} ORDER BY ts ASC, id ASC LIMIT ?"
         );
         let mut qargs = args;
         qargs.push(Box::new((opts.max_entries + 1) as i64));
         let qrefs: Vec<&dyn ToSql> = qargs.iter().map(Box::as_ref).collect();
 
-        let mut matched = self.db.with_conn(|c| {
+        let read = |c: &Connection| -> Result<Vec<ExRow>, DbError> {
             let mut stmt = c.prepare(&sel)?;
             let mut rows = stmt.query(qrefs.as_slice())?;
             let mut list = Vec::new();
@@ -91,18 +95,20 @@ impl Traffic {
                     id: row_string(r, 0)?,
                     ts: r.get(1)?,
                     method: row_string(r, 3)?,
-                    raw_url: row_string(r, 4)?,
-                    status: r.get(5)?,
-                    content_type: row_string(r, 6)?,
-                    legacy_path: row_string(r, 7)?,
-                    started_ms: r.get(8)?,
-                    blocked_us: r.get(9)?,
-                    wait_us: r.get(10)?,
-                    receive_us: r.get(11)?,
+                    raw_url: row_string(r, 5)?,
+                    status: r.get(6)?,
+                    content_type: row_string(r, 7)?,
+                    legacy_path: row_string(r, 9)?,
+                    marks: Marks::from_bits(r.get(15)?),
+                    started_ms: r.get(16)?,
+                    blocked_us: r.get(17)?,
+                    wait_us: r.get(18)?,
+                    receive_us: r.get(19)?,
                 });
             }
             Ok(list)
-        })?;
+        };
+        let mut matched = read(tx.conn_ref())?;
 
         let mut meta = HarExportMeta {
             total_matched,
@@ -119,7 +125,8 @@ impl Traffic {
 
         for r in matched {
             let remaining_budget = opts.max_total_bytes.saturating_sub(meta.total_bytes);
-            let loaded = match self.load_full_exchange(&r.id, &r.legacy_path, remaining_budget) {
+            let loaded = match self.load_full_exchange(&tx, &r.id, &r.legacy_path, remaining_budget)
+            {
                 Ok(Some(v)) => v,
                 Ok(None) => {
                     meta.truncated = true;
@@ -235,6 +242,9 @@ impl Traffic {
                 cache: HarCache {},
                 timings,
                 sato_exchange_id: r.id,
+                edited: r.marks.edited.as_str().to_owned(),
+                dropped: r.marks.dropped.as_str().to_owned(),
+                masked: r.marks.masked.as_str().to_owned(),
             };
 
             let entry_json = serde_json::to_vec(&entry).map_err(Error::EncodeHarEntry)?;
@@ -276,11 +286,12 @@ impl Traffic {
 
     fn load_full_exchange(
         &self,
+        tx: &TxGuard,
         id: &str,
         legacy_path: &str,
         max_bytes: i64,
     ) -> Result<Option<LoadedExchange>> {
-        let row_res = self.db.query_row(
+        let row_res = tx.query_row(
             "SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob\nFROM exchange_bodies WHERE id=?",
             params![id],
             |r| {

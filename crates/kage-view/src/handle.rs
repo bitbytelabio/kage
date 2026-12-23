@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! kage://ex/<id>[/req|/resp][/body][?range=A:B]   exchange, side, body bytes
+//! kage://ex/<id>?version=original|edited          … in another version than the one on the wire
 //! kage://ic/<n>          held intercept item     kage://job/<n>[/row/<k>]  job, row
 //! kage://oast/<probe>    OAST probe + hits       kage://mail/<box>[/<msg>] mailbox, message
 //! kage://acct/<name>[/totp|/passkey/<n>|/secret/<label>]                    vault objects
@@ -74,6 +75,8 @@ pub struct Handle {
     pub sub: Vec<String>,
     /// `?range=A:B` as `(offset, len)`; `len == 0` runs to the end.
     pub range: Option<(u64, u64)>,
+    /// `?version=…` of an exchange, as given.
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -96,6 +99,7 @@ impl Handle {
             id: id.into(),
             sub: Vec::new(),
             range: None,
+            version: None,
         }
     }
 
@@ -160,11 +164,14 @@ impl FromStr for Handle {
             .to_owned();
         let sub = segs.map(str::to_owned).collect();
         let mut range = None;
+        let mut version = None;
         if let Some(q) = query {
             for kv in q.split('&') {
                 if let Some(v) = kv.strip_prefix("range=") {
                     range =
                         Some(parse_range(v).ok_or_else(|| HandleError::BadRange(raw.to_owned()))?);
+                } else if let Some(v) = kv.strip_prefix("version=") {
+                    version = Some(v.to_owned());
                 }
             }
         }
@@ -174,6 +181,7 @@ impl FromStr for Handle {
             id,
             sub,
             range,
+            version,
         })
     }
 }
@@ -188,12 +196,17 @@ impl fmt::Display for Handle {
         for s in &self.sub {
             write!(f, "/{s}")?;
         }
+        let mut sep = '?';
         if let Some((a, n)) = self.range {
             if n == 0 {
-                write!(f, "?range={a}:")?;
+                write!(f, "{sep}range={a}:")?;
             } else {
-                write!(f, "?range={a}:{}", a + n)?;
+                write!(f, "{sep}range={a}:{}", a + n)?;
             }
+            sep = '&';
+        }
+        if let Some(v) = &self.version {
+            write!(f, "{sep}version={v}")?;
         }
         Ok(())
     }
@@ -212,6 +225,7 @@ mod tests {
             "kage://acct/alice/passkey/2",
             "kage://job/7/row/3",
             "kage://s/3f9a",
+            "kage://ex/1-2/req?range=0:9&version=original",
         ] {
             let h: Handle = raw.parse().unwrap();
             assert_eq!(h.to_string(), raw);

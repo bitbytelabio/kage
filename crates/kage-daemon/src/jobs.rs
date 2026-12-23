@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kage_intruder::CancellationToken;
+use kage_intruder::rank::{Found, Observation, Placed, Ranker, ResponseShape, Score};
 use kage_script::CallError;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -169,6 +170,8 @@ pub(crate) struct Jobs {
     live: Mutex<HashMap<i64, (Live, watch::Sender<bool>)>>,
     /// Set by [`Self::cancel_all`]: jobs cancelled now stay resumable.
     shutting_down: AtomicBool,
+    /// The rankings of the last [`KEPT_RANKINGS`] jobs asked for, the latest last.
+    rankings: Mutex<Vec<(i64, Arc<Mutex<Ranking>>)>>,
 }
 
 impl Jobs {
@@ -405,21 +408,25 @@ impl Drop for FinishNotify {
     }
 }
 
-/// Appends a row to a job; returns its `n`.
+/// Appends a row to a job; returns its `n`, 0 when it could not be recorded.
 pub(crate) fn add_row(db: &StateDb, job: i64, r: &Row) -> i64 {
-    let c = db.conn();
-    let n: i64 = c
-        .query_row("SELECT done FROM jobs WHERE id=?", params![job], |x| {
-            x.get(0)
-        })
-        .unwrap_or(0)
-        + 1;
-    let _ = c.execute(
-        "INSERT OR REPLACE INTO job_rows(job,n,words,label,status,length,wc,lc,ttfb_us,error,exchange,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        params![job, n, r.words, r.label, r.status, r.length, r.wc, r.lc, r.ttfb_us, r.error, r.exchange, r.extra],
-    );
-    let _ = c.execute("UPDATE jobs SET done=?2 WHERE id=?1", params![job, n]);
-    n
+    let add = || -> rusqlite::Result<i64> {
+        let mut c = db.conn();
+        let tx = c.transaction()?;
+        let n = tx
+            .prepare_cached("UPDATE jobs SET done=done+1 WHERE id=? RETURNING done")?
+            .query_row(params![job], |x| x.get(0))?;
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO job_rows(job,n,words,label,status,length,wc,lc,ttfb_us,error,exchange,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        )?
+        .execute(params![job, n, r.words, r.label, r.status, r.length, r.wc, r.lc, r.ttfb_us, r.error, r.exchange, r.extra])?;
+        tx.commit()?;
+        Ok(n)
+    };
+    add().unwrap_or_else(|e| {
+        tracing::warn!("[jobs] failed to record a row of job {job}: {e}");
+        0
+    })
 }
 
 /// Records the requests row `n` of a scan job sent.
@@ -555,102 +562,195 @@ pub(crate) fn list(db: &StateDb, limit: usize) -> Result<Vec<Value>, CallError> 
     rows.collect::<rusqlite::Result<_>>().map_err(db_err)
 }
 
-/// A ranked row.
-#[derive(Debug, Clone)]
+/// A row's number, sort keys and score; [`shown`] reads the row itself.
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Ranked {
     pub n: i64,
-    pub row: Row,
-    pub anomaly: f64,
+    pub status: i64,
+    pub length: i64,
+    pub ttfb_us: i64,
+    pub score: Score,
 }
 
-fn median(mut v: Vec<i64>) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    v.sort_unstable();
-    v[v.len() / 2] as f64
-}
-
-/// Most rows [`ranked`] loads (and scores) of one job.
+/// Most rows of one job that are ranked (and listed).
 pub(crate) const MAX_RANKED: usize = 200_000;
+/// Rows read under one hold of the database.
+const RANK_BATCH: usize = 10_000;
+/// Jobs whose ranking is kept for the next call.
+const KEPT_RANKINGS: usize = 4;
 
-/// All rows of a job with anomaly scores: a status other than the most common one weighs 2,
-/// an error 1, plus relative deviations of length and word count from their medians.
-pub(crate) fn ranked(db: &StateDb, job: i64) -> Result<Vec<Ranked>, CallError> {
+/// The rows of a job read so far, and their scores.
+#[derive(Default)]
+struct Ranking {
+    ranker: Ranker,
+    placed: Vec<Placed>,
+    rows: Arc<Vec<Ranked>>,
+    /// Rows were read since the scores were computed.
+    stale: bool,
+}
+
+impl Ranking {
+    /// Reads the rows added since the last call, and scores all of them when there are some.
+    fn update(&mut self, db: &StateDb, job: i64) -> Result<(), CallError> {
+        while self.placed.len() < MAX_RANKED {
+            let want = RANK_BATCH.min(MAX_RANKED - self.placed.len());
+            if self.read(db, job, want).map_err(db_err)? < want {
+                break;
+            }
+        }
+        if self.stale {
+            let scores = self.ranker.scores();
+            let rows = Arc::make_mut(&mut self.rows);
+            for (row, placed) in rows.iter_mut().zip(&self.placed) {
+                row.score = scores.of(placed);
+            }
+            self.stale = false;
+        }
+        Ok(())
+    }
+
+    /// Reads up to `want` new rows; returns how many there were.
+    fn read(&mut self, db: &StateDb, job: i64, want: usize) -> rusqlite::Result<usize> {
+        let after = self.rows.last().map_or(0, |r| r.n);
+        let c = db.conn();
+        // Only an intruder's requests are alike enough for their times to compare.
+        let mut stmt = c.prepare_cached(
+            "SELECT r.n,r.status,r.length,r.ttfb_us,r.error,r.extra,j.kind IN ('intruder','ws_intruder') FROM job_rows r JOIN jobs j ON j.id=r.job WHERE r.job=? AND r.n>? ORDER BY r.n LIMIT ?",
+        )?;
+        let mut found = stmt.query(params![job, after, want as i64])?;
+        let mut read = 0;
+        while let Some(r) = found.next()? {
+            let row = Ranked {
+                n: r.get(0)?,
+                status: r.get(1)?,
+                length: r.get(2)?,
+                ttfb_us: r.get(3)?,
+                score: Score::default(),
+            };
+            let extra = r.get_ref(5)?.as_str()?;
+            let timed: bool = r.get(6)?;
+            let observation = Observation {
+                status: row.status,
+                length: row.length,
+                time_us: if timed { row.ttfb_us } else { 0 },
+                error: r.get_ref(4)?.as_str()?,
+                // Other kinds of jobs keep other data in `extra`.
+                found: &serde_json::from_str::<Found>(extra).unwrap_or_default(),
+            };
+            self.placed.push(self.ranker.observe(&observation));
+            Arc::make_mut(&mut self.rows).push(row);
+            self.stale = true;
+            read += 1;
+        }
+        Ok(read)
+    }
+}
+
+impl Jobs {
+    /// A job's rows in order, at most [`MAX_RANKED`], with their scores. The ranking is kept:
+    /// a later call reads only the rows added since.
+    pub(crate) fn ranked(&self, db: &StateDb, job: i64) -> Result<Arc<Vec<Ranked>>, CallError> {
+        let ranking = {
+            let mut kept = self.rankings.lock().unwrap_or_else(|e| e.into_inner());
+            let ranking = match kept.iter().position(|(id, _)| *id == job) {
+                Some(at) => kept.remove(at).1,
+                None => {
+                    if kept.len() == KEPT_RANKINGS {
+                        kept.remove(0);
+                    }
+                    Arc::default()
+                }
+            };
+            kept.push((job, Arc::clone(&ranking)));
+            ranking
+        };
+        let mut ranking = ranking.lock().unwrap_or_else(|e| e.into_inner());
+        ranking.update(db, job)?;
+        Ok(Arc::clone(&ranking.rows))
+    }
+}
+
+/// [`Jobs::ranked`] without a daemon.
+#[cfg(test)]
+pub(crate) fn ranked(db: &StateDb, job: i64) -> Result<Arc<Vec<Ranked>>, CallError> {
+    Jobs::default().ranked(db, job)
+}
+
+/// The numbers of a job's rows labelled `label`.
+pub(crate) fn labelled(db: &StateDb, job: i64, label: &str) -> Result<HashSet<i64>, CallError> {
     let c = db.conn();
     let mut stmt = c
-        .prepare("SELECT n,words,label,status,length,wc,lc,ttfb_us,error,exchange,extra FROM job_rows WHERE job=? ORDER BY n LIMIT ?2")
+        .prepare_cached("SELECT n FROM job_rows WHERE job=? AND label=?")
         .map_err(db_err)?;
-    let rows: Vec<(i64, Row)> = stmt
-        .query_map(params![job, MAX_RANKED as i64], |r| {
-            Ok((
-                r.get(0)?,
-                Row {
-                    words: r.get(1)?,
-                    label: r.get(2)?,
-                    status: r.get(3)?,
-                    length: r.get(4)?,
-                    wc: r.get(5)?,
-                    lc: r.get(6)?,
-                    ttfb_us: r.get(7)?,
-                    error: r.get(8)?,
-                    exchange: r.get(9)?,
-                    extra: r.get(10)?,
-                },
-            ))
-        })
-        .map_err(db_err)?
-        .collect::<rusqlite::Result<_>>()
+    let rows = stmt
+        .query_map(params![job, label], |r| r.get(0))
         .map_err(db_err)?;
-    drop(stmt);
-    drop(c);
-    let mut counts: HashMap<i64, usize> = HashMap::new();
-    for (_, r) in &rows {
-        *counts.entry(r.status).or_default() += 1;
-    }
-    let mode = counts
-        .into_iter()
-        .max_by_key(|(s, n)| (*n, -*s))
-        .map_or(0, |(s, _)| s);
-    let ml = median(rows.iter().map(|(_, r)| r.length).collect());
-    let mw = median(rows.iter().map(|(_, r)| r.wc).collect());
-    Ok(rows
-        .into_iter()
-        .map(|(n, row)| {
-            let mut a = 0.0;
-            if row.status != mode {
-                a += 2.0;
-            }
-            if !row.error.is_empty() {
-                a += 1.0;
-            }
-            a += ((row.length as f64 - ml).abs() / ml.max(1.0)).min(5.0);
-            a += ((row.wc as f64 - mw).abs() / mw.max(1.0)).min(5.0);
-            Ranked {
-                n,
-                row,
-                anomaly: (a * 1000.0).round() / 1000.0,
-            }
-        })
-        .collect())
+    rows.collect::<rusqlite::Result<_>>().map_err(db_err)
 }
 
-/// Rows scoring at least this are counted as anomalies in summaries.
-pub(crate) const ANOMALY_AT: f64 = 1.0;
+/// Key of `extra` holding the response's shape for the ranking; not shown.
+const SHAPE: &str = "shape";
 
-pub(crate) fn ranked_json(r: &Ranked) -> Value {
-    let mut v = json!({"n": r.n, "words": r.row.words, "status": r.row.status, "len": r.row.length, "wc": r.row.wc, "lc": r.row.lc, "ms": r.row.ttfb_us / 1000, "anomaly": r.anomaly});
-    if !r.row.label.is_empty() {
-        v["label"] = json!(r.row.label);
+/// `extra` (a JSON object, or empty) with the shape of the row's response.
+pub(crate) fn with_shape(extra: &str, shape: &ResponseShape) -> String {
+    let mut v: serde_json::Map<String, Value> = serde_json::from_str(extra).unwrap_or_default();
+    v.insert(SHAPE.to_owned(), json!(shape));
+    Value::Object(v).to_string()
+}
+
+/// The rows `picked` of a job as `job.rows` shows them, in that order.
+pub(crate) fn shown(db: &StateDb, job: i64, picked: &[Ranked]) -> Result<Vec<Value>, CallError> {
+    let c = db.conn();
+    let mut stmt = c
+        .prepare_cached("SELECT words,label,status,length,wc,lc,ttfb_us,error,exchange,extra FROM job_rows WHERE job=? AND n=?")
+        .map_err(db_err)?;
+    let mut read = |n: i64| {
+        stmt.query_row(params![job, n], |r| {
+            Ok(Row {
+                words: r.get(0)?,
+                label: r.get(1)?,
+                status: r.get(2)?,
+                length: r.get(3)?,
+                wc: r.get(4)?,
+                lc: r.get(5)?,
+                ttfb_us: r.get(6)?,
+                error: r.get(7)?,
+                exchange: r.get(8)?,
+                extra: r.get(9)?,
+            })
+        })
+        .map_err(db_err)
+    };
+    picked
+        .iter()
+        .map(|p| read(p.n).map(|row| ranked_json(p, &row)))
+        .collect()
+}
+
+fn ranked_json(p: &Ranked, row: &Row) -> Value {
+    let mut v = json!({"n": p.n, "words": row.words, "status": row.status, "len": row.length, "wc": row.wc, "lc": row.lc, "ms": row.ttfb_us / 1000, "anomaly": p.score.anomaly});
+    if !p.score.reasons.is_empty() {
+        v["reasons"] = json!(p.score.reasons);
     }
-    if !r.row.error.is_empty() {
-        v["error"] = json!(r.row.error);
+    if !row.label.is_empty() {
+        v["label"] = json!(row.label);
     }
-    if !r.row.exchange.is_empty() {
-        v["x"] = json!(r.row.exchange);
+    if !row.error.is_empty() {
+        v["error"] = json!(row.error);
     }
-    if !r.row.extra.is_empty() {
-        v["extra"] = serde_json::from_str(&r.row.extra).unwrap_or(json!(r.row.extra));
+    if !row.exchange.is_empty() {
+        v["x"] = json!(row.exchange);
+    }
+    match serde_json::from_str::<Value>(&row.extra) {
+        Ok(Value::Object(mut extra)) => {
+            let shaped = extra.remove(SHAPE).is_some();
+            if !(shaped && extra.is_empty()) {
+                v["extra"] = Value::Object(extra);
+            }
+        }
+        Ok(extra) => v["extra"] = extra,
+        Err(_) if row.extra.is_empty() => {}
+        Err(_) => v["extra"] = json!(row.extra),
     }
     v
 }
@@ -681,6 +781,8 @@ pub(crate) fn args(db: &StateDb, id: i64) -> Result<Option<Value>, CallError> {
 
 #[cfg(test)]
 mod tests {
+    use kage_intruder::rank::ANOMALY_AT;
+
     use super::*;
 
     fn db(name: &str) -> StateDb {
@@ -695,6 +797,120 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .to_owned()
+    }
+
+    /// `rows` rows answered alike, the one numbered `odd` with another body.
+    fn add_rows(db: &StateDb, job: i64, rows: std::ops::RangeInclusive<i64>, odd: i64) {
+        for i in rows {
+            let word = if i == odd { "welcome" } else { "refused" };
+            let payloads = [format!("user{i}")];
+            let shape = ResponseShape::of_text(&format!("{word} user{i}"), &payloads);
+            let row = Row {
+                words: payloads[0].clone(),
+                label: (i % 2).to_string(),
+                status: 200,
+                length: 100,
+                ttfb_us: 20_000,
+                extra: with_shape("", &shape),
+                ..Row::default()
+            };
+            assert_eq!(add_row(db, job, &row), i);
+        }
+    }
+
+    #[test]
+    fn rankings_follow_new_rows_and_are_kept_until_then() {
+        let db = db("ranking");
+        let jobs = Jobs::default();
+        let (id, _) = jobs
+            .create(&db, "intruder", "s", "", 10, &json!({}), "default")
+            .expect("create");
+        assert_eq!(jobs.ranked(&db, id).expect("no rows").len(), 0);
+        add_rows(&db, id, 1..=300, 200);
+        assert_eq!(done_count(&db, id), 300);
+        let outliers = |rows: &[Ranked]| -> Vec<i64> {
+            let odd = rows.iter().filter(|r| r.score.anomaly >= ANOMALY_AT);
+            odd.map(|r| r.n).collect()
+        };
+        let first = jobs.ranked(&db, id).expect("ranked");
+        assert_eq!(outliers(&first), [200]);
+        let again = jobs.ranked(&db, id).expect("again");
+        assert!(Arc::ptr_eq(&first, &again), "nothing changed: not rescored");
+
+        add_rows(&db, id, 301..=400, 350);
+        let more = jobs.ranked(&db, id).expect("more");
+        assert_eq!(more.len(), 400);
+        assert_eq!(outliers(&more), [200, 350]);
+        assert_eq!(first.len(), 300, "a caller keeps what it got");
+        let fresh = ranked(&db, id).expect("fresh");
+        let scores = |rows: &[Ranked]| -> Vec<Score> { rows.iter().map(|r| r.score).collect() };
+        assert_eq!(scores(&more), scores(&fresh), "read in steps or at once");
+
+        assert_eq!(labelled(&db, id, "1").expect("labelled").len(), 200);
+        let row = &shown(&db, id, &more[199..200]).expect("shown")[0];
+        assert_eq!((&row["n"], &row["words"]), (&json!(200), &json!("user200")));
+        assert_eq!(row["reasons"], json!(["shape", "reflected"]));
+        assert!(row.get("extra").is_none(), "the shape is not shown: {row}");
+    }
+
+    #[test]
+    fn a_row_and_its_count_are_recorded_together() {
+        let db = db("add-row");
+        let jobs = Jobs::default();
+        let (id, _) = jobs
+            .create(&db, "intruder", "s", "", 10, &json!({}), "default")
+            .expect("create");
+        assert_eq!(add_row(&db, id, &Row::default()), 1);
+        // The second row cannot be written: its number is not taken either.
+        db.conn()
+            .execute_batch("CREATE TRIGGER no_rows BEFORE INSERT ON job_rows BEGIN SELECT RAISE(ABORT, 'no'); END")
+            .expect("trigger");
+        assert_eq!(add_row(&db, id, &Row::default()), 0);
+        assert_eq!(done_count(&db, id), 1);
+        db.conn()
+            .execute_batch("DROP TRIGGER no_rows")
+            .expect("drop");
+        assert_eq!(add_row(&db, id, &Row::default()), 2);
+        assert_eq!(add_row(&db, id + 1, &Row::default()), 0, "no such job");
+    }
+
+    #[test]
+    fn rows_without_a_shape_rank_by_status_error_and_length() {
+        let db = db("shapeless");
+        let jobs = Jobs::default();
+        let (id, _) = jobs
+            .create(&db, "crawl", "s", "", 10, &json!({}), "default")
+            .expect("create");
+        for i in 1..=100 {
+            let row = Row {
+                status: if i == 40 { 500 } else { 200 },
+                length: if i == 60 { 90_000 } else { 1000 + i },
+                error: if i == 80 {
+                    "timeout".to_owned()
+                } else {
+                    String::new()
+                },
+                // A page's own time is no deviation.
+                ttfb_us: if i == 20 { 9_000_000 } else { 30_000 },
+                extra: r#"{"links":2}"#.to_owned(),
+                ..Row::default()
+            };
+            add_row(&db, id, &row);
+        }
+        let rows = jobs.ranked(&db, id).expect("ranked");
+        let odd = rows.iter().filter(|r| r.score.anomaly >= ANOMALY_AT);
+        let odd: Vec<Ranked> = odd.copied().collect();
+        let shown = shown(&db, id, &odd).expect("shown");
+        let got: Vec<_> = shown.iter().map(|r| (&r["n"], &r["reasons"])).collect();
+        assert_eq!(
+            got,
+            [
+                (&json!(40), &json!(["status", "shape"])),
+                (&json!(60), &json!(["shape"])),
+                (&json!(80), &json!(["error"])),
+            ]
+        );
+        assert_eq!(shown[0]["extra"], json!({"links": 2}));
     }
 
     #[test]

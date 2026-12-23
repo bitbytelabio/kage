@@ -597,6 +597,10 @@ impl Kage for Service {
             BodySide::parse(&r.part)
                 .ok_or_else(|| call_status(CallError::usage("part must be req or resp")))?
         };
+        let version = h.version.as_deref().unwrap_or_default();
+        let version = kage_proxy::Version::parse(version).ok_or_else(|| {
+            call_status(CallError::usage("version must be wire, original or edited"))
+        })?;
         let (raw_offset, raw_len) = match (r.offset, r.len, h.range) {
             (0, 0, Some(range)) => range,
             (o, l, _) => (o, l),
@@ -610,7 +614,7 @@ impl Kage for Service {
         let d = Arc::clone(&self.d);
         let id = h.id.clone();
         let (tx, rx) = mpsc::channel::<Result<Chunk, Status>>(8);
-        if r.want_ref && !guard {
+        if r.want_ref && !guard && version == kage_proxy::Version::Wire {
             let loc = d
                 .traffic
                 .blob_location(&id, side)
@@ -657,7 +661,7 @@ impl Kage for Service {
                     };
                     let check = d
                         .traffic
-                        .body_reader(&id, side, true)
+                        .body_reader_at(&id, side, version, true)
                         .map_err(|e| call_status(crate::util::proxy_err(e)));
                     match check {
                         Err(e) => {
@@ -709,7 +713,7 @@ impl Kage for Service {
                     }
                 }
             }
-            let (reader, meta) = match d.traffic.body_reader(&id, side, r.decoded) {
+            let (reader, meta) = match d.traffic.body_reader_at(&id, side, version, r.decoded) {
                 Ok(x) => x,
                 Err(e) => {
                     let _ = tx.blocking_send(Err(call_status(crate::util::proxy_err(e))));

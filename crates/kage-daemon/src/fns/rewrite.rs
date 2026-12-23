@@ -228,7 +228,8 @@ fn recorded_ws_message(
     let h = Handle::id_of(from, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
     let m =
         cx.d.traffic
-            .stream_message(&h.id, seq)
+            // As its sender sent it: what the rule or hook saw.
+            .stream_message_at(&h.id, seq, kage_proxy::Version::Original)
             .map_err(proxy_err)?
             .ok_or_else(|| CallError::not_found(format!("no message {seq}")))?;
     let binary = m.encoding == "base64";
@@ -548,7 +549,12 @@ fn input_of(
     reveal: bool,
 ) -> Result<(kage_rewrite::Request, kage_rewrite::Response), CallError> {
     let h = Handle::id_of(raw, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
-    let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
+    // As the client sent the request and the server the response: what rules and hooks saw.
+    let version = kage_proxy::Version::Original;
+    let parts =
+        cx.d.traffic
+            .exchange_parts_at(&h.id, version)
+            .map_err(proxy_err)?;
     let redact = !reveal && (!cx.exec || cx.s.reveal_never());
     let mask_pairs = (redact && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
     let mask_str = |s: String| -> String {
@@ -573,7 +579,11 @@ fn input_of(
         m
     };
     let body = |side| -> Result<Vec<u8>, CallError> {
-        match cx.d.traffic.read_body(&h.id, side, false, 0, REWRITE_BODY) {
+        match cx
+            .d
+            .traffic
+            .read_body_at(&h.id, side, version, false, 0, REWRITE_BODY)
+        {
             Ok(b) if (b.data.len() as u64) < b.total => Err(CallError::usage(
                 "rewrite.test: body over 4 MiB; test against a smaller exchange",
             )),
@@ -582,7 +592,9 @@ fn input_of(
                     return Ok(b.data);
                 };
                 // A value inside a Content-Encoding cannot be masked in the bytes a hook sees.
-                if let Ok(d) = cx.d.traffic.read_body(&h.id, side, true, 0, REWRITE_BODY)
+                if let Ok(d) =
+                    cx.d.traffic
+                        .read_body_at(&h.id, side, version, true, 0, REWRITE_BODY)
                     && d.decoded
                     && crate::daemon::mask_bytes(&d.data, pairs) != d.data
                 {
@@ -1007,7 +1019,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         "phase": PHASE_WS_MESSAGE,
                         "changed": r.is_some(),
                         "direction": if from_client { "c2s" } else { "s2c" },
-                        "message": clip(WS_TEXT, r.as_deref().unwrap_or(&body)),
+                        "message": clip(WS_TEXT, r.as_ref().map_or(&body[..], |r| &r.body)),
                         "trace": [],
                     }));
                 }
@@ -1023,7 +1035,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("rewrite.trace", Effect::Reads)
-            .doc("The rewrite trace of an exchange: every rule and hook line in order (applied, skipped with a reason, or error), with clipped new values.")
+            .doc("The rewrite trace of an exchange: every line of a rule, a hook, Intercept (edit or drop, naming the field) or a request guard, in order (applied, skipped with a reason, or error), with the clipped new values of rules and hooks.")
             .arg("id", "string", "exchange id or handle")
             .returns("map"),
         |cx: Cx, v| async move {

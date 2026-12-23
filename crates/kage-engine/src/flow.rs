@@ -1,11 +1,12 @@
 //! Proxy flow, HTTP headers, WebSocket and SSE data structures.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-use http::Uri;
+use http::{HeaderMap, Uri};
 use kage_http::canonical_key;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -242,14 +243,55 @@ impl FlowResponse {
     }
 }
 
+/// The head of a request as handed to the upstream transport: after addons, the breakpoint and
+/// the proxy's own framing (hop-by-hop headers dropped, `Content-Length` recomputed).
+#[derive(Debug, Clone)]
+pub struct UpstreamHead {
+    pub version: http::Version,
+    /// HTTP/2 and HTTP/3: the `:authority` sent.
+    pub authority: Option<http::uri::Authority>,
+    /// The header fields; their values share the storage of the request sent.
+    pub headers: HeaderMap,
+}
+
+/// The head of a response as the server sent it, before the breakpoint and addons.
+#[derive(Debug, Clone)]
+pub struct ReceivedHead {
+    pub status: u16,
+    /// The header fields; their values share the storage of the response received.
+    pub headers: HeaderMap,
+    /// The address it came from (an upstream proxy's when there is one); `None` when unknown.
+    pub peer: Option<SocketAddr>,
+}
+
+/// Who changed or dropped a WebSocket message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageEditor {
+    /// What kind of thing did it, in the embedder's terms (`intercept`, `rule`, `hook`).
+    pub kind: &'static str,
+    /// Its id; 0 without one.
+    pub id: i64,
+    pub name: String,
+    /// What it wrote is secret: the changed message may be forwarded, not stored.
+    pub sensitive: bool,
+    /// The secrets it is known to write.
+    pub secrets: Vec<String>,
+}
+
 /// One captured WebSocket message (`1` = text, `2` = binary).
 #[derive(Debug, Clone)]
 pub struct WebSocketMessage {
     pub msg_type: i32,
+    /// The message as forwarded; as received when it was dropped.
     pub content: Vec<u8>,
+    /// The message as its sender sent it, when it was changed on the way.
+    pub original: Option<Vec<u8>>,
+    /// Who changed or dropped it, in order.
+    pub edited_by: Vec<MessageEditor>,
     pub from_client: bool,
     pub timestamp: SystemTime,
-    /// Set by an addon in `websocket_message`: the message is not forwarded.
+    /// The message is not forwarded: the breakpoint dropped it, or an addon in
+    /// `websocket_message`.
     pub dropped: bool,
     /// Injected by an operator through [`WebSocketData::inject`], not relayed from a peer.
     pub injected: bool,
@@ -342,15 +384,21 @@ impl WebSocketData {
     }
 
     fn push(&self, msg_type: i32, content: Vec<u8>, from_client: bool, injected: bool) -> usize {
-        let msg_bytes = content.len();
-        let msg = WebSocketMessage {
+        self.log(WebSocketMessage {
             msg_type,
             content,
+            original: None,
+            edited_by: Vec::new(),
             from_client,
             timestamp: SystemTime::now(),
             dropped: false,
             injected,
-        };
+        })
+    }
+
+    /// Logs `msg`; its logical index.
+    pub fn log(&self, msg: WebSocketMessage) -> usize {
+        let msg_bytes = msg.content.len();
         let mut guard = self.messages.lock().unwrap_or_else(|e| e.into_inner());
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         guard.push(msg);
@@ -488,6 +536,12 @@ pub struct Flow {
     pub conn_context: Arc<ConnContext>,
     pub request: FlowRequest,
     pub response: Option<FlowResponse>,
+    /// What went to the server; `None` until it is sent (and without addons, which record it).
+    pub upstream: Option<UpstreamHead>,
+    /// What the server answered; `None` until then (and without addons).
+    pub received: Option<ReceivedHead>,
+    /// State the embedder's addons and breakpoint keep with the flow.
+    pub ext: http::Extensions,
     pub websocket: Option<Arc<WebSocketData>>,
     pub sse: Option<Arc<SseData>>,
     pub stream: bool,
@@ -504,6 +558,9 @@ impl Flow {
             conn_context,
             request,
             response: None,
+            upstream: None,
+            received: None,
+            ext: http::Extensions::new(),
             websocket: None,
             sse: None,
             stream: false,

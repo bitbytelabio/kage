@@ -359,7 +359,7 @@ fn raw_replay_records_malformed_response_heads() {
     let parts = tr.exchange_parts(&id).unwrap();
     assert_eq!(parts.meta.status, 0);
     assert!(
-        parts.resp_head.contains("bad header: 1"),
+        parts.resp_head.contains("Bad Header: 1"),
         "{}",
         parts.resp_head
     );

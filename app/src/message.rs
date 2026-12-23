@@ -21,11 +21,13 @@ use gpui::{
     component::{
         ActiveTheme, Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
+        diff::{Diff as DiffElement, DiffFile, DiffInlineUnit, DiffState},
         h_flex, h_resizable,
         input::{
             Editor, EditorState, InlayHintProvider, InputEvent, InputState, Rope, RopeExt,
             default_context_menu,
         },
+        menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
         native_menu::NativeMenu,
         resizable_panel,
         tooltip::Tooltip,
@@ -34,6 +36,7 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_diff::text::{Unit, text_diff};
 use kage_http::msg::{self, Snippet};
 use kage_view::{
     bytes::{hex_pairs, hexdump, parse_hex_pairs, visible_controls},
@@ -45,13 +48,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
+    actions::{SendToIntruder, SendToRepeater},
     api_client::Edited,
+    comparer::{diff_controls, patch},
     find::{FindBar, FindClosed},
     highlight,
     history::table::SendFn,
     live,
     preferences::Tool,
     shared::{self, Debounce, Handoff, Shared, ToolEvent},
+    versions::{Edits, MessageEdits, Shown, exchange_at, plain_id, shown_version},
+    websocket::WsMsg,
     widgets,
 };
 
@@ -72,6 +79,7 @@ gpui::actions!(
         CopyAsCurl,
         CopyAsPython,
         CopyAsRaw,
+        CopyUrl,
         InsertOast,
         InsertSecret,
         InsertAccount,
@@ -80,7 +88,7 @@ gpui::actions!(
     ]
 );
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Part {
     Req,
     Resp,
@@ -378,6 +386,8 @@ pub(super) struct Message {
     pub non_utf8: bool,
     pub truncated: bool,
     pub body_total: u64,
+    /// The request's URL (`part=req`).
+    pub url: String,
 }
 
 /// Most body bytes the Hex view reads and shows.
@@ -394,6 +404,12 @@ const PROTO_MAX: u64 = 4 * 1024 * 1024;
 
 /// Most body bytes handed raw to Decoder or Comparer.
 const HANDOFF_MAX: u64 = 4 * 1024 * 1024;
+
+/// Most bytes of a binary body the Diff view compares, as a hex dump.
+const DIFF_HEX_MAX: u64 = 64 * 1024;
+/// The unchanged lines around a change and the most hunks the Diff view shows.
+const DIFF_CONTEXT: usize = 100;
+const DIFF_HUNKS: usize = 200;
 
 /// Most selection bytes the Inspector decodes.
 const SELECTION_MAX: usize = 64 * 1024;
@@ -483,13 +499,21 @@ pub(super) struct MessageView {
     preview: Option<Entity<EditorState>>,
     msg: Option<Arc<Message>>,
     exchange: Option<String>,
+    /// The recorded WebSocket message shown: its socket's exchange and number.
+    frame_of: Option<(String, i64)>,
+    /// Who changed or dropped the loaded message; `None`: nobody.
+    edits: Option<MessageEdits>,
+    /// The version of an edited message on screen.
+    shown: Shown,
+    /// The Diff version, once compared.
+    diff: Option<DiffPane>,
     load: Option<Task<()>>,
     /// Builds the shown text off the UI thread.
     render: Option<Task<()>>,
     status: Option<String>,
     language: &'static str,
     send: Option<SendFn>,
-    /// The loaded exchange's URL (read-only views).
+    /// The URL of the loaded request, in the version shown (read-only views).
     url: Option<String>,
     /// `scheme://host:port` the edited request goes to (editable views).
     origin: Option<String>,
@@ -537,6 +561,120 @@ pub(super) struct MessageView {
     /// The decoded selection as edited for Re-encode & apply (editable views).
     sel_edit: Option<Entity<InputState>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The Diff version on screen.
+struct DiffPane {
+    state: Entity<DiffState>,
+    equal: bool,
+    /// Only the start of the bodies was compared.
+    partial: bool,
+}
+
+/// The original of a message against the edited one.
+struct Compared {
+    files: Vec<DiffFile>,
+    equal: bool,
+    partial: bool,
+}
+
+/// One version of a message as the Diff view compares it.
+struct DiffInput {
+    msg: Arc<Message>,
+    /// A frame's bytes, or those of a binary body.
+    bytes: Option<Vec<u8>>,
+}
+
+impl DiffInput {
+    /// The compared text, as `mode` shows it; with `hex` the body as a hex dump, for a binary
+    /// body is only named elsewhere.
+    fn text(&self, frame: bool, hex: bool, mode: Mode, opts: ViewOpts) -> String {
+        match &self.bytes {
+            Some(bytes) if frame => {
+                let mode = if hex { Mode::Hex } else { mode };
+                frame_text(&self.msg, bytes, mode, opts).0
+            }
+            Some(bytes) if mode == Mode::Hex => {
+                hex_text(&self.msg.head, bytes, self.msg.body_total, opts)
+            }
+            Some(bytes) => format!(
+                "{}\n\n{}",
+                head_text(&self.msg.head),
+                frame_text(&self.msg, bytes, Mode::Hex, opts).0
+            ),
+            None => view_text(&self.msg, mode, opts).0,
+        }
+    }
+
+    /// Whether [`Self::text`] leaves out the end of the body.
+    fn partial(&self, frame: bool) -> bool {
+        let max = match &self.bytes {
+            Some(bytes) if !frame => bytes.len() as u64,
+            _ => VIEW_MAX as u64,
+        };
+        self.msg.truncated || self.msg.body_total > max
+    }
+}
+
+/// Compares the `original` of a message with the `edited` one, line by line.
+fn compare(
+    original: &DiffInput,
+    edited: &DiffInput,
+    frame: bool,
+    mode: Mode,
+    opts: ViewOpts,
+) -> Result<Compared, String> {
+    let hex = original.msg.binary || edited.msg.binary;
+    // A last line without a line end would be marked as such on both sides.
+    let text = |side: &DiffInput| side.text(frame, hex, mode, opts) + "\n";
+    let diff = text_diff(
+        &text(original),
+        &text(edited),
+        Unit::Line,
+        DIFF_CONTEXT,
+        DIFF_HUNKS,
+    );
+    Ok(Compared {
+        files: patch(&diff.hunks)?,
+        equal: diff.equal,
+        partial: diff.truncated || original.partial(frame) || edited.partial(frame),
+    })
+}
+
+/// A recorded WebSocket message as a message without a head, and its bytes.
+fn frame_message(m: &WsMsg) -> (Message, Vec<u8>) {
+    let (body, binary, bytes) = if m.base64 {
+        let bytes = STANDARD.decode(m.data.trim()).unwrap_or_default();
+        match String::from_utf8(bytes) {
+            // A binary frame that is text reads as text; Hex shows its bytes either way.
+            Ok(text) => {
+                let bytes = text.as_bytes().to_vec();
+                (text, false, bytes)
+            }
+            Err(e) => (m.data.clone(), true, e.into_bytes()),
+        }
+    } else {
+        (m.data.clone(), false, m.data.as_bytes().to_vec())
+    };
+    let msg = Message {
+        body,
+        binary,
+        truncated: m.truncated,
+        body_total: u64::try_from(m.size).unwrap_or(0),
+        ..Message::default()
+    };
+    (msg, bytes)
+}
+
+/// `history.message` of side `part` of exchange `id` in `version`.
+async fn read_message(
+    mut api: live::Api,
+    id: String,
+    part: Part,
+    version: Option<&'static str>,
+) -> Result<Message, String> {
+    let args = json!({"id": exchange_at(&id, version), "part": part.as_str()});
+    live::call(&mut api, true, "history.message", args).await
 }
 
 fn head_text(head: &str) -> String {
@@ -766,6 +904,10 @@ impl MessageView {
             preview: None,
             msg: None,
             exchange: None,
+            frame_of: None,
+            edits: None,
+            shown: Shown::default(),
+            diff: None,
             load: None,
             render: None,
             status: None,
@@ -808,11 +950,6 @@ impl MessageView {
     /// Where "Send to …" and "Export host as HAR…" go.
     pub(super) fn set_sender(&mut self, send: SendFn) {
         self.send = Some(send);
-    }
-
-    /// The URL of the loaded exchange (read-only views), for Send to.
-    pub(super) fn set_url(&mut self, url: Option<String>) {
-        self.url = url;
     }
 
     /// `scheme://host:port` the edited request goes to (Send to, Copy as).
@@ -888,56 +1025,122 @@ impl MessageView {
         self.frame_binary = on;
     }
 
-    /// Shows one recorded WebSocket frame (read-only views): `data` is its text, or base64
-    /// with `base64`; `size` its whole length.
+    /// Shows recorded message `m` of WebSocket exchange `socket` (read-only frame views), an
+    /// edited one as edited; what `m` does not hold is read from kaged.
     pub(super) fn show_frame(
         &mut self,
-        data: &str,
-        base64: bool,
-        size: u64,
-        truncated: bool,
+        socket: &str,
+        m: &WsMsg,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.load = None;
-        self.render = None;
-        self.action = None;
-        self.exchange = None;
-        self.url = None;
-        self.status = None;
-        self.full = false;
-        self.cut = false;
-        self.loading_full = false;
-        self.full_task = None;
-        self.facts_task = None;
-        self.row_edit = None;
-        self.forget_selection();
-        let (body, binary, bytes) = if base64 {
-            let bytes = STANDARD.decode(data.trim()).unwrap_or_default();
-            match String::from_utf8(bytes) {
-                // A binary frame that is text reads as text; Hex shows its bytes either way.
-                Ok(text) => {
-                    let bytes = text.as_bytes().to_vec();
-                    (text, false, bytes)
-                }
-                Err(e) => (data.to_owned(), true, e.into_bytes()),
-            }
-        } else {
-            (data.to_owned(), false, data.as_bytes().to_vec())
-        };
+        self.unload();
+        self.part = m.part();
+        self.edits = MessageEdits::of_frame(m);
+        self.frame_of = Some((socket.to_owned(), m.seq));
+        let version = self.version();
+        if version.is_none() {
+            self.put_frame(m, window, cx);
+        }
+        if version.is_some() || m.clipped {
+            self.fetch(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn put_frame(&mut self, m: &WsMsg, window: &mut Window, cx: &mut Context<Self>) {
+        let (msg, bytes) = frame_message(m);
         self.frame_bytes = Some(Arc::new(bytes));
-        self.msg = Some(Arc::new(Message {
-            body,
-            binary,
-            truncated,
-            body_total: size,
-            ..Message::default()
-        }));
+        self.put_message(msg, window, cx);
+    }
+
+    /// The loaded message arrived.
+    fn put_message(&mut self, msg: Message, window: &mut Window, cx: &mut Context<Self>) {
+        self.url = (!msg.url.is_empty()).then(|| msg.url.clone());
+        self.msg = Some(Arc::new(msg));
         if !self.leave_render(window, cx) {
             self.render_text(window, cx);
         }
         self.refresh_facts(window, cx);
         cx.notify();
+    }
+
+    /// Reads the loaded exchange side or WebSocket message again, in the version on screen.
+    fn fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (part, version) = (self.part, self.version());
+        self.status = Some("Loading…".into());
+        if let Some((socket, seq)) = self.frame_of.clone() {
+            let id = exchange_at(&socket, version);
+            self.load = Some(shared::request(
+                window,
+                cx,
+                false,
+                "ws.message",
+                json!({"id": id, "seq": seq}),
+                |view: &mut Self, result: Result<WsMsg, String>, window, cx| {
+                    view.status = None;
+                    match result {
+                        Ok(m) => view.put_frame(&m, window, cx),
+                        Err(e) => view.load_failed(e, window, cx),
+                    }
+                },
+            ));
+        } else if let Some(id) = self.exchange.clone() {
+            self.load = Some(shared::spawn(
+                window,
+                cx,
+                move |api| read_message(api, id, part, version),
+                |view: &mut Self, result, window, cx| {
+                    view.status = None;
+                    match result {
+                        Ok(msg) => view.put_message(msg, window, cx),
+                        Err(e) => view.load_failed(e, window, cx),
+                    }
+                },
+            ));
+        }
+        cx.notify();
+    }
+
+    /// Shows version `shown` of the loaded message.
+    fn show_version(&mut self, shown: Shown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        let (exchange, frame_of, edits) = (
+            self.exchange.take(),
+            self.frame_of.take(),
+            self.edits.take(),
+        );
+        self.unload();
+        (self.exchange, self.frame_of, self.edits) = (exchange, frame_of, edits);
+        self.shown = shown;
+        if shown == Shown::Diff {
+            if let Some(find) = self.find.take() {
+                find.update(cx, |f, cx| f.close(cx));
+            }
+            if self.mode == Mode::Render {
+                self.set_mode(Mode::Pretty, window, cx);
+            }
+        }
+        self.fetch(window, cx);
+    }
+
+    /// The `version` kaged reads for what is on screen; `None`: its default.
+    fn version(&self) -> Option<&'static str> {
+        shown_version(self.part, self.shown, self.edits.as_ref())
+    }
+
+    /// The loaded exchange in the version on screen, as kaged and the other tools take it.
+    fn shown_id(&self) -> Option<String> {
+        self.exchange
+            .as_deref()
+            .map(|id| exchange_at(id, self.version()))
+    }
+
+    /// The Diff version is on screen.
+    fn diffing(&self) -> bool {
+        self.shown == Shown::Diff
     }
 
     /// Which side of an exchange this view shows from now on (its menus follow it).
@@ -975,70 +1178,81 @@ impl MessageView {
         }
     }
 
-    /// Shows one side of exchange `id`, or nothing.
-    pub(super) fn load(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.msg = None;
-        self.exchange = id.clone();
-        self.status = None;
+    /// Forgets the loaded message and every call about it.
+    fn unload(&mut self) {
+        self.load = None;
         self.render = None;
+        self.msg = None;
+        self.exchange = None;
+        self.frame_of = None;
+        self.edits = None;
+        self.shown = Shown::default();
+        self.diff = None;
+        self.url = None;
+        self.status = None;
         self.action = None;
         self.full = false;
         self.cut = false;
         self.loading_full = false;
         self.full_task = None;
-        self.facts = None;
         self.facts_task = None;
         self.row_edit = None;
         self.forget_selection();
-        self.url = None;
+    }
+
+    /// Shows one side of exchange `id` (an edited one as edited), or nothing.
+    pub(super) fn load(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.unload();
+        self.facts = None;
+        self.exchange.clone_from(&id);
         let Some(id) = id else {
-            self.load = None;
             self.leave_render(window, cx);
             self.set_editor(String::new(), window, cx);
             return;
         };
         self.status = Some("Loading…".into());
-        let part = self.part.as_str();
-        self.load = Some(shared::request(
+        let part = self.part;
+        self.load = Some(shared::spawn(
             window,
             cx,
-            false,
-            "history.message",
-            json!({"id": id, "part": part}),
-            |view: &mut Self, result: Result<Message, String>, window, cx| {
+            move |api| async move {
+                let mut edits_api = api.clone();
+                let args = json!({"id": id});
+                // An unedited side reads the same in every version.
+                let version = Shown::default().version(part);
+                tokio::try_join!(
+                    live::call::<Edits>(&mut edits_api, true, "history.edits", args),
+                    read_message(api, id, part, version),
+                )
+            },
+            move |view: &mut Self, result: Result<(Edits, Message), String>, window, cx| {
                 view.status = None;
                 match result {
-                    Ok(msg) => {
-                        view.msg = Some(Arc::new(msg));
-                        if !view.leave_render(window, cx) {
-                            view.render_text(window, cx);
-                        }
-                        view.refresh_facts(window, cx);
+                    Ok((edits, msg)) => {
+                        view.edits = edits.into_side(part);
+                        view.put_message(msg, window, cx);
                     }
-                    Err(e) => {
-                        view.leave_render(window, cx);
-                        view.status = Some(e);
-                    }
+                    Err(e) => view.load_failed(e, window, cx),
                 }
             },
         ));
         cx.notify();
     }
 
+    /// The message could not be read: the text of the one shown before goes, but the start of
+    /// a long WebSocket message stays.
+    fn load_failed(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.msg.is_none() {
+            self.facts = None;
+            self.leave_render(window, cx);
+            self.set_editor(String::new(), window, cx);
+        }
+        self.status = Some(error);
+    }
+
     /// Replaces the text (editable use); forgets any loaded exchange.
     pub(super) fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.load = None;
-        self.render = None;
-        self.msg = None;
-        self.exchange = None;
-        self.status = None;
-        self.full = false;
-        self.cut = false;
-        self.loading_full = false;
-        self.full_task = None;
-        self.facts_task = None;
-        self.row_edit = None;
-        self.forget_selection();
+        self.unload();
         self.set_editor(text.to_owned(), window, cx);
         if self.editable {
             self.text_changed(window, cx);
@@ -1130,7 +1344,7 @@ impl MessageView {
     /// The modes the header offers: Render only for an HTML page.
     fn modes(&self, cx: &App) -> Vec<Mode> {
         let mut modes = MODES.to_vec();
-        if !self.frame && self.is_html(cx) {
+        if !self.frame && !self.diffing() && self.is_html(cx) {
             modes.push(Mode::Render);
         }
         modes
@@ -1584,6 +1798,9 @@ impl MessageView {
         if self.editable {
             return self.render_preview(window, cx);
         }
+        if self.diffing() {
+            return self.render_diff(window, cx);
+        }
         let Some(msg) = self.msg.clone() else { return };
         let mode = self.mode;
         let opts = ViewOpts {
@@ -1591,8 +1808,10 @@ impl MessageView {
             full: self.full,
         };
         let content_type = content_type_of(&msg.headers).to_owned();
-        if mode == Mode::Hex && msg.binary && self.exchange.is_some() {
-            let id = self.exchange.clone().unwrap_or_default();
+        if mode == Mode::Hex
+            && msg.binary
+            && let Some(id) = self.shown_id()
+        {
             let part = self.part.as_str();
             self.status = Some("Loading…".into());
             self.render = Some(shared::spawn(
@@ -1616,7 +1835,7 @@ impl MessageView {
             return;
         }
         if mode == Mode::Pretty
-            && let Some(id) = self.exchange.clone()
+            && let Some(id) = self.shown_id()
             && is_protobuf(&content_type)
         {
             let part = self.part.as_str();
@@ -1697,6 +1916,88 @@ impl MessageView {
                 view.set_editor(text, window, cx)
             });
         }));
+    }
+
+    /// Compares both versions of the loaded message off the UI thread, then shows the diff.
+    fn render_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(loaded) = self.msg.clone() else {
+            return;
+        };
+        let (part, mode) = (self.part, self.mode);
+        let apart = Shown::apart_version(part);
+        let opts = ViewOpts {
+            invisibles: self.invisibles,
+            full: false,
+        };
+        let frame_bytes = self.frame_bytes.clone();
+        let (exchange, frame_of) = (self.exchange.clone(), self.frame_of.clone());
+        self.status = Some("Loading…".into());
+        self.render = Some(shared::spawn(
+            window,
+            cx,
+            move |mut api| async move {
+                let frame = frame_of.is_some();
+                let (loaded, other) = if let Some((socket, seq)) = frame_of {
+                    let args = json!({"id": exchange_at(&socket, Some(apart)), "seq": seq});
+                    let m: WsMsg = live::call(&mut api, true, "ws.message", args).await?;
+                    let (other, bytes) = frame_message(&m);
+                    let loaded = DiffInput {
+                        msg: loaded,
+                        bytes: frame_bytes.map(|b| b.to_vec()),
+                    };
+                    let other = DiffInput {
+                        msg: Arc::new(other),
+                        bytes: Some(bytes),
+                    };
+                    (loaded, other)
+                } else {
+                    let id = exchange.unwrap_or_default();
+                    let other = read_message(api.clone(), id.clone(), part, Some(apart)).await?;
+                    let hex = loaded.binary || other.binary;
+                    let side = async |msg: Arc<Message>, version| {
+                        let bytes = if hex {
+                            let id = exchange_at(&id, version);
+                            let body =
+                                shared::read_blob(api.clone(), id, part.as_str(), DIFF_HEX_MAX);
+                            Some(body.await?)
+                        } else {
+                            None
+                        };
+                        Ok::<_, String>(DiffInput { msg, bytes })
+                    };
+                    (
+                        side(loaded, None).await?,
+                        side(Arc::new(other), Some(apart)).await?,
+                    )
+                };
+                tokio::task::spawn_blocking(move || match part {
+                    Part::Req => compare(&other, &loaded, frame, mode, opts),
+                    Part::Resp => compare(&loaded, &other, frame, mode, opts),
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            },
+            |view: &mut Self, result: Result<Compared, String>, _, cx| {
+                view.status = None;
+                match result {
+                    Ok(c) => {
+                        let state = match view.diff.take() {
+                            Some(pane) => pane.state,
+                            None => cx.new(|cx| {
+                                DiffState::new([], cx).with_inline_unit(Some(DiffInlineUnit::Word))
+                            }),
+                        };
+                        state.update(cx, |d, cx| d.set_files(c.files, cx));
+                        view.diff = Some(DiffPane {
+                            state,
+                            equal: c.equal,
+                            partial: c.partial,
+                        });
+                    }
+                    Err(e) => view.status = Some(e),
+                }
+            },
+        ));
     }
 
     /// Pretty or Hex of the edited text, in the preview editor.
@@ -1815,6 +2116,10 @@ impl MessageView {
     }
 
     fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Find searches the editor, which the diff replaces.
+        if self.diffing() {
+            return;
+        }
         let target = self.shown_editor().clone();
         let editing = self.editing();
         let find = match &self.find {
@@ -2089,39 +2394,26 @@ impl MessageView {
             }
             return;
         }
-        let Some(id) = self.exchange.clone() else {
-            return;
-        };
-        if let Some(url) = self.url.clone() {
-            self.emit(
+        match (self.shown_id(), self.url.clone()) {
+            (Some(id), Some(url)) => self.emit(
                 ToolEvent::SendTo(tool, Handoff::Exchange { id, url }),
                 window,
                 cx,
-            );
-            return;
+            ),
+            (Some(_), None) => self.set_status(Some("The request is not loaded".into()), cx),
+            (None, _) => {}
         }
-        #[derive(Deserialize)]
-        struct Got {
-            url: String,
+    }
+
+    /// ⌘R / ⌘I: the recorded request on screen; elsewhere the view around this one sends its
+    /// selection.
+    fn send_shown(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        let request = !self.editable && self.part == Part::Req && self.exchange.is_some();
+        if request && self.send.is_some() {
+            self.send_request(tool, window, cx);
+        } else {
+            cx.propagate();
         }
-        self.action = Some(shared::request(
-            window,
-            cx,
-            false,
-            "history.get",
-            json!({"id": id}),
-            move |view: &mut Self, result: Result<Got, String>, window, cx| match result {
-                Ok(got) => {
-                    view.url = Some(got.url.clone());
-                    view.emit(
-                        ToolEvent::SendTo(tool, Handoff::Exchange { id, url: got.url }),
-                        window,
-                        cx,
-                    );
-                }
-                Err(e) => view.status = Some(e),
-            },
-        ));
     }
 
     fn send_text(
@@ -2131,12 +2423,18 @@ impl MessageView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selected = self.shown_editor().read(cx).selected_value().to_string();
-        if selection && !selected.is_empty() {
-            self.emit(ToolEvent::SendTo(tool, Handoff::Text(selected)), window, cx);
-            return;
+        if selection {
+            let selected = self.shown_editor().read(cx).selected_value().to_string();
+            if !selected.is_empty() {
+                self.emit(ToolEvent::SendTo(tool, Handoff::Text(selected)), window, cx);
+                return;
+            }
         }
         if !self.editable {
+            let recorded = self.exchange.is_some() || self.frame_of.is_some();
+            if recorded && self.msg.is_none() {
+                return self.set_status(Some("The message is not loaded".into()), cx);
+            }
             if self.frame
                 && let Some(bytes) = &self.frame_bytes
             {
@@ -2147,7 +2445,7 @@ impl MessageView {
                 );
                 return;
             }
-            if let (Some(id), Some(msg)) = (self.exchange.clone(), self.msg.as_ref())
+            if let (Some(id), Some(msg)) = (self.shown_id(), self.msg.as_ref())
                 && (msg.binary || msg.truncated || msg.non_utf8)
             {
                 let part = self.part.as_str();
@@ -2173,7 +2471,7 @@ impl MessageView {
     fn copy_as(&mut self, kind: Snippet, window: &mut Window, cx: &mut Context<Self>) {
         let done = format!("Copied as {}", kind.label());
         if !self.editable {
-            let Some(id) = self.exchange.clone() else {
+            let Some(id) = self.shown_id() else {
                 return;
             };
             #[derive(Deserialize)]
@@ -2205,6 +2503,20 @@ impl MessageView {
         self.set_status(Some(done), cx);
     }
 
+    /// Copies the URL of the request on screen.
+    fn copy_url(&mut self, cx: &mut Context<Self>) {
+        let url = if self.editable {
+            self.edited_url(cx)
+        } else {
+            self.url.clone()
+        };
+        match url {
+            Some(url) => cx.write_to_clipboard(ClipboardItem::new_string(url)),
+            None if self.editable => self.set_status(Some("Set a target first".into()), cx),
+            None => self.set_status(Some("The request is not loaded".into()), cx),
+        }
+    }
+
     /// Inserts `text` at the cursor, then selects `select` (a byte range inside it).
     fn insert(
         &mut self,
@@ -2228,7 +2540,7 @@ impl MessageView {
 
     /// "Load full": the body up to `FULL_MAX`.
     fn load_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(id), Some(msg)) = (self.exchange.clone(), self.msg.clone()) else {
+        let (Some(id), Some(msg)) = (self.shown_id(), self.msg.clone()) else {
             return;
         };
         if msg.binary {
@@ -2273,12 +2585,14 @@ impl MessageView {
 
     /// "Save body…": streams the whole body into a file the user picks.
     fn save_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(id), Some(msg)) = (self.exchange.clone(), self.msg.clone()) else {
+        let (Some(id), Some(msg)) = (self.shown_id(), self.msg.clone()) else {
             return;
         };
         let part = self.part.as_str();
         let name = format!(
-            "kage-{id}-{part}.{}",
+            "kage-{}-{part}{}.{}",
+            plain_id(&id),
+            self.version().map(|v| format!("-{v}")).unwrap_or_default(),
             body_extension(content_type_of(&msg.headers))
         );
         let choice = cx.prompt_for_new_path(&downloads_dir(), Some(&name));
@@ -2360,6 +2674,7 @@ impl MessageView {
                     .menu("Python requests", Box::new(CopyAsPython))
                     .menu("Raw HTTP", Box::new(CopyAsRaw)),
             );
+            menu = menu.menu("Copy URL", Box::new(CopyUrl));
         }
         if editing {
             menu = menu.submenu(
@@ -2377,6 +2692,152 @@ impl MessageView {
             );
         }
         default_context_menu(menu.separator(), editor.context_menu_capabilities())
+    }
+
+    /// The right-click menu of the diff: hands on the version kaged keeps as the message (the
+    /// request the server got, the response it gave).
+    fn diff_menu(view: &WeakEntity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let Some(this) = view.upgrade() else {
+            return menu;
+        };
+        let this = this.read(cx);
+        let can_send = this.send.is_some();
+        let item =
+            |label: String, enabled: bool, act: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                let view = view.clone();
+                PopupMenuItem::new(label)
+                    .disabled(!enabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |v, cx| act(v, window, cx));
+                    })
+            };
+        let mut menu = menu;
+        if !this.frame && this.part == Part::Req {
+            menu = menu
+                .item(item("Send to Repeater".into(), can_send, |v, w, cx| {
+                    v.send_request(Tool::Repeater, w, cx)
+                }))
+                .item(item("Send to Intruder".into(), can_send, |v, w, cx| {
+                    v.send_request(Tool::Intruder, w, cx)
+                }));
+        }
+        menu = menu.item(item("Send to Decoder".into(), can_send, |v, w, cx| {
+            v.send_text(Tool::Decoder, false, w, cx)
+        }));
+        if !this.frame {
+            menu = menu.item(item("Send to Comparer".into(), can_send, |v, w, cx| {
+                v.send_text(Tool::Comparer, false, w, cx)
+            }));
+            if this.part == Part::Req {
+                menu = menu
+                    .separator()
+                    .item(item("Copy as cURL".into(), true, |v, w, cx| {
+                        v.copy_as(Snippet::Curl, w, cx)
+                    }))
+                    .item(item("Copy as Python requests".into(), true, |v, w, cx| {
+                        v.copy_as(Snippet::Python, w, cx)
+                    }))
+                    .item(item("Copy as Raw HTTP".into(), true, |v, w, cx| {
+                        v.copy_as(Snippet::Raw, w, cx)
+                    }))
+                    .item(item("Copy URL".into(), true, |v, _, cx| v.copy_url(cx)));
+            }
+        }
+        menu
+    }
+
+    /// The diff of an edited message's versions.
+    fn diff_body(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let body = div().id("message-diff").size_full();
+        let Some(diff) = &self.diff else {
+            return body;
+        };
+        if !diff.equal {
+            return body.child(
+                DiffElement::new(&diff.state)
+                    .line_number(true)
+                    .header_visible(false)
+                    .soft_wrap(true),
+            );
+        }
+        let text = if diff.partial {
+            "No difference in the part compared."
+        } else {
+            "Both versions have the same text."
+        };
+        body.child(widgets::empty("Identical", text, cx))
+    }
+
+    /// Below the header of an edited or dropped message: the version selector, who did it and
+    /// what is shown.
+    fn versions_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let edits = self.edits.as_ref()?;
+        let t = cx.theme();
+        let (muted, border) = (t.muted_foreground, t.border);
+        let part = self.part;
+        let choices = Shown::choices(part);
+        let noun = match (self.frame, part) {
+            (true, _) => "message",
+            (false, Part::Req) => "request",
+            (false, Part::Resp) => "response",
+        };
+        let by = edits.by.iter().enumerate().map(|(i, e)| {
+            let sep = if i == 0 { "by " } else { ", " };
+            h_flex()
+                .flex_none()
+                .child(div().text_color(muted).whitespace_nowrap().child(sep))
+                .child(
+                    div()
+                        .id(("edited-by", i))
+                        .whitespace_nowrap()
+                        .child(e.label())
+                        .when_some(e.changed(), |el, changed| {
+                            el.tooltip(move |window, cx| {
+                                Tooltip::new(changed.clone()).build(window, cx)
+                            })
+                        }),
+                )
+        });
+        let mut note = edits.note(part, self.shown, noun);
+        if self.diff.as_ref().is_some_and(|d| d.partial) {
+            note.push_str("; only the start of the bodies was compared");
+        }
+        Some(
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .border_t_1()
+                .border_b_1()
+                .border_color(border)
+                .when(edits.choosable(), |el| {
+                    let labels = choices.map(|c| edits.choice_label(part, c).into());
+                    let selected = choices.iter().position(|&c| c == self.shown).unwrap_or(0);
+                    el.child(widgets::tabs(
+                        "message-version",
+                        &labels,
+                        selected,
+                        true,
+                        cx,
+                        move |view: &mut Self, i, window, cx| {
+                            view.show_version(choices[i], window, cx)
+                        },
+                    ))
+                })
+                .child(widgets::badge(edits.badge(), t.warning))
+                .children(by)
+                .child(div().min_w_0().truncate().text_color(muted).child(note))
+                .when_some(self.diff.as_ref().filter(|_| self.diffing()), |el, d| {
+                    el.child(
+                        h_flex()
+                            .ml_auto()
+                            .gap_1()
+                            .children(diff_controls(&d.state, d.equal, cx)),
+                    )
+                }),
+        )
     }
 
     /// The Inspector rail.
@@ -2887,6 +3348,7 @@ impl MessageView {
         };
         let large = self.msg.as_ref().filter(|_| self.exchange.is_some());
         let can_load_full = !self.full
+            && !self.diffing()
             && large.is_some_and(|m| m.truncated || m.body_total > VIEW_MAX as u64 || self.cut);
         let can_save = large.is_some_and(|m| m.body_total > 0);
         let invisibles_tip = if self.editable && self.language == "http" {
@@ -2953,18 +3415,20 @@ impl MessageView {
                         view.toggle_invisibles(*on, window, cx)
                     })),
             )
-            .child(
-                widgets::toggle("find", self.find.is_some(), cx)
-                    .icon(IconName::Search)
-                    .tooltip(by_os!("Find (⌘F)", "Find (Ctrl+F)"))
-                    .on_click(cx.listener(|view, on: &bool, window, cx| {
-                        if *on {
-                            view.open_find(window, cx)
-                        } else {
-                            view.close_find(window, cx)
-                        }
-                    })),
-            )
+            .when(!self.diffing(), |el| {
+                el.child(
+                    widgets::toggle("find", self.find.is_some(), cx)
+                        .icon(IconName::Search)
+                        .tooltip(by_os!("Find (⌘F)", "Find (Ctrl+F)"))
+                        .on_click(cx.listener(|view, on: &bool, window, cx| {
+                            if *on {
+                                view.open_find(window, cx)
+                            } else {
+                                view.close_find(window, cx)
+                            }
+                        })),
+                )
+            })
             .child(
                 widgets::toggle("inspector", self.inspector_open, cx)
                     .label("Inspector")
@@ -3064,6 +3528,9 @@ impl MessageView {
         .on_action(
             cx.listener(|v, _: &SendToComparer, w, cx| v.send_text(Tool::Comparer, false, w, cx)),
         )
+        .on_action(cx.listener(|v, _: &SendToRepeater, w, cx| v.send_shown(Tool::Repeater, w, cx)))
+        .on_action(cx.listener(|v, _: &SendToIntruder, w, cx| v.send_shown(Tool::Intruder, w, cx)))
+        .on_action(cx.listener(|v, _: &CopyUrl, _, cx| v.copy_url(cx)))
         .on_action(cx.listener(|v, _: &CopyAsCurl, w, cx| v.copy_as(Snippet::Curl, w, cx)))
         .on_action(cx.listener(|v, _: &CopyAsPython, w, cx| v.copy_as(Snippet::Python, w, cx)))
         .on_action(cx.listener(|v, _: &CopyAsRaw, w, cx| v.copy_as(Snippet::Raw, w, cx)))
@@ -3093,13 +3560,21 @@ impl Render for MessageView {
                 None => menu,
             });
         let focus_target = shown.clone();
-        let editor = div()
-            .size_full()
-            .min_h_0()
-            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                focus_target.update(cx, |e, cx| e.focus(window, cx));
-            })
-            .child(editor);
+        let menu_view = cx.weak_entity();
+        let editor = if self.diffing() {
+            self.diff_body(cx)
+                .context_menu(move |menu, _, cx| Self::diff_menu(&menu_view, menu, cx))
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .min_h_0()
+                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                    focus_target.update(cx, |e, cx| e.focus(window, cx));
+                })
+                .child(editor)
+                .into_any_element()
+        };
         let width = window.viewport_size().width;
         let body = if self.inspector_open {
             div().flex_1().min_h_0().child(
@@ -3119,6 +3594,7 @@ impl Render for MessageView {
             .size_full()
             .min_h_0()
             .child(self.header(cx))
+            .children(self.versions_strip(cx))
             .when_some(self.find.clone(), |el, find| el.child(find))
             .child(body);
         self.actions(root, cx)
@@ -3411,6 +3887,66 @@ mod tests {
         // 19 head bytes ("HTTP/1.1 200 OK\r\n\r\n") + 256 KiB of body, then the note line.
         let dumped = 19 + VIEW_MAX;
         assert_eq!(text.lines().count(), dumped.div_ceil(16) + 1);
+    }
+
+    #[test]
+    fn diffs_run_from_the_original_to_the_edited_version() {
+        let side = |head: &str| DiffInput {
+            msg: Arc::new(Message {
+                head: head.into(),
+                body: "same".into(),
+                body_total: 4,
+                ..Message::default()
+            }),
+            bytes: None,
+        };
+        let c = compare(
+            &side("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"),
+            &side("GET /b HTTP/1.1\r\nHost: x\r\n\r\n"),
+            false,
+            Mode::Raw,
+            ViewOpts::default(),
+        )
+        .expect("a diff");
+        assert!(!c.equal && !c.partial);
+        let line = |side: component::diff::DiffSide| {
+            c.files[0]
+                .source_lines()
+                .find(|(at, _)| at.side() == side)
+                .map(|(_, text)| text.to_string())
+        };
+        assert_eq!(
+            line(component::diff::DiffSide::Original).as_deref(),
+            Some("GET /a HTTP/1.1")
+        );
+        assert_eq!(
+            line(component::diff::DiffSide::Modified).as_deref(),
+            Some("GET /b HTTP/1.1")
+        );
+    }
+
+    #[test]
+    fn a_changed_binary_body_of_the_same_size_is_a_difference() {
+        let side = |bytes: &[u8]| DiffInput {
+            msg: Arc::new(Message {
+                head: "HTTP/1.1 200 OK\r\n\r\n".into(),
+                binary: true,
+                body_total: bytes.len() as u64,
+                ..Message::default()
+            }),
+            bytes: Some(bytes.to_vec()),
+        };
+        for mode in [Mode::Pretty, Mode::Raw, Mode::Hex] {
+            let c = compare(
+                &side(&[0, 1, 0xff]),
+                &side(&[0, 2, 0xff]),
+                false,
+                mode,
+                ViewOpts::default(),
+            )
+            .expect("a diff");
+            assert!(!c.equal, "{}", mode.label());
+        }
     }
 
     #[test]

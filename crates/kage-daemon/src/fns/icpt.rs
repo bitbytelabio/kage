@@ -824,7 +824,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("icpt.drop", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Drops a held item: a request's client gets an empty 502; a WebSocket message is not delivered.")
+            .doc("Drops a held item: a request's client gets an empty 502; a WebSocket message is not delivered. History keeps it, marked dropped.")
             .arg("id", "string", "item id or handle")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -841,7 +841,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("icpt.drop_all", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Drops every held item: requests get an empty 502, WebSocket messages are not delivered.")
+            .doc("Drops every held item: requests get an empty 502, WebSocket messages are not delivered. History keeps them, marked dropped.")
             .returns("map"),
         |cx: Cx, _v| async move { Ok(json!({"dropped": cx.d.traffic.intercept().drop_all()})) },
     );
@@ -1058,6 +1058,7 @@ mod tests {
             from_client,
             binary: false,
             content: b"x".to_vec(),
+            ..Default::default()
         };
         let held = |w: &kage_engine::WsFrame| {
             o.matches(

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use kage_engine::{BoxUpstreamIo, WebSocketData, WsInject};
+use kage_engine::{BoxUpstreamIo, WebSocketData, WebSocketMessage, WsInject};
 use kage_rewrite as rewrite;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::WebSocketStream;
@@ -68,8 +68,9 @@ impl Traffic {
             ms => Duration::from_millis(ms),
         };
         let deadline = tokio::time::Instant::now() + timeout;
-        let (ws, target, sent) = match self
+        let (ws, target, sent, received) = match self
             .ws_connect(
+                &req.tag,
                 &req.url,
                 &req.headers,
                 req.resolve.as_ref(),
@@ -78,7 +79,12 @@ impl Traffic {
             )
             .await?
         {
-            Upgrade::Open { ws, target, sent } => (*ws, target, sent),
+            Upgrade::Open {
+                ws,
+                target,
+                sent,
+                received,
+            } => (*ws, target, sent, received),
             Upgrade::Refused(status) => {
                 return Ok(WsOpened {
                     status,
@@ -88,13 +94,8 @@ impl Traffic {
             }
         };
         let header = kage_engine::Headers::from_http_headers(&sent);
-        let rq = RequestView {
-            method: "GET".to_owned(),
-            url: Some(target.clone()),
-            proto: "HTTP/1.1".to_owned(),
-            header: header.clone(),
-            ..RequestView::default()
-        };
+        let rq = RequestView::on_the_wire("GET", target.clone(), "HTTP/1.1", None, &sent);
+        let rs = ResponseView::of(101, &received);
         let origin = if req.origin.is_empty() {
             crate::origin::REPEATER.to_owned()
         } else {
@@ -109,7 +110,7 @@ impl Traffic {
         };
         let id = tokio::task::spawn_blocking(move || {
             store
-                .record_stream_start(&rq, &ResponseView::default(), "websocket", &[], &meta)
+                .record_stream_start(&rq, &rs, "websocket", &meta)
                 .map_err(|e| e.to_string())
         })
         .await
@@ -229,32 +230,29 @@ impl Link {
                         Some(Ok(Message::Pong(_) | Message::Frame(_))) => continue,
                         Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     };
-                    let Some(content) = self.transform(false, binary, content).await else {
-                        continue;
-                    };
-                    self.data.add_message(kind_of(binary), content, false);
+                    let m = self.transform(false, binary, content, false).await;
+                    self.data.log(m);
                     self.persist().await;
                 }
                 cmd = rx.recv() => match cmd {
                     Some(WsInject::Message { to_server: true, binary, content }) => {
-                        let Some(content) = self.transform(true, binary, content).await else {
+                        let mut m = self.transform(true, binary, content, true).await;
+                        if m.dropped {
+                            self.data.log(m);
+                            self.persist().await;
                             continue;
-                        };
+                        }
                         // A text message that is no longer UTF-8 goes out binary.
-                        let (binary, msg) = match String::from_utf8(content) {
+                        let (binary, msg) = match String::from_utf8(m.content.clone()) {
                             Ok(text) if !binary => (false, Message::Text(text.into())),
                             Ok(text) => (true, Message::Binary(text.into_bytes().into())),
                             Err(e) => (true, Message::Binary(e.into_bytes().into())),
                         };
-                        let bytes = match &msg {
-                            Message::Text(t) => t.as_bytes().to_vec(),
-                            Message::Binary(b) => b.to_vec(),
-                            _ => Vec::new(),
-                        };
                         if ws.send(msg).await.is_err() {
                             break;
                         }
-                        self.data.add_injected(kind_of(binary), bytes, true);
+                        m.msg_type = kind_of(binary);
+                        self.data.log(m);
                         self.persist().await;
                     }
                     Some(WsInject::Ping { to_server: true, payload }) => {
@@ -300,30 +298,48 @@ impl Link {
         }
     }
 
-    /// The frame after the `ws_message` rules and hooks (when on); `None` when a hook dropped
-    /// it.
+    /// The message `content` becomes after the `ws_message` rules and hooks (when on).
     async fn transform(
         &self,
         from_client: bool,
         binary: bool,
         content: Vec<u8>,
-    ) -> Option<Vec<u8>> {
+        injected: bool,
+    ) -> WebSocketMessage {
+        let mut m = WebSocketMessage {
+            msg_type: kind_of(binary),
+            content,
+            original: None,
+            edited_by: Vec::new(),
+            from_client,
+            timestamp: std::time::SystemTime::now(),
+            dropped: false,
+            injected,
+        };
         if !self.hooks {
-            return Some(content);
+            return m;
         }
         let t = Arc::clone(&self.traffic);
         let handshake = Arc::clone(&self.handshake);
         let url = self.scope_url.clone();
-        tokio::task::spawn_blocking(move || {
-            match ws_transform(&t, &handshake, &url, from_client, binary, &content) {
-                Some((_, true)) => None,
-                Some((changed, false)) => Some(changed),
-                None => Some(content),
-            }
+        let content = m.content.clone();
+        let change = tokio::task::spawn_blocking(move || {
+            ws_transform(&t, &handshake, &url, from_client, binary, &content)
         })
-        .await
-        .ok()
-        .flatten()
+        .await;
+        match change {
+            Ok(Some(c)) => {
+                m.dropped = c.dropped;
+                m.edited_by = c.by;
+                if c.body != m.content {
+                    m.original = Some(std::mem::replace(&mut m.content, c.body));
+                }
+            }
+            Ok(None) => {}
+            // The runtime is going down.
+            Err(_) => m.dropped = true,
+        }
+        m
     }
 
     /// Records the messages logged since the last call.

@@ -17,12 +17,12 @@ use kage_scope::{HostVerdict, ScopeRules};
 use rusqlite::{ToSql, params};
 use serde::Serialize;
 
-use super::query::REWRITTEN_EXISTS_SQL;
+use super::versions::{META_COLS, Version};
 use super::views::{ExchangeMeta, PageQuery, ScopeFilter, scan_exchange_meta};
 use super::{Traffic, unix_now};
 use crate::encoding::decoding_reader;
 use crate::error::{Error, Result};
-use crate::store::sqlite_pool::{DbError, row_bytes, row_opt_string, row_string};
+use crate::store::sqlite_pool::{DbError, TxGuard, row_bytes, row_opt_string, row_string};
 
 pub(crate) const AGENT_SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS scope_hosts (
@@ -83,8 +83,6 @@ CREATE INDEX IF NOT EXISTS idx_issues_host ON issues(host, severity);
 /// SQL predicate: the exchange row is in the scope view.
 pub(crate) const IN_SCOPE_SQL: &str = "(host IN (SELECT host FROM scope_hosts WHERE verdict=1) OR id IN (SELECT id FROM scope_ex WHERE verdict=1))";
 
-const META_COLS: &str = "id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip";
-
 /// Exchange rows the scope catch-up processes per step.
 const SYNC_BATCH: i64 = 5000;
 /// Hosts named in a page's `hidden_hosts`.
@@ -110,9 +108,6 @@ pub(crate) struct ScopeState {
     pub rules: ScopeRules,
     pub epoch: i64,
     synced_rowid: AtomicI64,
-    /// Committed exchange deletions since this state was installed: a sync that read rows
-    /// before one must not advance the watermark past rowids SQLite hands out again.
-    deletions: std::sync::atomic::AtomicU64,
     /// Whether first sights are announced (false during the initial rebuild).
     announce: std::sync::atomic::AtomicBool,
     verdicts: Mutex<HashMap<String, HostVerdict>>,
@@ -151,6 +146,14 @@ pub enum BodySide {
 }
 
 impl BodySide {
+    /// `req` or `resp`, as [`BodySide::parse`] reads it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Req => "req",
+            Self::Resp => "resp",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "req" | "request" => Some(Self::Req),
@@ -271,6 +274,23 @@ pub(crate) fn range_slice(head: &str) -> bool {
     kage_http::coding::mid_range(head_status(head), values)
 }
 
+/// `src`, the body stored under `head`, with its `Content-Encoding` undone, and whether it was:
+/// a body without one, in a coding that is not supported or cut out of a longer one reads as
+/// stored.
+pub(crate) fn coded_reader<'b>(
+    head: &str,
+    src: Box<dyn Read + Send + 'b>,
+) -> (Box<dyn Read + Send + 'b>, bool) {
+    let coding = head_headers_joined(head, "Content-Encoding");
+    if coding.is_empty() || coding.eq_ignore_ascii_case("identity") || range_slice(head) {
+        return (src, false);
+    }
+    match decoding_reader(&coding, src) {
+        Ok(r) => (r, true),
+        Err(src) => (src, false),
+    }
+}
+
 pub(crate) fn parse_cursor(c: &str) -> Result<(i64, String)> {
     let bad = || Error::InvalidCursor {
         cursor: c.to_owned(),
@@ -300,7 +320,6 @@ impl Traffic {
                     rules,
                     epoch,
                     synced_rowid: AtomicI64::new(0),
-                    deletions: std::sync::atomic::AtomicU64::new(0),
                     announce: std::sync::atomic::AtomicBool::new(false),
                     verdicts: Mutex::new(HashMap::new()),
                     sync_lock: Mutex::new(()),
@@ -331,7 +350,47 @@ impl Traffic {
             })
             .unwrap_or(0);
         st.synced_rowid.fetch_min(max, Ordering::Relaxed);
-        st.deletions.fetch_add(1, Ordering::Release);
+    }
+
+    /// Judges exchange `id` again, whose target became `url`, unless [`Traffic::scope_sync`]
+    /// has yet to come to it. The caller holds `wmu`; `tx` is its transaction.
+    pub(crate) fn scope_row_changed(
+        &self,
+        tx: &TxGuard,
+        (rowid, id): (i64, &str),
+        host: &str,
+        url: &str,
+    ) -> Result<(), DbError> {
+        tx.exec("DELETE FROM scope_ex WHERE id=?", params![id])?;
+        let Some(st) = self.scope.load_full() else {
+            return Ok(());
+        };
+        if rowid > st.synced_rowid.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let verdicts = st.verdicts.lock().unwrap_or_else(|e| e.into_inner());
+        let verdict = match verdicts.get(host) {
+            Some(v) => *v,
+            None => {
+                let v = st.rules.host_verdict(host);
+                tx.exec(
+                    "INSERT OR REPLACE INTO scope_hosts(host,verdict) VALUES(?,?)",
+                    params![host, v.code()],
+                )?;
+                tx.exec(
+                    "INSERT OR IGNORE INTO hosts_seen(host,first_ts) VALUES(?,?)",
+                    params![host, unix_now()],
+                )?;
+                v
+            }
+        };
+        if verdict == HostVerdict::Mixed {
+            tx.exec(
+                "INSERT INTO scope_ex(id,verdict) VALUES(?,?)",
+                params![id, i64::from(st.rules.url_in(url))],
+            )?;
+        }
+        Ok(())
     }
 
     /// The installed scope rules and epoch.
@@ -359,7 +418,26 @@ impl Traffic {
         let _one = st.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut new_hosts = Vec::new();
         loop {
-            let generation = st.deletions.load(Ordering::Acquire);
+            let from = st.synced_rowid.load(Ordering::Relaxed);
+            let more: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM exchanges WHERE rowid>?)",
+                [from],
+                |r| r.get(0),
+            )?;
+            if !more {
+                break;
+            }
+            // Read and judged under one hold of the lock: no row changes or goes in between.
+            let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+            // `set_scope` replaced this state: its verdicts must not land in the new tables.
+            if !self
+                .scope
+                .load()
+                .as_ref()
+                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &st))
+            {
+                return Ok(new_hosts);
+            }
             let from = st.synced_rowid.load(Ordering::Relaxed);
             let rows: Vec<(i64, String, String, String)> = self.db.with_conn(|c| {
                 let mut stmt = c.prepare(
@@ -380,21 +458,6 @@ impl Traffic {
             let Some(last) = rows.last().map(|r| r.0) else {
                 break;
             };
-            let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
-            // `set_scope` replaced this state: its verdicts must not land in the new tables.
-            if !self
-                .scope
-                .load()
-                .as_ref()
-                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &st))
-            {
-                return Ok(new_hosts);
-            }
-            // A deletion committed since the read: the rows may be gone and the watermark was
-            // rewound; read again from it.
-            if st.deletions.load(Ordering::Acquire) != generation {
-                continue;
-            }
             let mut tx = self.db.begin()?;
             let now = unix_now();
             let announce = st.announce.load(Ordering::Relaxed);
@@ -531,8 +594,7 @@ impl Traffic {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<ExchangeMeta>, Option<String>)> {
-        let mut sql =
-            format!("SELECT {META_COLS},{REWRITTEN_EXISTS_SQL} FROM exchanges{where_clause}");
+        let mut sql = format!("SELECT {META_COLS} FROM exchanges{where_clause}");
         let mut qargs: Vec<Box<dyn ToSql>> = args;
         if let Some(c) = cursor.filter(|c| !c.is_empty()) {
             let (ts, id) = parse_cursor(c)?;
@@ -541,7 +603,10 @@ impl Traffic {
             } else {
                 " AND "
             });
-            sql.push_str("(ts<? OR (ts=? AND id<?))");
+            // The bound alone gives SQLite an index range: from the alternatives, whose
+            // parameters it cannot know to be equal, it would read the history from its start.
+            sql.push_str("ts<=? AND (ts<? OR (ts=? AND id<?))");
+            qargs.push(Box::new(ts));
             qargs.push(Box::new(ts));
             qargs.push(Box::new(ts));
             qargs.push(Box::new(id));
@@ -554,7 +619,7 @@ impl Traffic {
             let mut rs = stmt.query(qrefs.as_slice())?;
             let mut out = Vec::new();
             while let Some(r) = rs.next()? {
-                out.push(scan_exchange_meta(r, true)?);
+                out.push(scan_exchange_meta(r)?);
             }
             Ok(out)
         })?;
@@ -582,7 +647,8 @@ impl Traffic {
         Ok(Some(n > 0))
     }
 
-    /// Heads and body locations of exchange `id`.
+    /// Heads and body locations of exchange `id`: the request the server got and the response
+    /// it gave ([`Traffic::exchange_parts_at`] reads the other versions).
     pub fn exchange_parts(&self, id: &str) -> Result<ExchangeParts> {
         let meta = self.meta(id)?;
         let res = self.db.query_row(
@@ -616,7 +682,19 @@ impl Traffic {
         }
     }
 
-    fn body_source(&self, id: &str, side: BodySide) -> Result<(String, Box<dyn Read + Send>, u64)> {
+    fn body_source(
+        &self,
+        id: &str,
+        side: BodySide,
+        version: Version,
+    ) -> Result<(String, Box<dyn Read + Send>, u64)> {
+        if let Some(o) = self.version_apart(id, side, version)? {
+            if o.same_body {
+                let (_, r, n) = self.body_source(id, side, Version::Wire)?;
+                return Ok((o.head, r, n));
+            }
+            return self.open_body(o.head, o.body, o.blob);
+        }
         let (hcol, bcol, blcol) = match side {
             BodySide::Req => ("req_head", "req_body", "req_blob"),
             BodySide::Resp => ("resp_head", "resp_body", "resp_blob"),
@@ -632,7 +710,16 @@ impl Traffic {
                 DbError::NoRows => Error::NoBodyRecord { id: id.to_owned() },
                 e => e.into(),
             })?;
-        match blob.filter(|h| !h.is_empty()) {
+        self.open_body(head, inline, blob.filter(|h| !h.is_empty()))
+    }
+
+    fn open_body(
+        &self,
+        head: String,
+        inline: Vec<u8>,
+        blob: Option<String>,
+    ) -> Result<(String, Box<dyn Read + Send>, u64)> {
+        match blob {
             Some(hash) => {
                 let (r, size) = self.open_blob(&hash)?;
                 Ok((head, r, u64::try_from(size).unwrap_or(0)))
@@ -653,19 +740,23 @@ impl Traffic {
         side: BodySide,
         decode: bool,
     ) -> Result<(Box<dyn Read + Send>, BodyRead)> {
+        self.body_reader_at(id, side, Version::Wire, decode)
+    }
+
+    /// [`Traffic::body_reader`] of the body in `version`.
+    pub fn body_reader_at(
+        &self,
+        id: &str,
+        side: BodySide,
+        version: Version,
+        decode: bool,
+    ) -> Result<(Box<dyn Read + Send>, BodyRead)> {
         self.flush();
-        let (head, src, stored) = self.body_source(id, side)?;
+        let (head, src, stored) = self.body_source(id, side, version)?;
         let content_type = head_header(&head, "Content-Type");
         let content_encoding = head_headers_joined(&head, "Content-Encoding");
-        let (reader, decoded): (Box<dyn Read + Send>, bool) = if decode
-            && !content_encoding.is_empty()
-            && !content_encoding.eq_ignore_ascii_case("identity")
-            && !range_slice(&head)
-        {
-            match decoding_reader(&content_encoding, src) {
-                Ok(r) => (r, true),
-                Err(src) => (src, false),
-            }
+        let (reader, decoded) = if decode {
+            coded_reader(&head, src)
         } else {
             (src, false)
         };
@@ -694,8 +785,21 @@ impl Traffic {
         offset: u64,
         len: u64,
     ) -> Result<BodyRead> {
+        self.read_body_at(id, side, Version::Wire, decode, offset, len)
+    }
+
+    /// [`Traffic::read_body`] of the body in `version`.
+    pub fn read_body_at(
+        &self,
+        id: &str,
+        side: BodySide,
+        version: Version,
+        decode: bool,
+        offset: u64,
+        len: u64,
+    ) -> Result<BodyRead> {
         let (offset, want) = clamp_range(offset, len);
-        let (mut reader, meta) = self.body_reader(id, side, decode)?;
+        let (mut reader, meta) = self.body_reader_at(id, side, version, decode)?;
         let BodyRead {
             decoded,
             total: stored,

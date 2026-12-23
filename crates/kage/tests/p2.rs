@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn eventually<T>(secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + Duration::from_secs(secs);
@@ -243,6 +243,11 @@ fn map_local_and_map_remote_rules() {
     assert!(trace.contains("respond"), "{trace}");
     let shown = p.ok("t", &["show", &ex]);
     assert!(
+        shown.contains("# dropped by rule #") && !shown.contains("LOCAL"),
+        "the server neither got the request nor answered: {shown}"
+    );
+    let shown = p.ok("t", &["show", &ex, "--edited"]);
+    assert!(
         shown.contains("LOCAL") && shown.contains("text/plain"),
         "{shown}"
     );
@@ -284,6 +289,81 @@ fn map_local_and_map_remote_rules() {
         ),
         Some(2)
     );
+}
+
+#[test]
+fn an_edited_exchange_shows_what_the_server_got_and_gave() {
+    let p = Project::new("p2-edited");
+    let app = Target::start(|_| (200, "text/plain", "FROM-SERVER".into()));
+    let (tag, proxy) = (tag(&p), p.proxy());
+    let hook = |name: &str, phase: &str, source: &str| {
+        let add = ["hook", "add", "--name", name, "--phase", phase];
+        p.ok("t", &[&add[..], &["--source", source]].concat());
+    };
+    hook(
+        "auth",
+        "request",
+        r#"fn on_request(req) { req.set_header("X-Role", "admin"); }"#,
+    );
+    hook(
+        "mask",
+        "response",
+        r#"fn on_response(req, resp) { resp.body = "FOR-CLIENT"; }"#,
+    );
+    assert_eq!(fetch(&proxy, &tag, &app.url("/edited?a=1")), "FOR-CLIENT");
+    assert_eq!(app.requests()[0].header("x-role"), Some("admin"));
+
+    let ex = exchange(&p, "/edited?a=1");
+    let row = rows(&p.ok("t", &["ls", "--q", "edited:req edited:resp"]));
+    assert_eq!(
+        (&row[0]["id"], &row[0]["edited"]),
+        (&json!(ex), &json!("req,resp"))
+    );
+    let shown = p.ok("t", &["show", &ex]);
+    assert!(
+        shown.contains("X-Role: admin") && shown.contains("FROM-SERVER"),
+        "{shown}"
+    );
+    assert!(!shown.contains("FOR-CLIENT"), "{shown}");
+    let notes: Vec<&str> = shown
+        .lines()
+        .filter(|l| l.contains(" edited by "))
+        .collect();
+    assert_eq!(notes.len(), 2, "one line per edited side: {shown}");
+    assert!(
+        notes[0].contains(r#"hook #1 "auth" (header:X-Role)"#),
+        "{shown}"
+    );
+    let original = p.ok("t", &["show", &ex, "--original"]);
+    assert!(
+        !original.contains("X-Role: admin") && original.contains("FROM-SERVER"),
+        "{original}"
+    );
+    let edited = p.ok("t", &["show", &ex, "--edited"]);
+    assert!(edited.contains("FOR-CLIENT"), "{edited}");
+    let raw = p.ok("t", &["show", &ex, "--edited", "--raw", "--part", "resp"]);
+    assert_eq!(raw, "FOR-CLIENT");
+
+    // The version named goes along: as an option, or in the handle.
+    let handle = format!("kage://ex/{ex}?version=original");
+    let snippet = |args: &[&str]| p.ok("t", &[&["export", "snippet"], args].concat());
+    assert!(snippet(&[&ex]).contains("X-Role"));
+    assert!(!snippet(&[&ex, "--version", "original"]).contains("X-Role"));
+    assert!(!snippet(&[&handle]).contains("X-Role"));
+    let shown_to_client = format!("kage://ex/{ex}?version=edited");
+    let d = p.json("t", &["diff", &ex, &shown_to_client, "--text-diff", "line"]);
+    let d = d["text"].to_string();
+    assert!(
+        d.contains("-FROM-SERVER") && d.contains("+FOR-CLIENT"),
+        "{d}"
+    );
+    p.ok("t", &["send", &ex]);
+    p.ok("t", &["send", &handle]);
+    let sent: Vec<Option<String>> = app.requests()[1..]
+        .iter()
+        .map(|r| r.header("x-role").map(str::to_owned))
+        .collect();
+    assert_eq!(sent, [Some("admin".to_owned()), None]);
 }
 
 #[test]

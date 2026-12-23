@@ -30,7 +30,19 @@ pub(in crate::desktop) static QUERY_HELP: Help = Help {
         ),
         ("len:>1000", "Response length, with < or >"),
         ("id: parent:", "Row id; parent row id"),
-        ("params:yes edited:yes", "Has parameters; was edited"),
+        ("params:yes", "Has parameters"),
+        (
+            "edited:yes|req|resp",
+            "Edited by Intercept, a rule or a hook; one side only",
+        ),
+        (
+            "dropped:yes|req|resp",
+            "The server never got the request, or the client the response",
+        ),
+        (
+            "original:text",
+            "An edited request as the client sent it (checked by kaged)",
+        ),
         ("proto:2 ip:10.0. tls:yes", "HTTP version, server IP, TLS"),
         ("hl:red|any|none", "Row highlight"),
         ("note:text|any|none", "Row note"),
@@ -168,6 +180,26 @@ mod tests {
         assert!(build(&deep, "word", None).expect("filter").remote.is_some());
         assert!(build_text("(").is_err());
         assert!(build_text("hl:red").expect("filter").uses_annotations());
+    }
+
+    #[test]
+    fn edited_and_dropped_sides_are_read_from_rows() {
+        let row = |json: &str| serde_json::from_str::<Row>(json).expect("a history.ls row");
+        let dropped = row(r#"{"id":"1","s":0,"edited":"req","dropped":"req"}"#);
+        let answered = row(r#"{"id":"2","edited":"req,resp","original_only":"req"}"#);
+        let plain = row(r#"{"id":"3","s":200}"#);
+        for (query, kept) in [
+            ("edited:req", [true, true, false]),
+            ("edited:resp", [false, true, false]),
+            ("dropped:yes", [true, false, false]),
+            ("edited:no", [false, false, true]),
+        ] {
+            let f = build_text(query).expect("filter");
+            let got = [&dropped, &answered, &plain].map(|r| f.local(r) == Tri::Yes);
+            assert_eq!(got, kept, "{query}");
+        }
+        let f = build_text("original:token").expect("filter");
+        assert!(f.remote.is_some(), "kaged reads the original");
     }
 
     #[test]

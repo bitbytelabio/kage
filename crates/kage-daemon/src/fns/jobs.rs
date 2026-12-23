@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use kage_intruder::classic::{self, Attack, COMBO_SEP};
+use kage_intruder::rank::{ANOMALY_AT, ResponseShape};
 use kage_intruder::{RunConfig, TableRow, TableSink};
-use kage_proxy::{NewIssue, ReplayMode, WsReplayMessage, WsReplayRequest};
+use kage_proxy::{MaskedRequest, NewIssue, ReplayMode, Version, WsReplayMessage, WsReplayRequest};
 use kage_scan::Confidence;
 use kage_script::engine::{ExecOptions, MAX_OPS_CEILING};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
@@ -18,10 +19,11 @@ use kage_session::authz::{self, LIVE_METHODS, LiveExchange, LiveFilter, Probe, V
 use kage_view::{Handle, Kind};
 use serde_json::{Value, json};
 
-use super::http::{SendOpts, build_draft, diff_ids, send_draft};
+use super::history::version_of;
+use super::http::{SendOpts, build_draft, diff_ids, draft_for, send_draft};
 use super::redirects::{raw_request, redirects_of};
 use crate::daemon::{Cx, Daemon, SentLog};
-use crate::jobs::{self, ANOMALY_AT, Live, Resume, Row};
+use crate::jobs::{self, Live, Ranked, Resume, Row};
 
 /// Default request cap of an Intruder job.
 const DEFAULT_MAX_REQUESTS: i64 = 10_000;
@@ -63,20 +65,38 @@ pub(super) fn rps(cx: &Cx, a: &Args<'_>) -> Result<f64, CallError> {
     })
 }
 
-/// Records an Intruder row as an exchange of the session with `origin`.
-fn record_row(d: &Daemon, origin: &str, tag: &str, parent: &str, row: &TableRow) -> String {
+/// Records an Intruder row as an exchange of the session with `origin`; `written` is the request
+/// it was filled in from.
+fn record_row(
+    d: &Daemon,
+    origin: &str,
+    tag: &str,
+    parent: &str,
+    row: &TableRow,
+    written: Option<&Arc<MaskedRequest>>,
+) -> String {
     let Some(mut ex) = row.to_raw() else {
         return String::new();
     };
     ex.origin = origin.to_owned();
     ex.tag = tag.to_owned();
     ex.parent_id = parent.to_owned();
+    ex.written = written.cloned();
     match d.traffic.record_raw(ex) {
         Ok(id) => id,
         Err(e) => {
             tracing::warn!("[jobs] failed to record {origin} row: {e}");
             String::new()
         }
+    }
+}
+
+/// Fills the placeholders of `m` in as each request of a run goes out.
+fn edit_request_of(m: &Arc<MaskedRequest>) -> kage_intruder::EditRequest {
+    let (fill, hide) = (Arc::clone(m), Arc::clone(m));
+    kage_intruder::EditRequest {
+        fill: Arc::new(move |raw, to| fill.fill(raw, to)),
+        hide: Arc::new(move |b| hide.hide(b)),
     }
 }
 
@@ -124,15 +144,17 @@ pub(super) fn create_job(
     Ok((id, live))
 }
 
+/// How many of `rows` stand out.
+fn anomalies(rows: &[Ranked]) -> usize {
+    let odd = rows.iter().filter(|r| r.score.anomaly >= ANOMALY_AT);
+    odd.count()
+}
+
 /// Ends a job with a `job` event summarising its rows.
 pub(super) fn finish(d: &Daemon, id: i64, session: &str, state: &str, error: &str, result: Value) {
     let (final_state, _done) = d.jobs.finish(&d.state, id, state, error, &result);
-    let (rows, anomalies) = jobs::ranked(&d.state, id).map_or((0, 0), |r| {
-        (
-            r.len(),
-            r.iter().filter(|x| x.anomaly >= ANOMALY_AT).count(),
-        )
-    });
+    let ranked = d.jobs.ranked(&d.state, id);
+    let (rows, anomalies) = ranked.map_or((0, 0), |r| (r.len(), anomalies(&r)));
     let err = if error.is_empty() {
         String::new()
     } else {
@@ -147,7 +169,11 @@ pub(super) fn finish(d: &Daemon, id: i64, session: &str, state: &str, error: &st
 }
 
 fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value, CallError> {
-    let draft = build_draft(cx, a)?;
+    let draft = draft_for(cx, a, true)?;
+    // A template of its exchange is filled in as each request goes out.
+    let masked = cx.d.traffic.masked_request(&draft.parent, true);
+    let masked = masked.map_err(crate::util::proxy_err)?;
+    let edit_request = masked.as_ref().map(edit_request_of);
     let pool_name = pool_of(cx, a)?;
     let pool = cx.d.pools.get(&pool_name)?;
     let (mut request, endpoint) = raw_request(&draft)?;
@@ -273,6 +299,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                     &tag,
                     if first.is_empty() { &parent } else { &first },
                     hop,
+                    masked.as_ref(),
                 );
                 if first.is_empty() {
                     first = x;
@@ -284,13 +311,18 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
                 &tag,
                 if first.is_empty() { &parent } else { &first },
                 row,
+                masked.as_ref(),
             );
-            let extra = classic::grep_extract(
-                &classic::row_text(row.response.as_deref().unwrap_or_default()),
+            let response = row.response.as_deref().unwrap_or_default();
+            let mut extra = classic::grep_extract(
+                &classic::row_text(response),
                 &grep,
                 &extract,
                 row.hops.len(),
             );
+            if row.error.is_none() {
+                extra = jobs::with_shape(&extra, &ResponseShape::of_response(response, &row.words));
+            }
             jobs::add_row(
                 &d.state,
                 id,
@@ -398,6 +430,7 @@ fn start_intruder(cx: &Cx, a: &Args<'_>, resume: Option<Resume>) -> Result<Value
         }),
         check_request: Some(check),
         persona,
+        edit_request,
         cancel: live.cancel.clone(),
         pause: Some(live.ctl.subscribe()),
         extra_wordlists: vec![
@@ -520,6 +553,7 @@ fn single_packet_script(engine: &str, n: usize) -> String {
 pub(crate) async fn single_packet(
     cx: &Cx,
     requests: Vec<String>,
+    parents: Vec<String>,
     endpoint: String,
     engine: &str,
     persona: Option<String>,
@@ -527,11 +561,39 @@ pub(crate) async fn single_packet(
 ) -> Result<Vec<PacketResult>, CallError> {
     let n = requests.len();
     let script = single_packet_script(engine, n);
+    let d = Arc::clone(&cx.d);
+    let read = move || -> Result<Vec<_>, kage_proxy::Error> {
+        let parents = parents.iter();
+        parents.map(|p| d.traffic.masked_request(p, true)).collect()
+    };
+    let masked = tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|e| CallError::runtime(e.to_string()))?
+        .map_err(crate::util::proxy_err)?;
+    let fill = |(i, r): (usize, String)| match masked.get(i) {
+        Some(Some(m)) => m.fill(r.into_bytes(), &endpoint).map_err(CallError::usage),
+        _ => Ok(r.into_bytes()),
+    };
+    let requests = requests.into_iter().enumerate().map(fill);
+    let requests: Vec<Vec<u8>> = requests.collect::<Result<_, _>>()?;
     let results: Arc<std::sync::Mutex<Vec<PacketResult>>> = Arc::default();
     let sink: TableSink = {
         let (d, tag, results) = (Arc::clone(&cx.d), cx.s.tag.clone(), Arc::clone(&results));
+        let of_row = move |row: &TableRow| masked.get(row.label.parse::<usize>().ok()?)?.clone();
         Arc::new(move |row: &TableRow| {
-            let id = record_row(&d, kage_proxy::origin::REPEATER, &tag, "", row);
+            let from = of_row(row);
+            let id = record_row(
+                &d,
+                kage_proxy::origin::REPEATER,
+                &tag,
+                "",
+                row,
+                from.as_ref(),
+            );
+            let mut error = row.error.clone().unwrap_or_default();
+            if let Some(m) = &from {
+                error = m.hide_text(error);
+            }
             let mut r = results.lock().unwrap_or_else(|e| e.into_inner());
             let order = r.len();
             r.push(PacketResult {
@@ -541,7 +603,7 @@ pub(crate) async fn single_packet(
                 status: row.status,
                 length: row.length,
                 ms: row.ttlb_us / 1000,
-                error: row.error.clone().unwrap_or_default(),
+                error,
             });
         })
     };
@@ -572,7 +634,7 @@ pub(crate) async fn single_packet(
     });
     let cfg = RunConfig {
         script,
-        requests: requests.into_iter().map(String::into_bytes).collect(),
+        requests,
         endpoint,
         on_table_add: Some(sink),
         check_request: Some(check),
@@ -951,7 +1013,8 @@ impl WsAttack {
                 row.wc = replies.len() as i64;
                 row.ttfb_us = r.duration_ms.saturating_mul(1000);
                 row.exchange = r.exchange_id;
-                row.extra = extra.to_string();
+                let shape = ResponseShape::of_text(&text, &words);
+                row.extra = jobs::with_shape(&extra.to_string(), &shape);
             }
             Err(e) => {
                 if ctl.cancel.is_cancelled() {
@@ -968,6 +1031,34 @@ impl WsAttack {
 
 /// Exchange ids a job targets: `ids`/`from` (comma lists) or recent in-scope exchanges of `host`.
 pub(super) fn targets(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
+    Ok(target_handles(cx, a)?.into_iter().map(|h| h.id).collect())
+}
+
+/// [`targets`] of a job that sends their requests again: an id, or the handle of the version
+/// asked for (`version`, or the handle given).
+fn request_targets(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
+    target_handles(cx, a)?
+        .into_iter()
+        .map(|h| {
+            Ok(match version_of(a, &h)? {
+                Version::Original => Handle {
+                    version: Some("original".to_owned()),
+                    ..Handle::new(Kind::Exchange, h.id)
+                }
+                .to_string(),
+                // The request on the wire is the edited one.
+                Version::Wire | Version::Edited => h.id,
+            })
+        })
+        .collect()
+}
+
+/// The exchange id of an entry of [`request_targets`].
+fn target_id(target: &str) -> String {
+    Handle::id_of(target, Kind::Exchange).map_or_else(|_| target.to_owned(), |h| h.id)
+}
+
+fn target_handles(cx: &Cx, a: &Args<'_>) -> Result<Vec<Handle>, CallError> {
     let mut ids: Vec<String> = a.strings("ids");
     if let Some(f) = a.str("from") {
         ids.extend(
@@ -979,11 +1070,7 @@ pub(super) fn targets(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
     }
     let mut out = Vec::new();
     for i in ids {
-        out.push(
-            Handle::id_of(&i, Kind::Exchange)
-                .map_err(|e| CallError::usage(e.to_string()))?
-                .id,
-        );
+        out.push(Handle::id_of(&i, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?);
     }
     if let Some(host) = a.str("host") {
         let q = kage_proxy::PageQuery {
@@ -995,7 +1082,8 @@ pub(super) fn targets(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
             cx.d.traffic
                 .list(&q, None, limit)
                 .map_err(crate::util::proxy_err)?;
-        out.extend(page.rows.into_iter().map(|m| m.id));
+        let ids = page.rows.into_iter().map(|m| m.id);
+        out.extend(ids.map(|id| Handle::new(Kind::Exchange, id)));
     }
     if out.is_empty() {
         return Err(CallError::usage(
@@ -1003,7 +1091,7 @@ pub(super) fn targets(cx: &Cx, a: &Args<'_>) -> Result<Vec<String>, CallError> {
         ));
     }
     let mut seen = HashSet::with_capacity(out.len());
-    out.retain(|id| seen.insert(id.clone()));
+    out.retain(|h| seen.insert((h.id.clone(), h.version.clone())));
     Ok(out)
 }
 
@@ -1068,10 +1156,18 @@ fn check_scripts(cx: &Cx, a: &Args<'_>, strength: &str) -> Result<Vec<ScanCheck>
     Ok(checks)
 }
 
-/// [`jobs::ranked`] on a blocking thread (it scores every row).
-async fn ranked_async(cx: &Cx, id: i64) -> Result<Vec<jobs::Ranked>, CallError> {
-    let s = Arc::clone(&cx.d.state);
-    tokio::task::spawn_blocking(move || jobs::ranked(&s, id))
+/// [`jobs::Jobs::ranked`] on a blocking thread (it reads and scores new rows).
+async fn ranked_async(cx: &Cx, id: i64) -> Result<Arc<Vec<Ranked>>, CallError> {
+    let d = Arc::clone(&cx.d);
+    tokio::task::spawn_blocking(move || d.jobs.ranked(&d.state, id))
+        .await
+        .map_err(|e| CallError::runtime(e.to_string()))?
+}
+
+/// [`jobs::shown`] on a blocking thread.
+async fn shown_async(cx: &Cx, id: i64, picked: Vec<Ranked>) -> Result<Vec<Value>, CallError> {
+    let d = Arc::clone(&cx.d);
+    tokio::task::spawn_blocking(move || jobs::shown(&d.state, id, &picked))
         .await
         .map_err(|e| CallError::runtime(e.to_string()))?
 }
@@ -1084,12 +1180,12 @@ struct DaemonPersona {
 }
 
 impl kage_intruder::RunPersona for DaemonPersona {
-    fn apply(&self, scheme: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
+    fn apply(&self, to: &url::Url, request: Vec<u8>) -> Result<Vec<u8>, String> {
         self.cx
             .d
             .traffic
             .sessions()
-            .apply_raw_h1(&self.key, scheme, &request)
+            .apply_raw_h1(&self.key, to, &request)
             .ok_or_else(|| {
                 format!(
                     "persona {:?} not found (or request has no HTTP/1 head)",
@@ -1098,12 +1194,12 @@ impl kage_intruder::RunPersona for DaemonPersona {
             })
     }
 
-    fn learn(&self, scheme: &str, request: &[u8], set_cookies: &[&str]) {
+    fn learn(&self, to: &url::Url, request: &[u8], set_cookies: &[&str]) {
         self.cx
             .d
             .traffic
             .sessions()
-            .learn_raw_h1(&self.key, scheme, request, set_cookies);
+            .learn_raw_h1(&self.key, to, request, set_cookies);
     }
 
     /// Each login step is billed by the macro gate (no extra charge here); a cancel of the
@@ -1452,7 +1548,7 @@ fn start_scan(
                 if done.contains(&format!("{name} {ex_id}")) {
                     continue;
                 }
-                let Ok(meta) = d.traffic.meta(ex_id) else {
+                let Ok(meta) = d.traffic.meta(&target_id(ex_id)) else {
                     continue;
                 };
                 let driver = format!(
@@ -1516,7 +1612,7 @@ fn start_scan(
                     &Row {
                         words: format!("{name} {ex_id}"),
                         status: meta.status.into(),
-                        exchange: ex_id.clone(),
+                        exchange: meta.id.clone(),
                         error: err,
                         ttfb_us: i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX),
                         extra:
@@ -1525,7 +1621,7 @@ fn start_scan(
                         ..Row::default()
                     },
                 );
-                if !sent.items.is_empty() {
+                if n > 0 && !sent.items.is_empty() {
                     jobs::add_sent(&d.state, id, n, &sent.items);
                 }
             }
@@ -1708,7 +1804,7 @@ async fn probe_owner(
 ) -> AuthzOutcome {
     let mut out = AuthzOutcome::default();
     let d = Arc::clone(&cx.d);
-    let Ok(meta) = d.traffic.meta(ex_id) else {
+    let Ok(meta) = d.traffic.meta(&target_id(ex_id)) else {
         return out;
     };
     let draft = {
@@ -1766,7 +1862,7 @@ async fn probe_owner(
         let (status, x, sim, err, location) = match res {
             Ok((r, _, _)) => {
                 let cx3 = cx.clone();
-                let (a2, b2) = (ex_id.to_owned(), r.exchange_id.clone());
+                let (a2, b2) = (meta.id.clone(), r.exchange_id.clone());
                 let sim = tokio::task::spawn_blocking(move || diff_ids(&cx3, &a2, &b2))
                     .await
                     .ok()
@@ -1822,7 +1918,7 @@ async fn probe_owner(
                     host: meta.host.clone(),
                     url: meta.url.clone(),
                     exchange: x.clone(),
-                    evidence: format!("similarity {sim:.3} to {} (owner), status {status}", Handle::exchange(ex_id)),
+                    evidence: format!("similarity {sim:.3} to {} (owner), status {status}", Handle::exchange(&meta.id)),
                     detail: "The response as this identity matches the recorded owner's response (similarity ≥ 0.85). Confirm the data really belongs to the owner before reporting.".to_owned(),
                     session: cx.s.id.clone(),
                     dedup: format!(
@@ -1846,7 +1942,7 @@ async fn probe_owner(
                 status,
                 error: err,
                 exchange: x,
-                extra: json!({"identity": ident, "owner": ex_id, "similarity": (sim * 1000.0).round() / 1000.0, "verdict": verdict.label()}).to_string(),
+                extra: json!({"identity": ident, "owner": meta.id, "similarity": (sim * 1000.0).round() / 1000.0, "verdict": verdict.label()}).to_string(),
                 ..Row::default()
             };
         let _ = tokio::task::spawn_blocking(move || jobs::add_row(&d2.state, id, &row)).await;
@@ -2139,7 +2235,7 @@ async fn wait(cx: &Cx, id: i64, secs: u64) -> Result<Value, CallError> {
         v["pending"] = json!(true);
     } else if let Ok(r) = ranked_async(cx, id).await {
         v["rows"] = json!(r.len());
-        v["anomalies"] = json!(r.iter().filter(|x| x.anomaly >= ANOMALY_AT).count());
+        v["anomalies"] = json!(anomalies(&r));
     }
     Ok(v)
 }
@@ -2156,6 +2252,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("map")
             .opts(&[
                 ("from", "string", "exchange id(s), comma-separated"),
+                ("version", "string", "requests of from and ids: wire (default: as the server got them) or original (as the client sent them)"),
                 ("ids", "array", "exchange ids"),
                 ("host", "string", "scan/authz: recent exchanges of this host; authz_live: only these hosts, comma-separated"),
                 ("limit", "int", "with host: exchanges (default 100)"),
@@ -2272,7 +2369,7 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                     let v2 = v.clone();
                     // Drafts read the store: build on the blocking pool, start from the runtime.
                     let draft = tokio::task::spawn_blocking(move || {
-                        build_draft(&cx2, &Args::new("job.start", &v2))
+                        draft_for(&cx2, &Args::new("job.start", &v2), true)
                     })
                     .await
                     .map_err(|e| CallError::runtime(e.to_string()))??;
@@ -2291,6 +2388,7 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                     if let Some(m) = v3.as_object_mut() {
                         for k in [
                             "from",
+                            "version",
                             "method",
                             "body",
                             "set_header",
@@ -2316,13 +2414,13 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                         tokio::task::spawn_blocking(move || -> Result<_, CallError> {
                             let a = Args::new("job.start", &v2);
                             let (strength, threshold) = scan_policy_of(&cx2, &a)?;
-                            let ids = targets(&cx2, &a)?;
+                            let ids = request_targets(&cx2, &a)?;
                             let origins: Vec<String> = ids
                                 .iter()
                                 .map(|id| {
                                     cx2.d
                                         .traffic
-                                        .meta(id)
+                                        .meta(&target_id(id))
                                         .ok()
                                         .and_then(|m| url::Url::parse(&m.url).ok())
                                         .map(|u| u.origin().ascii_serialization())
@@ -2367,7 +2465,7 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
                     let res = tokio::task::spawn_blocking(
                         move || -> Result<(Vec<String>, Vec<String>), CallError> {
                             let a = Args::new("job.start", &v2);
-                            Ok((targets(&cx2, &a)?, identities(&cx2, &a)?))
+                            Ok((request_targets(&cx2, &a)?, identities(&cx2, &a)?))
                         },
                     )
                     .await
@@ -2414,11 +2512,11 @@ async fn start_kind(cx: &Cx, v: Value, resume: Option<Resume>) -> Result<Value, 
 }
 
 /// The primary key of a row in a `job.rows` order other than anomaly; rows tie-break by `n`.
-fn sort_key(sort: &str, x: &jobs::Ranked) -> i64 {
+fn sort_key(sort: &str, x: &Ranked) -> i64 {
     match sort {
-        "status" => x.row.status,
-        "len" | "length" => x.row.length.saturating_neg(),
-        "time" => x.row.ttfb_us.saturating_neg(),
+        "status" => x.status,
+        "len" | "length" => x.length.saturating_neg(),
+        "time" => x.ttfb_us.saturating_neg(),
         _ => 0,
     }
 }
@@ -2426,7 +2524,7 @@ fn sort_key(sort: &str, x: &jobs::Ranked) -> i64 {
 /// Where the page after cursor row `n` (whose key is `key`, `None` when unknown) starts in
 /// `rows`, sorted by `(sort_key, n)`. A keyset position: stable while rows are added, and
 /// valid even when the cursor row itself was filtered out.
-fn page_start(rows: &[jobs::Ranked], sort: &str, n: i64, key: Option<i64>) -> usize {
+fn page_start(rows: &[Ranked], sort: &str, n: i64, key: Option<i64>) -> usize {
     let Some(key) = key else {
         return rows.len();
     };
@@ -2463,11 +2561,13 @@ fn register_more(r: &mut Registry<Cx>) {
             let mut out = jobs::get(&cx.d.state, id)?.ok_or_else(|| CallError::not_found(format!("no job {id}")))?;
             let raw = job_reveal(&cx, &a, id).await?;
             let kind = out["kind"].as_str().unwrap_or_default().to_owned();
-            let mut r = ranked_async(&cx, id).await?;
+            let r = ranked_async(&cx, id).await?;
             out["rows"] = json!(r.len());
-            out["anomalies"] = json!(r.iter().filter(|x| x.anomaly >= ANOMALY_AT).count());
-            r.sort_by(|x, y| y.anomaly.total_cmp(&x.anomaly));
-            let mut top: Vec<Value> = r.iter().take(5).filter(|x| x.anomaly > 0.0).map(jobs::ranked_json).collect();
+            out["anomalies"] = json!(anomalies(&r));
+            let mut top: Vec<Ranked> = r.iter().filter(|x| x.score.anomaly > 0.0).copied().collect();
+            top.sort_by(|x, y| y.score.anomaly.total_cmp(&x.score.anomaly));
+            top.truncate(5);
+            let mut top = shown_async(&cx, id, top).await?;
             show_words(&mut top, &kind, raw);
             out["top"] = Value::Array(top);
             if kind == "scan"
@@ -2481,7 +2581,7 @@ fn register_more(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("job.rows", Effect::Reads)
-            .doc("A job's result rows without bodies (payload words, status, length, word count, time, anomaly score, recorded exchange `x`). Sort by anomaly to see outliers first.")
+            .doc("A job's result rows without bodies (payload words, status, length, word count, time, anomaly score, recorded exchange `x`). A score of 1 or more stands out from the job's other rows; `reasons` says why: status, shape (body, tags, keys or size, ignoring the payload and numbers), error, grep, extract, reflected, unescaped, slow, fast, length, number (one nearly always the same at that place of the body). Sort by anomaly to see outliers first.")
             .arg("job", "string", "job id or handle")
             .returns("map")
             .opts(&[
@@ -2513,21 +2613,30 @@ fn register_more(r: &mut Registry<Cx>) {
                 return Err(CallError::usage("after needs sort n, status, len or time (anomaly scores change while a job runs); use offset"));
             }
             let min_anomaly = parse_min_anomaly(&a)?;
-            let mut r = ranked_async(&cx, id).await?;
-            let total = r.len();
+            let status = a.i64("status")?;
+            let labelled = match a.str("label") {
+                Some(label) => {
+                    let d = Arc::clone(&cx.d);
+                    let rows = tokio::task::spawn_blocking(move || jobs::labelled(&d.state, id, &label));
+                    Some(rows.await.map_err(|e| CallError::runtime(e.to_string()))??)
+                }
+                None => None,
+            };
+            let all = ranked_async(&cx, id).await?;
+            let total = all.len();
             // The cursor row's key, from the unfiltered rows (it may be filtered away now).
-            let cursor = after.map(|n| (n, r.iter().find(|x| x.n == n).map(|x| sort_key(&sort, x)).or((sort == "n").then_some(0))));
-            if let Some(s) = a.i64("status")? {
-                r.retain(|x| x.row.status == s);
-            }
-            if let Some(l) = a.str("label") {
-                r.retain(|x| x.row.label == l);
-            }
-            if let Some(m) = min_anomaly {
-                r.retain(|x| x.anomaly >= m);
-            }
+            let cursor = after.map(|n| (n, all.iter().find(|x| x.n == n).map(|x| sort_key(&sort, x)).or((sort == "n").then_some(0))));
+            let mut r: Vec<Ranked> = all
+                .iter()
+                .filter(|x| {
+                    status.is_none_or(|s| x.status == s)
+                        && min_anomaly.is_none_or(|m| x.score.anomaly >= m)
+                        && labelled.as_ref().is_none_or(|rows| rows.contains(&x.n))
+                })
+                .copied()
+                .collect();
             if sort == "anomaly" {
-                r.sort_by(|x, y| y.anomaly.total_cmp(&x.anomaly).then(x.n.cmp(&y.n)));
+                r.sort_by(|x, y| y.score.anomaly.total_cmp(&x.score.anomaly).then(x.n.cmp(&y.n)));
             } else {
                 r.sort_by_key(|x| (sort_key(&sort, x), x.n));
             }
@@ -2538,7 +2647,8 @@ fn register_more(r: &mut Registry<Cx>) {
                 Some((n, key)) => page_start(&r, &sort, n, key),
                 None => offset,
             };
-            let mut items: Vec<Value> = r.iter().skip(start).take(limit).map(jobs::ranked_json).collect();
+            let page = r.iter().skip(start).take(limit).copied().collect();
+            let mut items = shown_async(&cx, id, page).await?;
             show_words(&mut items, &kind, raw);
             let shown = items.len();
             let mut meta = json!({"total": total, "matched": matched, "offset": start, "shown": shown});
@@ -2706,7 +2816,7 @@ fn register_more(r: &mut Registry<Cx>) {
             let v2 = v.clone();
             let (ids, who) = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Vec<String>), CallError> {
                 let a = Args::new("authz.matrix", &v2);
-                Ok((targets(&cx2, &a)?, identities(&cx2, &a)?))
+                Ok((request_targets(&cx2, &a)?, identities(&cx2, &a)?))
             })
             .await
             .map_err(|e| CallError::runtime(e.to_string()))??;
@@ -2731,12 +2841,13 @@ fn register_more(r: &mut Registry<Cx>) {
             let mut out = wait(&cx, id, secs).await?;
             if out.get("pending").is_none() {
                 let rows = ranked_async(&cx, id).await?;
-                out["matrix"] = rows
-                    .iter()
-                    .map(|r| {
-                        let mut e: Value = serde_json::from_str(&r.row.extra).unwrap_or_else(|_| json!({}));
-                        e["status"] = json!(r.row.status);
-                        e["x"] = json!(r.row.exchange);
+                out["matrix"] = shown_async(&cx, id, rows.to_vec())
+                    .await?
+                    .into_iter()
+                    .map(|mut r| {
+                        let mut e = r["extra"].take();
+                        e["status"] = r["status"].take();
+                        e["x"] = json!(r["x"].as_str().unwrap_or_default());
                         e
                     })
                     .collect();
@@ -3217,14 +3328,11 @@ pub(super) mod tests {
         assert_eq!(p.given, [1, 0], "sets follow the markers as given");
     }
 
-    fn row(n: i64, status: i64) -> jobs::Ranked {
-        jobs::Ranked {
+    fn row(n: i64, status: i64) -> Ranked {
+        Ranked {
             n,
-            row: Row {
-                status,
-                ..Row::default()
-            },
-            anomaly: 0.0,
+            status,
+            ..Ranked::default()
         }
     }
 
@@ -3233,11 +3341,7 @@ pub(super) mod tests {
         // Sorted by (status, n); the cursor row (n=2, status 404) was filtered away.
         let all = [row(1, 200), row(2, 404), row(3, 200), row(4, 500)];
         let key = all.iter().find(|x| x.n == 2).map(|x| sort_key("status", x));
-        let mut shown: Vec<jobs::Ranked> = all
-            .iter()
-            .filter(|x| x.row.status != 404)
-            .cloned()
-            .collect();
+        let mut shown: Vec<Ranked> = all.iter().filter(|x| x.status != 404).copied().collect();
         shown.sort_by_key(|x| (sort_key("status", x), x.n));
         let start = page_start(&shown, "status", 2, key);
         assert_eq!(shown[start].n, 4, "resumes after the cursor's place");
@@ -3401,7 +3505,7 @@ pub(super) mod tests {
             response: Some(resp_bytes.iter().map(|&b| char::from(b)).collect()),
             hops: Vec::new(),
         };
-        let id = record_row(&td.d, kage_proxy::origin::INTRUDER, "t", "", &row);
+        let id = record_row(&td.d, kage_proxy::origin::INTRUDER, "t", "", &row, None);
         assert!(!id.is_empty(), "malformed intruder row must be recorded");
         let body =
             td.d.traffic

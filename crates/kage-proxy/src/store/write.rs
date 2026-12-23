@@ -1,26 +1,28 @@
 //! Recording path: the write lock, exchange inserts and body spilling into the blob store.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 
-use kage_engine::{Flow, Headers, uri_hostname};
+use kage_engine::{Flow, uri_hostname};
 use kage_query::url::template_path;
-use kage_rewrite::{self as rewrite, TraceLine};
+use kage_rewrite::TraceLine;
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 use tracing::error;
 
+use super::agent::{BodySide, head_header, head_headers_joined};
 use super::perms::{create_dir_0700, enforce_mode_0600, enforce_mode_0700};
 use super::schema::{BLOB_PREVIEW, MAX_INDEX_BODY, MAX_INLINE_BODY};
+use super::text_index::{BodyText, IndexText, delete_entries, reads_alike};
+use super::versions::{Changes, Marks, write_other};
 use super::views::{
-    RequestView, ResponseView, binary_tag, binary_tag_sized, clip_bytes, header_lines,
-    opt_nonempty, request_head,
+    RequestView, ResponseView, binary_tag, binary_tag_sized, clip_bytes, opt_nonempty,
 };
 use super::{Traffic, unix_now};
-use crate::encoding::{index_body, range_slice};
 use crate::error::{RecordError, RecordStep, Result};
 use crate::rewrite::flow::{applied_rules, write_trace};
 use crate::store::fts_queue::FtsJob;
@@ -146,11 +148,23 @@ impl From<kage_engine::ClientFingerprint> for StoredFp {
     }
 }
 
+/// What `exchange_bodies` holds of a body.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct StoredBody {
-    pub inline: Option<Vec<u8>>,
+pub(crate) struct StoredBody<'b> {
+    /// The whole body, or the preview of one in the blob store.
+    pub inline: Option<Cow<'b, [u8]>>,
+    /// SHA-256 of the blob; empty when the body is inline.
     pub hash: String,
-    pub index: String,
+}
+
+/// A body hashed and compressed without the write lock ([`Traffic::prepare_body`]), for
+/// [`Traffic::adopt_body`] to store under it.
+#[derive(Debug, Default)]
+pub(crate) struct PreparedBody<'b> {
+    stored: StoredBody<'b>,
+    /// The new blob; `None` when the body is inline or the store already holds it.
+    blob: Option<SpoolTmp>,
+    body: &'b [u8],
 }
 
 /// A temp file that is removed on drop unless it was renamed away first.
@@ -168,7 +182,11 @@ impl Drop for SpoolTmp {
 pub(crate) struct SpooledBody {
     /// Whole body inline (len <= `MAX_INLINE_BODY`) or the preview; `hash` set when `blob`
     /// holds the body.
-    pub stored: StoredBody,
+    pub stored: StoredBody<'static>,
+    /// The body's text for the full-text index.
+    pub text: BodyText,
+    /// The head the text was read under, to check against the recorded one.
+    pub text_head: String,
     /// zstd blob of the whole body under `_blobs/spool`, moved into the blob store when
     /// recorded.
     pub blob: Option<SpoolTmp>,
@@ -181,6 +199,8 @@ impl SpooledBody {
     pub(crate) fn lost(len: u64) -> Self {
         Self {
             stored: StoredBody::default(),
+            text: BodyText::none(),
+            text_head: String::new(),
             blob: None,
             len: i64::try_from(len).unwrap_or(i64::MAX),
         }
@@ -188,14 +208,23 @@ impl SpooledBody {
 }
 
 /// Send-safe write lock (`Send` guard so `HostDeleteStage` can be held across `.await` points
-/// while preserving sync locking across SQLite write sites).
+/// while preserving sync locking across SQLite write sites). Taken in the order it was asked for,
+/// so the index writer, which takes it again as soon as it lets go, does not starve recording.
 #[derive(Clone, Default)]
 pub(crate) struct WriteLock {
-    inner: Arc<(Mutex<bool>, Condvar)>,
+    inner: Arc<(Mutex<Turns>, Condvar)>,
+}
+
+#[derive(Default)]
+struct Turns {
+    /// The turn the next caller gets.
+    next: u64,
+    /// The turn that holds, or may take, the lock.
+    current: u64,
 }
 
 pub(crate) struct WriteLockGuard {
-    inner: Arc<(Mutex<bool>, Condvar)>,
+    inner: Arc<(Mutex<Turns>, Condvar)>,
 }
 
 pub(crate) struct WriteLockErr(WriteLockGuard);
@@ -213,11 +242,12 @@ impl WriteLock {
 
     pub(crate) fn lock(&self) -> Result<WriteLockGuard, WriteLockErr> {
         let (mu, cv) = &*self.inner;
-        let mut locked = mu.lock().unwrap_or_else(|e| e.into_inner());
-        while *locked {
-            locked = cv.wait(locked).unwrap_or_else(|e| e.into_inner());
+        let mut turns = mu.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = turns.next;
+        turns.next += 1;
+        while turns.current != mine {
+            turns = cv.wait(turns).unwrap_or_else(|e| e.into_inner());
         }
-        *locked = true;
         Ok(WriteLockGuard {
             inner: Arc::clone(&self.inner),
         })
@@ -227,9 +257,9 @@ impl WriteLock {
 impl Drop for WriteLockGuard {
     fn drop(&mut self) {
         let (mu, cv) = &*self.inner;
-        let mut locked = mu.lock().unwrap_or_else(|e| e.into_inner());
-        *locked = false;
-        cv.notify_one();
+        let mut turns = mu.lock().unwrap_or_else(|e| e.into_inner());
+        turns.current += 1;
+        cv.notify_all();
     }
 }
 
@@ -240,36 +270,13 @@ impl Traffic {
     }
 
     /// Queues a proxied exchange for the writer thread (write-behind); readers see it after
-    /// [`Traffic::flush`].
-    pub(crate) fn record_views(
+    /// [`Traffic::flush`]. `rq` is the request the server got, `rs` the response it gave. A
+    /// side that streamed was teed to disk (`capture::spool`) and has an empty body here.
+    pub(crate) fn record(
         &self,
         rq: RequestView,
         rs: ResponseView,
-        lines: &[TraceLine],
-        meta: RecordMeta,
-    ) {
-        self.enqueue_record(rq, rs, lines, meta, None, None);
-    }
-
-    /// [`Traffic::record_views`] of an exchange with a streamed side: that side's body was
-    /// teed to disk (`capture::spool`) and `rq.body` / `rs.body` stay empty.
-    pub(crate) fn record_spooled(
-        &self,
-        rq: RequestView,
-        rs: ResponseView,
-        lines: &[TraceLine],
-        meta: RecordMeta,
-        req: Option<SpooledBody>,
-        resp: Option<SpooledBody>,
-    ) {
-        self.enqueue_record(rq, rs, lines, meta, req, resp);
-    }
-
-    fn enqueue_record(
-        &self,
-        rq: RequestView,
-        rs: ResponseView,
-        lines: &[TraceLine],
+        changes: Changes,
         meta: RecordMeta,
         req_spool: Option<SpooledBody>,
         resp_spool: Option<SpooledBody>,
@@ -279,20 +286,12 @@ impl Traffic {
             return;
         }
         // Decoded on the hook thread so the single writer does not decompress.
-        let req_index = if req_spool.is_none() {
-            index_body(&rq.header, &rq.body)
-        } else {
-            None
+        let decoded = |head: &str, body: &[u8]| {
+            (!body.is_empty() && !head_headers_joined(head, "Content-Encoding").is_empty())
+                .then(|| BodyText::of(head, body))
         };
-        // A 206 slice that does not start the representation cannot be decoded: the stored
-        // bytes are indexed as they are.
-        let resp_index = if resp_spool.is_none()
-            && !range_slice(u16::try_from(rs.status).unwrap_or(0), &rs.header)
-        {
-            index_body(&rs.header, &rs.body)
-        } else {
-            None
-        };
+        let req_text = decoded(&rq.head, &rq.body);
+        let resp_text = decoded(&rs.head, &rs.body);
         let ts = unix_now();
         let id = self.new_exchange_id(ts);
         let job = WriteJob {
@@ -300,10 +299,10 @@ impl Traffic {
             ts,
             rq,
             rs,
-            lines: lines.to_vec(),
+            changes,
             meta,
-            req_index,
-            resp_index,
+            req_text,
+            resp_text,
             req_spool,
             resp_spool,
         };
@@ -321,6 +320,9 @@ impl Traffic {
     /// failing exchange is logged and skipped; then queues full-text jobs, fires events, and
     /// resolves any proxy-mode replay waiters.
     pub(crate) fn write_batch(&self, mut jobs: Vec<WriteJob>) {
+        let replays: Vec<_> = jobs.iter_mut().map(|j| j.meta.replay_tx.take()).collect();
+        // Hashing, compression and index text need no lock.
+        let ready: Vec<ReadyJob<'_>> = jobs.iter().map(|job| self.prepare_job(job)).collect();
         let guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let mut tx = match self.db.begin() {
             Ok(tx) => tx,
@@ -336,7 +338,7 @@ impl Traffic {
             }
         };
         let mut written = Vec::with_capacity(jobs.len());
-        for job in &mut jobs {
+        for ((job, ready), replay_tx) in jobs.iter().zip(ready).zip(replays) {
             if let Err(source) = tx.exec("SAVEPOINT j", []) {
                 log_record_failure(
                     job,
@@ -347,10 +349,10 @@ impl Traffic {
                 );
                 continue;
             }
-            match self.write_one(&mut tx, job) {
+            match self.write_one(&mut tx, job, ready) {
                 Ok((fts, ev)) => {
                     let _ = tx.exec("RELEASE j", []);
-                    written.push((fts, ev, job.meta.replay_tx.take()));
+                    written.push((fts, ev, replay_tx));
                 }
                 Err(err) => {
                     log_record_failure(job, &err);
@@ -376,9 +378,7 @@ impl Traffic {
         }
         drop(guard);
         for (fts, ev, replay_tx) in written {
-            if let (Some(job), Some(q)) = (fts, &self.ftsq) {
-                q.add(job);
-            }
+            self.index_later(fts);
             let id = ev.id.clone();
             self.emit(ev);
             if let Some(tx) = replay_tx {
@@ -387,138 +387,98 @@ impl Traffic {
         }
     }
 
-    /// Spills the bodies of one exchange and writes its rows inside the open transaction.
+    /// Everything of `job` that can be worked out without the write lock.
+    fn prepare_job<'j>(&self, job: &'j WriteJob) -> ReadyJob<'j> {
+        let (rq, rs) = (&job.rq, &job.rs);
+        let url = rq.url.as_ref().map(ToString::to_string).unwrap_or_default();
+        let index = self.fts.then(|| {
+            let req_text = side_text(
+                &rq.head,
+                &rq.body,
+                job.req_text.as_ref(),
+                job.req_spool.as_ref(),
+            );
+            let resp_text = side_text(
+                &rs.head,
+                &rs.body,
+                job.resp_text.as_ref(),
+                job.resp_spool.as_ref(),
+            );
+            IndexText::new(&url, &rq.head, &req_text, &rs.head, &resp_text)
+        });
+        ReadyJob {
+            url,
+            req: self.prepare_body(&rq.body, &head_header(&rq.head, "Content-Type")),
+            resp: self.prepare_body(&rs.body, &head_header(&rs.head, "Content-Type")),
+            trace: self.prepare_trace(&job.changes.lines),
+            others: self.prepare_others(&job.changes, &rq.body, &rs.body),
+            index,
+        }
+    }
+
+    /// Stores the bodies of one exchange and writes its rows inside the open transaction.
     fn write_one(
         &self,
         tx: &mut TxGuard,
         job: &WriteJob,
+        ready: ReadyJob<'_>,
     ) -> Result<(Option<FtsJob>, ExchangeEvent), RecordError> {
-        let (rq, rs, meta, id, now) = (&job.rq, &job.rs, &job.meta, &job.id, job.ts);
-        let (host, tmpl, raw_url, uri) = match &rq.url {
+        let (rq, rs, meta) = (&job.rq, &job.rs, &job.meta);
+        let (host, tmpl) = match &rq.url {
             Some(u) => (
                 uri_hostname(u).to_ascii_lowercase(),
                 template_path(u.path()),
-                u.to_string(),
-                rewrite::request_uri(u).to_owned(),
             ),
-            None => (String::new(), String::new(), String::new(), String::new()),
+            None => (String::new(), String::new()),
         };
-        let ct = rs.header.get("Content-Type");
-        let req_head = request_head(rq, &uri);
-        let resp_head = format!("HTTP {}\n{}", rs.status, header_lines(&rs.header));
-
-        let (mut req_b, req_len) = match &job.req_spool {
+        let ct = head_header(&rs.head, "Content-Type");
+        let (req_b, req_len) = match &job.req_spool {
             Some(s) => (self.adopt_spool(s), s.len),
-            None => (
-                self.spill(&rq.body, &rq.header.get("Content-Type")),
-                rq.body.len() as i64,
-            ),
+            None => (self.adopt_body(ready.req), rq.body.len() as i64),
         };
-        let (mut resp_b, resp_len) = match &job.resp_spool {
+        let (resp_b, resp_len) = match &job.resp_spool {
             Some(s) => (self.adopt_spool(s), s.len),
-            None => (self.spill(&rs.body, &ct), rs.body.len() as i64),
+            None => (self.adopt_body(ready.resp), rs.body.len() as i64),
         };
-        if let Some(idx) = &job.req_index {
-            req_b.index.clone_from(idx);
-        }
-        if let Some(idx) = &job.resp_index {
-            resp_b.index.clone_from(idx);
-        }
-        let trace = self.spill_trace(&job.lines);
-
-        clear_replaced_exchange(tx, id, self.fts)?;
-        write_fingerprint(tx, meta, now)?;
+        let trace: Vec<StoredBody<'_>> = ready
+            .trace
+            .into_iter()
+            .map(|b| self.adopt_body(b))
+            .collect();
         let proto = if meta.proto.is_empty() {
             rq.proto.as_str()
         } else {
             meta.proto.as_str()
         };
-        tx.exec(
-            INSERT_EXCHANGE_SQL,
-            params![
-                id,
-                now,
-                host,
-                rq.method,
-                tmpl,
-                raw_url,
-                rs.status,
-                ct,
+        let marks = job.changes.marks();
+        let fts = self.insert_exchange(
+            tx,
+            &NewExchange {
+                id: &job.id,
+                ts: job.ts,
+                host: &host,
+                method: &rq.method,
+                url_template: &tmpl,
+                url: &ready.url,
+                status: rs.status,
+                content_type: &ct,
                 req_len,
                 resp_len,
-                meta.origin,
-                meta.tag,
-                meta.parent_id,
-                meta.fp.as_ref().map_or("", |f| f.id.as_str()),
+                req_head: &rq.head,
+                req_body: &req_b,
+                resp_head: &rs.head,
+                resp_body: &resp_b,
                 proto,
-                meta.ip,
-                meta.timing.started_ms,
-                meta.timing.blocked_us,
-                meta.timing.wait_us,
-                meta.timing.receive_us
-            ],
-        )
-        .map_err(RecordError::at(RecordStep::WriteIndex))?;
-        let rowid = tx.last_insert_rowid();
-
-        tx.exec(
-            "INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)\nVALUES(?,?,?,?,?,?,?)",
-            params![
-                id,
-                TextBytes(req_head.as_bytes()),
-                req_b.inline.as_deref(),
-                opt_nonempty(&req_b.hash),
-                TextBytes(resp_head.as_bytes()),
-                resp_b.inline.as_deref(),
-                opt_nonempty(&resp_b.hash)
-            ],
-        )
-        .map_err(RecordError::at(RecordStep::WriteBody))?;
-
-        for h in [&req_b.hash, &resp_b.hash] {
-            if h.is_empty() {
-                continue;
-            }
-            tx.exec(
-                "INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)",
-                params![h, id],
-            )
-            .map_err(RecordError::at(RecordStep::RegisterBlobRef))?;
-        }
-
-        write_trace(tx, id, &job.lines, &trace)?;
-
-        let mut fts = None;
-        if self.fts {
-            let idx = [
-                raw_url.as_str(),
-                req_head.as_str(),
-                req_b.index.as_str(),
-                resp_head.as_str(),
-                resp_b.index.as_str(),
-            ]
-            .join("\n");
-            if self.ftsq.is_some() {
-                tx.exec(
-                    "INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)",
-                    params![rowid, id, TextBytes(idx.as_bytes())],
-                )
-                .map_err(RecordError::at(RecordStep::QueueFullText))?;
-                fts = Some(FtsJob {
-                    rowid,
-                    id: id.clone(),
-                });
-            } else {
-                tx.exec(
-                    "INSERT INTO ex_fts(rowid,content) VALUES(?,?)",
-                    params![rowid, TextBytes(idx.as_bytes())],
-                )
-                .map_err(RecordError::at(RecordStep::WriteFullText))?;
-            }
-        }
+                meta,
+                index: ready.index.as_ref(),
+                marks,
+            },
+        )?;
+        write_trace(tx, &job.id, &job.changes.lines, &trace)?;
+        self.write_others(tx, &job.id, &job.changes, ready.others)?;
         let ev = ExchangeEvent {
-            id: id.clone(),
-            ts: now,
+            id: job.id.clone(),
+            ts: job.ts,
             tag: meta.tag.clone(),
             origin: meta.origin.clone(),
             parent_id: meta.parent_id.clone(),
@@ -526,76 +486,54 @@ impl Traffic {
             ip: meta.ip.clone(),
             host,
             method: rq.method.clone(),
-            url: raw_url,
+            url: ready.url,
             url_template: tmpl,
             status: rs.status,
             content_type: ct,
             resp_len,
-            rewritten: job
-                .lines
-                .iter()
-                .any(|l| l.outcome == kage_rewrite::OUTCOME_APPLIED),
+            rewritten: !marks.edited.is_empty(),
+            edited: marks.edited,
+            dropped: marks.dropped,
             hl: meta.annotation.hl.clone(),
             note: meta.annotation.note.clone(),
         };
         Ok((fts, ev))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Writes the rows of one exchange, replacing one with its id, and returns the full-text
+    /// job to hand to [`Traffic::index_later`] once committed.
     pub(crate) fn insert_exchange(
         &self,
-        id: &str,
-        ts: i64,
-        host: &str,
-        method: &str,
-        url_template: &str,
-        raw_url: &str,
-        status: i32,
-        content_type: &str,
-        req_len: usize,
-        resp_len: usize,
-        req_head: &str,
-        req_b: &StoredBody,
-        resp_head: &str,
-        resp_b: &StoredBody,
-        meta: &RecordMeta,
-    ) -> Result<(), RecordError> {
-        let mut tx = self
-            .db
-            .begin()
-            .map_err(RecordError::at(RecordStep::BeginTx))?;
-
-        clear_replaced_exchange(&mut tx, id, self.fts)?;
-
-        write_fingerprint(&mut tx, meta, ts)?;
-        let proto = if meta.proto.is_empty() {
-            head_proto(req_head)
-        } else {
-            meta.proto.as_str()
-        };
+        tx: &mut TxGuard,
+        e: &NewExchange<'_>,
+    ) -> Result<Option<FtsJob>, RecordError> {
+        clear_replaced_exchange(tx, e.id, self.fts)?;
+        write_fingerprint(tx, e.meta, e.ts)?;
         tx.exec(
             INSERT_EXCHANGE_SQL,
             params![
-                id,
-                ts,
-                host,
-                method,
-                url_template,
-                raw_url,
-                status,
-                content_type,
-                req_len as i64,
-                resp_len as i64,
-                meta.origin,
-                meta.tag,
-                meta.parent_id,
-                meta.fp.as_ref().map_or("", |f| f.id.as_str()),
-                proto,
-                meta.ip,
-                meta.timing.started_ms,
-                meta.timing.blocked_us,
-                meta.timing.wait_us,
-                meta.timing.receive_us
+                e.id,
+                e.ts,
+                e.host,
+                e.method,
+                e.url_template,
+                e.url,
+                e.status,
+                e.content_type,
+                e.req_len,
+                e.resp_len,
+                e.meta.origin,
+                e.meta.tag,
+                e.meta.parent_id,
+                e.meta.fp.as_ref().map_or("", |f| f.id.as_str()),
+                e.proto,
+                e.meta.ip,
+                e.meta.timing.started_ms,
+                e.meta.timing.blocked_us,
+                e.meta.timing.wait_us,
+                e.meta.timing.receive_us,
+                e.index.map_or(0, |i| i.rev),
+                e.marks.bits()
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;
@@ -604,120 +542,192 @@ impl Traffic {
         tx.exec(
             "INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)\nVALUES(?,?,?,?,?,?,?)",
             params![
-                id,
-                TextBytes(req_head.as_bytes()),
-                req_b.inline.as_deref(),
-                opt_nonempty(&req_b.hash),
-                TextBytes(resp_head.as_bytes()),
-                resp_b.inline.as_deref(),
-                opt_nonempty(&resp_b.hash)
+                e.id,
+                TextBytes(e.req_head.as_bytes()),
+                e.req_body.inline.as_deref(),
+                opt_nonempty(&e.req_body.hash),
+                TextBytes(e.resp_head.as_bytes()),
+                e.resp_body.inline.as_deref(),
+                opt_nonempty(&e.resp_body.hash)
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteBody))?;
 
-        for h in [&req_b.hash, &resp_b.hash] {
+        for h in [&e.req_body.hash, &e.resp_body.hash] {
             if h.is_empty() {
                 continue;
             }
             tx.exec(
                 "INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)",
-                params![h, id],
+                params![h, e.id],
             )
             .map_err(RecordError::at(RecordStep::RegisterBlobRef))?;
         }
 
-        if self.fts {
-            let idx = [
-                raw_url,
-                req_head,
-                req_b.index.as_str(),
-                resp_head,
-                resp_b.index.as_str(),
-            ]
-            .join("\n");
-            tx.exec(
-                "INSERT INTO ex_fts(rowid,content) VALUES(?,?)",
-                params![rowid, TextBytes(idx.as_bytes())],
-            )
-            .map_err(RecordError::at(RecordStep::WriteFullText))?;
+        let Some(index) = e.index else {
+            return Ok(None);
+        };
+        index
+            .queue(tx, rowid, e.id)
+            .map_err(RecordError::at(RecordStep::QueueFullText))?;
+        Ok(Some(FtsJob {
+            rowid,
+            id: e.id.to_owned(),
+            len: index.shown.len() + index.credentials.len(),
+        }))
+    }
+
+    /// Hands a committed exchange to the index writer.
+    pub(crate) fn index_later(&self, job: Option<FtsJob>) {
+        if let (Some(job), Some(q)) = (job, &self.ftsq) {
+            q.add(job);
         }
-
-        tx.commit().map_err(RecordError::at(RecordStep::Commit))?;
-        Ok(())
     }
 
-    pub(crate) fn spill(&self, body: &[u8], content_type: &str) -> StoredBody {
-        self.spill_at(body, content_type, MAX_INLINE_BODY)
+    /// Hashes and compresses `body` without the write lock; [`Traffic::adopt_body`] stores it.
+    pub(crate) fn prepare_body<'b>(&self, body: &'b [u8], content_type: &str) -> PreparedBody<'b> {
+        self.prepare_body_at(body, content_type, MAX_INLINE_BODY)
     }
 
-    pub(crate) fn spill_at(
+    /// [`Traffic::prepare_body`]; a body over `max_inline` bytes becomes a blob.
+    pub(crate) fn prepare_body_at<'b>(
         &self,
-        body: &[u8],
+        body: &'b [u8],
         content_type: &str,
         max_inline: usize,
-    ) -> StoredBody {
+    ) -> PreparedBody<'b> {
         if body.is_empty() {
-            return StoredBody::default();
+            return PreparedBody::default();
         }
-        let is_text = !kage_mime::is_binary(content_type, body);
-        let index_text = if is_text {
-            kage_charset::decode(content_type, clip_bytes(body, MAX_INDEX_BODY)).into_owned()
-        } else {
-            String::new()
-        };
         if body.len() <= max_inline {
-            return StoredBody {
-                inline: Some(body.to_vec()),
-                hash: String::new(),
-                index: index_text,
-            };
-        }
-
-        let hash = sha256_hex(body);
-        let blob_dir = self.dir.join("_blobs").join("sha256").join(&hash[..2]);
-        if let Err(err) = create_dir_0700(&blob_dir) {
-            error!(err = %err, "[traffic] failed to create blob directory");
-            return StoredBody {
-                inline: Some(clip_bytes(body, BLOB_PREVIEW).to_vec()),
-                hash: String::new(),
-                index: index_text,
-            };
-        }
-        let _ = enforce_mode_0700(&blob_dir);
-
-        let blob_path = crate::listener::raw_tcp::blob_file(&blob_dir, &hash);
-        if !crate::listener::raw_tcp::blob_stored(&blob_dir, &hash) {
-            if let Err(err) =
-                crate::listener::raw_tcp::write_blob_atomic(&blob_dir, &blob_path, &hash, body)
-            {
-                error!(hash = %hash, err = %err, "[traffic] failed to write blob");
-                return StoredBody {
-                    inline: Some(clip_bytes(body, BLOB_PREVIEW).to_vec()),
+            return PreparedBody {
+                stored: StoredBody {
+                    inline: Some(Cow::Borrowed(body)),
                     hash: String::new(),
-                    index: index_text,
-                };
+                },
+                blob: None,
+                body,
+            };
+        }
+        // The preview keeps the body's bytes: readers decode them in the body's charset.
+        let inline = if kage_mime::is_binary(content_type, body) {
+            Cow::Owned(binary_tag(content_type, body).into_bytes())
+        } else {
+            Cow::Borrowed(clip_bytes(body, BLOB_PREVIEW))
+        };
+        let hash = sha256_hex(body);
+        let blob = if crate::listener::raw_tcp::blob_stored(&self.blob_dir(&hash), &hash) {
+            None
+        } else {
+            match self.compress_body(body) {
+                Ok(tmp) => Some(tmp),
+                Err(err) => {
+                    error!(hash = %hash, err = %err, "[traffic] failed to write blob");
+                    return unstored_body(body);
+                }
             }
-        } else if blob_path.exists()
+        };
+        PreparedBody {
+            stored: StoredBody {
+                inline: Some(inline),
+                hash,
+            },
+            blob,
+            body,
+        }
+    }
+
+    fn compress_body(&self, body: &[u8]) -> io::Result<SpoolTmp> {
+        let dir = self.dir.join("_blobs").join("spool");
+        create_dir_0700(&dir)?;
+        let tmp = SpoolTmp(dir.join(format!("{}.zst.tmp", uuid::Uuid::new_v4())));
+        crate::listener::raw_tcp::encode_blob(&mut &body[..], body.len() as u64, &tmp.0)?;
+        Ok(tmp)
+    }
+
+    /// Moves a prepared body into the blob store (under the write lock, so blob GC never sees
+    /// it unreferenced); its preview alone when that fails.
+    pub(crate) fn adopt_body<'b>(&self, p: PreparedBody<'b>) -> StoredBody<'b> {
+        if p.stored.hash.is_empty() {
+            return p.stored;
+        }
+        let tmp = p.blob.as_ref().map(|t| t.0.as_path());
+        match self.store_blob(&p.stored.hash, tmp, p.body) {
+            Ok(()) => p.stored,
+            Err(err) => {
+                error!(hash = %p.stored.hash, err = %err, "[traffic] failed to write blob");
+                unstored_body(p.body).stored
+            }
+        }
+    }
+
+    fn blob_dir(&self, hash: &str) -> PathBuf {
+        self.dir.join("_blobs").join("sha256").join(&hash[..2])
+    }
+
+    /// Puts the blob `hash` in the store unless it is there: `tmp`, or `body` compressed now
+    /// (GC took the blob after `body` was prepared).
+    fn store_blob(&self, hash: &str, tmp: Option<&Path>, body: &[u8]) -> io::Result<()> {
+        let blob_dir = self.blob_dir(hash);
+        create_dir_0700(&blob_dir)?;
+        let _ = enforce_mode_0700(&blob_dir);
+        let blob_path = crate::listener::raw_tcp::blob_file(&blob_dir, hash);
+        if !crate::listener::raw_tcp::blob_stored(&blob_dir, hash) {
+            match tmp {
+                Some(tmp) => std::fs::rename(tmp, &blob_path)?,
+                None => {
+                    crate::listener::raw_tcp::write_blob_atomic(&blob_dir, &blob_path, hash, body)?
+                }
+            }
+        }
+        if blob_path.exists()
             && let Err(err) = enforce_mode_0600(&blob_path)
         {
             error!(hash = %hash, err = %err, "[traffic] failed to restrict blob");
         }
-
-        // The preview keeps the body's bytes: readers decode them in the body's charset.
-        let inline = if is_text {
-            clip_bytes(body, BLOB_PREVIEW).to_vec()
-        } else {
-            binary_tag(content_type, body).into_bytes()
-        };
-        StoredBody {
-            inline: Some(inline),
-            hash,
-            index: index_text,
-        }
+        Ok(())
     }
 
-    pub(crate) fn spill_trace(&self, lines: &[TraceLine]) -> Vec<StoredBody> {
-        lines.iter().map(|l| self.spill(&l.after, "")).collect()
+    /// The rewritten values of `lines`, as bodies.
+    pub(crate) fn prepare_trace<'l>(&self, lines: &'l [TraceLine]) -> Vec<PreparedBody<'l>> {
+        lines
+            .iter()
+            .map(|l| self.prepare_body(&l.after, ""))
+            .collect()
+    }
+
+    /// The bodies of the versions of `changes` stored apart, beside the main `req` and `resp`.
+    pub(crate) fn prepare_others<'c>(
+        &self,
+        changes: &'c Changes,
+        req: &[u8],
+        resp: &[u8],
+    ) -> Vec<Option<PreparedBody<'c>>> {
+        changes
+            .others()
+            .map(|(side, o)| {
+                let main = if side == BodySide::Req { req } else { resp };
+                let body = o.body.as_deref().filter(|b| *b != main)?;
+                Some(self.prepare_body(body, &head_header(&o.head, "Content-Type")))
+            })
+            .collect()
+    }
+
+    /// Writes the versions of `changes` stored apart; `bodies` are from
+    /// [`Traffic::prepare_others`].
+    pub(crate) fn write_others(
+        &self,
+        tx: &TxGuard,
+        id: &str,
+        changes: &Changes,
+        bodies: Vec<Option<PreparedBody<'_>>>,
+    ) -> Result<(), RecordError> {
+        for ((side, o), body) in changes.others().zip(bodies) {
+            let len = o.body.as_ref().map_or(0, Vec::len) as i64;
+            let body = body.map(|b| self.adopt_body(b));
+            write_other(tx, id, side, o, body.as_ref().map(|b| (b, len)))?;
+        }
+        Ok(())
     }
 
     /// Turns the raw spool file `raw` (`len` bytes hashing to `hash`) into what
@@ -728,7 +738,7 @@ impl Traffic {
         raw: &Path,
         len: u64,
         hash: String,
-        header: &Headers,
+        head: &str,
     ) -> io::Result<SpooledBody> {
         if len == 0 {
             return Ok(SpooledBody::lost(0));
@@ -737,23 +747,21 @@ impl Traffic {
         File::open(raw)?
             .take(len.min(MAX_INDEX_BODY as u64))
             .read_to_end(&mut prefix)?;
-        let ct = header.get("Content-Type");
+        let ct = head_header(head, "Content-Type");
         let is_text = !kage_mime::is_binary(&ct, &prefix);
-        let index = index_body(header, &prefix).unwrap_or_else(|| {
-            if is_text {
-                kage_charset::decode(&ct, &prefix).into_owned()
-            } else {
-                String::new()
-            }
-        });
+        let text_head = head.to_owned();
+        let text = BodyText::read(head, || -> io::Result<Box<dyn Read + Send>> {
+            Ok(Box::new(File::open(raw)?))
+        })?;
         let wire_len = i64::try_from(len).unwrap_or(i64::MAX);
         if len <= MAX_INLINE_BODY as u64 {
             return Ok(SpooledBody {
                 stored: StoredBody {
-                    inline: Some(prefix),
+                    inline: Some(Cow::Owned(prefix)),
                     hash: String::new(),
-                    index,
                 },
+                text,
+                text_head,
                 blob: None,
                 len: wire_len,
             });
@@ -767,52 +775,94 @@ impl Traffic {
         };
         Ok(SpooledBody {
             stored: StoredBody {
-                inline: Some(preview),
+                inline: Some(Cow::Owned(preview)),
                 hash,
-                index,
             },
+            text,
+            text_head,
             blob: Some(tmp),
             len: wire_len,
         })
     }
 
-    /// Moves a prepared spool blob into the blob store (under the write lock, so blob GC never
-    /// sees it unreferenced); the body without its blob when that fails.
-    fn adopt_spool(&self, s: &SpooledBody) -> StoredBody {
-        let hash = &s.stored.hash;
-        let Some(tmp) = s.blob.as_ref().filter(|_| !hash.is_empty()) else {
-            return s.stored.clone();
-        };
-        let unstored = || StoredBody {
-            inline: s.stored.inline.clone(),
-            hash: String::new(),
-            index: s.stored.index.clone(),
-        };
-        let blob_dir = self.dir.join("_blobs").join("sha256").join(&hash[..2]);
-        if let Err(err) = create_dir_0700(&blob_dir) {
-            error!(err = %err, "[traffic] failed to create blob directory");
-            return unstored();
-        }
-        let _ = enforce_mode_0700(&blob_dir);
-        let blob_path = crate::listener::raw_tcp::blob_file(&blob_dir, hash);
-        // Already stored: the temp goes when the spool drops.
-        if !crate::listener::raw_tcp::blob_stored(&blob_dir, hash)
-            && let Err(err) = std::fs::rename(&tmp.0, &blob_path)
-            && !blob_path.exists()
+    /// [`Traffic::adopt_body`] for a body teed to disk.
+    fn adopt_spool<'s>(&self, s: &'s SpooledBody) -> StoredBody<'s> {
+        let mut hash = s.stored.hash.clone();
+        if let Some(tmp) = s.blob.as_ref().filter(|_| !hash.is_empty())
+            && let Err(err) = self.store_blob(&hash, Some(&tmp.0), &[])
         {
             error!(hash = %hash, err = %err, "[traffic] failed to store spooled blob");
-            return unstored();
+            hash.clear();
         }
-        if blob_path.exists()
-            && let Err(err) = enforce_mode_0600(&blob_path)
-        {
-            error!(hash = %hash, err = %err, "[traffic] failed to restrict blob");
+        StoredBody {
+            inline: s.stored.inline.as_deref().map(Cow::Borrowed),
+            hash,
         }
-        s.stored.clone()
     }
 }
 
-/// Inserts (or replaces) one `exchanges` row with its provenance columns.
+/// The rows of one exchange to insert.
+pub(crate) struct NewExchange<'e> {
+    pub id: &'e str,
+    pub ts: i64,
+    pub host: &'e str,
+    pub method: &'e str,
+    pub url_template: &'e str,
+    pub url: &'e str,
+    pub status: i32,
+    pub content_type: &'e str,
+    pub req_len: i64,
+    pub resp_len: i64,
+    pub req_head: &'e str,
+    pub req_body: &'e StoredBody<'e>,
+    pub resp_head: &'e str,
+    pub resp_body: &'e StoredBody<'e>,
+    pub proto: &'e str,
+    pub meta: &'e RecordMeta,
+    /// `None` when the index is unavailable.
+    pub index: Option<&'e IndexText>,
+    pub marks: Marks,
+}
+
+/// A [`WriteJob`] prepared without the write lock. A spooled side has an empty body here.
+struct ReadyJob<'j> {
+    url: String,
+    req: PreparedBody<'j>,
+    resp: PreparedBody<'j>,
+    trace: Vec<PreparedBody<'j>>,
+    /// The bodies of `Changes::others`; `None` when it is the main version's.
+    others: Vec<Option<PreparedBody<'j>>>,
+    index: Option<IndexText>,
+}
+
+/// The index text of one side of a job recorded under `head`: read when it was queued, teed to
+/// disk, or read now.
+fn side_text<'j>(
+    head: &str,
+    body: &[u8],
+    queued: Option<&'j BodyText>,
+    spool: Option<&'j SpooledBody>,
+) -> Cow<'j, BodyText> {
+    match (spool, queued) {
+        (Some(s), _) if reads_alike(&s.text_head, head) => Cow::Borrowed(&s.text),
+        (Some(s), _) => Cow::Owned(s.text.inexact()),
+        (None, Some(text)) => Cow::Borrowed(text),
+        (None, None) => Cow::Owned(BodyText::of(head, body)),
+    }
+}
+
+/// What is kept of a body whose blob could not be written.
+fn unstored_body(body: &[u8]) -> PreparedBody<'_> {
+    PreparedBody {
+        stored: StoredBody {
+            inline: Some(Cow::Borrowed(clip_bytes(body, BLOB_PREVIEW))),
+            hash: String::new(),
+        },
+        blob: None,
+        body,
+    }
+}
+
 /// The protocol token (`HTTP/1.1`, `HTTP/2`, `HTTP/3`) of a request head's first line
 /// (requires at least 3 space-separated tokens so a 2-token start line never treats its target
 /// as a protocol), else `""`.
@@ -829,7 +879,8 @@ pub(crate) fn head_proto(head: &str) -> &str {
         .unwrap_or("")
 }
 
-pub(crate) const INSERT_EXCHANGE_SQL: &str = "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,fp_id,proto,ip,started_ms,blocked_us,wait_us,receive_us)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?)";
+/// Inserts (or replaces) one `exchanges` row with its provenance columns.
+pub(crate) const INSERT_EXCHANGE_SQL: &str = "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,fp_id,proto,ip,started_ms,blocked_us,wait_us,receive_us,fts_rev,edited)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?,?,?)";
 
 /// Cleans dependent rows if an `id` already exists in `exchanges` before `INSERT OR REPLACE`.
 pub(crate) fn clear_replaced_exchange(
@@ -837,17 +888,18 @@ pub(crate) fn clear_replaced_exchange(
     id: &str,
     fts: bool,
 ) -> Result<(), RecordError> {
+    let replaces: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM exchanges WHERE id=?)",
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(RecordError::at(RecordStep::WriteIndex))?;
+    if !replaces {
+        return Ok(());
+    }
     if fts {
-        tx.exec(
-            "DELETE FROM ex_fts WHERE rowid IN (SELECT rowid FROM exchanges WHERE id=?)",
-            params![id],
-        )
-        .map_err(RecordError::at(RecordStep::WriteFullText))?;
-        tx.exec(
-            "DELETE FROM ex_fts_pending WHERE rowid IN (SELECT rowid FROM exchanges WHERE id=?)",
-            params![id],
-        )
-        .map_err(RecordError::at(RecordStep::WriteFullText))?;
+        delete_entries(tx, "id=?", &[&id]).map_err(RecordError::at(RecordStep::WriteFullText))?;
     }
     tx.exec("DELETE FROM blob_refs WHERE exchange_id=?", params![id])
         .map_err(RecordError::at(RecordStep::RegisterBlobRef))?;
@@ -861,6 +913,13 @@ pub(crate) fn clear_replaced_exchange(
         params![id],
     )
     .map_err(RecordError::at(RecordStep::ClearRewriteTrace))?;
+    for table in ["exchange_versions", "stream_message_edits"] {
+        tx.exec(
+            &format!("DELETE FROM {table} WHERE exchange_id=?"),
+            params![id],
+        )
+        .map_err(RecordError::at(RecordStep::WriteVersion))?;
+    }
     Ok(())
 }
 
@@ -888,7 +947,7 @@ fn write_fingerprint(tx: &mut TxGuard, meta: &RecordMeta, ts: i64) -> Result<(),
 }
 
 fn log_record_failure(job: &WriteJob, err: &RecordError) {
-    let (rewritten, rule_ids) = applied_rules(&job.lines);
+    let (rewritten, rule_ids) = applied_rules(&job.changes.lines);
     let url = job
         .rq
         .url
@@ -920,7 +979,6 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kage_engine::Headers;
 
     #[test]
     fn head_proto_requires_three_tokens() {
@@ -952,30 +1010,23 @@ mod tests {
         let mut events = tr.subscribe();
         let (tx, rx) = tokio::sync::oneshot::channel();
 
-        let rq = RequestView {
-            method: "GET".into(),
-            url: Some("https://a.test/hi".parse().expect("uri")),
-            proto: "HTTP/2".into(),
-            header: Headers::new(),
-            raw_host: "a.test".into(),
-            body: Vec::new(),
-            unavailable: false,
-        };
-        let rs = ResponseView {
-            status: 200,
-            header: Headers::new(),
-            body: b"ok".to_vec(),
-        };
-        tr.record_views(
-            rq,
-            rs,
-            &[],
+        let url = "https://a.test/hi".parse().expect("uri");
+        let headers = http::HeaderMap::new();
+        tr.record(
+            RequestView::on_the_wire("GET", url, "HTTP/2", None, &headers),
+            ResponseView {
+                body: b"ok".to_vec(),
+                ..ResponseView::of(200, &headers)
+            },
+            Changes::default(),
             RecordMeta {
                 origin: crate::origin::REPEATER.into(),
                 replay_tx: Some(tx),
                 proto: "HTTP/2".into(),
                 ..RecordMeta::default()
             },
+            None,
+            None,
         );
 
         let id = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
@@ -992,6 +1043,27 @@ mod tests {
         assert_eq!(ev.id, id);
         assert_eq!(ev.proto, "HTTP/2");
 
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The store held the blob when the body was prepared, and GC took it before it was stored.
+    #[test]
+    fn a_blob_collected_before_it_is_adopted_is_written_again() {
+        let dir = std::env::temp_dir().join(format!("kage-adopt-{}", uuid::Uuid::new_v4()));
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let body = vec![b'z'; MAX_INLINE_BODY + 1];
+        let first = tr.adopt_body(tr.prepare_body(&body, "text/plain"));
+        let again = tr.prepare_body(&body, "text/plain");
+        assert!(
+            again.blob.is_none(),
+            "stored bodies are not compressed twice"
+        );
+        tr.gc_blobs().expect("gc");
+        assert!(tr.read_blob(&first.hash).is_err(), "nothing referred to it");
+        let stored = tr.adopt_body(again);
+        assert_eq!(stored.hash, first.hash);
+        assert_eq!(tr.read_blob(&stored.hash).expect("blob"), body);
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }

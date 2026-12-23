@@ -1,49 +1,41 @@
-//! `SnapTable`, `Sink` (`kage-engine::Addon` uniting
-//! pacing, rewrite rules/hooks, streams, and recording), `write_trace`, `rewrite_info`,
-//! and `rewrite_stats`.
+//! `Sink` (`kage-engine::Addon` uniting pacing, rewrite rules/hooks, streams, and recording),
+//! `write_trace` and `rewrite_info`.
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use http::Uri;
 use kage_engine::{
-    Addon, BodyStream, ClientConn, ConnContext, Flow, FlowDone, FlowRequest, FlowResponse, Headers,
-    ProxyError, uri_hostname,
+    Addon, BodyStream, ClientConn, ConnContext, Flow, FlowRequest, FlowResponse, Headers,
+    MessageEditor, ProxyError, uri_hostname,
 };
+use kage_query::Sides;
 use kage_rewrite::{
-    self as rewrite, ApplyResult, ERR_CLASS_PANIC, ERR_CLASS_TRANSPORT, Input, MAX_BODY_SIZE,
-    OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED, PHASE_REQUEST, PHASE_RESPONSE,
-    PHASE_WS_MESSAGE, SOURCE_KIND_RULE, TraceLine,
+    self as rewrite, ApplyResult, ERR_CLASS_PANIC, ERR_CLASS_TRANSPORT, FIELD_RESPONSE, Input,
+    OUTCOME_APPLIED, PHASE_REQUEST, PHASE_RESPONSE, PHASE_WS_MESSAGE, SOURCE_KIND_HOOK,
+    SOURCE_KIND_RULE, TraceLine,
 };
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::oneshot;
 use tracing::{error, warn};
 
 use crate::capture::spool::{self, SpoolOutcome};
 use crate::capture::stream::StreamState;
-use crate::error::{RecordError, RecordStep, Result};
+use crate::error::{Error, RecordError, RecordStep, Result};
+use crate::guard::{GuardedRequest, refusal};
 use crate::intercept::{InterceptPhase, TagMap, item_url};
 use crate::pace::{Pacer, pace_flow};
 use crate::repeater::{NonceInfo, REPLAY_NONCE_HEADER, consume_replay_nonce};
+use crate::rewrite::edits::{self, FlowEdits};
 use crate::rewrite::hooks::HookSet;
-use crate::store::sqlite_pool::TxGuard;
+use crate::rewrite::secrets::{Before, CUT, Secrets, without_field};
+use crate::store::sqlite_pool::{DbError, TxGuard};
 use crate::store::{
-    RecordMeta, RecordTiming, RequestView, ResponseView, StoredBody, StoredFp, Traffic,
-    flow_request_view, flow_response_view, micros, opt_nonempty,
+    Changes, RecordMeta, RecordTiming, RequestView, ResponseView, StoredBody, StoredFp, Traffic,
+    micros, opt_nonempty,
 };
-
-pub(crate) const MAX_SNAP_ENTRIES: usize = 1024;
-pub(crate) const MAX_SNAP_BYTES: i64 = 64 << 20;
-pub(crate) const MAX_SNAP_TOMBS: usize = 4096;
-pub(crate) const SNAP_TTL: Duration = Duration::from_secs(15 * 60);
-pub(crate) const SWEEP_DEBOUNCE: Duration = Duration::from_secs(1);
-pub(crate) const SWEEP_PERIOD: Duration = Duration::from_secs(60);
-pub(crate) const REASON_SNAPSHOT_CAPACITY: &str = "not rewritten: snapshot capacity";
-pub(crate) const REASON_ORIGINAL_UNAVAILABLE: &str = "original request unavailable";
 
 pub(crate) type FlowKey = [u8; 16];
 
@@ -51,370 +43,61 @@ fn key_of(f: &Flow) -> FlowKey {
     f.id
 }
 
-pub(crate) struct ReqSnap {
-    done: FlowDone,
-    rules: Option<Arc<rewrite::Set>>,
-    hooks: Option<Arc<HookSet>>,
-    host: String,
-    tomb: bool,
-
-    // Entry fields
-    created: Instant,
-    cost: i64,
-    rewritten: bool,
-    method: String,
-    url: Uri,
-    header: Headers,
-    raw_host: String,
-    body: Vec<u8>,
-    keep_body: bool,
-    lines: Vec<TraceLine>,
-
-    // Tombstone fields
-    reason: &'static str,
-    rule_ids: Vec<i64>,
-}
-
-impl ReqSnap {
-    fn request_rewritten(&self) -> bool {
-        if self.tomb {
-            self.reason == REASON_ORIGINAL_UNAVAILABLE
-        } else {
-            self.rewritten
-        }
-    }
-
-    fn applied_rule_ids(&self) -> Vec<i64> {
-        if self.tomb {
-            self.rule_ids.clone()
-        } else {
-            applied_rules(&self.lines).1
-        }
-    }
-}
-
-struct SnapTableInner {
-    slots: HashMap<FlowKey, ReqSnap>,
-    entries: usize,
-    bytes: i64,
-    tombs: usize,
-    last_sweep: Option<Instant>,
-    last_full_log: Option<Instant>,
-}
-
-/// Bounded table holding original client requests while a rewritten flow is in flight.
-pub struct SnapTable {
-    inner: Mutex<SnapTableInner>,
-    sweep_wanted: AtomicBool,
-    max_entries: usize,
-    max_bytes: i64,
-    max_tombs: usize,
-    ttl: Duration,
-    sweeps: AtomicI64,
-    capacity: AtomicI64,
-    tomb_drops: AtomicI64,
-    conversions: AtomicI64,
-}
-
-impl SnapTable {
-    pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(SnapTableInner {
-                slots: HashMap::new(),
-                entries: 0,
-                bytes: 0,
-                tombs: 0,
-                last_sweep: None,
-                last_full_log: None,
-            }),
-            sweep_wanted: AtomicBool::new(false),
-            max_entries: MAX_SNAP_ENTRIES,
-            max_bytes: MAX_SNAP_BYTES,
-            max_tombs: MAX_SNAP_TOMBS,
-            ttl: SNAP_TTL,
-            sweeps: AtomicI64::new(0),
-            capacity: AtomicI64::new(0),
-            tomb_drops: AtomicI64::new(0),
-            conversions: AtomicI64::new(0),
-        }
-    }
-
-    fn fits(inner: &SnapTableInner, max_entries: usize, max_bytes: i64, cost: i64) -> bool {
-        inner.entries < max_entries && inner.bytes + cost <= max_bytes
-    }
-
-    pub(crate) fn reserve(&self, k: FlowKey, mut e: ReqSnap) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        Self::remove_locked(&mut g, k);
-        if !Self::fits(&g, self.max_entries, self.max_bytes, e.cost) {
-            let now = Instant::now();
-            if g.last_sweep
-                .is_some_and(|ls| now.saturating_duration_since(ls) < SWEEP_DEBOUNCE)
-            {
-                self.refuse_locked(&mut g, k, &e, now);
-                return false;
-            }
-            self.sweep_locked(&mut g, now);
-            if !Self::fits(&g, self.max_entries, self.max_bytes, e.cost)
-                && !self.convert_locked(&mut g, e.cost, now)
-            {
-                self.refuse_locked(&mut g, k, &e, now);
-                return false;
-            }
-        }
-        e.created = Instant::now();
-        let cost = e.cost;
-        g.slots.insert(k, e);
-        g.entries += 1;
-        g.bytes += cost;
-        true
-    }
-
-    fn convert_locked(&self, g: &mut SnapTableInner, cost: i64, now: Instant) -> bool {
-        let mut victim_key: Option<FlowKey> = None;
-        let mut victim_created: Option<Instant> = None;
-        for (&k, s) in &g.slots {
-            if s.tomb || s.done.is_done() || now.saturating_duration_since(s.created) < self.ttl {
-                continue;
-            }
-            if g.entries.saturating_sub(1) >= self.max_entries
-                || g.bytes - s.cost + cost > self.max_bytes
-            {
-                continue;
-            }
-            if victim_created.is_none_or(|vc| s.created < vc) {
-                victim_key = Some(k);
-                victim_created = Some(s.created);
-            }
-        }
-        let Some(vk) = victim_key else {
-            return false;
-        };
-        if g.tombs >= self.max_tombs {
-            Self::evict_finished_tombs_locked(g);
-        }
-        if g.tombs >= self.max_tombs {
-            return false;
-        }
-        if let Some(s) = g.slots.get_mut(&vk) {
-            let ids = s.applied_rule_ids();
-            g.entries -= 1;
-            g.bytes -= s.cost;
-            g.tombs += 1;
-            let host = s.host.clone();
-            *s = ReqSnap {
-                done: s.done.clone(),
-                rules: s.rules.clone(),
-                hooks: s.hooks.clone(),
-                host: host.clone(),
-                tomb: true,
-                created: s.created,
-                cost: 0,
-                rewritten: false,
-                method: String::new(),
-                url: Uri::default(),
-                header: Headers::new(),
-                raw_host: String::new(),
-                body: Vec::new(),
-                keep_body: false,
-                lines: Vec::new(),
-                reason: REASON_ORIGINAL_UNAVAILABLE,
-                rule_ids: ids.clone(),
-            };
-            self.conversions.fetch_add(1, Ordering::Relaxed);
-            warn!(
-                host = %host,
-                rules = ?ids,
-                "[traffic] rewrite snapshot released under pressure, exchange recorded as original request unavailable"
-            );
-            true
-        } else {
-            false
-        }
-    }
-
-    fn refuse_locked(&self, g: &mut SnapTableInner, k: FlowKey, e: &ReqSnap, now: Instant) {
-        self.capacity.fetch_add(1, Ordering::Relaxed);
-        if g.tombs >= self.max_tombs {
-            Self::evict_finished_tombs_locked(g);
-        }
-        if g.tombs >= self.max_tombs {
-            self.tomb_drops.fetch_add(1, Ordering::Relaxed);
-        } else {
-            g.slots.insert(
-                k,
-                ReqSnap {
-                    done: e.done.clone(),
-                    rules: e.rules.clone(),
-                    hooks: e.hooks.clone(),
-                    host: e.host.clone(),
-                    tomb: true,
-                    created: now,
-                    cost: 0,
-                    rewritten: false,
-                    method: String::new(),
-                    url: Uri::default(),
-                    header: Headers::new(),
-                    raw_host: String::new(),
-                    body: Vec::new(),
-                    keep_body: false,
-                    lines: Vec::new(),
-                    reason: REASON_SNAPSHOT_CAPACITY,
-                    rule_ids: Vec::new(),
-                },
-            );
-            g.tombs += 1;
-        }
-        if g.last_full_log
-            .is_none_or(|lf| now.saturating_duration_since(lf) >= Duration::from_secs(60))
-        {
-            g.last_full_log = Some(now);
-            warn!(
-                refused = self.capacity.load(Ordering::Relaxed),
-                without_trace = self.tomb_drops.load(Ordering::Relaxed),
-                "[traffic] rewrite snapshot table full, requests sent without rewriting"
-            );
-        }
-    }
-
-    fn evict_finished_tombs_locked(g: &mut SnapTableInner) {
-        let finished: Vec<FlowKey> = g
-            .slots
-            .iter()
-            .filter_map(|(&k, s)| (s.tomb && s.done.is_done()).then_some(k))
-            .collect();
-        for k in finished {
-            Self::remove_locked(g, k);
-        }
-    }
-
-    fn sweep_locked(&self, g: &mut SnapTableInner, now: Instant) {
-        let finished: Vec<FlowKey> = g
-            .slots
-            .iter()
-            .filter_map(|(&k, s)| s.done.is_done().then_some(k))
-            .collect();
-        for k in finished {
-            Self::remove_locked(g, k);
-        }
-        g.last_sweep = Some(now);
-        self.sweep_wanted.store(false, Ordering::Relaxed);
-        self.sweeps.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn remove_locked(g: &mut SnapTableInner, k: FlowKey) -> Option<ReqSnap> {
-        let s = g.slots.remove(&k)?;
-        if s.tomb {
-            g.tombs = g.tombs.saturating_sub(1);
-        } else {
-            g.entries = g.entries.saturating_sub(1);
-            g.bytes -= s.cost;
-        }
-        Some(s)
-    }
-
-    pub(crate) fn take(&self, k: FlowKey) -> Option<ReqSnap> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::remove_locked(&mut g, k)
-    }
-
-    pub(crate) fn request_sweep(&self) {
-        self.sweep_wanted.store(true, Ordering::Relaxed);
-    }
-
-    pub(crate) fn tick(&self) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.slots.is_empty() {
-            self.sweep_wanted.store(false, Ordering::Relaxed);
-            return;
-        }
-        let now = Instant::now();
-        let since = g
-            .last_sweep
-            .map_or(SWEEP_PERIOD, |ls| now.saturating_duration_since(ls));
-        if (self.sweep_wanted.load(Ordering::Relaxed) && since >= SWEEP_DEBOUNCE)
-            || since >= SWEEP_PERIOD
-        {
-            self.sweep_locked(&mut g, now);
-        }
-    }
-
-    pub fn stats(&self) -> RewriteStats {
-        RewriteStats {
-            capacity_refusals: self.capacity.load(Ordering::Relaxed),
-            tombstone_drops: self.tomb_drops.load(Ordering::Relaxed),
-            conversions: self.conversions.load(Ordering::Relaxed),
-            sweeps: self.sweeps.load(Ordering::Relaxed),
-        }
-    }
-}
-
-impl Default for SnapTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RewriteStats {
-    pub capacity_refusals: i64,
-    pub tombstone_drops: i64,
-    pub conversions: i64,
-    pub sweeps: i64,
-}
-
 impl Traffic {
-    /// Returns proxy-side rewrite counters since start.
-    pub fn rewrite_stats(&self) -> RewriteStats {
-        self.snaps.stats()
-    }
-
-    /// Reports whether rules rewrote an exchange (`outcome='applied'`) and which `rule_id`s did.
+    /// Reports whether an exchange was edited (by Intercept, a rule or a hook) and which
+    /// `rule_id`s did; [`Traffic::edits`] tells the rest.
     pub fn rewrite_info(&self, id: &str) -> Result<(bool, Vec<i64>)> {
-        let rewritten: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM exchange_rewrites r WHERE r.exchange_id=? AND r.outcome='applied')",
-            params![id],
-            |r| Ok(r.get::<_, i32>(0)? != 0),
-        )?;
-        if !rewritten {
+        let edits = self.committed_edits(id);
+        if matches!(edits, Err(Error::Db(DbError::NoRows))) {
             return Ok((false, Vec::new()));
         }
-        let ids = self.db.with_conn(|c| {
-            let mut stmt = c.prepare(
-                "SELECT DISTINCT rule_id FROM exchange_rewrites WHERE exchange_id=? AND outcome='applied' AND rule_id IS NOT NULL ORDER BY rule_id",
-            )?;
-            let mut rows = stmt.query(params![id])?;
-            let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                out.push(r.get::<_, i64>(0)?);
-            }
-            Ok(out)
-        })?;
-        Ok((true, ids))
+        Ok(edits?.rewritten_by())
     }
 
-    /// An exchange's rewrite trace lines in order (new values clipped to 256 bytes).
+    /// An exchange's rewrite trace lines in order: the values of credential headers redacted as
+    /// in a head, the others clipped to 256 bytes.
     pub fn rewrite_trace(&self, id: &str) -> Result<Vec<RewriteTraceRow>> {
         Ok(self.db.with_conn(|c| {
             let mut stmt = c.prepare(
-                "SELECT seq,phase,source_kind,COALESCE(rule_id,0),COALESCE(hook_id,0),COALESCE(hook_version,0),COALESCE(action,''),COALESCE(field,''),outcome,reason,COALESCE(after_inline,X'') FROM exchange_rewrites WHERE exchange_id=? ORDER BY seq",
+                "SELECT seq,phase,source_kind,COALESCE(rule_id,0),COALESCE(hook_id,0),COALESCE(hook_version,0),COALESCE(action,''),COALESCE(field,''),outcome,reason,COALESCE(after_inline,X''),COALESCE(rule_snapshot,'') FROM exchange_rewrites WHERE exchange_id=? ORDER BY seq",
             )?;
             let mut rows = stmt.query(params![id])?;
-            let mut out = Vec::new();
+            let mut out: Vec<RewriteTraceRow> = Vec::new();
             while let Some(r) = rows.next()? {
                 let after: Vec<u8> = r.get(10)?;
+                let (rule_id, hook_id): (i64, i64) = (r.get(3)?, r.get(4)?);
+                // Only the first line of a rule or hook carries its snapshot.
+                let name = match rewrite::snapshot_name(&r.get::<_, String>(11)?) {
+                    n if n.is_empty() => out
+                        .iter()
+                        .rev()
+                        .find(|l| (l.rule_id, l.hook_id) == (rule_id, hook_id))
+                        .map(|l| l.name.clone())
+                        .unwrap_or_default(),
+                    n => n,
+                };
+                let field: String = r.get(7)?;
+                let credential = field
+                    .strip_prefix("header:")
+                    .is_some_and(kage_view::is_credential_header);
+                let after = if credential && !after.is_empty() {
+                    kage_view::redact_value(&String::from_utf8_lossy(&after))
+                } else {
+                    crate::store::truncate_utf8(&after, 256)
+                };
                 out.push(RewriteTraceRow {
                     seq: r.get(0)?,
                     phase: r.get(1)?,
                     source_kind: r.get(2)?,
-                    rule_id: r.get(3)?,
-                    hook_id: r.get(4)?,
+                    rule_id,
+                    hook_id,
+                    name,
                     hook_version: r.get(5)?,
                     action: r.get(6)?,
-                    field: r.get(7)?,
+                    field,
                     outcome: r.get(8)?,
                     reason: r.get(9)?,
-                    after: crate::store::truncate_utf8(&after, 256),
+                    after,
                 });
             }
             Ok(out)
@@ -427,121 +110,22 @@ impl Traffic {
 pub struct RewriteTraceRow {
     pub seq: i64,
     pub phase: String,
-    /// `rule` or `hook`.
+    /// `rule`, `hook` or `intercept` (by hand).
     pub source_kind: String,
     pub rule_id: i64,
     pub hook_id: i64,
+    /// The name the rule or hook had then; empty for `intercept`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub hook_version: i64,
     pub action: String,
     pub field: String,
     /// `applied`, `skipped` or `error`.
     pub outcome: String,
     pub reason: String,
-    /// The new value as stored (empty for sensitive actions), clipped.
+    /// The new value as stored (empty for sensitive actions and hand edits), clipped; of a
+    /// credential header the first characters.
     pub after: String,
-}
-
-fn new_entry(
-    f: &Flow,
-    set: Option<Arc<rewrite::Set>>,
-    hooks: Option<Arc<HookSet>>,
-    res: &ApplyResult,
-) -> ReqSnap {
-    let r = &f.request;
-    let mut keep_body = false;
-    let mut body = Vec::new();
-    for l in &res.lines {
-        if l.outcome == OUTCOME_APPLIED && l.field == "body" && r.body.len() <= MAX_BODY_SIZE {
-            body = r.body.clone();
-            keep_body = true;
-            break;
-        }
-    }
-    let mut cost =
-        (r.method.len() + r.url.to_string().len() + r.raw.host.len() + body.len()) as i64;
-    for (k, vs) in r.header.iter() {
-        for v in vs {
-            cost += (k.len() + v.len()) as i64;
-        }
-    }
-    for l in &res.lines {
-        cost += (l.after.len() + l.rule_snapshot.len()) as i64;
-    }
-    ReqSnap {
-        done: f.done(),
-        rules: set,
-        hooks,
-        host: uri_hostname(&r.url).to_owned(),
-        tomb: false,
-        created: Instant::now(),
-        cost,
-        rewritten: res.changed,
-        method: r.method.clone(),
-        url: r.url.clone(),
-        header: r.header.clone(),
-        raw_host: r.raw.host.clone(),
-        body,
-        keep_body,
-        lines: res.lines.clone(),
-        reason: "",
-        rule_ids: Vec::new(),
-    }
-}
-
-fn original_request(f: &Flow, snap: Option<ReqSnap>) -> (RequestView, Vec<TraceLine>) {
-    let Some(snap) = snap else {
-        return (flow_request_view(&f.request), Vec::new());
-    };
-    if !snap.tomb {
-        let mut v = RequestView {
-            method: snap.method,
-            url: Some(snap.url),
-            proto: f.request.proto.clone(),
-            header: snap.header,
-            raw_host: snap.raw_host,
-            body: f.request.body.clone(),
-            unavailable: false,
-        };
-        if snap.keep_body {
-            v.body = snap.body;
-        }
-        return (v, snap.lines);
-    }
-    if snap.reason == REASON_SNAPSHOT_CAPACITY {
-        return (
-            flow_request_view(&f.request),
-            vec![TraceLine {
-                phase: PHASE_REQUEST.to_owned(),
-                outcome: OUTCOME_SKIPPED.to_owned(),
-                reason: REASON_SNAPSHOT_CAPACITY.to_owned(),
-                ..TraceLine::default()
-            }],
-        );
-    }
-    let v = RequestView {
-        method: f.request.raw.method.clone(),
-        url: Some(f.request.raw.url.clone()),
-        proto: f.request.raw.proto.clone(),
-        header: Headers::new(),
-        raw_host: f.request.raw.host.clone(),
-        body: Vec::new(),
-        unavailable: true,
-    };
-    let mut lines = vec![TraceLine {
-        phase: PHASE_REQUEST.to_owned(),
-        outcome: OUTCOME_ERROR.to_owned(),
-        reason: REASON_ORIGINAL_UNAVAILABLE.to_owned(),
-        ..TraceLine::default()
-    }];
-    for id in snap.rule_ids {
-        lines.push(TraceLine {
-            phase: PHASE_REQUEST.to_owned(),
-            rule_id: id,
-            outcome: OUTCOME_APPLIED.to_owned(),
-            ..TraceLine::default()
-        });
-    }
-    (v, lines)
 }
 
 pub(crate) fn engine_request(r: &FlowRequest) -> rewrite::Request {
@@ -557,7 +141,7 @@ pub(crate) fn engine_request(r: &FlowRequest) -> rewrite::Request {
 /// without an active scope (no include rule), where `url` is not built.
 /// Runs the `ws_message` rewrite rules, then the `ws_message` tamper hooks, on one message of
 /// the WebSocket whose handshake is `handshake` (`scope_url` decides the scope matcher). The
-/// new content and whether a hook dropped it; `None` when nothing changed it.
+/// outcome; `None` when nothing changed it.
 pub(crate) fn ws_transform(
     t: &Traffic,
     handshake: &rewrite::Request,
@@ -565,7 +149,7 @@ pub(crate) fn ws_transform(
     from_client: bool,
     binary: bool,
     body: &[u8],
-) -> Option<(Vec<u8>, bool)> {
+) -> Option<WsChange> {
     let set = t.rewrite_rules().filter(|s| !s.is_empty(PHASE_WS_MESSAGE));
     let hooks = t.tamper_hooks().filter(|h| !h.is_empty(PHASE_WS_MESSAGE));
     if set.is_none() && hooks.is_none() {
@@ -587,7 +171,7 @@ pub(crate) fn ws_transform(
         })
     });
     let hooked = hooks.and_then(|h| {
-        let input = ruled.as_deref().unwrap_or(body);
+        let input = ruled.as_ref().map_or(body, |r| r.body.as_slice());
         match catch_unwind(AssertUnwindSafe(|| {
             h.apply_ws(handshake, from_client, binary, input)
         })) {
@@ -603,14 +187,45 @@ pub(crate) fn ws_transform(
             }
         }
     });
-    match (hooked, ruled) {
-        (Some(r), _) => Some((r.body, r.dropped)),
-        (None, Some(b)) => Some((b, false)),
-        (None, None) => None,
+    if hooked.is_none() && ruled.is_none() {
+        return None;
     }
+    let mut out = WsChange::default();
+    if let Some(r) = ruled {
+        out.by.extend(r.rules.into_iter().map(|r| MessageEditor {
+            kind: SOURCE_KIND_RULE,
+            id: r.id,
+            name: r.name,
+            sensitive: r.sensitive,
+            secrets: r.secrets,
+        }));
+        out.body = r.body;
+    }
+    if let Some(h) = hooked {
+        out.by
+            .extend(h.hooks.into_iter().map(|(id, name)| MessageEditor {
+                kind: SOURCE_KIND_HOOK,
+                id,
+                name,
+                sensitive: false,
+                secrets: Vec::new(),
+            }));
+        out.body = h.body;
+        out.dropped = h.dropped;
+    }
+    Some(out)
 }
 
-fn in_scope(t: &Traffic, url: impl FnOnce() -> String) -> Option<bool> {
+/// What the `ws_message` rules and hooks made of a message.
+#[derive(Debug, Default)]
+pub(crate) struct WsChange {
+    pub body: Vec<u8>,
+    pub dropped: bool,
+    /// Who changed or dropped it, in order.
+    pub by: Vec<MessageEditor>,
+}
+
+pub(crate) fn in_scope(t: &Traffic, url: impl FnOnce() -> String) -> Option<bool> {
     let scope = t.scope.load();
     let s = scope.as_ref().filter(|s| s.rules.has_includes())?;
     Some(s.rules.url_in(&url()))
@@ -663,7 +278,7 @@ pub(crate) fn write_trace(
     tx: &mut TxGuard,
     id: &str,
     lines: &[TraceLine],
-    trace: &[StoredBody],
+    trace: &[StoredBody<'_>],
 ) -> Result<(), RecordError> {
     for b in trace {
         if b.hash.is_empty() {
@@ -732,7 +347,7 @@ pub(crate) fn flow_fingerprint(_flow: &Flow) -> Option<StoredFp> {
 
 /// Returns the source tag in `Proxy-Authorization` value `auth`: the password of `Basic`
 /// credentials when it is 1-64 characters of `[A-Za-z0-9._-]`.
-fn proxy_tag(auth: &str) -> Option<String> {
+pub(crate) fn proxy_tag(auth: &str) -> Option<String> {
     use base64::Engine as _;
     let (scheme, enc) = auth.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("Basic") {
@@ -845,8 +460,8 @@ impl Sink {
         &self,
         t: &Arc<Traffic>,
         rq: RequestView,
-        rs: ResponseView,
-        lines: Vec<TraceLine>,
+        mut rs: ResponseView,
+        mut changes: Changes,
         mut meta: RecordMeta,
         req: Option<oneshot::Receiver<SpoolOutcome>>,
         resp: Option<oneshot::Receiver<SpoolOutcome>>,
@@ -875,6 +490,18 @@ impl Sink {
                 },
                 None => None,
             };
+            if resp.as_ref().is_some_and(|o| o.hid) {
+                changes.masked = changes.masked.or(Sides::RESP);
+            }
+            if resp.as_ref().is_some_and(|o| o.decoded) {
+                rs.head = without_field(&rs.head, "Content-Encoding");
+                if let Some(o) = &mut changes.edited_response {
+                    o.head = without_field(&o.head, "Content-Encoding");
+                }
+            }
+            if resp.as_ref().is_some_and(|o| o.cut) {
+                note(&mut meta, format!("response body cut: {CUT}"));
+            }
             if let Some(o) = &resp {
                 meta.timing.receive_us =
                     headers_at.map_or(-1, |h| micros(o.ended.saturating_duration_since(h)));
@@ -898,10 +525,10 @@ impl Sink {
                 return;
             };
             let _ = tokio::task::spawn_blocking(move || {
-                t.record_spooled(
+                t.record(
                     rq,
                     rs,
-                    &lines,
+                    changes,
                     meta,
                     req.map(|o| o.body),
                     resp.map(|o| o.body),
@@ -911,35 +538,14 @@ impl Sink {
         });
     }
 
-    /// [`Sink::commit_record`] of `flow` as it stands (no rewrite trace).
-    fn record_flow(&self, t: &Arc<Traffic>, fk: FlowKey, flow: &Flow) {
-        let Some(resp) = &flow.response else {
-            return;
-        };
+    /// Records `flow` with its buffered response, once nothing changes it any more: now, or
+    /// once the streamed request body is on disk.
+    fn record_flow(&self, t: &Arc<Traffic>, fk: FlowKey, flow: &mut Flow) {
         let meta = self.record_meta(flow);
-        self.commit_record(
-            t,
-            fk,
-            flow_request_view(&flow.request),
-            flow_response_view(resp),
-            Vec::new(),
-            meta,
-        );
-    }
-
-    /// Records a buffered response: now, or once the streamed request body is on disk.
-    fn commit_record(
-        &self,
-        t: &Arc<Traffic>,
-        fk: FlowKey,
-        rq: RequestView,
-        rs: ResponseView,
-        lines: Vec<TraceLine>,
-        meta: RecordMeta,
-    ) {
+        let (rq, rs, changes) = edits::take_record(flow);
         match self.take_req_spool(&fk) {
-            None => t.record_views(rq, rs, &lines, meta),
-            Some(rx) => self.record_later(t, rq, rs, lines, meta, Some(rx), None, None),
+            None => t.record(rq, rs, changes, meta, None, None),
+            Some(rx) => self.record_later(t, rq, rs, changes, meta, Some(rx), None, None),
         }
     }
 
@@ -1001,8 +607,16 @@ impl Sink {
         }
     }
 
-    fn note_replay(&self, fk: FlowKey, info: NonceInfo) {
-        if info.bypass_rules {
+    fn note_replay(&self, flow: &mut Flow, info: NonceInfo) {
+        let fk = key_of(flow);
+        if !info.known.is_empty() {
+            let e = FlowEdits::of(flow);
+            e.known = info.known.clone();
+            e.secrets = info.known.clone();
+        }
+        if !info.bypass_rules {
+            FlowEdits::of(flow).tell = Some(Arc::clone(&info.tell));
+        } else {
             self.bypass
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1035,13 +649,14 @@ impl Sink {
         set: Option<&rewrite::Set>,
         hooks: Option<&HookSet>,
         input: Input<'_>,
+        secrets: &mut Secrets,
     ) -> ApplyResult {
         let set_len = set.map_or(0, |s| s.len(PHASE_RESPONSE));
         let hook_len = hooks.map_or(0, |h| h.len(PHASE_RESPONSE));
         if set_len == 0 && hook_len == 0 {
             return ApplyResult::default();
         }
-        let host = uri_hostname(&f.request.url).to_owned();
+        let host = shown_host(f).to_owned();
         let res = catch_unwind(AssertUnwindSafe(|| {
             let mut r = match set {
                 Some(s) if set_len > 0 => s.apply(
@@ -1060,6 +675,7 @@ impl Sink {
                     ..ApplyResult::default()
                 },
             };
+            secrets.learn(&r, false, &Before::response(&input.response));
             if let Some(hs) = hooks
                 && hook_len > 0
             {
@@ -1173,126 +789,73 @@ impl Sink {
         };
         let (from_client, binary, body) = {
             let guard = ws.messages.lock().unwrap_or_else(|e| e.into_inner());
-            // An operator's injected message goes out as written.
-            let Some(last) = guard.last().filter(|m| !m.injected) else {
+            // An operator's injected message goes out as written; a dropped one goes nowhere.
+            let Some(last) = guard.last().filter(|m| !m.injected && !m.dropped) else {
                 return;
             };
             (last.from_client, last.msg_type == 2, last.content.clone())
         };
         let handshake = engine_request(&flow.request);
         let url = item_url(flow, InterceptPhase::Ws);
-        let Some((content, dropped)) =
-            ws_transform(&t, &handshake, &url, from_client, binary, &body)
-        else {
+        let Some(change) = ws_transform(&t, &handshake, &url, from_client, binary, &body) else {
             return;
         };
+        if change.by.iter().any(|b| b.sensitive) {
+            t.intercept().learn_ws(flow.id, &change, &body);
+        }
         let mut guard = ws.messages.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(last) = guard.last_mut() {
-            last.content = content;
-            last.dropped = dropped;
+            last.dropped = change.dropped;
+            last.edited_by.extend(change.by);
+            if change.body != last.content {
+                let before = std::mem::replace(&mut last.content, change.body);
+                last.original.get_or_insert(before);
+            }
         }
     }
 
-    pub(crate) fn rewrite_stream(
-        &self,
-        t: &Traffic,
-        f: &Flow,
-        kind: &str,
-    ) -> (
-        RequestView,
-        ResponseView,
-        Vec<TraceLine>,
-        ApplyResult,
-        Option<NonceInfo>,
-    ) {
-        let fk = key_of(f);
+    /// Takes the replay info of `flow` and whether rules and hooks leave it alone.
+    pub(crate) fn take_replay(&self, flow: &Flow) -> (Option<NonceInfo>, bool) {
+        let fk = key_of(flow);
         let replay = self
             .replays
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&fk);
-        if self
+        let bypass = self
             .bypass
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&fk)
-        {
-            let rq = flow_request_view(&f.request);
-            let rs = if kind == "sse" {
-                f.response
-                    .as_ref()
-                    .map(flow_response_view)
-                    .unwrap_or_default()
-            } else {
-                ResponseView::default()
-            };
-            return (rq, rs, Vec::new(), ApplyResult::default(), replay);
-        }
-        let snap = t.snaps.take(fk);
-        let (set, hooks) = if let Some(ref s) = snap {
-            (s.rules.clone(), s.hooks.clone())
-        } else {
-            (t.rewrite_rules(), t.tamper_hooks())
-        };
-        let has_snap = snap.is_some();
-        let (rq, mut lines) = original_request(f, snap);
-        let rs = if kind == "sse" {
-            f.response
-                .as_ref()
-                .map(flow_response_view)
-                .unwrap_or_default()
-        } else {
-            ResponseView::default()
-        };
-        let mut cur = engine_request(&f.request);
-        let scope = in_scope(t, || f.request.url.to_string());
-        if kind != "websocket" {
-            let res = self.apply_response(
-                f,
-                set.as_deref(),
-                hooks.as_deref(),
-                Input {
-                    request: cur,
-                    response: rewrite::Response {
-                        status: i64::from(rs.status),
-                        header: rs.header.0.clone(),
-                        body: Vec::new(),
-                    },
-                    stream: true,
-                    is_binary: None,
-                    in_scope: scope,
-                },
-            );
-            lines.extend(res.lines.clone());
-            return (rq, rs, lines, res, replay);
-        }
+            .remove(&fk);
+        (replay, bypass)
+    }
 
-        let total_rules = set
-            .as_deref()
-            .map_or(0, |s| s.len(PHASE_REQUEST) + s.len(PHASE_RESPONSE))
-            + hooks
-                .as_deref()
-                .map_or(0, |h| h.len(PHASE_REQUEST) + h.len(PHASE_RESPONSE));
-        if total_rules == 0 {
-            return (rq, rs, lines, ApplyResult::default(), replay);
+    /// Runs the response rules and hooks on the head of the event stream `flow` starts; its
+    /// events are not rewritten.
+    pub(crate) fn rewrite_sse_head(&self, t: &Traffic, flow: &mut Flow) {
+        self.rewrite_response(t, flow, true);
+    }
+
+    /// The trace of the rules and hooks a WebSocket handshake matched: they never rewrite one.
+    pub(crate) fn handshake_trace(&self, t: &Traffic, f: &Flow) -> Vec<TraceLine> {
+        let (set, hooks) = (t.rewrite_rules(), t.tamper_hooks());
+        let (set, hooks) = (set.as_deref(), hooks.as_deref());
+        let runs =
+            |phase: &str| set.map_or(0, |s| s.len(phase)) + hooks.map_or(0, |h| h.len(phase)) > 0;
+        if !runs(PHASE_REQUEST) && !runs(PHASE_RESPONSE) {
+            return Vec::new();
         }
+        let mut cur = engine_request(&f.request);
         if rewrite::header_get(&cur.header, "Upgrade").is_empty() {
             cur.header
                 .insert("Upgrade".to_owned(), vec![b"websocket".to_vec()]);
         }
-        if !has_snap {
-            lines.extend(self.apply_request_trace(
-                f,
-                set.as_deref(),
-                hooks.as_deref(),
-                cur.clone(),
-                scope,
-            ));
-        }
+        let scope = in_scope(t, || f.request.url.to_string());
+        let mut lines = self.apply_request_trace(f, set, hooks, cur.clone(), scope);
         let r = self.apply_response(
             f,
-            set.as_deref(),
-            hooks.as_deref(),
+            set,
+            hooks,
             Input {
                 request: cur,
                 response: rewrite::Response {
@@ -1304,22 +867,90 @@ impl Sink {
                 is_binary: None,
                 in_scope: scope,
             },
+            &mut Secrets::default(),
         );
         lines.extend(r.lines);
-        (rq, rs, lines, ApplyResult::default(), replay)
+        lines
+    }
+
+    /// Runs the response rules and hooks on the response of `flow` (its head only when it is a
+    /// `stream`) and logs what they changed.
+    fn rewrite_response(&self, t: &Traffic, flow: &mut Flow, stream: bool) {
+        let (set, hooks) = match flow.ext.get::<FlowEdits>().and_then(|e| e.sets.clone()) {
+            Some(sets) => sets,
+            None => (t.rewrite_rules(), t.tamper_hooks()),
+        };
+        let set_len = set.as_deref().map_or(0, |s| s.len(PHASE_RESPONSE));
+        let hook_len = hooks.as_deref().map_or(0, |h| h.len(PHASE_RESPONSE));
+        let Some(resp) = flow.response.as_ref().filter(|_| set_len + hook_len > 0) else {
+            return;
+        };
+        let known = flow.ext.get::<FlowEdits>().map(|e| e.secrets.clone());
+        let mut secrets = known.unwrap_or_default();
+        let res = self.apply_response(
+            flow,
+            set.as_deref(),
+            hooks.as_deref(),
+            Input {
+                request: engine_request(&flow.request),
+                response: rewrite::Response {
+                    status: i64::from(resp.status_code),
+                    header: resp.header.0.clone(),
+                    body: if stream {
+                        Vec::new()
+                    } else {
+                        resp.body.clone().unwrap_or_default()
+                    },
+                },
+                stream,
+                is_binary: None,
+                in_scope: in_scope(t, || flow.request.url.to_string()),
+            },
+            &mut secrets,
+        );
+        if !res.lines.is_empty() {
+            let e = FlowEdits::of(flow);
+            e.lines.extend(res.lines);
+            e.tainted_response.extend(res.tainted.into_iter().flatten());
+            e.learned(secrets);
+        }
+        let Some(resp) = flow.response.as_mut().filter(|_| res.changed) else {
+            return;
+        };
+        let status = u16::try_from(res.response.status).unwrap_or(resp.status_code);
+        let mut changed = status != resp.status_code || resp.header.0 != res.response.header;
+        resp.status_code = status;
+        resp.header = Headers(res.response.header);
+        let mut replaced = None;
+        if !stream {
+            let before = resp.body.replace(res.response.body);
+            if before != resp.body {
+                replaced = Some(before.unwrap_or_default());
+                changed = true;
+            }
+        }
+        if changed {
+            edits::response_changed(flow, replaced);
+        }
     }
 }
 
-/// Address of the upstream server `flow` connected to, or `""` when unknown.
+/// The host the request of `flow` goes to, for the log.
+fn shown_host(flow: &Flow) -> &str {
+    if edits::target_hidden(flow) {
+        crate::MASK
+    } else {
+        uri_hostname(&flow.request.url)
+    }
+}
+
+/// Address of the server that answered `flow`, or `""` when unknown or a sensitive rule's.
 pub(crate) fn flow_server_ip(flow: &Flow) -> String {
-    flow.conn_context
-        .server_conn
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|s| s.remote_addr)
-        .map(|a| a.ip().to_string())
-        .unwrap_or_default()
+    if edits::target_hidden(flow) {
+        return String::new();
+    }
+    let peer = flow.received.as_ref().and_then(|r| r.peer);
+    peer.map(|a| a.ip().to_string()).unwrap_or_default()
 }
 
 impl Addon for Sink {
@@ -1333,7 +964,10 @@ impl Addon for Sink {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id);
         }
-        if let Some(tag) = proxy_tag(&auth) {
+        // What the port says wins over what the client says of itself.
+        if flow.conn_context.client_conn.source.is_none()
+            && let Some(tag) = proxy_tag(&auth)
+        {
             self.tags
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1345,6 +979,27 @@ impl Addon for Sink {
         // streaming requests, CONNECT, and wss:// upgrades NEVER forward a live replay nonce
         // upstream. Only non-CONNECT, non-WebSocket flows can activate the replay bypass.
         let (nonce, present) = take_replay_nonce(&mut flow.request.header);
+        let refused = self.t.upgrade().and_then(|t| {
+            let tag = self.conn_tag(flow);
+            let ask = |url| {
+                t.guarded(&GuardedRequest {
+                    tag: &tag,
+                    method: &flow.request.method,
+                    url,
+                    headers: &flow.request.header,
+                    body: None,
+                })
+            };
+            let url = flow.request.url.to_string();
+            if flow.request.method == "CONNECT" && ask(format!("tcp://{url}")).is_err() {
+                flow.conn_context.require_inspection();
+            }
+            ask(url).err()
+        });
+        if let Some(why) = refused {
+            flow.response = Some(refusal(why));
+            return;
+        }
         let is_ws_upgrade = flow
             .request
             .header
@@ -1355,7 +1010,7 @@ impl Addon for Sink {
             && present
             && let Some(info) = consume_replay_nonce(&nonce)
         {
-            self.note_replay(key_of(flow), info);
+            self.note_replay(flow, info);
         }
         if flow.request.method != "CONNECT" {
             self.learn_persona_request(flow);
@@ -1374,6 +1029,15 @@ impl Addon for Sink {
         }
     }
 
+    fn client_connected(&self, client: &ClientConn) {
+        if let Some(source) = &client.source {
+            self.tags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(client.id, source.to_string());
+        }
+    }
+
     fn client_disconnected(&self, client: &ClientConn) {
         self.paced
             .lock()
@@ -1383,9 +1047,6 @@ impl Addon for Sink {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&client.id);
-        if let Some(t) = self.t.upgrade() {
-            t.snaps.request_sweep();
-        }
     }
 
     fn request(&self, flow: &mut Flow) {
@@ -1405,7 +1066,7 @@ impl Addon for Sink {
         }
         if present && let Some(info) = consume_replay_nonce(&nonce) {
             let bypass = info.bypass_rules;
-            self.note_replay(fk, info);
+            self.note_replay(flow, info);
             if bypass {
                 return;
             }
@@ -1421,6 +1082,8 @@ impl Addon for Sink {
 
         let host = uri_hostname(&flow.request.url).to_owned();
         let scope = in_scope(&t, || flow.request.url.to_string());
+        let edits = flow.ext.get::<FlowEdits>();
+        let mut secrets = edits.map(|e| e.known.clone()).unwrap_or_default();
         let applied = catch_unwind(AssertUnwindSafe(|| {
             let req = engine_request(&flow.request);
             let mut res = match set.as_deref() {
@@ -1439,6 +1102,11 @@ impl Addon for Sink {
                     ..ApplyResult::default()
                 },
             };
+            // Before a hook copies them.
+            if res.tainted.is_some() {
+                let before = engine_request(&flow.request);
+                secrets.learn(&res, true, &Before::request(&before));
+            }
             if let Some(hs) = hooks.as_deref()
                 && hook_len > 0
             {
@@ -1476,16 +1144,27 @@ impl Addon for Sink {
         if res.lines.is_empty() {
             return;
         }
-        let entry = new_entry(flow, set, hooks, &res);
-        let reserved = t.snaps.reserve(key_of(flow), entry);
-        if !reserved && res.respond.is_none() {
-            return;
+        let answered = res.respond.is_some();
+        let e = FlowEdits::of(flow);
+        e.lines.extend(res.lines);
+        e.learned(secrets);
+        for field in res.tainted.into_iter().flatten() {
+            if field == FIELD_RESPONSE {
+                e.tainted_response.insert(field);
+            } else {
+                e.tainted_request.insert(field);
+            }
         }
+        e.sets = Some((set, hooks));
+        e.answered = answered;
         if res.changed {
-            flow.request.method = res.request.method;
-            flow.request.url = res.request.url;
-            flow.request.header = Headers(res.request.header);
-            flow.request.body = res.request.body;
+            let before = RequestView::as_it_stands(&flow.request);
+            let r = &mut flow.request;
+            r.method = res.request.method;
+            r.url = res.request.url;
+            r.header = Headers(res.request.header);
+            let body = std::mem::replace(&mut r.body, res.request.body);
+            edits::request_changed(flow, before, body);
         }
         // Map local: the engine answers with this response and runs no response addon, so the
         // response path (response rules, recording with the request trace) runs here.
@@ -1514,51 +1193,8 @@ impl Addon for Sink {
             self.record_flow(&t, fk, flow);
             return;
         }
-        let snap = t.snaps.take(fk);
-        let (set, hooks) = if let Some(ref s) = snap {
-            (s.rules.clone(), s.hooks.clone())
-        } else {
-            (t.rewrite_rules(), t.tamper_hooks())
-        };
-        let set_len = set.as_deref().map_or(0, |s| s.len(PHASE_RESPONSE));
-        let hook_len = hooks.as_deref().map_or(0, |h| h.len(PHASE_RESPONSE));
-        if snap.is_none() && set_len == 0 && hook_len == 0 {
-            self.record_flow(&t, fk, flow);
-            return;
-        }
-
-        let (rq, mut lines) = original_request(flow, snap);
-        let rs = flow
-            .response
-            .as_ref()
-            .map(flow_response_view)
-            .unwrap_or_default();
-        let res = self.apply_response(
-            flow,
-            set.as_deref(),
-            hooks.as_deref(),
-            Input {
-                request: engine_request(&flow.request),
-                response: rewrite::Response {
-                    status: i64::from(rs.status),
-                    header: rs.header.0.clone(),
-                    body: rs.body.clone(),
-                },
-                stream: false,
-                is_binary: None,
-                in_scope: in_scope(&t, || flow.request.url.to_string()),
-            },
-        );
-        lines.extend(res.lines);
-        let meta = self.record_meta(flow);
-        self.commit_record(&t, fk, rq, rs, lines, meta);
-        if res.changed
-            && let Some(resp) = flow.response.as_mut()
-        {
-            resp.status_code = u16::try_from(res.response.status).unwrap_or(resp.status_code);
-            resp.header = Headers(res.response.header);
-            resp.body = Some(res.response.body);
-        }
+        self.rewrite_response(&t, flow, false);
+        self.record_flow(&t, fk, flow);
     }
 
     fn client_tls_failed(&self, _conn: &ConnContext, authority: &str, err: &std::io::Error) {
@@ -1572,19 +1208,26 @@ impl Addon for Sink {
             return;
         };
         let fk = key_of(flow);
+        let edits = flow.ext.get::<FlowEdits>();
+        if edits.is_some_and(|e| !e.dropped.is_empty()) {
+            let meta = self.record_meta(flow);
+            self.forget_flow(&fk);
+            self.take_req_spool(&fk);
+            let (rq, rs, changes) = edits::record(flow);
+            t.record(rq, rs, changes, meta, None, None);
+            return;
+        }
         self.forget_flow(&fk);
         self.take_req_spool(&fk);
-        if let Some(snap) = t.snaps.take(fk)
-            && snap.request_rewritten()
-        {
-            let ids = snap.applied_rule_ids();
-            if let Some(rules) = &snap.rules {
+        let (rewritten, ids) = edits.map_or_else(Default::default, |e| applied_rules(&e.lines));
+        if rewritten {
+            if let Some((Some(rules), _)) = edits.and_then(|e| e.sets.as_ref()) {
                 for &id in &ids {
                     rules.note_error(id, ERR_CLASS_TRANSPORT);
                 }
             }
             warn!(
-                host = %snap.host,
+                host = %shown_host(flow),
                 rules = ?ids,
                 class = ERR_CLASS_TRANSPORT,
                 "[traffic] rewritten request failed, host stays intercepted"
@@ -1613,7 +1256,12 @@ impl Addon for Sink {
         {
             return body;
         }
-        let (s, rx) = spool::tee(&t, body, flow.request.header.clone());
+        let (s, rx) = spool::tee(
+            &t,
+            body,
+            RequestView::as_it_stands(&flow.request).head,
+            Secrets::default(),
+        );
         self.req_spools
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1651,22 +1299,18 @@ impl Addon for Sink {
         // Before forget_flow: it takes the replay info.
         let meta = self.record_meta(flow);
         self.forget_flow(&fk);
-        let snap = t.snaps.take(fk);
         if meta.origin == crate::origin::PROXY && !t.capture_on() {
             return body;
         }
-        let (rq, lines) = original_request(flow, snap);
-        let rs = flow
-            .response
-            .as_ref()
-            .map(flow_response_view)
-            .unwrap_or_default();
-        let (s, resp) = spool::tee(&t, body, rs.header.clone());
+        let (rq, rs, changes) = edits::record(flow);
+        let secrets = flow.ext.get::<FlowEdits>().map(|e| e.secrets.clone());
+        let secrets = secrets.unwrap_or_default();
+        let (s, resp) = spool::tee(&t, body, rs.head.clone(), secrets);
         self.record_later(
             &t,
             rq,
             rs,
-            lines,
+            changes,
             meta,
             req,
             Some(resp),
@@ -1685,6 +1329,9 @@ impl Addon for Sink {
     }
 
     fn websocket_end(&self, flow: &Flow) {
+        if let Some(t) = self.t.upgrade() {
+            t.intercept().forget_ws(&flow.id);
+        }
         self.on_ws_end(flow);
     }
 

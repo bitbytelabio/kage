@@ -18,6 +18,7 @@ use super::{
 };
 use crate::error::{HarError, RecordError, RecordStep, Result};
 use crate::store::sqlite_pool::{DbError, TextBytes};
+use crate::store::text_index::{BodyText, IndexText};
 use crate::store::{Traffic, opt_nonempty, sha256_hex, valid_header_name};
 
 const MAX_HAR_IMPORT_ERRORS: usize = 50;
@@ -202,6 +203,18 @@ impl Traffic {
     }
 
     pub(crate) fn insert_har_exchange(&self, ex: &ParsedHarExchange) -> Result<bool> {
+        let req_b = self.prepare_body(&ex.req_body, &ex.req_ct);
+        let resp_b = self.prepare_body(&ex.resp_body, &ex.resp_ct);
+        let index = self.fts.then(|| {
+            IndexText::new(
+                &ex.raw_url,
+                &ex.req_head,
+                &BodyText::of(&ex.req_head, &ex.req_body),
+                &ex.resp_head,
+                &BodyText::of(&ex.resp_head, &ex.resp_body),
+            )
+        });
+
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         match self
             .db
@@ -213,8 +226,8 @@ impl Traffic {
             Err(e) => return Err(e.into()),
         }
 
-        let req_b = self.spill(&ex.req_body, &ex.req_ct);
-        let resp_b = self.spill(&ex.resp_body, &ex.resp_ct);
+        let req_b = self.adopt_body(req_b);
+        let resp_b = self.adopt_body(resp_b);
 
         let mut tx = self
             .db
@@ -223,7 +236,7 @@ impl Traffic {
 
         let n = tx
             .exec(
-                "INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?)",
+                "INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,fts_rev)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)",
                 params![
                     ex.id,
                     ex.ts,
@@ -235,7 +248,8 @@ impl Traffic {
                     ex.resp_ct,
                     ex.req_body.len() as i64,
                     ex.resp_body.len() as i64,
-                    crate::origin::IMPORT
+                    crate::origin::IMPORT,
+                    index.as_ref().map_or(0, |i| i.rev)
                 ],
             )
             .map_err(RecordError::at(RecordStep::WriteIndex))?;
@@ -275,20 +289,10 @@ impl Traffic {
             .map_err(RecordError::at(RecordStep::RegisterBlobRef))?;
         }
 
-        if self.fts {
-            let idx = [
-                ex.raw_url.as_str(),
-                ex.req_head.as_str(),
-                req_b.index.as_str(),
-                ex.resp_head.as_str(),
-                resp_b.index.as_str(),
-            ]
-            .join("\n");
-            tx.exec(
-                "INSERT INTO ex_fts(rowid,content) VALUES(?,?)",
-                params![rowid, TextBytes(idx.as_bytes())],
-            )
-            .map_err(RecordError::at(RecordStep::WriteFullText))?;
+        if let Some(index) = &index {
+            index
+                .insert(&tx, rowid)
+                .map_err(RecordError::at(RecordStep::WriteFullText))?;
         }
 
         tx.commit().map_err(RecordError::at(RecordStep::Commit))?;

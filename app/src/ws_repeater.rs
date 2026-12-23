@@ -29,7 +29,6 @@ use super::{
     shared::{self, Debounce, Items},
     websocket::{self, WsHandoff, WsMsg, WsPage},
     widgets,
-    ws_transcript::show,
 };
 
 /// A WebSocket tab as saved with the project: the URL, the handshake headers of a tab that
@@ -219,8 +218,6 @@ pub(super) struct WsRepeater {
     sending: Option<Task<()>>,
     /// The handed-over message (`ws.message`).
     load: Option<Task<()>>,
-    /// The whole text of a clipped selected row.
-    select_load: Option<Task<()>>,
     poll: Option<Task<()>>,
     poll_debounce: Debounce,
     /// The last poll's failure, shown as `error` (a later successful poll clears it while it
@@ -288,6 +285,7 @@ impl WsRepeater {
                 ("Conn", 90.),
                 ("Direction", 110.),
                 ("Type", 70.),
+                ("Edited", 130.),
                 ("Length", 80.),
                 ("Time", 80.),
                 ("Message", 500.),
@@ -354,7 +352,6 @@ impl WsRepeater {
             selected: None,
             sending: None,
             load: None,
-            select_load: None,
             poll: None,
             poll_debounce: Debounce::default(),
             poll_failed: None,
@@ -551,12 +548,13 @@ impl WsRepeater {
                         e.conn.clone(),
                         websocket::direction_label(&m.dir).to_owned(),
                         m.kind.clone(),
+                        websocket::edited_label(m).to_owned(),
                         m.size.to_string(),
                         super::events::local_time(m.ts, "%H:%M:%S"),
                         websocket::preview(m),
                     ],
                 )
-                .sort_key(5, m.ts)
+                .sort_key(6, m.ts)
             })
             .collect();
         let selected = self.selected;
@@ -570,7 +568,7 @@ impl WsRepeater {
         cx.notify();
     }
 
-    /// Shows history row `key`; a clipped message is read whole.
+    /// Shows history row `key`.
     fn select_entry(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(e) = self.entries.get(key) else {
             return;
@@ -579,33 +577,8 @@ impl WsRepeater {
             return;
         }
         self.selected = Some(key);
-        let (seq, exchange, clipped) = (e.msg.seq, e.exchange.clone(), e.msg.clipped);
-        let m = e.msg.clone();
-        show(&self.viewer, &m, window, cx);
-        self.select_load = clipped.then(|| {
-            shared::request(
-                window,
-                cx,
-                false,
-                "ws.message",
-                json!({"id": exchange, "seq": seq}),
-                move |view: &mut Self, result: Result<WsMsg, String>, window, cx| {
-                    view.select_load = None;
-                    if view.selected != Some(key) {
-                        return;
-                    }
-                    match result {
-                        Ok(full) => {
-                            show(&view.viewer, &full, window, cx);
-                            if let Some(e) = view.entries.get_mut(key) {
-                                e.msg = full;
-                            }
-                        }
-                        Err(e) => view.error = Some(e),
-                    }
-                },
-            )
-        });
+        self.viewer
+            .update(cx, |v, cx| v.show_frame(&e.exchange, &e.msg, window, cx));
         cx.notify();
     }
 

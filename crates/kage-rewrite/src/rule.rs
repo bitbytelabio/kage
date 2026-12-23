@@ -395,6 +395,27 @@ fn compile_action(phase: &str, a: &Action) -> Result<CompiledAction, ActionError
     Ok(ca)
 }
 
+impl CompiledAction {
+    /// The value a sensitive action is configured with, as it writes it; `None` of one that is no
+    /// text to look for: a method, a status, an answer, or a replacement that takes groups.
+    pub(crate) fn secret(&self) -> Option<String> {
+        if !self.sensitive
+            || matches!(
+                self.typ.as_str(),
+                ACTION_SET_METHOD | ACTION_SET_STATUS | ACTION_RESPOND
+            )
+        {
+            return None;
+        }
+        if self.re.is_none() {
+            return Some(self.value.clone());
+        }
+        let mut parts = self.value.split("$$");
+        let plain = !parts.any(|p| p.contains('$'));
+        plain.then(|| self.value.replace("$$", "$"))
+    }
+}
+
 /// Parses the JSON value of a [`ACTION_RESPOND`] action.
 fn canned_response(value: &str) -> Result<CannedResponse, ActionError> {
     #[derive(Deserialize)]

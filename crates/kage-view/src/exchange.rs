@@ -66,6 +66,8 @@ pub struct ExchangeView {
     pub status: i32,
     /// The exchange is outside the scope view (shown anyway: fetching by id is never hidden).
     pub scope_out: bool,
+    /// Lines below the summary (who edited it, say).
+    pub notes: Vec<String>,
     pub req: Option<PartView>,
     pub resp: Option<PartView>,
 }
@@ -228,6 +230,9 @@ pub fn render_exchange(v: &ExchangeView, o: &ViewOptions) -> String {
         let _ = write!(out, " ({})", notes.join("; "));
     }
     out.push('\n');
+    for n in &v.notes {
+        let _ = writeln!(out, "# {}", crate::text::one_line(n, 512));
+    }
     out.push_str(&fence("url", &v.id, &crate::text::one_line(&v.url, 8192)));
     out.push_str(&fences);
     wrap(&out, WRAP_WIDTH)
@@ -244,6 +249,7 @@ mod tests {
             url: "https://a.t/x".into(),
             status: 200,
             scope_out: false,
+            notes: Vec::new(),
             req: Some(PartView {
                 head: "GET /x HTTP/1.1\nHost: a.t\nCookie: sid=SECRETSECRET".into(),
                 ..PartView::default()

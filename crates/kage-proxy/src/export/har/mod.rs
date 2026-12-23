@@ -128,6 +128,31 @@ pub struct HarEntry {
         skip_serializing_if = "String::is_empty"
     )]
     pub sato_exchange_id: String,
+    /// Sides edited in the proxy (`req`, `resp`, `req,resp`): the entry holds the request the
+    /// server got and the response it gave.
+    #[serde(
+        rename = "_edited",
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub edited: String,
+    /// Sides not passed on: the server never got the request, or the client the response.
+    #[serde(
+        rename = "_dropped",
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub dropped: String,
+    /// Sides with [`MASK`](crate::MASK) in place of what a sensitive rule wrote.
+    #[serde(
+        rename = "_masked",
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub masked: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

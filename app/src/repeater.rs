@@ -41,6 +41,7 @@ use super::{
     preferences::Tool,
     shared::{self, Debounce, Handoff, RepeaterTab, SendOptions, SentSummary, Shared, ToolEvent},
     tab_strip::{self, Chip, Close, GroupMeta, Rename, RenameTarget, TabHost, TabLike},
+    versions::{exchange_at, plain_id},
     websocket::WsHandoff,
     widgets,
     ws_repeater::{WsForm, WsRepeater},
@@ -1176,7 +1177,8 @@ impl RepeaterView {
         self.dirty |= self.file.is_some();
     }
 
-    /// Makes exchange `id` tab `key`'s source and fills its request with that exchange's.
+    /// Makes exchange `id` tab `key`'s source and fills its request with that exchange's, in
+    /// the version a handle `id` names.
     fn load_request(
         &mut self,
         key: usize,
@@ -1187,7 +1189,7 @@ impl RepeaterView {
         let Some(tab) = self.http_mut(key) else {
             return;
         };
-        tab.source.clone_from(&id);
+        plain_id(&id).clone_into(&mut tab.source);
         self.fill_request(key, id, window, cx);
     }
 
@@ -1866,8 +1868,9 @@ impl RepeaterView {
         tab.pending = false;
         tab.response
             .update(cx, |r, cx| r.load(Some(id.clone()), window, cx));
-        // A send's request: the source exchange (Browser fingerprint) stays.
-        self.fill_request(key, id.clone(), window, cx);
+        // A send's request as it was typed, before Hooks changed it: the source exchange
+        // (Browser fingerprint) stays.
+        self.fill_request(key, exchange_at(&id, Some("original")), window, cx);
         self.reflect(key, id, window, cx);
         self.refresh_diff(key, window, cx);
         self.changed(window, cx);

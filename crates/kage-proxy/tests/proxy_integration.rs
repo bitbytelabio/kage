@@ -2409,6 +2409,88 @@ async fn paced_connect_uses_pacer() {
     tr.close().expect("close");
 }
 
+/// A browser sends its proxy credentials only when asked, so its port says whose traffic it is.
+#[tokio::test]
+async fn a_tagged_port_names_the_source_of_all_its_traffic() {
+    let tmp = TempDir::new("tagged-port");
+    let (tr, proxy_task) = open_live_traffic(tmp.path()).await;
+    let main_addr = tr.proxy_addr();
+
+    let origin_ln = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let port = origin_ln.local_addr().expect("origin addr").port();
+    let acceptor = TlsAcceptor::from(make_localhost_tls());
+    let origin_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = origin_ln.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let answer = service_fn(|req: Request<Incoming>| async move {
+                    assert!(!req.headers().contains_key("proxy-authorization"));
+                    let body = Bytes::from_static(b"ok");
+                    Ok::<_, std::convert::Infallible>(build_resp("text/plain", None, body))
+                });
+                let http = hyper::server::conn::http1::Builder::new();
+                let mut first = [0u8; 1];
+                let _ = tcp.peek(&mut first).await;
+                if first[0] == 0x16 {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let _ = http.serve_connection(TokioIo::new(tls), answer).await;
+                } else {
+                    let _ = http.serve_connection(TokioIo::new(tcp), answer).await;
+                }
+            });
+        }
+    });
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind port");
+    let tagged = format!("http://{}", ln.local_addr().expect("addr"));
+    let serving = Arc::clone(&tr);
+    let port_task = tokio::spawn(async move { serving.serve_tagged(ln, "t7-browser").await });
+    assert_eq!(
+        tr.proxy_addr(),
+        main_addr,
+        "the proxy keeps its own address"
+    );
+
+    let other = |proxy: &str| proxy.replacen("http://", "http://u:t9-i1@", 1);
+    for (proxy, path) in [
+        (tagged.clone(), "silent"),
+        (other(&tagged), "claims-another"),
+        (other(&main_addr), "main-port"),
+        (main_addr, "main-silent"),
+    ] {
+        let client = client_via(&tr, &proxy);
+        for scheme in ["http", "https"] {
+            let url = format!("{scheme}://localhost:{port}/{path}-{scheme}");
+            let answer = client.get(&url).send().await;
+            let answer = answer.unwrap_or_else(|e| panic!("{url}: {e:?}"));
+            assert_eq!(answer.status(), 200, "{url}");
+        }
+    }
+    let (rows, _) = tr.page(&PageQuery::default(), 0, 50).expect("rows");
+    let tags: BTreeMap<&str, &str> = rows
+        .iter()
+        .map(|r| (r.url.rsplit('/').next().unwrap_or_default(), r.tag.as_str()))
+        .collect();
+    let expected = [
+        ("claims-another-http", "t7-browser"),
+        ("claims-another-https", "t7-browser"),
+        ("main-port-http", "t9-i1"),
+        ("main-port-https", "t9-i1"),
+        ("main-silent-http", ""),
+        ("main-silent-https", ""),
+        ("silent-http", "t7-browser"),
+        ("silent-https", "t7-browser"),
+    ];
+    assert_eq!(tags, BTreeMap::from(expected));
+
+    tr.close().expect("close");
+    port_task.abort();
+    origin_task.abort();
+    proxy_task.abort();
+}
+
 #[tokio::test]
 async fn replay_nonce_stripped_on_large_body_and_wss() {
     // P1-3: Both >= 5 MiB streaming POST requests and wss:// upgrade requests carrying
@@ -4021,6 +4103,7 @@ async fn persona_after_edit_wins() {
                 ("Cookie".into(), "sid=persona".into()),
             ],
             cookies: Vec::new(),
+            ..PersonaState::default()
         },
         ..Persona::default()
     });
@@ -4058,6 +4141,182 @@ async fn persona_after_edit_wins() {
         "{}",
         res.raw
     );
+    tr.close().expect("close");
+}
+
+/// Regression: a test of the `Host` header lost the persona's session, for its cookies followed
+/// that header instead of the connection.
+#[tokio::test]
+async fn a_persona_goes_where_the_connection_goes() {
+    use kage_session::{Persona, PersonaState, SessionCookie};
+
+    let tmp = TempDir::new("persona-host");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    let (tx, mut heads) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = ln.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(tcp.read_u8().await.expect("a head"));
+            }
+            tx.send(String::from_utf8(head).expect("text"))
+                .expect("sent");
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            tcp.write_all(answer).await.expect("answer");
+        }
+    });
+    let cookie = |value: &str, domain: &str| SessionCookie {
+        name: "sid".into(),
+        value: value.into(),
+        domain: domain.into(),
+        host_only: true,
+        path: "/".into(),
+        secure: false,
+        expires: None,
+    };
+    tr.sessions().upsert(Persona {
+        key: "t1/user".into(),
+        state: PersonaState {
+            cookies: vec![cookie("here", "127.0.0.1"), cookie("bank", "bank.test")],
+            ..PersonaState::default()
+        },
+        ..Persona::default()
+    });
+    let request = |raw: Option<&str>, headers: Vec<ReplayHeader>| ReplayRequest {
+        method: "GET".into(),
+        url: format!("http://{addr}/me"),
+        headers,
+        raw: raw.map(|raw| raw.as_bytes().to_vec()),
+        mode: ReplayMode::Raw,
+        persona: Some("t1/user".into()),
+        ..Default::default()
+    };
+    let host = ReplayHeader {
+        name: "Host".into(),
+        value: "bank.test".into(),
+    };
+    for req in [
+        request(
+            Some("GET /me HTTP/1.1\r\nHost: bank.test\r\n\r\n"),
+            Vec::new(),
+        ),
+        request(None, vec![host]),
+    ] {
+        let res = tr.replay(req, None).await.expect("replay");
+        assert_eq!(res.status, 200);
+        let head = heads.recv().await.expect("a request");
+        assert_eq!(
+            head,
+            "GET /me HTTP/1.1\r\nHost: bank.test\r\nCookie: sid=here\r\n\r\n"
+        );
+    }
+    server.abort();
+    tr.close().expect("close");
+}
+
+/// Regression: every denial of a test signed the persona in once more, and a sign-in that had to
+/// wait for something cost the answer the target had given at once.
+#[tokio::test]
+async fn a_persona_rests_after_a_sign_in_and_a_slow_one_costs_no_answer() {
+    use kage_session::{ExtractFrom, ExtractTo, Extraction, Persona, RefreshMacro};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDir::new("persona-rest");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    let logins = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&logins);
+    let server = tokio::spawn(async move {
+        while let Ok((tcp, _)) = ln.accept().await {
+            let seen = Arc::clone(&seen);
+            let answer = service_fn(move |req: Request<Incoming>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let login = req.uri().path() == "/login";
+                    seen.fetch_add(usize::from(login), Ordering::SeqCst);
+                    let mut resp = build_resp(
+                        "application/json",
+                        None,
+                        Bytes::from_static(br#"{"t":"B"}"#),
+                    );
+                    if !login {
+                        *resp.status_mut() = http::StatusCode::UNAUTHORIZED;
+                    }
+                    Ok::<_, std::convert::Infallible>(resp)
+                }
+            });
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tcp), answer)
+                    .await;
+            });
+        }
+    });
+    let login = tr
+        .record_raw(RawExchange {
+            method: "POST".into(),
+            url: format!("http://{addr}/login"),
+            request_body: br#"{"user":"a"}"#.to_vec(),
+            ..RawExchange::default()
+        })
+        .expect("record login");
+    for key in ["t1/user", "t1/slow"] {
+        tr.sessions().upsert(Persona {
+            key: key.into(),
+            refresh: Some(RefreshMacro {
+                exchange_id: login.clone(),
+                extract: vec![Extraction {
+                    from: ExtractFrom::JsonPointer {
+                        pointer: "/t".into(),
+                    },
+                    to: ExtractTo::Header {
+                        name: "Authorization".into(),
+                        template: "Bearer {}".into(),
+                    },
+                }],
+                ..RefreshMacro::default()
+            }),
+            ..Persona::default()
+        });
+    }
+    let resolve: kage_proxy::Resolve =
+        Arc::new(move |_: String, _: u16| Box::pin(async move { Ok(vec![addr]) }));
+    let open: kage_proxy::MacroGate = Arc::new(move |_: &reqwest::Url, _: &str| {
+        let resolve = Arc::clone(&resolve);
+        Box::pin(async move {
+            Ok(kage_proxy::MacroAdmit {
+                resolve,
+                wire_check: None,
+                permit: None,
+            })
+        })
+    });
+    let request = |persona: &str, path: &str, gate: &kage_proxy::MacroGate| ReplayRequest {
+        method: "GET".into(),
+        url: format!("http://{addr}{path}"),
+        mode: ReplayMode::Raw,
+        persona: Some(persona.into()),
+        macro_gate: Some(Arc::clone(gate)),
+        ..Default::default()
+    };
+
+    for path in ["/admin/1", "/admin/2", "/admin/3"] {
+        let res = tr.replay(request("t1/user", path, &open), None).await;
+        assert_eq!(res.expect("replay").status, 401);
+    }
+    assert_eq!(logins.load(Ordering::SeqCst), 1, "one sign-in, not three");
+
+    let busy: kage_proxy::MacroGate =
+        Arc::new(|_: &reqwest::Url, _: &str| Box::pin(std::future::pending()));
+    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+    let res = tr
+        .replay(request("t1/slow", "/admin/1", &busy), Some(until))
+        .await;
+    assert_eq!(res.expect("the target did answer").status, 401);
+    server.abort();
     tr.close().expect("close");
 }
 
@@ -4116,6 +4375,7 @@ async fn replay_persona_refresh_retries_once() {
         state: PersonaState {
             headers: vec![("Authorization".into(), "Bearer A".into())],
             cookies: Vec::new(),
+            ..PersonaState::default()
         },
         refresh: Some(RefreshMacro {
             exchange_id: login.clone(),
@@ -4632,7 +4892,7 @@ fn export_snippet_formats() {
         .expect("exists");
     assert!(curl.starts_with("curl "), "{curl}");
     assert!(curl.contains("-X POST 'https://t.test/a?x=1'"), "{curl}");
-    assert!(curl.contains(r"-H 'x-a: it'\''s'"), "{curl}");
+    assert!(curl.contains(r"-H 'X-A: it'\''s'"), "{curl}");
     assert!(curl.contains(r#"--data-raw '{"k":"v"}'"#), "{curl}");
 
     let http = tr
@@ -4922,7 +5182,7 @@ async fn ws_message_hooks_rewrite_and_drop() {
     );
     let _ = ws.close(None).await;
 
-    // The capture records the rewritten message and not the dropped one.
+    // The capture records what the server got, and the dropped message as dropped.
     let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
     let payloads = loop {
         let (rows, _) = tr
@@ -4942,13 +5202,21 @@ async fn ws_message_hooks_rewrite_and_drop() {
             .map(|r| tr.stream_messages(&r.id, 0, 50).expect("stream messages").0)
             .unwrap_or_default();
         if msgs.len() >= 4 || tokio::time::Instant::now() > deadline {
-            break msgs.into_iter().map(|m| m.payload).collect::<Vec<_>>();
+            break msgs
+                .into_iter()
+                .map(|m| (m.payload, m.edited, m.dropped))
+                .collect::<Vec<_>>();
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    assert!(payloads.iter().any(|p| p == "pong"), "{payloads:?}");
-    assert!(!payloads.iter().any(|p| p == "secret"), "{payloads:?}");
-    assert!(!payloads.iter().any(|p| p == "ping"), "{payloads:?}");
+    let has = |p: &str, edited: bool, dropped: bool| {
+        payloads
+            .iter()
+            .any(|m| *m == (p.to_owned(), edited, dropped))
+    };
+    assert!(has("pong", true, false), "{payloads:?}");
+    assert!(has("secret", false, true), "{payloads:?}");
+    assert!(!payloads.iter().any(|m| m.0 == "ping"), "{payloads:?}");
 
     origin_task.abort();
     proxy_task.abort();
@@ -5159,11 +5427,12 @@ async fn ws_intercept_holds_edits_drops_and_injects() {
     .await;
     assert!(closed.is_ok(), "the client saw the close");
 
-    // Recorded: the edit and the injections, not the dropped message.
+    // Recorded: the edit, the injections and the dropped message, marked as such.
     let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
     let (payloads, long_seq) = loop {
         let msgs = tr.stream_messages(&id, 0, 50).expect("stream messages").0;
         let long = msgs.iter().find(|m| m.size == 10_240).map(|m| m.seq);
+        assert!(msgs.iter().all(|m| m.dropped == (m.payload == "drop-me")));
         let p: Vec<String> = msgs.into_iter().map(|m| m.payload).collect();
         if (p.iter().filter(|x| *x == "to-server").count() >= 2 && long.is_some())
             || tokio::time::Instant::now() > deadline
@@ -5182,7 +5451,7 @@ async fn ws_intercept_holds_edits_drops_and_injects() {
     assert!(payloads.iter().any(|p| p == "HELLO"), "{payloads:?}");
     assert!(payloads.iter().any(|p| p == "to-client"), "{payloads:?}");
     assert!(
-        !payloads.iter().any(|p| p == "hello" || p == "drop-me"),
+        payloads.iter().any(|p| p == "drop-me") && !payloads.iter().any(|p| p == "hello"),
         "{payloads:?}"
     );
     let gone = timeout(TEST_TIMEOUT, async {
@@ -5815,6 +6084,7 @@ async fn persona_macros_learn_cookies_expand_and_decode() {
         state: kage_session::PersonaState {
             headers: vec![("X-Csrf".into(), "old".into())],
             cookies: Vec::new(),
+            ..kage_session::PersonaState::default()
         },
         refresh: Some(RefreshMacro {
             browser: Some(login.clone()),

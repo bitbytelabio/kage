@@ -7,7 +7,7 @@ use http::Uri;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SnippetError};
-use crate::store::Traffic;
+use crate::store::{BodySide, ExchangeMeta, Traffic, Version};
 
 /// Largest request body a snippet embeds.
 pub const MAX_SNIPPET_BODY: usize = 1 << 20;
@@ -58,28 +58,63 @@ struct Parsed {
 impl Traffic {
     /// Renders the request of exchange `id` as `format`; `None` when `id` is unknown.
     pub fn export_snippet(&self, id: &str, format: SnippetFormat) -> Result<Option<String>> {
-        let Some(view) = self.scan_view(id, MAX_SNIPPET_BODY + 1)? else {
+        self.export_snippet_at(id, Version::Wire, format)
+    }
+
+    /// [`Traffic::export_snippet`] of the request in `version`; one a sensitive rule wrote to as
+    /// the client sent it ([`Traffic::request_version`]).
+    pub fn export_snippet_at(
+        &self,
+        id: &str,
+        version: Version,
+        format: SnippetFormat,
+    ) -> Result<Option<String>> {
+        if !self.exchange_exists(id)? {
             return Ok(None);
-        };
-        if view.req_body.len() > MAX_SNIPPET_BODY {
+        }
+        let version = self.request_version(id, version)?;
+        let parts = self.exchange_parts_at(id, version)?;
+        let body = self
+            .read_body_at(
+                id,
+                BodySide::Req,
+                version,
+                false,
+                0,
+                MAX_SNIPPET_BODY as u64 + 1,
+            )?
+            .data;
+        if body.len() > MAX_SNIPPET_BODY {
             return Err(SnippetError::BodyTooLarge {
                 limit: MAX_SNIPPET_BODY,
             }
             .into());
         }
-        let uri: Uri = view.url.parse().map_err(|_| SnippetError::NotHttp)?;
+        let uri: Uri = parts.meta.url.parse().map_err(|_| SnippetError::NotHttp)?;
         if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
             return Err(SnippetError::NotHttp.into());
         }
-        let parsed = parse_head(&view.req_head, &view.method, &uri);
-        let body = &view.req_body;
+        let parsed = parse_head(&parts.req_head, &parts.meta.method, &uri);
         let authority = uri.authority().map_or("", |a| a.as_str());
         Ok(Some(match format {
-            SnippetFormat::Http => render_http(&parsed, &uri, body),
-            SnippetFormat::Curl => render_curl(&parsed, &view.url, authority, body),
-            SnippetFormat::Python => render_python(&parsed, &view.url, authority, body),
+            SnippetFormat::Http => render_http(&parsed, &uri, &body),
+            SnippetFormat::Curl => render_curl(&parsed, &parts.meta.url, authority, &body),
+            SnippetFormat::Python => render_python(&parsed, &parts.meta.url, authority, &body),
         }))
     }
+}
+
+/// A stored request head and its body as raw HTTP/1.1 text (Latin-1: one char per byte).
+pub(crate) fn raw_h1(head: &str, meta: &ExchangeMeta, body: &[u8]) -> Result<String> {
+    let uri: Uri = meta.url.parse().map_err(|_| SnippetError::NotHttp)?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
+        return Err(SnippetError::NotHttp.into());
+    }
+    Ok(render_http(
+        &parse_head(head, &meta.method, &uri),
+        &uri,
+        body,
+    ))
 }
 
 /// Splits a stored request head (`METHOD target PROTO\nName: value\n…`).

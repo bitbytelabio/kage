@@ -13,7 +13,8 @@ struct X {
     parent: &'static str,
     hl: &'static str,
     note: &'static str,
-    edited: bool,
+    edited: Sides,
+    dropped: Sides,
     proto: &'static str,
     ip: &'static str,
 }
@@ -52,8 +53,11 @@ impl Exchange for X {
     fn note(&self) -> &str {
         self.note
     }
-    fn edited(&self) -> bool {
+    fn edited(&self) -> Sides {
         self.edited
+    }
+    fn dropped(&self) -> Sides {
+        self.dropped
     }
     fn proto(&self) -> &str {
         self.proto
@@ -234,11 +238,15 @@ fn class_params_edited() {
     assert!(keeps("params:yes", &get("GET", "https://a/?x=1", 200)));
     assert!(keeps("params:no", &get("GET", "https://a/?", 200)));
     let edited = X {
-        edited: true,
+        edited: Sides::REQ,
+        dropped: Sides::RESP,
         ..X::default()
     };
-    assert!(keeps("edited:yes", &edited));
+    assert!(keeps("edited:yes edited:req -edited:resp", &edited));
     assert!(!keeps("edited:no", &edited));
+    assert!(keeps("dropped:yes dropped:resp -dropped:req", &edited));
+    assert!(keeps("edited:no dropped:no", &X::default()));
+    assert_eq!(q("original:secret").deep()[0].fields, Fields::ORIGINAL);
     assert!(
         keeps(
             "class:nope",
@@ -475,4 +483,23 @@ fn filter_extension_lists() {
         &row("GET", "https://a/x.php", 200, "text/html", 0)
     ));
     assert!(s.summary().ends_with("Hiding .js, .png"));
+}
+
+#[test]
+fn a_regex_keeps_its_quotes_and_parentheses() {
+    let query = q(r#"path:/a respbody:/"handle":"[^"]+"/ (reqbody:/f\(id/ OR any:/x|(y)/)"#);
+    let patterns: Vec<&str> = query.deep().iter().map(|d| d.regex.as_str()).collect();
+    assert_eq!(patterns.len(), 3);
+    for p in [r#""handle":"[^"]+""#, r"f\(id", "x|(y)"] {
+        assert!(patterns.iter().any(|q| q.ends_with(p)), "{p}: {patterns:?}");
+    }
+    // Paths are no regexes.
+    assert_eq!(q("respbody:/etc/passwd path:/x/").deep().len(), 1);
+}
+
+#[test]
+fn tool_parameter_names_are_keys() {
+    let x = get("GET", "http://a.test/api/users", 200);
+    assert!(keeps("contains:api/us", &x) && !keeps("contains:nope", &x));
+    assert_eq!(q("body_contains:tok").deep()[0].fields, Fields::ALL);
 }

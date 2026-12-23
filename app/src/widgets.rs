@@ -508,6 +508,18 @@ pub(super) fn banner(text: impl Into<SharedString>, color: Hsla) -> Div {
         .child(text.into())
 }
 
+/// A small coloured pill (Truncated, Edited).
+pub(super) fn badge(text: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .px_2()
+        .rounded_full()
+        .text_xs()
+        .text_color(color)
+        .bg(color.alpha(0.15))
+        .child(text.into())
+}
+
 /// A dropdown button showing `options[selected]`; picking an option calls `on`.
 pub(super) fn choice<V: 'static>(
     id: impl Into<ElementId>,

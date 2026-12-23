@@ -1,14 +1,13 @@
 //! Exchange metadata rows, page queries, request/response views and text formatting helpers.
 
-use std::collections::BTreeMap;
-
 use http::Uri;
-use kage_engine::{FlowRequest, FlowResponse, Headers, uri_host_port};
+use http::uri::Authority;
+use kage_engine::{Flow, FlowRequest, client_response_headers, proto_string, uri_host_port};
+use kage_query::Sides;
 use serde::{Deserialize, Serialize};
 
 use crate::store::sqlite_pool::row_string;
-
-pub(super) const UNAVAILABLE_MARKER: &str = "[original request unavailable]\n";
+use crate::store::versions::Marks;
 
 /// One row of the traffic index returned by `search`, `page`, and `meta`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,7 +22,24 @@ pub struct ExchangeMeta {
     pub content_type: String,
     pub resp_len: i64,
     pub path: String,
+    /// Edited on either side.
     pub rewritten: bool,
+    /// The sides Intercept, a rewrite rule or a hook changed. The row shows the request the
+    /// server got and the response it gave; [`Traffic::exchange_parts_at`](crate::Traffic::exchange_parts_at)
+    /// reads the other versions.
+    #[serde(default)]
+    pub edited: Sides,
+    /// The sides not passed on: the server never got the request, or the client never got the
+    /// response.
+    #[serde(default)]
+    pub dropped: Sides,
+    /// Edited sides of which only the original is recorded: the row shows the request as the
+    /// client sent it, not as the server got it.
+    #[serde(default)]
+    pub original_only: Sides,
+    /// Sides a sensitive rule wrote to: [`MASK`](crate::MASK) stands for what it wrote.
+    #[serde(default)]
+    pub masked: Sides,
     /// Where the exchange came from (`kage_proxy::origin`).
     #[serde(default)]
     pub origin: String,
@@ -59,8 +75,12 @@ pub struct ExchangeEvent {
     pub content_type: String,
     /// Response body bytes.
     pub resp_len: i64,
-    /// A rewrite rule or hook changed the exchange.
+    /// Edited on either side.
     pub rewritten: bool,
+    /// As [`ExchangeMeta::edited`].
+    pub edited: Sides,
+    /// As [`ExchangeMeta::dropped`].
+    pub dropped: Sides,
     /// The highlight set while Intercept held it; empty if none.
     pub hl: String,
     /// The note set while Intercept held it; empty if none.
@@ -227,54 +247,235 @@ impl Default for PageQuery {
     }
 }
 
+/// One version of a request as recorded.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RequestView {
     pub method: String,
-    /// The request target as the proxy received it.
+    /// Where it goes, in absolute form.
     pub url: Option<Uri>,
     pub proto: String,
-    pub header: Headers,
-    pub raw_host: String,
+    /// The stored head: the request line, then one `Name: value` line per field.
+    pub head: String,
     pub body: Vec<u8>,
-    pub unavailable: bool,
 }
 
+impl RequestView {
+    /// The request of `flow` as it went to the server; until it is sent, as it stands.
+    pub(crate) fn sent(flow: &Flow) -> Self {
+        let r = &flow.request;
+        let mut v = match &flow.upstream {
+            Some(up) => Self::on_the_wire(
+                &r.method,
+                r.url.clone(),
+                proto_string(up.version),
+                up.authority.as_ref().map(Authority::as_str),
+                &up.headers,
+            ),
+            None => Self::as_it_stands(r),
+        };
+        // HTTP/1.1 frames a body by the length typed for it.
+        let typed = flow.upstream.as_ref().filter(|up| {
+            r.keep_length && !matches!(up.version, http::Version::HTTP_2 | http::Version::HTTP_3)
+        });
+        let typed = typed.and_then(|up| up.headers.get(http::header::CONTENT_LENGTH));
+        v.body = cut_to_length(&r.body, typed.and_then(|v| v.to_str().ok())).to_vec();
+        v
+    }
+
+    /// A request sent as `headers`; `authority` is the `:authority` of HTTP/2 and HTTP/3, shown
+    /// as `Host` like the rest of the head.
+    pub(crate) fn on_the_wire(
+        method: &str,
+        url: Uri,
+        proto: &str,
+        authority: Option<&str>,
+        headers: &http::HeaderMap,
+    ) -> Self {
+        let mut head = request_line(method, &url, proto);
+        // First on the wire of every client Kage sends with.
+        if headers.contains_key(http::header::HOST) {
+            for v in headers.get_all(http::header::HOST) {
+                push_field(&mut head, "Host", v.as_bytes());
+            }
+        } else {
+            let host = authority.map_or_else(|| uri_host_port(&url), without_userinfo);
+            if !host.is_empty() {
+                push_field(&mut head, "Host", host.as_bytes());
+            }
+        }
+        for (k, v) in headers {
+            if k != http::header::HOST {
+                push_field(&mut head, k.as_str(), v.as_bytes());
+            }
+        }
+        Self {
+            method: method.to_owned(),
+            url: Some(url),
+            proto: proto.to_owned(),
+            head,
+            body: Vec::new(),
+        }
+    }
+
+    /// The head of `r` as it stands on the flow, headers in the client's order; no body.
+    pub(crate) fn as_it_stands(r: &FlowRequest) -> Self {
+        let mut head = request_line(&r.method, &r.url, &r.proto);
+        if r.header.get("Host").trim().is_empty() {
+            let host = match r.raw.host.trim() {
+                "" => uri_host_port(&r.url),
+                raw => raw,
+            };
+            if !host.is_empty() {
+                push_field(&mut head, "Host", host.as_bytes());
+            }
+        }
+        let added = r
+            .header
+            .iter()
+            .map(|(k, _)| k)
+            .filter(|k| !r.header_order.iter().any(|o| o == k));
+        for k in r.header_order.iter().map(String::as_str).chain(added) {
+            for v in r.header.values(k) {
+                if k != "Host" || !v.trim_ascii().is_empty() {
+                    push_field(&mut head, k, v);
+                }
+            }
+        }
+        Self {
+            method: r.method.clone(),
+            url: Some(r.url.clone()),
+            proto: r.proto.clone(),
+            head,
+            body: Vec::new(),
+        }
+    }
+}
+
+/// One version of a response as recorded.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ResponseView {
     pub status: i32,
-    pub header: Headers,
+    /// The stored head: `HTTP <status>`, then one `Name: value` line per field.
+    pub head: String,
     pub body: Vec<u8>,
 }
 
-pub(crate) fn flow_request_view(r: &FlowRequest) -> RequestView {
-    RequestView {
-        method: r.method.clone(),
-        url: Some(r.url.clone()),
-        proto: r.proto.clone(),
-        header: r.header.clone(),
-        raw_host: r.raw.host.clone(),
-        body: r.body.clone(),
-        unavailable: false,
+impl ResponseView {
+    /// The head of the response the server of `flow` sent, before Intercept, rules and hooks;
+    /// no body. Empty without one.
+    pub(crate) fn received(flow: &Flow) -> Self {
+        if let Some(r) = &flow.received {
+            return Self::of(r.status, &r.headers);
+        }
+        let Some(r) = &flow.response else {
+            return Self::default();
+        };
+        let mut head = status_line(r.status_code);
+        for (k, vs) in r.header.iter() {
+            for v in vs {
+                push_field(&mut head, k, v);
+            }
+        }
+        Self {
+            status: i32::from(r.status_code),
+            head,
+            body: Vec::new(),
+        }
+    }
+
+    /// The head of the response the client of `flow` gets as things stand; no body. Its fields
+    /// are listed in the order the server sent them, so the two versions compare line by line.
+    pub(crate) fn delivered(flow: &Flow) -> Self {
+        let (Some(r), Some(h)) = (&flow.response, client_response_headers(flow)) else {
+            return Self::default();
+        };
+        let mut head = status_line(r.status_code);
+        let server = flow.received.as_ref().map(|r| &r.headers);
+        let server_names = server.into_iter().flat_map(|s| s.keys());
+        let new_names = h
+            .keys()
+            .filter(|k| !server.is_some_and(|s| s.contains_key(*k)));
+        for k in server_names.chain(new_names) {
+            for v in h.get_all(k) {
+                push_field(&mut head, k.as_str(), v.as_bytes());
+            }
+        }
+        Self {
+            status: i32::from(r.status_code),
+            head,
+            body: Vec::new(),
+        }
+    }
+
+    pub(crate) fn of(status: u16, headers: &http::HeaderMap) -> Self {
+        let mut head = status_line(status);
+        push_fields(&mut head, headers);
+        Self {
+            status: i32::from(status),
+            head,
+            body: Vec::new(),
+        }
     }
 }
 
-pub(crate) fn flow_response_view(r: &FlowResponse) -> ResponseView {
-    ResponseView {
-        status: i32::from(r.status_code),
-        header: r.header.clone(),
-        body: r.body.clone().unwrap_or_default(),
-    }
+/// The bytes of `body` sent under a typed `Content-Length`: no more than it says.
+pub(crate) fn cut_to_length<'b>(body: &'b [u8], typed: Option<&str>) -> &'b [u8] {
+    let typed = typed.and_then(|l| l.trim().parse().ok());
+    clip_bytes(body, typed.unwrap_or(usize::MAX))
 }
 
-pub(super) fn scan_exchange_meta(
-    r: &rusqlite::Row<'_>,
-    with_rewritten: bool,
-) -> rusqlite::Result<ExchangeMeta> {
-    let rewritten = if with_rewritten {
-        r.get::<_, i32>(15)? != 0
+fn request_line(method: &str, url: &Uri, proto: &str) -> String {
+    let target = if method.eq_ignore_ascii_case("CONNECT") {
+        uri_host_port(url)
     } else {
-        false
+        kage_rewrite::request_uri(url)
     };
+    // Room for the fields of an ordinary request.
+    let mut head = String::with_capacity(target.len() + 512);
+    for part in [method, " ", target, " ", proto, "\n"] {
+        head.push_str(part);
+    }
+    head
+}
+
+fn status_line(status: u16) -> String {
+    let mut head = String::with_capacity(512);
+    head.push_str("HTTP ");
+    head.push_str(&status.to_string());
+    head.push('\n');
+    head
+}
+
+fn without_userinfo(authority: &str) -> &str {
+    authority.rsplit('@').next().unwrap_or_default()
+}
+
+/// Appends the lines of `headers` in their order.
+fn push_fields(head: &mut String, headers: &http::HeaderMap) {
+    for (k, v) in headers {
+        push_field(head, k.as_str(), v.as_bytes());
+    }
+}
+
+/// Appends one `Name: value` line, the name in Title-Case (as [`kage_http::canonical_key`]).
+fn push_field(head: &mut String, name: &str, value: &[u8]) {
+    let mut upper = true;
+    for c in name.chars() {
+        head.push(if upper {
+            c.to_ascii_uppercase()
+        } else {
+            c.to_ascii_lowercase()
+        });
+        upper = c == '-';
+    }
+    head.push_str(": ");
+    head.push_str(&String::from_utf8_lossy(value));
+    head.push('\n');
+}
+
+/// Reads a row of [`META_COLS`](super::versions::META_COLS).
+pub(super) fn scan_exchange_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExchangeMeta> {
+    let marks = Marks::from_bits(r.get(15)?);
     Ok(ExchangeMeta {
         id: row_string(r, 0)?,
         ts: r.get(1)?,
@@ -286,7 +487,11 @@ pub(super) fn scan_exchange_meta(
         content_type: row_string(r, 7)?,
         resp_len: r.get::<_, i64>(8)?,
         path: row_string(r, 9)?,
-        rewritten,
+        rewritten: !marks.edited.is_empty(),
+        edited: marks.edited,
+        dropped: marks.dropped,
+        original_only: marks.original_only,
+        masked: marks.masked,
         origin: row_string(r, 10)?,
         tag: row_string(r, 11)?,
         parent_id: row_string(r, 12)?,
@@ -341,76 +546,6 @@ pub(crate) fn opt_nonempty(s: &str) -> Option<&str> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-pub(crate) fn header_lines(h: &Headers) -> String {
-    let mut out = String::new();
-    for (k, vs) in h.iter() {
-        for v in vs {
-            out.push_str(k);
-            out.push_str(": ");
-            out.push_str(&String::from_utf8_lossy(v));
-            out.push('\n');
-        }
-    }
-    out
-}
-
-pub(crate) fn header_lines_map(h: &BTreeMap<String, Vec<String>>) -> String {
-    let mut out = String::new();
-    for (k, vs) in h {
-        for v in vs {
-            out.push_str(k);
-            out.push_str(": ");
-            out.push_str(v);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-pub(crate) fn request_head(rq: &RequestView, target: &str) -> String {
-    let url_host = rq.url.as_ref().map_or("", uri_host_port);
-    if rq.unavailable {
-        format!(
-            "{} {} {}\n{}{}",
-            rq.method,
-            target,
-            rq.proto,
-            request_header_lines_of(&Headers::new(), url_host, &rq.raw_host),
-            UNAVAILABLE_MARKER
-        )
-    } else {
-        format!(
-            "{} {} {}\n{}",
-            rq.method,
-            target,
-            rq.proto,
-            request_header_lines_of(&rq.header, url_host, &rq.raw_host)
-        )
-    }
-}
-
-pub(super) fn request_header_lines_of(header: &Headers, url_host: &str, raw_host: &str) -> String {
-    let header_host = header.get("Host");
-    let mut headers = header.clone();
-    headers.del("Host");
-    let host = if !header_host.trim().is_empty() {
-        header_host.as_str()
-    } else if !raw_host.trim().is_empty() {
-        raw_host
-    } else {
-        url_host
-    };
-    let host = host.trim();
-    let mut out = String::new();
-    if !host.is_empty() {
-        out.push_str("Host: ");
-        out.push_str(host);
-        out.push('\n');
-    }
-    out.push_str(&header_lines(&headers));
-    out
-}
-
 pub(super) fn assemble_raw(head: &str, body: &[u8], blob: Option<&str>, total: i64) -> String {
     let mut out = String::with_capacity(head.len() + body.len() + 64);
     out.push_str(head);
@@ -437,21 +572,71 @@ pub(crate) fn valid_header_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use http::HeaderMap;
+    use kage_engine::Headers;
+
     use super::*;
 
-    #[test]
-    fn request_header_lines_of_prefers_header_host_over_raw_host() {
+    fn request(url: &str, raw_host: &str, order: &[&str], headers: &[(&str, &str)]) -> FlowRequest {
         let mut h = Headers::new();
-        h.set("Host", "edited.test");
-        h.set("X-Test", "1");
-        let lines = request_header_lines_of(&h, "url.test", "stale.test");
-        assert!(lines.starts_with("Host: edited.test\n"), "{lines}");
-        assert!(!lines.contains("stale.test"), "{lines}");
+        for (k, v) in headers {
+            h.add(k, v.as_bytes().to_vec());
+        }
+        let mut r = FlowRequest::new(
+            "GET".into(),
+            url.parse().expect("uri"),
+            "HTTP/2.0".into(),
+            h,
+            raw_host.into(),
+        );
+        r.header_order = order.iter().map(|&s| s.to_owned()).collect();
+        r
+    }
 
-        // Without a Host header (e.g. HTTP/2 :authority), raw_host is still used.
-        let mut h2 = Headers::new();
-        h2.set("X-Test", "1");
-        let lines_h2 = request_header_lines_of(&h2, "url.test", "auth.test");
-        assert!(lines_h2.starts_with("Host: auth.test\n"), "{lines_h2}");
+    #[test]
+    fn a_standing_head_keeps_the_client_order_and_names_the_host_once() {
+        let r = request(
+            "https://url.test/a?b=1",
+            "stale.test",
+            &["X-Test", "Host", "Accept"],
+            &[
+                ("Accept", "*/*"),
+                ("host", "edited.test"),
+                ("x-test", "1"),
+                ("X-Added", "2"),
+            ],
+        );
+        assert_eq!(
+            RequestView::as_it_stands(&r).head,
+            "GET /a?b=1 HTTP/2.0\nX-Test: 1\nHost: edited.test\nAccept: */*\nX-Added: 2\n"
+        );
+        // Without a Host header (HTTP/2's `:authority`) the authority is named.
+        let r = request("https://url.test/", "auth.test", &[], &[("X-Test", "1")]);
+        assert_eq!(
+            RequestView::as_it_stands(&r).head,
+            "GET / HTTP/2.0\nHost: auth.test\nX-Test: 1\n"
+        );
+    }
+
+    #[test]
+    fn a_wire_head_puts_host_first_and_keeps_the_order() {
+        let mut h = HeaderMap::new();
+        h.insert("x-b", "1".parse().expect("value"));
+        h.insert("host", "h.test".parse().expect("value"));
+        h.append("a", "2".parse().expect("value"));
+        h.append("x-b", "3".parse().expect("value"));
+        let url: Uri = "http://dialled.test/p".parse().expect("uri");
+        let v = RequestView::on_the_wire("PUT", url.clone(), "HTTP/1.1", None, &h);
+        assert_eq!(
+            v.head,
+            "PUT /p HTTP/1.1\nHost: h.test\nX-B: 1\nX-B: 3\nA: 2\n"
+        );
+        h.remove("host");
+        let v = RequestView::on_the_wire("PUT", url, "HTTP/2.0", Some("u@auth.test"), &h);
+        assert!(
+            v.head.starts_with("PUT /p HTTP/2.0\nHost: auth.test\n"),
+            "{}",
+            v.head
+        );
     }
 }

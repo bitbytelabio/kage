@@ -183,7 +183,8 @@ pub fn combine(gates: &str, user: &str) -> String {
 /// The filter bar's help: the query keys.
 pub const QUERY_HELP: &str = "Words match URL, method, MIME type, tag, note and tool.\n\
 host:  method:  status:4xx,500  ext:php  mime:  class:json  tag:  tool:proxy\n\
-path:  url:  query:  len:>1000  id:  parent:  params:yes  edited:yes\n\
+path:  url:  query:  len:>1000  id:  parent:  params:yes\n\
+edited:yes|req|resp  dropped:yes  original:text (the request before it was edited)\n\
 proto:2  ip:10.0.  tls:yes\n\
 hl:red|any|none  note:text|any|none\n\
 Headers and bodies (checked by kaged): req:  resp:  body:  header:  reqbody:  respbody:\n\

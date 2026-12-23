@@ -19,7 +19,7 @@ use kage_rewrite::{
     REASON_NO_BODY_ALLOWED, REASON_STREAM, Request, Response, SOURCE_KIND_HOOK, TraceLine,
     body_allowed, compile_matchers, fingerprint, has_connection_header, header_get, header_target,
     header_value, header_values, is_valid_token, parse_path_query, request_uri, sha256_hex,
-    with_path_and_query,
+    snapshot_name, with_path_and_query,
 };
 use serde::Serialize;
 
@@ -232,6 +232,8 @@ pub struct WsApply {
     pub dropped: bool,
     /// A hook changed the body or dropped the message.
     pub changed: bool,
+    /// Id and name of the hooks that did, in order.
+    pub hooks: Vec<(i64, String)>,
 }
 
 /// Compiles and runs one `ws_message` hook (regardless of `enabled`) on a message of the
@@ -399,12 +401,11 @@ impl HookSet {
             body: body.to_vec(),
             dropped: false,
         };
-        let mut changed = false;
+        let mut hooks = Vec::new();
         if self.ws.is_empty() {
             return WsApply {
                 body: msg.body,
-                dropped: false,
-                changed,
+                ..WsApply::default()
             };
         }
         let vm_req = vm_request(handshake);
@@ -434,7 +435,7 @@ impl HookSet {
             match h.prog.run_ws_message(&vm_req, &mut next, Some(deadline)) {
                 Ok(()) => {
                     if next != msg {
-                        changed = true;
+                        hooks.push((h.id, snapshot_name(&h.snapshot)));
                         msg = next;
                     }
                     if msg.dropped {
@@ -447,7 +448,8 @@ impl HookSet {
         WsApply {
             body: msg.body,
             dropped: msg.dropped,
-            changed,
+            changed: !hooks.is_empty(),
+            hooks,
         }
     }
 

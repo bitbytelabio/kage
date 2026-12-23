@@ -1,6 +1,7 @@
 //! Builds the flow request and the outgoing upstream request, and sends it on the chosen transport.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -18,7 +19,7 @@ use crate::detect::{
     hyper_h2_unprocessed, map_hyper_error, proto_string, uri_addr, uri_host_port, uri_hostname,
 };
 use crate::error::ProxyError;
-use crate::flow::{FlowRequest, Headers};
+use crate::flow::{FlowRequest, Headers, UpstreamHead};
 use crate::upstream::{
     BoxUpstreamIo, HANDSHAKE_TIMEOUT, UpstreamRequestInfo, server_name_for_upstream,
 };
@@ -302,6 +303,34 @@ pub(super) fn build_outgoing_request(
     Ok(out_req)
 }
 
+/// The head of `req` as the transport sends it. Header names and values share the storage of
+/// `req`.
+pub(super) fn upstream_head(req: &Request<HttpBody>) -> UpstreamHead {
+    let mut headers = req.headers().clone();
+    let version = req.version();
+    // hyper frames an HTTP/1.1 body of unknown length with chunked coding, except on the
+    // methods it sends without a body then.
+    if version == Version::HTTP_11
+        && !headers.contains_key(http::header::CONTENT_LENGTH)
+        && !headers.contains_key(http::header::TRANSFER_ENCODING)
+        && req.body().size_hint().exact().is_none()
+        && !matches!(*req.method(), Method::GET | Method::HEAD | Method::CONNECT)
+    {
+        headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+    }
+    UpstreamHead {
+        version,
+        authority: match version {
+            Version::HTTP_2 | Version::HTTP_3 => req.uri().authority().cloned(),
+            _ => None,
+        },
+        headers,
+    }
+}
+
 /// A failed upstream send: the error, whether the server cannot have processed the
 /// request (RFC 9113 §8.7), and optionally the unsent request itself (for non-buffered streams).
 pub(crate) struct SendFailure {
@@ -465,8 +494,12 @@ pub(super) async fn send_on_transport(
             );
             let mut sender = loop {
                 match pool.take(&key) {
-                    Some(mut s) => {
+                    Some((mut s, conn)) => {
                         if s.ready().await.is_ok() {
+                            // The client's last request may have gone to another server.
+                            if let Some(conn) = conn {
+                                conn_ctx.set_server_conn(conn);
+                            }
                             break s;
                         }
                     }
@@ -493,7 +526,7 @@ pub(super) async fn send_on_transport(
                 .await
                 .map_err(|e| map_hyper_error(&e, is_head))?;
             if !is_upstream_close(&resp) {
-                pool.put(key, sender);
+                pool.put(key, (sender, conn_ctx.server_conn()));
             }
             Ok(resp)
         }
@@ -557,6 +590,8 @@ async fn dial_plain_h1(
     Ok(sender)
 }
 
+/// Sends the request on a connection of its own; returns the response and the address that
+/// connection reached.
 pub(super) async fn send_separate_upstream(
     core: &Arc<ProxyCore>,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] conn_ctx: &Arc<
@@ -564,7 +599,7 @@ pub(super) async fn send_separate_upstream(
     >,
     flow_req: &FlowRequest,
     outgoing_req: Request<HttpBody>,
-) -> Result<Response<RecvBody>, ProxyError> {
+) -> Result<(Response<RecvBody>, Option<SocketAddr>), ProxyError> {
     let is_head = flow_req.method.eq_ignore_ascii_case("HEAD");
     let target_addr = uri_addr(&flow_req.url);
     let info = UpstreamRequestInfo {
@@ -626,7 +661,8 @@ async fn send_h1(
     io: BoxUpstreamIo,
     outgoing_req: Request<HttpBody>,
     is_head: bool,
-) -> Result<Response<RecvBody>, ProxyError> {
+) -> Result<(Response<RecvBody>, Option<SocketAddr>), ProxyError> {
+    let peer = io.peer_addr_opt();
     let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
         .title_case_headers(true)
         .preserve_header_case(true)
@@ -643,7 +679,7 @@ async fn send_h1(
     sender
         .send_request(outgoing_req)
         .await
-        .map(|r| r.map(RecvBody::Hyper))
+        .map(|r| (r.map(RecvBody::Hyper), peer))
         .map_err(|e| map_hyper_error(&e, is_head))
 }
 

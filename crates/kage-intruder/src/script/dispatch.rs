@@ -14,7 +14,7 @@ use crate::engine::{
     Callback, EngineCore, EngineKind, Event, Job, STATE_COMPLETED, STATE_LIVE, STATE_QUEUED, lock,
 };
 use crate::fingerprint::Fingerprint;
-use crate::record::ReqRecord;
+use crate::record::{Filled, ReqRecord};
 use kage_wire::bytes::{latin1_decode, wire_bytes};
 use kage_wire::endpoint::{Endpoint, Scheme};
 
@@ -128,6 +128,9 @@ pub(super) fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
                 let id = lock(&record).id;
                 lock(&shared.hop_owner).remove(&id).map(|(_, owner)| owner)
             };
+            if let Some(edit) = &shared.edit_request {
+                lock(&record).hide(&edit.hide);
+            }
             if core.is_cancelled() {
                 if let Some(owner) = hold {
                     let _ = owner
@@ -197,6 +200,14 @@ pub(super) fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
             }
         }
         Event::Read { callback, data } => {
+            let data = match &shared.edit_request {
+                // Latin-1: one char per byte received.
+                Some(edit) => {
+                    let hidden = (edit.hide)(&wire_bytes(&data));
+                    hidden.map_or(data, |h| latin1_decode(&h))
+                }
+                None => data,
+            };
             if let Err(e) = callback.call::<Dynamic>(engine, shared.ast(), (data,)) {
                 shared.callback_failed(&e);
             }
@@ -219,20 +230,38 @@ fn follow(
         if rec.error.is_some() || rec.hops.len() >= r.max as usize {
             return false;
         }
-        let Some(resp) = rec.response.as_deref() else {
+        let Some(resp) = rec.received() else {
             return false;
         };
-        let Some((url, text)) = super::http::redirect(
-            &latin1_decode(&rec.request),
-            &latin1_decode(resp),
-            &rec.endpoint,
-        ) else {
+        // Secrets are filled in again, for where this one goes.
+        let before = rec.filled.as_ref().map_or(&rec.request, |f| &f.before);
+        let Some((url, text)) =
+            super::http::redirect(&latin1_decode(before), &latin1_decode(resp), &rec.endpoint)
+        else {
             return false;
         };
         if !(r.allow)(&url) {
             return false;
         }
-        let bytes: Arc<[u8]> = wire_bytes(&text).into();
+        let before: Arc<[u8]> = wire_bytes(&text).into();
+        let (bytes, filled) = match &shared.edit_request {
+            Some(edit) => match (edit.fill)(before.to_vec(), &url) {
+                Ok(sent) => {
+                    let sent: Arc<[u8]> = sent.into();
+                    let filled = Filled {
+                        before,
+                        sent: Arc::clone(&sent),
+                    };
+                    (sent, Some(filled))
+                }
+                Err(e) => {
+                    let e = shared.shown(e);
+                    shared.log.line(&format!("Not following redirect: {e}"));
+                    return false;
+                }
+            },
+            None => (before, None),
+        };
         let mut hops = rec.hops.clone();
         let mut hop = rec.row();
         hop.hops.clear();
@@ -243,7 +272,8 @@ fn follow(
             label: rec.label.clone(),
             learn: rec.learn,
             template: rec.template.clone(),
-            request: Arc::clone(&bytes),
+            request: shared.shown_request(&bytes),
+            filled,
             hops,
             ..ReqRecord::default()
         };
@@ -255,6 +285,7 @@ fn follow(
     if let Some(check) = &shared.check_request
         && let Err(e) = check(&ep, &bytes)
     {
+        let e = shared.shown(e);
         shared.log.line(&format!("Not following redirect: {e}"));
         return false;
     }

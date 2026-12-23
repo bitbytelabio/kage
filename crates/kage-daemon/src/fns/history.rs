@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 use kage_api::grpc::view::{has_structured_view, message_encoding, schema_type, structured_view};
 use kage_hook::{Filter, FilterInput};
 use kage_proxy::{
-    ANNOTATED_IDS, Annotations, BodySide, ExchangeMeta, PageQuery, QueryError, QueryRow, RowFilter,
-    ScopeFilter, SiteMapQuery, Traffic, mask_text,
+    ANNOTATED_IDS, Annotations, BodySide, EditedBy, Edits, ExchangeMeta, GroupBy, MASK, PageQuery,
+    QueryError, QueryRow, RowFilter, ScopeFilter, SearchView, Selection, SiteMapQuery, Top,
+    Traffic, Version, mask_text,
 };
+use kage_query::Sides;
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{
     ExchangeView, Handle, HeadersMode, Kind, PartView, ViewOptions, parse_range, render_exchange,
@@ -58,8 +60,15 @@ pub(crate) fn row(m: &ExchangeMeta) -> Value {
     if !m.ip.is_empty() {
         o.insert("ip".into(), json!(m.ip));
     }
-    if m.rewritten {
-        o.insert("rw".into(), json!(true));
+    for (k, sides) in [
+        ("edited", m.edited),
+        ("dropped", m.dropped),
+        ("original_only", m.original_only),
+        ("masked", m.masked),
+    ] {
+        if !sides.is_empty() {
+            o.insert(k.into(), json!(sides));
+        }
     }
     Value::Object(o)
 }
@@ -90,8 +99,10 @@ pub(crate) fn event_row(ev: &kage_proxy::ExchangeEvent) -> Value {
     if !ev.ip.is_empty() {
         o.insert("ip".into(), json!(ev.ip));
     }
-    if ev.rewritten {
-        o.insert("rw".into(), json!(true));
+    for (k, sides) in [("edited", ev.edited), ("dropped", ev.dropped)] {
+        if !sides.is_empty() {
+            o.insert(k.into(), json!(sides));
+        }
     }
     if !ev.hl.is_empty() {
         o.insert("hl".into(), json!(ev.hl));
@@ -112,6 +123,22 @@ pub(crate) fn ex_id(a: &Args<'_>, key: &str) -> Result<Handle, CallError> {
         ));
     }
     Ok(h)
+}
+
+/// What the `version` option of an exchange read takes.
+pub(crate) const VERSIONS: &[&str] = &["wire", "original", "edited"];
+/// The doc of that option.
+pub(crate) const VERSION_DOC: &str = "wire (default: the request the server got, the response it gave), original (before any edit: the request as the client sent it) or edited (after every edit: the response as the client got it)";
+
+/// The version `a.version` names, else the one its exchange handle `h` does.
+pub(crate) fn version_of(a: &Args<'_>, h: &Handle) -> Result<Version, CallError> {
+    let named = a.str("version").or_else(|| h.version.clone());
+    let named = named.unwrap_or_default();
+    Version::parse(&named).ok_or_else(|| {
+        CallError::usage(format!(
+            "version must be wire, original or edited, got {named:?}"
+        ))
+    })
 }
 
 /// The highlight colours `history.annotate` takes (the desktop's row tints).
@@ -745,6 +772,18 @@ enum Side {
 
 /// The `in` values [`Side::parse`] takes.
 pub(super) const SIDES: &[&str] = &["any", "req", "res", "resp"];
+/// The `in` values `history.aggregate` takes: the header and body keys of the query language.
+const FIELDS: &[&str] = &[
+    "req",
+    "resp",
+    "body",
+    "header",
+    "reqbody",
+    "respbody",
+    "reqheader",
+    "respheader",
+    "any",
+];
 /// The `scope` views.
 pub(super) const SCOPES: &[&str] = &["in", "out", "all"];
 
@@ -795,21 +834,22 @@ fn regex_snippet(text: &str, re: &regex::Regex) -> Option<String> {
     Some(text[start..end].replace(['\n', '\r'], " "))
 }
 
-/// The first match of `re` in one exchange: URL, then heads, then decoded text bodies.
-/// Redacts credential headers and masks vault values before matching unless `reveal` (or a normal
-/// `exec` script without `vault.reveal=never`). When `body_only` is true, URL and header
-/// blocks are skipped so `history.ls --body` never matches URLs or headers.
+/// The first match of `re` in one exchange as `view` shows it: URL, then heads, then decoded
+/// text bodies. When `body_only` is true, URL and header blocks are skipped so
+/// `history.ls --body` never matches URLs or headers.
 fn regex_match(
     cx: &Cx,
     m: &ExchangeMeta,
     re: &regex::Regex,
     side: Side,
-    reveal: bool,
-    pairs: Option<&[(String, String)]>,
+    view: SearchView<'_>,
     body_only: bool,
 ) -> Option<String> {
+    let SearchView {
+        redact,
+        mask: pairs,
+    } = view;
     if !body_only {
-        let redact = !reveal && (!cx.exec || cx.s.reveal_never());
         if side.req()
             && let Some(s) = regex_snippet(&mask_text(&m.url, pairs), re)
         {
@@ -859,7 +899,7 @@ fn regex_match(
 /// Rows of `q` whose URL, heads or bodies (or bodies only when `body_only`) match `re`, newest
 /// first, with a snippet each. Stops after `limit` matches or [`MAX_REGEX_SCAN`] rows; returns
 /// the matches, the cursor after the last row examined (`None` once the history is exhausted)
-/// and the rows scanned.
+/// and the rows scanned: rows the full-text index rules out count without being read.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn regex_scan(
     cx: &Cx,
@@ -874,8 +914,13 @@ fn regex_scan(
     mut rhai: Option<&mut RhaiState<'_>>,
 ) -> Result<(Vec<(ExchangeMeta, String)>, Option<String>, usize), CallError> {
     // Vault values are masked for every caller (scripts included) unless revealed; credential
-    // headers only for direct calls (see `regex_match`).
+    // headers are redacted only for direct calls (and under `vault.reveal=never`).
     let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+    let view = SearchView {
+        redact: !reveal && (!cx.exec || cx.s.reveal_never()),
+        mask: pairs.as_deref(),
+    };
+    let narrowing = cx.d.traffic.narrowing(re, view);
     let mut base = q.clone();
     if note_filters.requires_note() {
         let marked =
@@ -900,11 +945,13 @@ fn regex_scan(
     }
     let mut found = Vec::new();
     let mut scanned = 0usize;
+    // A page often fills from the first rows; a long scan reads more at a time.
+    let mut batch = 200;
     loop {
         // Rows only: the page totals would cost COUNT queries per page.
         let (rows, next) =
             cx.d.traffic
-                .list_rows(&base, cursor.as_deref(), 200)
+                .list_rows(&base, cursor.as_deref(), batch)
                 .map_err(proxy_err)?;
         let notes = if !note_filters.is_empty() {
             let ids: Vec<&str> = rows.iter().map(|m| m.id.as_str()).collect();
@@ -912,6 +959,10 @@ fn regex_scan(
         } else {
             HashMap::new()
         };
+        batch = 500;
+        let left = narrowing
+            .as_ref()
+            .map(|by| cx.d.traffic.candidates(by, &rows));
         let n = rows.len();
         for (i, m) in rows.into_iter().enumerate() {
             scanned += 1;
@@ -919,7 +970,8 @@ fn regex_scan(
             let note_ok = note_filters.is_empty()
                 || note_filters.matches(notes.get(&m.id).map_or("", |(_, n)| n.as_str()));
             if note_ok
-                && let Some(s) = regex_match(cx, &m, re, side, reveal, pairs.as_deref(), body_only)
+                && left.as_ref().is_none_or(|ids| ids.contains(&m.id))
+                && let Some(s) = regex_match(cx, &m, re, side, view, body_only)
                 && rhai
                     .as_deref_mut()
                     .is_none_or(|r| r.matches(&cx.d.traffic, &m.id))
@@ -989,7 +1041,7 @@ fn regex_page(
 ) -> Result<Value, CallError> {
     let side = Side::parse(a)?;
     let reveal = a.bool("reveal")?;
-    // A text filter beside the regex would read the unredacted index.
+    // A text filter beside the regex would read the index of recorded credentials.
     if !reveal && (!q.body.is_empty() || !q.query.is_empty()) {
         return Err(CallError::usage(
             "text/body filters with regex read the unredacted index: put the text in the regex, or pass reveal",
@@ -1085,6 +1137,95 @@ fn parse_query(a: &Args<'_>, text: &str) -> Result<kage_query::Query, CallError>
     kage_query::Query::parse(text, text_opts(a)?).map_err(CallError::usage)
 }
 
+/// Groups or values `history.aggregate` returns by default and at most.
+const AGGREGATE_LIMIT: i64 = 50;
+const MAX_AGGREGATE_LIMIT: i64 = 500;
+/// Sample ids per group or value, by default and at most.
+const AGGREGATE_SAMPLES: i64 = 3;
+const MAX_AGGREGATE_SAMPLES: i64 = 20;
+
+/// The `history.aggregate` reply.
+fn aggregate(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
+    // `text` and `body` are no options here: they would read the index of recorded credentials.
+    let base = PageQuery {
+        query: String::new(),
+        body: String::new(),
+        ..page_query(cx, a)?
+    };
+    let query = parse_query(a, &a.str_or("q", ""))?;
+    let extract = a
+        .str("extract")
+        .map(|p| {
+            regex::RegexBuilder::new(&p)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| CallError::usage(format!("extract: {e}")))
+        })
+        .transpose()?;
+    if extract.is_some() && a.get("by").is_some() {
+        return Err(CallError::usage("pass by or extract, not both"));
+    }
+    let bounded = |key, default, max| -> Result<usize, CallError> {
+        Ok(usize::try_from(a.i64_or(key, default)?.clamp(0, max)).unwrap_or(0))
+    };
+    let top = Top {
+        limit: bounded("limit", AGGREGATE_LIMIT, MAX_AGGREGATE_LIMIT)?.max(1),
+        samples: bounded("samples", AGGREGATE_SAMPLES, MAX_AGGREGATE_SAMPLES)?,
+    };
+    let reveal = a.bool("reveal")?;
+    if reveal && !cx.exec {
+        super::vault::audit_reveal(cx, a.func);
+    }
+    let pairs = (!reveal && !cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+    let sel = Selection {
+        base: &base,
+        query: &query,
+        cursor: a.str("cursor"),
+        view: SearchView {
+            redact: !reveal && (!cx.exec || cx.s.reveal_never()),
+            mask: pairs.as_deref(),
+        },
+    };
+    let ann = StateAnnotations {
+        db: &cx.d.state,
+        notes: None,
+    };
+    let traffic = &cx.d.traffic;
+    let Some(re) = extract else {
+        let mut by = Vec::new();
+        for name in a.strings("by") {
+            let g = GroupBy::parse(&name).ok_or_else(|| {
+                CallError::usage(format!(
+                    "by must be of {}, got {name:?}",
+                    GroupBy::NAMES.join(", ")
+                ))
+            })?;
+            if !by.contains(&g) {
+                by.push(g);
+            }
+        }
+        if by.is_empty() {
+            by.push(GroupBy::Path);
+        }
+        let r = traffic.group(&ann, &sel, &by, top).map_err(query_err)?;
+        return Ok(json!({
+            "groups": r.groups,
+            "meta": {"distinct": r.distinct, "uncounted": r.uncounted, "matched": r.matched, "scanned": r.scanned, "next": r.next},
+        }));
+    };
+    let key = a.str_or("in", "resp");
+    let fields = kage_query::Fields::from_key(&key).ok_or_else(|| {
+        CallError::usage(format!("in must be of {}, got {key:?}", FIELDS.join(", ")))
+    })?;
+    let r = traffic
+        .extract(&ann, &sel, &re, fields, top)
+        .map_err(query_err)?;
+    Ok(json!({
+        "values": r.values,
+        "meta": {"distinct": r.distinct, "uncounted": r.uncounted, "cut": r.cut, "matched": r.matched, "scanned": r.scanned, "next": r.next},
+    }))
+}
+
 /// A `history.ls` filtered scan page as `{items, meta: {scanned, matched, next, ...}}`.
 fn query_page(
     cx: &Cx,
@@ -1122,7 +1263,7 @@ fn query_page(
         })
     };
     let scan = traffic
-        .query_scan(
+        .query_page(
             &StateAnnotations {
                 db: &cx.d.state,
                 notes: Some(note_filters),
@@ -1132,7 +1273,10 @@ fn query_page(
             filter,
             a.str("cursor"),
             limit,
-            &mut |m, d| traffic.deep_hit(m, d, redact, pairs.as_deref()),
+            SearchView {
+                redact,
+                mask: pairs.as_deref(),
+            },
         )
         .map_err(query_err)?;
     let items: Vec<Value> = scan
@@ -1156,7 +1300,7 @@ fn query_page(
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("history.ls", Effect::Reads)
-            .doc("List recorded exchanges, newest first, as compact rows (id, t, m, url, s, ct, len, o, tag, parent, proto (HTTP version) and ip (upstream address) when known; hl and note when annotated with history.annotate) plus meta {total, hidden, hidden_hosts, next, scope}. Out-of-scope traffic is hidden by default (the session's scope view); meta.hidden says how much. Pass meta.next as `cursor` for the next page: new traffic never shifts later pages. With q (key:value terms host: method: status: ext: mime: class: tag: origin: path: url: query: len: id: parent: hl: note: params: edited: proto: ip: tls:, header/body terms req: resp: body: header: reqbody: respbody: reqheader: respheader: any: taking text or /regex/, bare words, AND OR NOT - ( )) meta becomes {scanned, matched, next}.")
+            .doc("List recorded exchanges, newest first, as compact rows (id, t, m, url, s, ct, len, o, tag, parent, proto (HTTP version) and ip (upstream address) when known; hl and note when annotated with history.annotate) plus meta {total, hidden, hidden_hosts, next, scope}. Out-of-scope traffic is hidden by default (the session's scope view); meta.hidden says how much. Pass meta.next as `cursor` for the next page: new traffic never shifts later pages. With q (key:value terms host: method: status: ext: mime: class: tag: origin: path: url: query: len: id: parent: hl: note: params: edited:yes|req|resp dropped: proto: ip: tls:, original: (the request before it was edited), header/body terms req: resp: body: header: reqbody: respbody: reqheader: respheader: any: taking text or /regex/, bare words, AND OR NOT - ( )) meta becomes {scanned, matched, next}.")
             .returns("Page")
             .example(r#"history.ls(#{host: "app.t.com", status: "2xx", since: "10m", limit: 20})"#)
             .opts(&[
@@ -1204,8 +1348,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     return regex_page(&cx, &a, &q, &re, limit, false, &note_filters, rhai_filter.as_ref());
                 }
                 let reveal = a.bool("reveal")?;
-                // Text filters read the unredacted index (see history.search): without `reveal`
-                // they scan the newest rows' view instead.
+                // Text filters read every index, credentials included (see history.search):
+                // without `reveal` they scan the newest rows' view instead.
                 if (!q.body.is_empty() || !q.query.is_empty()) && !reveal {
                     if !q.body.is_empty() && !q.query.is_empty() {
                         return Err(CallError::usage("pass text or body, not both (or reveal)"));
@@ -1250,19 +1394,41 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("history.get", Effect::Reads)
             .doc("One exchange's metadata. Fetching by id is never hidden by the scope view; `scope` says whether it is in scope.")
             .arg("id", "string", "exchange id or kage://ex/ handle")
+            .opts(&[("version", "string", VERSION_DOC)])
+            .enum_values("version", VERSIONS)
             .returns("Exchange"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.get", &v);
                 let h = ex_id(&a, "id")?;
-                let m = cx.d.traffic.meta(&h.id).map_err(proxy_err)?;
+                let version = version_of(&a, &h)?;
+                let m = cx.d.traffic.exchange_parts_at(&h.id, version).map_err(proxy_err)?.meta;
                 let mut out = row(&m);
                 out["host"] = json!(m.host);
                 if let Some(inside) = cx.d.traffic.exchange_in_scope(&h.id).map_err(proxy_err)? {
                     out["scope"] = json!(if inside { "in" } else { "out" });
                 }
                 with_annotations(&cx.d.state.conn(), std::slice::from_mut(&mut out))?;
+                if version != Version::Wire {
+                    // Whatever this exchange is passed on to reads the same version.
+                    let h = Handle { version: Some(version.as_str().to_owned()), ..Handle::new(Kind::Exchange, m.id) };
+                    out["id"] = json!(h.to_string());
+                }
                 Ok(out)
+            })
+        },
+    );
+
+    r.register(
+        FnDesc::new("history.edits", Effect::Reads)
+            .doc("What Intercept, rewrite rules and hooks changed on an exchange's way through the proxy: edited, dropped and original_only (each \"\", req, resp or \"req,resp\"; original_only: the other version of that side is not recorded), masked (sides where <sensitive> stands for what a sensitive rule wrote; http.send from=ID hooks=true sends it again), request_by and response_by [{kind (intercept, rule, hook), id, name, fields}]. The versions themselves: history.show and history.message with version.")
+            .arg("id", "string", "exchange id or handle")
+            .returns("map"),
+        |cx: Cx, v| {
+            blocking(cx, move |cx| {
+                let h = ex_id(&Args::new("history.edits", &v), "id")?;
+                let e = cx.d.traffic.edits(&h.id).map_err(proxy_err)?;
+                Ok(serde_json::to_value(&e).unwrap_or_default())
             })
         },
     );
@@ -1328,7 +1494,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.show", Effect::Reads)
-            .doc("The clipped text view of an exchange: a `#` summary line, then each side in an untrusted fence. Bodies are content-decoded, JSON is pretty-printed, credentials are redacted, lines are wrapped at 512 bytes. Never hidden by scope.")
+            .doc("The clipped text view of an exchange, as the server saw it: a `#` summary line (and one more per side that was edited or dropped on the way, saying by whom), then each side in an untrusted fence. Bodies are content-decoded, JSON is pretty-printed, credentials are redacted, lines are wrapped at 512 bytes. Never hidden by scope.")
             .arg("id", "string", "exchange id or handle (kage://ex/<id>/resp?range=A:B)")
             .returns("map")
             .opts(&[
@@ -1340,18 +1506,28 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("headers", "string", "all (default), key or none"),
                 ("raw", "bool", "do not undo Content-Encoding (and no decoded view)"),
                 ("reveal", "bool", "show credential headers unredacted"),
+                ("version", "string", VERSION_DOC),
+                ("original", "bool", "short for version=original"),
+                ("edited", "bool", "short for version=edited"),
                 ("plain", "bool", "show the binary summary instead of a decoded grpc/protobuf/msgpack view"),
                 ("proto", "path", "FileDescriptorSet (protoc --descriptor_set_out) for typed protobuf/grpc decode"),
                 ("message", "string", "fully-qualified message name for protobuf bodies (with proto)"),
             ])
             .enum_values("part", &["req", "resp", "both", "request", "response"])
             .enum_values("headers", &["all", "key", "none"])
+            .enum_values("version", VERSIONS)
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.show", &v);
                 let h = ex_id(&a, "id")?;
-                let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
+                let version = match (a.bool("original")?, a.bool("edited")?) {
+                    (true, true) => return Err(CallError::usage("original and edited exclude each other")),
+                    (true, false) => Version::Original,
+                    (false, true) => Version::Edited,
+                    (false, false) => version_of(&a, &h)?,
+                };
+                let parts = cx.d.traffic.exchange_parts_at(&h.id, version).map_err(proxy_err)?;
                 let pool = match a.str("proto") {
                     Some(p) => {
                         let (_, bytes) = crate::confine::read_confined(&cx.d, &p, super::api::MAX_DESCRIPTOR_SET, "proto")?;
@@ -1382,6 +1558,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     url: parts.meta.url.clone(),
                     status: parts.meta.status,
                     scope_out: cx.d.traffic.exchange_in_scope(&h.id).map_err(proxy_err)? == Some(false),
+                    notes: edit_notes(&cx.d.traffic.edits(&h.id).map_err(proxy_err)?, version),
                     req: None,
                     resp: None,
                 };
@@ -1391,7 +1568,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         (None, Some(_)) => (0, GREP_BODY),
                         (None, None) => (0, max as u64),
                     };
-                    let body = read_body_masked(&cx, &h.id, side, decode, off, if len == 0 { max as u64 } else { len })?;
+                    let body = read_body_masked(&cx, &h.id, side, version, decode, off, if len == 0 { max as u64 } else { len })?;
                     let head = match side {
                         BodySide::Req => parts.req_head.clone(),
                         BodySide::Resp => parts.resp_head.clone(),
@@ -1404,7 +1581,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         let full = cx
                             .d
                             .traffic
-                            .read_body(&h.id, side, decode, 0, MESSAGE_BODY)
+                            .read_body_at(&h.id, side, version, decode, 0, MESSAGE_BODY)
                             .map_err(proxy_err)?;
                         let complete = full.offset == 0 && full.data.len() as u64 == full.total;
                         let type_name = pool.as_ref().and_then(|p| schema_type(p, &parts.meta.url, &full.content_type, side == BodySide::Req, message.as_deref()));
@@ -1473,7 +1650,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("One side of an exchange for scripts: head, headers [[name, value]], status, decoded body (≤ 1 MiB), body_total. Credential headers as recorded in scripts, redacted when called directly (CLI/MCP) unless reveal (audited); vault values masked unless vault.reveal=always.")
             .arg("id", "string", "exchange id or handle")
             .opt_arg("part", "string", "req or resp (default resp)")
-            .opts(&[("reveal", "bool", "credential headers unredacted (audited)")])
+            .opts(&[
+                ("reveal", "bool", "credential headers unredacted (audited)"),
+                ("version", "string", VERSION_DOC),
+            ])
+            .enum_values("version", VERSIONS)
             .escalates("reveal", Effect::Mutates)
             .returns("Message"),
         |cx: Cx, v| {
@@ -1482,7 +1663,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let h = ex_id(&a, "id")?;
                 let side = side_of(&a, &h)?;
                 let reveal = a.bool("reveal")?;
-                let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
+                let version = version_of(&a, &h)?;
+                let parts = cx.d.traffic.exchange_parts_at(&h.id, version).map_err(proxy_err)?;
                 // Scripts get credential headers as recorded, direct calls only with `reveal`
                 // (audited); vault values (and what scripts sent of them) stay masked everywhere
                 // unless the session reveals them: reading one back is a `vault.reveal`, audited.
@@ -1500,15 +1682,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         raw_script,
                     ),
                 );
-                let body = cx.d.traffic.read_body(&h.id, side, true, 0, MESSAGE_BODY).map_err(proxy_err)?;
+                let body = cx.d.traffic.read_body_at(&h.id, side, version, true, 0, MESSAGE_BODY).map_err(proxy_err)?;
                 let text = body.text();
                 // The app re-sends the body text as UTF-8 unless told the text is not the
                 // bytes (invalid UTF-8, another charset, a byte-order mark).
                 let non_utf8 = text.as_bytes() != body.data.as_slice();
                 let body_text = masked(&cx, text.into_owned());
-                Ok(json!({
+                let mut out = json!({
                     "id": h.id,
-                    "part": if side == BodySide::Req { "req" } else { "resp" },
+                    "part": side.key(),
                     "status": if side == BodySide::Resp { status_of(&head) } else { 0 },
                     "headers": headers_of(&head),
                     "head": head,
@@ -1517,7 +1699,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     "truncated": (body.data.len() as u64) < body.total,
                     "binary": body.binary,
                     "non_utf8": non_utf8,
-                }))
+                });
+                if side == BodySide::Req {
+                    out["method"] = json!(parts.meta.method);
+                    out["url"] = json!(masked(&cx, parts.meta.url));
+                }
+                Ok(out)
             })
         },
     );
@@ -1526,12 +1713,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("history.request", Effect::Reads)
             .doc("An exchange's request as an editable Request {method, url, headers, body, body_base64?, parent} (Host is taken from the URL when sent; Content-Length and Transfer-Encoding are left out: the sender frames the body; a body that is not UTF-8 text is base64 with body_base64: true). Credential headers as recorded in scripts, redacted when called directly (CLI/MCP); a field holding a vault value is sent as recorded and reads back masked.")
             .arg("id", "string", "exchange id or handle")
+            .opts(&[("version", "string", VERSION_DOC)])
+            .enum_values("version", VERSIONS)
             .returns("Request"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.request", &v);
                 let h = ex_id(&a, "id")?;
-                let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
+                let version = version_of(&a, &h)?;
+                let version = cx.d.traffic.request_version(&h.id, version).map_err(proxy_err)?;
+                let parts = cx.d.traffic.exchange_parts_at(&h.id, version).map_err(proxy_err)?;
                 // As `history.message`: credential headers raw for scripts. A field holding a
                 // vault value is a Secret for scripts (replayed as recorded, read masked) and
                 // masked text for direct calls.
@@ -1544,7 +1735,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         json!([h[0], script_text(&cx, v)])
                     })
                     .collect();
-                let body = cx.d.traffic.read_body(&h.id, BodySide::Req, false, 0, 0).map_err(proxy_err)?;
+                let body = cx.d.traffic.read_body_at(&h.id, BodySide::Req, version, false, 0, 0).map_err(proxy_err)?;
                 let mut out = json!({
                     "method": parts.meta.method,
                     "url": script_text(&cx, parts.meta.url.clone()),
@@ -1584,7 +1775,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("part", "string", "req or resp (default resp)"),
                 ("range", "string", "A:B"),
                 ("raw", "bool", "do not undo Content-Encoding"),
-            ]),
+                ("version", "string", VERSION_DOC),
+            ])
+            .enum_values("version", VERSIONS),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.body", &v);
@@ -1594,7 +1787,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     Some(r) => parse_range(&r).ok_or_else(|| CallError::usage("range must be A:B"))?,
                     None => h.range.unwrap_or((0, MESSAGE_BODY)),
                 };
-                let b = read_body_masked(&cx, &h.id, side, !a.bool("raw")?, off, if len == 0 { MESSAGE_BODY } else { len.min(GREP_BODY) })?;
+                let b = read_body_masked(&cx, &h.id, side, version_of(&a, &h)?, !a.bool("raw")?, off, if len == 0 { MESSAGE_BODY } else { len.min(GREP_BODY) })?;
                 Ok(json!({"data": b.text(), "offset": b.offset, "total": b.total, "binary": b.binary}))
             })
         },
@@ -1644,10 +1837,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 }
                 let reveal = a.bool("reveal")?;
                 if !reveal {
-                    // The FTS index holds credentials and vault values unredacted: any use of it
-                    // (counts, cursors, how far a page reaches) answers a guess. Without `reveal`
-                    // a search scans the newest rows' view instead, as `regex` does (credentials
-                    // redacted for direct calls, vault values masked for everyone).
+                    // `list` asks indexes that hold credentials and vault values as recorded:
+                    // its counts, cursors and how far a page reaches answer a guess. Without
+                    // `reveal` a search scans the newest rows' view instead, as `regex` does
+                    // (credentials redacted for direct calls, vault values masked for everyone).
+                    // That scan skips rows by the index of the redacted text only and always
+                    // reads the rows holding a vault value (`Traffic::narrowing`).
                     let re = literal_regex(&text)?;
                     let q = PageQuery { body: String::new(), ..q };
                     return regex_page(&cx, &a, &q, &re, limit, false, &empty_notes, None);
@@ -1833,6 +2028,42 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
 
     r.register(
+        FnDesc::new("history.aggregate", Effect::Reads)
+            .doc("Counts over the exchanges a query matches, most frequent first, with the newest ids of each. `by` groups them by any of host, method, path (numeric, UUID, hash and token segments collapsed), status, mime and shape (names and types of a JSON response, title of an HTML one): {groups: [{key: [one per by], count, samples}], meta}. `extract` counts the distinct values a regex matches instead, every match of an exchange: {values: [{value, count, exchanges, samples}], meta}. meta is {distinct, uncounted (over 10000 distinct keys), cut (exchanges with over 10000 matches), matched, scanned, next}: a call examines up to 50000 rows, 5000 when it reads heads or bodies; `next` is the cursor of the rest. Credentials are redacted for direct calls and vault values masked first unless reveal.")
+            .returns("map")
+            .example(r#"history.aggregate(#{q: "host:app.t.com -status:404", by: ["method", "path"]})"#)
+            .opts(&[
+                ("q", "string", "query, as history.ls q"),
+                ("q_opts", "map", "{regex, case, negative, deep}: how bare words in q match"),
+                ("by", "array", "group by host, method, path, status, mime, shape (default path)"),
+                ("extract", "string", "Rust regex: count the values of its first capture group, or of the whole match"),
+                ("in", "string", "where extract looks: req, resp (default), body, header, reqbody, respbody, reqheader, respheader, any"),
+                ("host", "string", "host substring"),
+                ("method", "string", "exact method"),
+                ("status", "string", "200 or 2xx"),
+                ("path", "string", "URL template substring"),
+                ("origin", "string", "proxy, repeater, intruder, authz, macro, import, api"),
+                ("tag", "string", "exact source tag"),
+                ("since", "string", "unix seconds or an age like 10m"),
+                ("until", "string", "unix seconds or an age like 10m; upper time bound"),
+                ("scope", "string", "in (default view), out or all"),
+                ("exclude_probes", "bool", "leave out intruder, authz, sequencer and scanner probes"),
+                ("limit", "int", "groups or values (default 50, max 500)"),
+                ("samples", "int", "exchange ids of each (default 3, max 20)"),
+                ("cursor", "string", "meta.next of the previous call"),
+                ("reveal", "bool", "read unredacted credential headers and vault values (audited)"),
+            ])
+            .enum_values("in", FIELDS)
+            .enum_values("scope", SCOPES)
+            .escalates("reveal", Effect::Mutates),
+        |cx: Cx, v| {
+            blocking(cx, move |cx| {
+                aggregate(&cx, &Args::new("history.aggregate", &v))
+            })
+        },
+    );
+
+    r.register(
         FnDesc::new("out.read", Effect::Reads)
             .doc("A spilled exec result (kage://out/<n>), optionally a byte range.")
             .arg("id", "string", "out id or kage://out/ handle")
@@ -1931,12 +2162,84 @@ fn script_text(cx: &Cx, text: String) -> Value {
     }
 }
 
+/// The lines `history.show` puts above an exchange that was edited or dropped on its way:
+/// what `version` shows and who changed it.
+fn edit_notes(e: &Edits, version: Version) -> Vec<String> {
+    let by = |who: &[EditedBy]| {
+        let who: Vec<String> = who.iter().map(editor).collect();
+        if who.is_empty() {
+            String::new()
+        } else {
+            format!(" by {}", who.join(", "))
+        }
+    };
+    let (req, resp) = (by(&e.request_by), by(&e.response_by));
+    let mut out = Vec::new();
+    if e.dropped.has(Sides::REQ) {
+        out.push(format!("dropped{req}: the server never got this request"));
+    }
+    if e.original_only.has(Sides::REQ) {
+        out.push(format!(
+            "request edited{req}: only the original is recorded, the server got another one"
+        ));
+    } else if e.edited.has(Sides::REQ) {
+        out.push(match version {
+            Version::Original => {
+                format!("request as the client sent it; the server got it edited{req}")
+            }
+            _ => format!(
+                "request edited{req}: as the server got it; --original: as the client sent it"
+            ),
+        });
+    }
+    if e.dropped.has(Sides::RESP) {
+        out.push(format!("dropped{resp}: the client never got this response"));
+    }
+    if e.original_only.has(Sides::RESP) {
+        out.push(format!(
+            "response as the server sent it; the client got it edited{resp} (not recorded)"
+        ));
+    } else if e.edited.has(Sides::RESP) {
+        out.push(match version {
+            Version::Edited => {
+                format!("response as the client got it, edited{resp}: NOT what the server sent")
+            }
+            _ => format!(
+                "response as the server sent it; --edited: as the client got it, edited{resp}"
+            ),
+        });
+    }
+    if !e.masked.is_empty() {
+        out.push(format!(
+            "{MASK} stands for what a sensitive rule wrote ({}): the value was sent, not stored",
+            e.masked.as_str()
+        ));
+    }
+    out
+}
+
+/// `rule #3 "auth" (url, header:X-A)`.
+fn editor(e: &EditedBy) -> String {
+    let mut out = e.kind.clone();
+    if e.id != 0 {
+        out.push_str(&format!(" #{}", e.id));
+    }
+    if !e.name.is_empty() {
+        out.push_str(&format!(" {:?}", e.name));
+    }
+    if !e.fields.is_empty() {
+        out.push_str(&format!(" ({})", e.fields.join(", ")));
+    }
+    out
+}
+
 /// [`Traffic::read_body`] of `len` bytes at `off` with vault values masked before the window
 /// is cut (see [`crate::daemon::mask_window`]), unless the session reveals them.
 fn read_body_masked(
     cx: &Cx,
     id: &str,
     side: BodySide,
+    version: Version,
     decode: bool,
     off: u64,
     len: u64,
@@ -1945,7 +2248,7 @@ fn read_body_masked(
         return cx
             .d
             .traffic
-            .read_body(id, side, decode, off, len)
+            .read_body_at(id, side, version, decode, off, len)
             .map_err(proxy_err);
     }
     let pairs = cx.d.mask_pairs(&cx.s);
@@ -1953,9 +2256,10 @@ fn read_body_masked(
     let ext_off = off.saturating_sub(margin);
     let mut ext =
         cx.d.traffic
-            .read_body(
+            .read_body_at(
                 id,
                 side,
+                version,
                 decode,
                 ext_off,
                 len.saturating_add(off - ext_off).saturating_add(margin),
@@ -2400,6 +2704,7 @@ mod tests {
             content_type: "text/plain".into(),
             resp_len: 7,
             rewritten: true,
+            edited: Sides::REQ,
             origin: "proxy".into(),
             tag: "t".into(),
             parent_id: "0-1".into(),
@@ -2415,6 +2720,7 @@ mod tests {
             content_type: m.content_type.clone(),
             resp_len: 7,
             rewritten: true,
+            edited: Sides::REQ,
             origin: m.origin.clone(),
             tag: m.tag.clone(),
             parent_id: m.parent_id.clone(),
@@ -2877,5 +3183,138 @@ mod tests {
                 .windows(secret.len())
                 .any(|w| w == secret.as_bytes())
         );
+    }
+
+    /// A store with a credential in every request and a vault value in one response.
+    fn secrets_fixture(name: &str) -> super::super::http::test_support::TestDaemon {
+        let td = super::super::http::test_support::TestDaemon::new(name);
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "secret", "tok", b"vaultSecret77", &json!({}))
+            .expect("set secret");
+        for (i, body) in [
+            r#"{"role":"admin","next":"user"}"#,
+            r#"{"role":"user"}"#,
+            r#"{"role":"vaultSecret77"}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            td.cx
+                .d
+                .traffic
+                .record_raw(RawExchange {
+                    method: "GET".into(),
+                    url: format!("https://t.test/users/{i}"),
+                    request_headers: vec![("Authorization".into(), "Bearer headerSecret55".into())],
+                    status: 200,
+                    response_headers: vec![("Content-Type".into(), "application/json".into())],
+                    response_body: body.into(),
+                    ..RawExchange::default()
+                })
+                .expect("record");
+        }
+        td
+    }
+
+    #[tokio::test]
+    async fn guessing_a_hidden_value_answers_like_a_wrong_guess() {
+        let td = secrets_fixture("history-guesses");
+        for (right, wrong) in [
+            ("headerSecret55", "headerSecret56"),
+            ("vaultSecret77", "vaultSecret78"),
+            ("\"role\":\"vaultS", "\"role\":\"vaultT"),
+        ] {
+            for (func, opt) in [
+                ("history.search", "text"),
+                ("history.search", "regex"),
+                ("history.ls", "text"),
+                ("history.ls", "body"),
+                ("history.aggregate", "extract"),
+            ] {
+                let call = |guess: &str| td.call(func, json!({opt: guess, "scope": "all"}));
+                let got = call(right).await.expect(func);
+                assert_eq!(got, call(wrong).await.expect(func), "{func} {opt} {right}");
+                assert_eq!(got["meta"]["scanned"], 3, "{func} {opt}");
+            }
+        }
+        let shown = td
+            .call(
+                "history.search",
+                json!({"text": "\"role\":\"user", "scope": "all"}),
+            )
+            .await
+            .expect("search");
+        assert_eq!(shown["meta"]["matched"], 1, "{shown}");
+    }
+
+    #[tokio::test]
+    async fn history_aggregate_groups_and_extracts() {
+        let td = secrets_fixture("history-aggregate");
+        let groups = td
+            .call(
+                "history.aggregate",
+                json!({"by": ["path", "status"], "samples": 1, "scope": "all"}),
+            )
+            .await
+            .expect("groups");
+        assert_eq!(groups["groups"][0]["key"], json!(["/users/{id}", "200"]));
+        assert_eq!(groups["groups"][0]["count"], 3);
+        assert_eq!(
+            groups["groups"][0]["samples"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(groups["meta"]["matched"], 3);
+
+        let values = td
+            .call(
+                "history.aggregate",
+                json!({"extract": r#"":"(\w+)""#, "scope": "all"}),
+            )
+            .await
+            .expect("values");
+        assert_eq!(values["values"][0]["value"], "user");
+        assert_eq!(values["values"][0]["count"], 2);
+        assert_eq!(values["meta"]["distinct"], 2, "a masked value has no word");
+        assert!(!values.to_string().contains("vaultSecret77"), "{values}");
+
+        for (bad, why) in [
+            (json!({"by": ["size"]}), "by must be of"),
+            (json!({"by": ["host"], "extract": "x"}), "not both"),
+            (json!({"extract": "("}), "extract:"),
+            (json!({"extract": "x", "in": "cookies"}), "in"),
+        ] {
+            let err = td
+                .call("history.aggregate", bad.clone())
+                .await
+                .expect_err("refused");
+            assert_eq!(err.code, "usage", "{bad}");
+            assert!(err.message.contains(why), "{bad}: {}", err.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn history_aggregate_audits_every_direct_reveal() {
+        let td = secrets_fixture("history-aggregate-audit");
+        for args in [
+            json!({"by": ["shape"]}),
+            json!({"by": ["path"]}),
+            json!({"q": "resp:role"}),
+            json!({"extract": "role"}),
+        ] {
+            for reveal in [true, false] {
+                let mut args = args.clone();
+                args["reveal"] = json!(reveal);
+                let mut events = td.cx.d.events.subscribe();
+                td.call("history.aggregate", args.clone())
+                    .await
+                    .expect("aggregate");
+                let audited = std::iter::from_fn(|| events.try_recv().ok())
+                    .filter(|e| e.kind == "vault-reveal")
+                    .count();
+                assert_eq!(audited, usize::from(reveal), "{args}");
+            }
+        }
     }
 }

@@ -3,10 +3,20 @@
 
 use serde::Deserialize;
 
-use super::{events, grid::GridRow};
+use super::{events, grid::GridRow, message::Part, versions::EditedBy};
 
-/// The Time column of [`grid_row`].
-const TIME_COL: usize = 4;
+/// The columns of [`grid_row`].
+pub(super) const COLS: [(&str, f32); 7] = [
+    ("#", 56.),
+    ("Direction", 110.),
+    ("Type", 70.),
+    ("Edited", 130.),
+    ("Length", 80.),
+    ("Time", 80.),
+    ("Message", 600.),
+];
+/// The Time column of [`COLS`].
+const TIME_COL: usize = 5;
 
 /// A `ws.messages` row (or a `ws.message` reply).
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -30,6 +40,24 @@ pub(super) struct WsMsg {
     pub event: String,
     pub event_id: String,
     pub retry: Option<i64>,
+    /// Intercept, a rule or a hook changed the message.
+    pub edited: bool,
+    /// The receiver never got the message.
+    pub dropped: bool,
+    /// `<sensitive>` stands for what a sensitive rule made of it.
+    pub masked: bool,
+    pub edited_by: Vec<EditedBy>,
+}
+
+impl WsMsg {
+    /// The side of the exchange the message belongs to: the client's messages are requests.
+    pub(super) fn part(&self) -> Part {
+        if self.dir == "c2s" {
+            Part::Req
+        } else {
+            Part::Resp
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -105,7 +133,17 @@ fn type_label(m: &WsMsg) -> String {
     label
 }
 
-/// `#`, Direction, Type, Length, Time, Message.
+/// The Edited cell.
+pub(super) fn edited_label(m: &WsMsg) -> &'static str {
+    match (m.edited, m.dropped) {
+        (true, true) => "✎ Edited ✕ Dropped",
+        (true, false) => "✎ Edited",
+        (false, true) => "✕ Dropped",
+        (false, false) => "",
+    }
+}
+
+/// The cells of [`COLS`].
 pub(super) fn grid_row(key: usize, m: &WsMsg) -> GridRow {
     GridRow::new(
         key,
@@ -113,6 +151,7 @@ pub(super) fn grid_row(key: usize, m: &WsMsg) -> GridRow {
             m.seq.to_string(),
             direction_label(&m.dir).to_owned(),
             type_label(m),
+            edited_label(m).to_owned(),
             m.size.to_string(),
             events::local_time(m.ts, "%H:%M:%S"),
             preview(m),

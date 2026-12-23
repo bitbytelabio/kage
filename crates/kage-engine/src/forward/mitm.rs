@@ -398,6 +398,10 @@ async fn mitm_tunnel<C>(
         && negotiated_str != "http/1.1"
         && negotiated_str != "http/1.0"
     {
+        if conn_ctx.must_inspect() {
+            debug!("{negotiated_str} in a tunnel to {connect_authority} is not relayed unread");
+            return;
+        }
         // Non-HTTP ALPN protocol (e.g., mqtt, dot, postgresql): bridge TLS streams opaquely.
         let mut client_tls = client_tls;
         let mut server_tls = server_tls;
@@ -983,7 +987,7 @@ pub(crate) async fn upgrade_websocket(
         }
         Err(err) => Err(err),
     };
-    let (server_ws, accept, ws_url, extra_101_headers) = match dialed {
+    let (server_ws, accept, ws_url, extra_101_headers, heads) = match dialed {
         Ok(v) => v,
         Err(err) => {
             debug!("websocket upstream dial error: {err}");
@@ -1035,6 +1039,7 @@ pub(crate) async fn upgrade_websocket(
             server_ws,
             base_req,
             ws_url,
+            Some(heads),
             conn_ctx,
             addons,
             breakpoint,

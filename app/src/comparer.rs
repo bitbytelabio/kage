@@ -6,7 +6,7 @@ use base64::Engine as _;
 use gpui::{
     component::{
         ActiveTheme, Disableable, Selectable,
-        button::ButtonVariants,
+        button::{Button, ButtonVariants},
         checkbox::Checkbox,
         diff::{
             Diff as DiffElement, DiffFile, DiffInlineUnit, DiffMode, DiffParseOptions, DiffState,
@@ -99,7 +99,7 @@ struct Comparison {
 }
 
 /// A unified patch the diff element parses: `compare.text` hunks under a file header.
-fn patch(hunks: &[String]) -> Result<Vec<DiffFile>, String> {
+pub(super) fn patch(hunks: &[String]) -> Result<Vec<DiffFile>, String> {
     if hunks.is_empty() {
         return Ok(Vec::new());
     }
@@ -319,7 +319,6 @@ impl ComparerView {
 
     fn result_view(&self, result: &Comparison, cx: &Context<Self>) -> Div {
         let t = cx.theme();
-        let split = self.diff.read(cx).mode() == DiffMode::Split;
         let unit = result.unit;
         let bytes = unit == Unit::Bytes;
         let ignores = IGNORES.iter().enumerate().map(|(i, (key, label))| {
@@ -359,39 +358,7 @@ impl ComparerView {
                             .truncate()
                             .child(result.header.clone()),
                     )
-                    .child(
-                        widgets::button("compare-split", "Split", cx)
-                            .ghost()
-                            .selected(split)
-                            .tooltip("Side by side, or one column")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                let mode = if split {
-                                    DiffMode::Unified
-                                } else {
-                                    DiffMode::Split
-                                };
-                                view.diff.update(cx, |d, cx| d.set_mode(mode, cx));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        widgets::button("compare-prev", "Prev", cx)
-                            .ghost()
-                            .disabled(result.equal)
-                            .tooltip("Previous change")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.diff.update(cx, |d, cx| d.previous_change(cx));
-                            })),
-                    )
-                    .child(
-                        widgets::button("compare-next", "Next", cx)
-                            .ghost()
-                            .disabled(result.equal)
-                            .tooltip("Next change")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.diff.update(cx, |d, cx| d.next_change(cx));
-                            })),
-                    ),
+                    .children(diff_controls(&self.diff, result.equal, cx)),
             )
             .child(h_flex().px_3().py_1().gap_4().children(ignores))
             .when_some(self.error.clone(), |el, e| {
@@ -399,6 +366,37 @@ impl ComparerView {
             })
             .child(div().flex_1().min_h_0().child(body))
     }
+}
+
+/// The buttons over a diff: side by side or one column, previous and next change (`equal`:
+/// there is none).
+pub(super) fn diff_controls(diff: &Entity<DiffState>, equal: bool, cx: &App) -> [Button; 3] {
+    let split = diff.read(cx).mode() == DiffMode::Split;
+    let (mode, prev, next) = (diff.clone(), diff.clone(), diff.clone());
+    [
+        widgets::button("compare-split", "Split", cx)
+            .ghost()
+            .selected(split)
+            .tooltip("Side by side, or one column")
+            .on_click(move |_, _, cx| {
+                let to = if split {
+                    DiffMode::Unified
+                } else {
+                    DiffMode::Split
+                };
+                mode.update(cx, |d, cx| d.set_mode(to, cx));
+            }),
+        widgets::button("compare-prev", "Prev", cx)
+            .ghost()
+            .disabled(equal)
+            .tooltip("Previous change")
+            .on_click(move |_, _, cx| prev.update(cx, |d, cx| d.previous_change(cx))),
+        widgets::button("compare-next", "Next", cx)
+            .ghost()
+            .disabled(equal)
+            .tooltip("Next change")
+            .on_click(move |_, _, cx| next.update(cx, |d, cx| d.next_change(cx))),
+    ]
 }
 
 /// A `diff` reply (`text_diff: line`) as a header line and unified diff lines.

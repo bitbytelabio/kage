@@ -9,6 +9,7 @@ use std::{
 };
 
 use base64::Engine as _;
+use kage_query::Sides;
 use kage_rpc::v1::{CallReq, Empty, OpenSessionReq, SessionRef, WatchReq, kage_client::KageClient};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -108,8 +109,15 @@ pub(super) struct Row {
     pub hl: String,
     /// The user's note, `""` for none.
     pub note: String,
-    /// A rewrite rule or hook changed the exchange.
-    pub rw: bool,
+    /// The sides Intercept, a rewrite rule or a hook changed.
+    pub edited: Sides,
+    /// The sides not passed on: the server never got the request, or the client the response.
+    pub dropped: Sides,
+    /// The edited sides of which only the original is recorded: such a request is the
+    /// client's, not the one sent.
+    pub original_only: Sides,
+    /// Sides where `<sensitive>` stands for what a sensitive rule wrote.
+    pub masked: Sides,
     /// HTTP version of the request (`HTTP/1.1`), `""` when not recorded.
     pub proto: String,
     /// Upstream server address, `""` when not recorded.
@@ -153,8 +161,11 @@ impl kage_query::Exchange for Row {
     fn note(&self) -> &str {
         &self.note
     }
-    fn edited(&self) -> bool {
-        self.rw
+    fn edited(&self) -> Sides {
+        self.edited
+    }
+    fn dropped(&self) -> Sides {
+        self.dropped
     }
     fn proto(&self) -> &str {
         &self.proto

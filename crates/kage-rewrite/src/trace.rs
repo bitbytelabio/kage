@@ -44,6 +44,14 @@ pub const ERR_CLASS_TRANSPORT: &str = "transport_error";
 pub const SOURCE_KIND_RULE: &str = "rule";
 /// Source kind of a hook line in exchange_rewrites.
 pub const SOURCE_KIND_HOOK: &str = "hook";
+/// Source kind of a line for an edit or a drop made by hand in Intercept.
+pub const SOURCE_KIND_INTERCEPT: &str = "intercept";
+/// Source kind of a line for a request an embedder's guard refused.
+pub const SOURCE_KIND_GUARD: &str = "guard";
+/// Action of an Intercept line: the message was edited.
+pub const ACTION_EDIT: &str = "edit";
+/// Action of an Intercept or guard line: the message was not passed on.
+pub const ACTION_DROP: &str = "drop";
 
 /// One row of an exchange's rewrite trace, in order. An exchange is
 /// rewritten when it has at least one applied line.
@@ -51,7 +59,7 @@ pub const SOURCE_KIND_HOOK: &str = "hook";
 pub struct TraceLine {
     /// `"request"` or `"response"`.
     pub phase: String,
-    /// `"rule"` (default when empty) or `"hook"`.
+    /// `"rule"` (default when empty), `"hook"`, `"intercept"` or `"guard"`.
     pub source_kind: String,
     /// 0 on a global or hook line.
     pub rule_id: i64,
@@ -77,6 +85,18 @@ pub struct TraceLine {
     /// The new value. Empty for a sensitive action, for a field a sensitive action wrote earlier
     /// in the phase, and for every body line but the last one of the phase.
     pub after: Vec<u8>,
+}
+
+/// The name in a [`TraceLine::rule_snapshot`]; empty when it holds none.
+pub fn snapshot_name(snapshot: &str) -> String {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        #[serde(default)]
+        name: String,
+    }
+    serde_json::from_str::<Named>(snapshot)
+        .map(|s| s.name)
+        .unwrap_or_default()
 }
 
 /// Lowercase hex SHA-256.

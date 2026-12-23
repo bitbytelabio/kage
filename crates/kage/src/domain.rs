@@ -134,10 +134,7 @@ impl VerbNode {
             let mut seen = HashSet::new();
             for &(k, ty, doc) in &d.options {
                 let long = k.replace('_', "-");
-                if globals.contains(&long)
-                    || matches!(long.as_str(), "help" | "version")
-                    || !seen.insert(long.clone())
-                {
+                if globals.contains(&long) || long == "help" || !seen.insert(long.clone()) {
                     continue;
                 }
                 let mut arg = Arg::new(long.clone()).long(long).help(doc);

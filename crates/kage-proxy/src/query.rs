@@ -1,15 +1,17 @@
 //! The history query executor: evaluates a [`kage_query::Query`] over recorded exchanges,
-//! answering its header and body leaves from the store ([`Traffic::deep_hit`]) and its `hl:` and
-//! `note:` terms from the embedder's [`Annotations`].
+//! answering its header and body leaves from the store ([`Traffic::deep_hit`], on the rows the
+//! full-text index leaves) and its `hl:` and `note:` terms from the embedder's [`Annotations`].
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::ops::ControlFlow;
 
-use kage_query::{Deep, Fields, Query, Tri};
+use kage_query::{Deep, Fields, Query, Sides, Tri};
+use regex::Regex;
 
 use crate::error::Error;
-use crate::store::{BodySide, ExchangeMeta, PageQuery, Traffic};
+use crate::store::{BodySide, ExchangeMeta, Narrowing, PageQuery, SearchView, Traffic, Version};
 
 /// Rows one [`Traffic::query_scan`] page examines at most when the query reads only metadata.
 pub const MAX_QUERY_SCAN: usize = 50_000;
@@ -20,8 +22,10 @@ pub const ANNOTATED_IDS: usize = 10_000;
 
 /// Body bytes a header/body leaf searches.
 const DEEP_BODY: u64 = 4 << 20;
-/// Rows read from the store at a time.
-const SCAN_BATCH: usize = 200;
+/// Rows the first read of a scan takes from the store; a page often fills from it.
+const FIRST_BATCH: usize = 200;
+/// Rows every later read takes.
+const NEXT_BATCH: usize = 500;
 
 /// The operator's annotations (highlight colour, note) on recorded exchanges, which the embedder
 /// keeps; the `hl:` and `note:` query terms read them.
@@ -109,8 +113,11 @@ impl kage_query::Exchange for QueryRow<'_> {
     fn note(&self) -> &str {
         self.note
     }
-    fn edited(&self) -> bool {
-        self.meta.rewritten
+    fn edited(&self) -> Sides {
+        self.meta.edited
+    }
+    fn dropped(&self) -> Sides {
+        self.meta.dropped
     }
     fn proto(&self) -> &str {
         &self.meta.proto
@@ -166,48 +173,81 @@ impl Traffic {
         redact: bool,
         mask: Option<&[(String, String)]>,
     ) -> bool {
-        let f = d.fields;
-        if f.has(Fields::URL) && d.regex.is_match(&mask_text(&m.url, mask)) {
-            return true;
+        let view = SearchView { redact, mask };
+        let read = self.each_text(m, d.fields, view, &mut |text| {
+            if d.regex.is_match(text) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        read.is_break()
+    }
+
+    /// Hands the `fields` of exchange `m` to `read` one by one, as `view` shows them, until it
+    /// breaks. Binary bodies and parts that cannot be read are left out.
+    pub(crate) fn each_text(
+        &self,
+        m: &ExchangeMeta,
+        fields: Fields,
+        view: SearchView<'_>,
+        read: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        if fields.has(Fields::URL) {
+            read(&mask_text(&m.url, view.mask))?;
         }
-        if (f.has(Fields::REQ_HEAD) || f.has(Fields::RESP_HEAD))
+        if (fields.has(Fields::REQ_HEAD) || fields.has(Fields::RESP_HEAD))
             && let Ok(parts) = self.exchange_parts(&m.id)
         {
             for (field, head) in [
                 (Fields::REQ_HEAD, parts.req_head),
                 (Fields::RESP_HEAD, parts.resp_head),
             ] {
-                if !f.has(field) {
+                if !fields.has(field) {
                     continue;
                 }
-                let head = if redact {
+                let head = if view.redact {
                     kage_view::redact_head(&head)
                 } else {
                     head
                 };
-                if d.regex.is_match(&mask_text(&head, mask)) {
-                    return true;
-                }
+                read(&mask_text(&head, view.mask))?;
             }
         }
         for (field, side) in [
             (Fields::REQ_BODY, BodySide::Req),
             (Fields::RESP_BODY, BodySide::Resp),
         ] {
-            if !f.has(field) {
+            if !fields.has(field) {
                 continue;
             }
             let Ok(body) = self.read_body(&m.id, side, true, 0, DEEP_BODY) else {
                 continue;
             };
-            if body.binary {
-                continue;
-            }
-            if d.regex.is_match(&mask_text(&body.text(), mask)) {
-                return true;
+            if !body.binary {
+                read(&mask_text(&body.text(), view.mask))?;
             }
         }
-        false
+        if fields.has(Fields::ORIGINAL) {
+            // An unedited request is its own original.
+            let Ok(parts) = self.exchange_parts_at(&m.id, Version::Original) else {
+                return ControlFlow::Continue(());
+            };
+            read(&mask_text(&parts.meta.url, view.mask))?;
+            let head = if view.redact {
+                kage_view::redact_head(&parts.req_head)
+            } else {
+                parts.req_head
+            };
+            read(&mask_text(&head, view.mask))?;
+            if let Ok(body) =
+                self.read_body_at(&m.id, BodySide::Req, Version::Original, true, 0, DEEP_BODY)
+                && !body.binary
+            {
+                read(&mask_text(&body.text(), view.mask))?;
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     /// Whether `q` matches exchange `m`, without annotations and with credential headers
@@ -225,8 +265,9 @@ impl Traffic {
 
     /// Rows of `base` that `q` (and `filter`, when given) matches, newest first, from `cursor`:
     /// stops after `limit` matches or [`MAX_QUERY_SCAN`] ([`MAX_DEEP_SCAN`] when the query or
-    /// the filter reads heads or bodies) rows. `deep` answers header and body leaves (typically
-    /// through [`Traffic::deep_hit`]); `ann` answers `hl:` and `note:` terms.
+    /// the filter reads heads or bodies) rows. `deep` answers header and body leaves, for every
+    /// row that needs them ([`Traffic::query_page`] reads fewer); `ann` answers `hl:` and
+    /// `note:` terms.
     ///
     /// The query's positive top-level terms narrow the scan: `method:`, `status:` and `origin:`
     /// where `base` leaves them open, `id:` (replacing `base.ids`), and the ids `ann` lists for
@@ -238,53 +279,113 @@ impl Traffic {
         ann: &A,
         base: &PageQuery,
         q: &Query,
-        mut filter: Option<RowFilter<'_>>,
-        mut cursor: Option<String>,
+        filter: Option<RowFilter<'_>>,
+        cursor: Option<String>,
         limit: usize,
         deep: &mut dyn FnMut(&ExchangeMeta, &Deep) -> bool,
     ) -> Result<ScanPage, QueryError<A::Error>> {
-        let cap = if q.deep().is_empty() && !filter.as_ref().is_some_and(|f| f.deep) {
-            MAX_QUERY_SCAN
-        } else {
+        self.collect_page(ann, base, q, filter, cursor, limit, &mut Asked { q, deep })
+    }
+
+    /// [`Traffic::query_scan`] with header and body leaves answered by [`Traffic::deep_hit`]
+    /// through `view`, reading only the rows the full-text index cannot rule out
+    /// ([`Traffic::narrowing`]). The page is the same: every row counts as examined, read or
+    /// not.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_page<A: Annotations>(
+        &self,
+        ann: &A,
+        base: &PageQuery,
+        q: &Query,
+        filter: Option<RowFilter<'_>>,
+        cursor: Option<String>,
+        limit: usize,
+        view: SearchView<'_>,
+    ) -> Result<ScanPage, QueryError<A::Error>> {
+        let mut leaves = Indexed::new(self, q, view);
+        self.collect_page(ann, base, q, filter, cursor, limit, &mut leaves)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_page<A: Annotations>(
+        &self,
+        ann: &A,
+        base: &PageQuery,
+        q: &Query,
+        filter: Option<RowFilter<'_>>,
+        cursor: Option<String>,
+        limit: usize,
+        leaves: &mut dyn Leaves,
+    ) -> Result<ScanPage, QueryError<A::Error>> {
+        let mut rows = Vec::new();
+        let end = self.scan(ann, base, q, filter, cursor, leaves, &mut |m, hl, note| {
+            rows.push((m, hl, note));
+            if rows.len() >= limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
+        Ok(ScanPage {
+            rows,
+            next: end.next,
+            scanned: end.scanned,
+        })
+    }
+
+    /// The scan behind [`Traffic::query_scan`]: hands every matching row with its annotations to
+    /// `take` until that breaks or the row cap is reached.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan<A: Annotations>(
+        &self,
+        ann: &A,
+        base: &PageQuery,
+        q: &Query,
+        mut filter: Option<RowFilter<'_>>,
+        mut cursor: Option<String>,
+        leaves: &mut dyn Leaves,
+        take: &mut TakeRow<'_>,
+    ) -> Result<ScanEnd, QueryError<A::Error>> {
+        let cap = if leaves.deep() || filter.as_ref().is_some_and(|f| f.deep) {
             MAX_DEEP_SCAN
+        } else {
+            MAX_QUERY_SCAN
         };
-        let mut page = ScanPage::default();
+        let mut end = ScanEnd::default();
         let needs_note = filter.as_ref().is_some_and(|f| f.needs_note);
         let Some(base) = narrowed(ann, base, q, needs_note)? else {
-            return Ok(page);
+            return Ok(end);
         };
+        let mut batch = FIRST_BATCH;
         loop {
-            let (rows, next) = self.list_rows(&base, cursor.as_deref(), SCAN_BATCH)?;
+            let (rows, next) = self.list_rows(&base, cursor.as_deref(), batch)?;
+            batch = NEXT_BATCH;
             let mut notes = {
                 let ids: Vec<&str> = rows.iter().map(|m| m.id.as_str()).collect();
                 ann.of(&ids).map_err(QueryError::Annotations)?
             };
+            leaves.start_batch(&rows);
             let n = rows.len();
             for (i, m) in rows.into_iter().enumerate() {
-                page.scanned += 1;
+                end.scanned += 1;
                 let (hl, note) = notes.remove(&m.id).unwrap_or_default();
                 let x = QueryRow {
                     meta: &m,
                     hl: &hl,
                     note: &note,
                 };
-                let hit = q.eval(&x, &mut |d| Some(deep(&m, &q.deep()[d]))) == Tri::Yes
+                let hit = q.eval(&x, &mut |d| Some(leaves.hit(&m, d))) == Tri::Yes
                     && filter.as_mut().is_none_or(|f| (f.keep)(&x));
-                let stop = page.rows.len() + usize::from(hit) >= limit || page.scanned >= cap;
-                let last = i + 1 == n && next.is_none();
-                if stop && !last {
-                    page.next = Some(format!("{}:{}", m.ts, m.id));
-                }
-                if hit {
-                    page.rows.push((m, hl, note));
-                }
-                if stop {
-                    return Ok(page);
+                let at = (i + 1 < n || next.is_some()).then(|| format!("{}:{}", m.ts, m.id));
+                let full = hit && take(m, hl, note).is_break();
+                if full || end.scanned >= cap {
+                    end.next = at;
+                    return Ok(end);
                 }
             }
             match next {
                 Some(c) => cursor = Some(c),
-                None => return Ok(page),
+                None => return Ok(end),
             }
         }
     }
@@ -317,6 +418,116 @@ impl Traffic {
             }
         }
         Ok((items, missing))
+    }
+}
+
+/// Receives a matching row of [`Traffic::scan`] with its highlight and note.
+pub(crate) type TakeRow<'t> = dyn FnMut(ExchangeMeta, String, String) -> ControlFlow<()> + 't;
+
+/// Where a [`Traffic::scan`] stopped.
+#[derive(Debug, Default)]
+pub(crate) struct ScanEnd {
+    /// The cursor after the last row examined; `None` at the end of history.
+    pub next: Option<String>,
+    /// Rows examined.
+    pub scanned: usize,
+}
+
+/// Answers the header and body leaves of a query during a scan.
+pub(crate) trait Leaves {
+    /// Whether answering reads heads or bodies.
+    fn deep(&self) -> bool;
+    /// The rows asked about until the next call.
+    fn start_batch(&mut self, rows: &[ExchangeMeta]);
+    /// Whether the query's leaf `leaf` matches `m`.
+    fn hit(&mut self, m: &ExchangeMeta, leaf: usize) -> bool;
+}
+
+/// Every leaf of every row asked of the caller.
+struct Asked<'a> {
+    q: &'a Query,
+    deep: &'a mut dyn FnMut(&ExchangeMeta, &Deep) -> bool,
+}
+
+impl Leaves for Asked<'_> {
+    fn deep(&self) -> bool {
+        !self.q.deep().is_empty()
+    }
+
+    fn start_batch(&mut self, _rows: &[ExchangeMeta]) {}
+
+    fn hit(&mut self, m: &ExchangeMeta, leaf: usize) -> bool {
+        (self.deep)(m, &self.q.deep()[leaf])
+    }
+}
+
+/// Leaves answered by [`Traffic::deep_hit`] on the rows the full-text index leaves.
+pub(crate) struct Indexed<'a> {
+    t: &'a Traffic,
+    q: &'a Query,
+    view: SearchView<'a>,
+    rows: Vec<Narrowed>,
+}
+
+impl<'a> Indexed<'a> {
+    pub(crate) fn new(t: &'a Traffic, q: &'a Query, view: SearchView<'a>) -> Self {
+        let rows = q
+            .deep()
+            .iter()
+            .map(|d| Narrowed::new(t, &d.regex, d.fields, view));
+        Self {
+            t,
+            q,
+            view,
+            rows: rows.collect(),
+        }
+    }
+}
+
+impl Leaves for Indexed<'_> {
+    fn deep(&self) -> bool {
+        !self.q.deep().is_empty()
+    }
+
+    fn start_batch(&mut self, rows: &[ExchangeMeta]) {
+        for n in &mut self.rows {
+            n.start_batch(self.t, rows);
+        }
+    }
+
+    fn hit(&mut self, m: &ExchangeMeta, leaf: usize) -> bool {
+        self.rows[leaf].may_match(m)
+            && self
+                .t
+                .deep_hit(m, &self.q.deep()[leaf], self.view.redact, self.view.mask)
+    }
+}
+
+/// The rows of a batch one regex may match.
+pub(crate) struct Narrowed {
+    by: Option<Narrowing>,
+    /// The leaf reads original requests, which the index holds of unedited exchanges only.
+    original: bool,
+    /// `None`: any of them.
+    left: Option<HashSet<String>>,
+}
+
+impl Narrowed {
+    pub(crate) fn new(t: &Traffic, re: &Regex, fields: Fields, view: SearchView<'_>) -> Self {
+        Self {
+            by: t.narrowing(re, view),
+            original: fields.has(Fields::ORIGINAL),
+            left: None,
+        }
+    }
+
+    pub(crate) fn start_batch(&mut self, t: &Traffic, rows: &[ExchangeMeta]) {
+        self.left = self.by.as_ref().map(|by| t.candidates(by, rows));
+    }
+
+    pub(crate) fn may_match(&self, m: &ExchangeMeta) -> bool {
+        self.left.as_ref().is_none_or(|ids| ids.contains(&m.id))
+            || self.original && m.edited.has(Sides::REQ)
     }
 }
 
@@ -392,7 +603,7 @@ pub fn mask_text<'a>(text: &'a str, pairs: Option<&[(String, String)]>) -> Cow<'
 }
 
 /// `plain` as it appears inside a JSON string, when escaping changes it.
-fn json_escaped(plain: &str) -> Option<String> {
+pub(crate) fn json_escaped(plain: &str) -> Option<String> {
     let escaped = serde_json::to_string(plain).ok()?;
     let escaped = escaped.strip_prefix('"')?.strip_suffix('"')?;
     (!escaped.is_empty() && escaped != plain).then(|| escaped.to_owned())

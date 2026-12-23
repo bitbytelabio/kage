@@ -6227,6 +6227,7 @@ dependencies = [
  "kage-sys",
  "kage-view",
  "kage-wire",
+ "memchr",
  "netstack-smoltcp",
  "nix 0.32.0",
  "pem 3.0.6",

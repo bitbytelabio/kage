@@ -12,7 +12,7 @@ use kage_proxy::ReplayMode;
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use serde_json::{Value, json};
 
-use super::http::{SendOpts, build_draft, send_draft};
+use super::http::{SendOpts, draft_for, send_draft};
 use crate::daemon::Cx;
 
 /// Response body bytes a probe returns to the check.
@@ -21,7 +21,7 @@ const MAX_PROBE_BODY: usize = 256 * 1024;
 /// The raw HTTP/1 request of exchange `ex` and its draft.
 fn base(cx: &Cx, ex: &str) -> Result<(super::http::Draft, String), CallError> {
     let v = json!({"from": ex});
-    let d = build_draft(cx, &Args::new("scan.probe", &v))?;
+    let d = draft_for(cx, &Args::new("scan.probe", &v), true)?;
     let (raw, _) = super::redirects::raw_request(&d)?;
     Ok((d, raw))
 }
@@ -104,18 +104,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 require_persona(cx.d.traffic.sessions(), persona.as_deref())?;
                 let (draft, mut raw) = base(&cx, &ex)?;
                 let recorded_headers = raw_head_headers(&raw, false);
-                if let Some(key) = &persona {
-                    let scheme = url::Url::parse(&draft.url)
-                        .map(|u| u.scheme().to_owned())
-                        .unwrap_or_else(|_| "https".to_owned());
-                    if let Some(applied) = cx
-                        .d
-                        .traffic
-                        .sessions()
-                        .apply_raw_h1(key, &scheme, raw.as_bytes())
-                    {
-                        raw = String::from_utf8_lossy(&applied).into_owned();
-                    }
+                if let (Some(key), Ok(to)) = (&persona, url::Url::parse(&draft.url))
+                    && let Some(applied) =
+                        cx.d.traffic
+                            .sessions()
+                            .apply_raw_h1(key, &to, raw.as_bytes())
+                {
+                    raw = String::from_utf8_lossy(&applied).into_owned();
                 }
                 let redact = !cx.exec || cx.s.reveal_never();
                 // Headers the persona set carry its credentials, whatever their names.
@@ -217,14 +212,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             // cookies for the shaped target path.
             let raw_for_persona = shape_request_line(&raw, &s).map_err(CallError::usage)?;
             let shaped = if let Some(key) = &persona {
-                let scheme = url::Url::parse(&draft.url)
-                    .map(|u| u.scheme().to_owned())
-                    .unwrap_or_else(|_| "https".to_owned());
+                let to = url::Url::parse(&draft.url).map_err(|e| CallError::usage(e.to_string()))?;
                 let preview = cx
                     .d
                     .traffic
                     .sessions()
-                    .apply_raw_h1(key, &scheme, raw_for_persona.as_bytes())
+                    .apply_raw_h1(key, &to, raw_for_persona.as_bytes())
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .unwrap_or_else(|| raw_for_persona.clone());
                 shape_after_persona(&preview, &s).map_err(CallError::usage)?
@@ -461,5 +454,267 @@ mod tests {
         assert_eq!(find("json:/count").get("json_string"), Some(&json!(false)));
         assert_eq!(find("json:/ok").get("json_string"), Some(&json!(false)));
         assert!(find("query:q").get("json_string").is_none());
+    }
+
+    /// Scans, Intruder jobs, raw and structured sends of an exchange a sensitive rule wrote to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sends_from_a_masked_exchange_carry_no_placeholder() {
+        use kage_rewrite::{Options, RewriteRule, Set};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let td = super::super::http::test_support::TestDaemon::new("masked-sends");
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let origin = ln.local_addr().expect("addr");
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = ln.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    while s.read_buf(&mut buf).await.is_ok_and(|n| n > 0) {
+                        if buf.ends_with(b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf).into_owned();
+                            log.lock().expect("log").push(head);
+                            buf.clear();
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let proxy = ln.local_addr().expect("addr");
+        let traffic = Arc::clone(&td.cx.d.traffic);
+        tokio::spawn(async move { traffic.serve_listener(ln).await });
+        let rule: RewriteRule = serde_json::from_value(json!({
+            "id": 1, "name": "key", "enabled": true, "phase": "request",
+            "actions": [{"type": "set_header", "name": "X-Key", "value": "s3cr3t-value", "sensitive": true}],
+        }))
+        .expect("rule");
+        let set = Arc::new(Set::compile(&[rule], Options::default()));
+        td.cx.d.traffic.set_rewrite_rules(Some(Arc::clone(&set)));
+        let mut c = tokio::net::TcpStream::connect(proxy)
+            .await
+            .expect("connect");
+        c.write_all(
+            format!("GET http://{origin}/a?q=1 HTTP/1.1\r\nHost: {origin}\r\nX-Key: mine\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .expect("send");
+        let mut answer = Vec::new();
+        let _ = c.read_to_end(&mut answer).await;
+        td.cx.d.traffic.flush();
+        let near = td
+            .cx
+            .d
+            .traffic
+            .near_id(&format!("{}-0", crate::util::now()), 1);
+        let ex = near.expect("rows").remove(0).id;
+
+        let raw = format!("GET /raw HTTP/1.1\r\nHost: {origin}\r\nX-Key: <sensitive>\r\n\r\n");
+        for (on, ruled) in [(true, "s3cr3t-value"), (false, "mine")] {
+            td.cx
+                .d
+                .traffic
+                .set_rewrite_rules(on.then(|| Arc::clone(&set)));
+            let calls = [
+                (
+                    "scan.probe",
+                    json!({"ex": ex, "point": "query:q", "payload": "x"}),
+                    ruled,
+                ),
+                (
+                    "http.send",
+                    json!({"from": ex, "mode": "raw", "raw": raw}),
+                    ruled,
+                ),
+                (
+                    "http.send",
+                    json!({"from": ex, "mode": "raw", "set_header": ["X-Key: <sensitive>"]}),
+                    "mine",
+                ),
+                ("http.send", json!({"from": ex, "mode": "raw"}), "mine"),
+            ];
+            for (name, args, want) in calls {
+                td.call(name, args.clone()).await.expect(name);
+                let got = seen.lock().expect("log").last().cloned().expect("sent");
+                assert!(
+                    got.contains(&format!("X-Key: {want}\r\n")),
+                    "{name} {args}: {got}"
+                );
+            }
+            let v = json!({"kind": "intruder", "from": ex, "script":
+                "fn queue_requests(t, w) { let e = request_engine(#{endpoint: t.endpoint}); e.queue(t.req, ()); } fn handle_response(r, i) { table.add(r); }"});
+            let before = seen.lock().expect("log").len();
+            td.call("job.start", v).await.expect("started");
+            for _ in 0..500 {
+                if seen.lock().expect("log").len() > before {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let got = seen.lock().expect("log").last().cloned().expect("sent");
+            assert!(
+                got.contains(&format!("X-Key: {ruled}\r\n")),
+                "intruder: {got}"
+            );
+        }
+        assert!(
+            seen.lock()
+                .expect("log")
+                .iter()
+                .all(|r| !r.contains("sensitive"))
+        );
+    }
+
+    /// An Intruder run and a followed redirect show the operator no secret, whatever the target
+    /// answers, and take it to no other origin.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_shows_no_secret_and_takes_it_nowhere_else() {
+        use kage_rewrite::{Options, RewriteRule, Set};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const SECRET: &str = "s3cr3t-value";
+
+        /// Echoes `X-Key`; `/go` redirects to `to`.
+        async fn echo(to: Option<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+            let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = ln.local_addr().expect("addr").to_string();
+            let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            let log = Arc::clone(&seen);
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = ln.accept().await {
+                    let (log, to) = (Arc::clone(&log), to.clone());
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        while s.read_buf(&mut buf).await.is_ok_and(|n| n > 0) {
+                            if !buf.ends_with(b"\r\n\r\n") {
+                                continue;
+                            }
+                            let head = String::from_utf8_lossy(&buf).into_owned();
+                            buf.clear();
+                            let key = head.lines().find_map(|l| l.strip_prefix("X-Key: "));
+                            let body = format!("key {}", key.unwrap_or_default());
+                            let go = to.as_ref().filter(|_| head.contains(" /go"));
+                            let mut line = go.map_or("200 OK".to_owned(), |to| {
+                                format!("302 Found\r\nLocation: http://{to}/there")
+                            });
+                            if head.contains(" /turn") {
+                                let key = key.unwrap_or_default();
+                                line = format!("302 Found\r\nLocation: /back?k={key}&id=ord-1002");
+                            }
+                            let len = body.len();
+                            log.lock().expect("log").push(head);
+                            let out =
+                                format!("HTTP/1.1 {line}\r\nContent-Length: {len}\r\n\r\n{body}");
+                            let _ = s.write_all(out.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+            (addr, seen)
+        }
+
+        let td = super::super::http::test_support::TestDaemon::new("masked-run");
+        let (other, other_seen) = echo(None).await;
+        let (origin, seen) = echo(Some(other.clone())).await;
+        let rule: RewriteRule = serde_json::from_value(json!({
+            "id": 1, "name": "key", "enabled": true, "phase": "request",
+            "actions": [{"type": "set_header", "name": "X-Key", "value": SECRET, "sensitive": true}],
+        }))
+        .expect("rule");
+        let traffic = Arc::clone(&td.cx.d.traffic);
+        traffic.set_rewrite_rules(Some(Arc::new(Set::compile(&[rule], Options::default()))));
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let proxy = ln.local_addr().expect("addr");
+        let serving = Arc::clone(&traffic);
+        tokio::spawn(async move { serving.serve_listener(ln).await });
+        let mut c = tokio::net::TcpStream::connect(proxy)
+            .await
+            .expect("connect");
+        let get = format!(
+            "GET http://{origin}/a HTTP/1.1\r\nHost: {origin}\r\nX-Key: mine\r\nConnection: close\r\n\r\n"
+        );
+        c.write_all(get.as_bytes()).await.expect("send");
+        let _ = c.read_to_end(&mut Vec::new()).await;
+        traffic.flush();
+        let near = traffic.near_id(&format!("{}-0", crate::util::now()), 1);
+        let ex = near.expect("rows").remove(0).id;
+
+        let script = format!(
+            r#"fn queue_requests(t, w) {{
+                let e = request_engine(#{{endpoint: t.endpoint}});
+                e.queue(t.req, ());
+                let next = t.req;
+                next.replace("/a ", "/go ");
+                e.queue(next, ());
+                request_engine(#{{endpoint: "http://{other}"}}).queue(t.req, ());
+            }}
+            fn handle_response(r, i) {{ print(r.request + r.response); table.add(r); }}"#
+        );
+        let v =
+            json!({"kind": "intruder", "from": ex, "script": script, "follow_redirects": "always"});
+        let job = td.call("job.start", v).await.expect("started");
+        let id = job["job"].clone();
+        td.call("job.wait", json!({"job": id})).await.expect("done");
+        let show = td.call("job.show", json!({"job": id})).await.expect("job");
+        let rows = td.call("job.rows", json!({"job": id})).await.expect("rows");
+        let shown = format!("{show} {rows}");
+        assert!(shown.contains("X-Key: <sensitive>"), "{shown}");
+        assert!(shown.contains("key <sensitive>"), "{shown}");
+        assert!(!shown.contains(SECRET), "{shown}");
+
+        // The target repeats the value in a `Location`: followed, and shown and stored without it.
+        let back = format!("http://{origin}/back?k=%3Csensitive%3E&id=ord-1002");
+        let script = r#"fn queue_requests(t, w) {
+                let next = t.req;
+                next.replace("/a ", "/turn ");
+                request_engine(#{endpoint: t.endpoint}).queue(next, ());
+            }
+            fn handle_response(r, i) { table.add(r); }"#;
+        let v =
+            json!({"kind": "intruder", "from": ex, "script": script, "follow_redirects": "always"});
+        let job = td.call("job.start", v).await.expect("started");
+        td.call("job.wait", json!({"job": job["job"]}))
+            .await
+            .expect("done");
+        let raw = format!("GET /turn HTTP/1.1\r\nHost: {origin}\r\nX-Key: <sensitive>\r\n\r\n");
+        let send = json!({"from": ex, "mode": "raw", "raw": raw, "follow_redirects": "always"});
+        let sent = td.call("http.send", send).await.expect("sent");
+        assert_eq!(sent["redirects"][1]["url"], json!(back), "{sent}");
+        assert!(!sent.to_string().contains(SECRET), "{sent}");
+        traffic.flush();
+        let page = traffic
+            .list(&kage_proxy::PageQuery::default(), None, 100)
+            .expect("rows");
+        let urls: Vec<&str> = page.rows.iter().map(|m| m.url.as_str()).collect();
+        assert_eq!(urls.iter().filter(|u| **u == back).count(), 2, "{urls:?}");
+        assert!(!urls.iter().any(|u| u.contains(SECRET)), "{urls:?}");
+        seen.lock()
+            .expect("log")
+            .retain(|r| !r.contains("GET /turn") && !r.contains("GET /back"));
+
+        let raw = format!("GET /go HTTP/1.1\r\nHost: {origin}\r\nX-Key: <sensitive>\r\n\r\n");
+        let send = json!({"from": ex, "mode": "raw", "raw": raw, "follow_redirects": "always"});
+        let sent = td.call("http.send", send).await.expect("sent");
+        assert!(!sent.to_string().contains(SECRET), "{sent}");
+        let log = |seen: &Arc<Mutex<Vec<String>>>| seen.lock().expect("log").join("");
+        assert_eq!(log(&seen).matches(SECRET).count(), 4, "{}", log(&seen));
+        let there = log(&other_seen);
+        assert_eq!(there.matches("X-Key: mine").count(), 3, "{there}");
+        assert!(!there.contains(SECRET) && !there.contains("sensitive"));
     }
 }

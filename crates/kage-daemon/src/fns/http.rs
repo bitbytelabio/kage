@@ -6,8 +6,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use kage_proxy::{
-    BodySide, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, ReplayResult, WsReplayMessage,
-    WsReplayRequest,
+    BodySide, ReplayHeader, ReplayHttp, ReplayMode, ReplayRequest, ReplayResult, Version,
+    WsReplayMessage, WsReplayRequest,
 };
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::blocking;
 use super::expand::{Probes, oast_probes};
-use super::history::ex_id;
+use super::history::{ex_id, version_of};
 use crate::daemon::{Cx, Daemon};
 use crate::sessions::Session;
 use crate::util::proxy_err;
@@ -38,6 +38,9 @@ pub(crate) struct Draft {
     pub recorded: bool,
     /// With `recorded`: placeholders (as written) the caller's edits added, filled in at send.
     pub placeholders: Vec<String>,
+    /// What sensitive rules wrote to the requests whose redirect it follows
+    /// ([`ReplayRequest::known`]).
+    pub known: kage_proxy::Secrets,
 }
 
 impl Draft {
@@ -85,6 +88,7 @@ impl Draft {
             parent: s("parent"),
             raw: v.get("raw").and_then(Value::as_str).map(str::to_owned),
             recorded: v.get("recorded").and_then(Value::as_bool).unwrap_or(false),
+            known: Default::default(),
             placeholders: v
                 .get("placeholders")
                 .and_then(Value::as_array)
@@ -324,24 +328,45 @@ fn replace_url_path(url: &str, new_path: &str) -> Result<String, url::ParseError
 
 /// Builds the draft from `req`, `from` (+ patches) or `url`.
 pub(crate) fn build_draft(cx: &Cx, a: &Args<'_>) -> Result<Draft, CallError> {
+    draft_for(cx, a, false)
+}
+
+/// [`build_draft`]; with `fill` the headers sensitive rules write hold their placeholder, for
+/// [`kage_proxy::MaskedRequest::fill`] to replace when the request is sent past the rules.
+pub(crate) fn draft_for(cx: &Cx, a: &Args<'_>, fill: bool) -> Result<Draft, CallError> {
     let mut d = if let Some(r) = a.get("req") {
         Draft::from_json(r)?
     } else if a.get("from").is_some() {
         let h = ex_id(a, "from")?;
-        let parts = cx.d.traffic.exchange_parts(&h.id).map_err(proxy_err)?;
+        let version = version_of(a, &h)?;
+        let version =
+            cx.d.traffic
+                .request_version(&h.id, version)
+                .map_err(proxy_err)?;
+        let masked = if fill {
+            cx.d.traffic
+                .masked_request(&h.id, false)
+                .map_err(proxy_err)?
+        } else {
+            None
+        };
+        let parts =
+            cx.d.traffic
+                .exchange_parts_at(&h.id, version)
+                .map_err(proxy_err)?;
         let body =
             cx.d.traffic
-                .read_body(&h.id, BodySide::Req, false, 0, 0)
+                .read_body_at(&h.id, BodySide::Req, version, false, 0, 0)
                 .map_err(proxy_err)?;
         Draft {
             method: parts.meta.method,
             url: parts.meta.url,
-            headers: recorded_headers(&parts.req_head),
+            headers: recorded_headers(&masked.map_or(parts.req_head, |m| m.head())),
             body: body.data,
             parent: h.id,
             raw: None,
             recorded: true,
-            placeholders: Vec::new(),
+            ..Draft::default()
         }
     } else {
         Draft {
@@ -498,14 +523,21 @@ pub(crate) fn fingerprint(headers: &[(String, String)], body: &[u8]) -> Value {
 }
 
 /// Decoded body, status (0 for requests) and content type of one side of a recorded exchange.
-fn part_of(cx: &Cx, id: &str, side: BodySide) -> Result<(u16, String, Vec<u8>), CallError> {
+fn part_of(
+    cx: &Cx,
+    (id, version): (&str, Version),
+    side: BodySide,
+) -> Result<(u16, String, Vec<u8>), CallError> {
+    let parts =
+        cx.d.traffic
+            .exchange_parts_at(id, version)
+            .map_err(proxy_err)?;
     let (status, content_type) = match side {
         BodySide::Resp => {
-            let meta = cx.d.traffic.meta(id).map_err(proxy_err)?;
+            let meta = parts.meta;
             (u16::try_from(meta.status).unwrap_or(0), meta.content_type)
         }
         BodySide::Req => {
-            let parts = cx.d.traffic.exchange_parts(id).map_err(proxy_err)?;
             let ct = parts
                 .req_head
                 .lines()
@@ -522,13 +554,18 @@ fn part_of(cx: &Cx, id: &str, side: BodySide) -> Result<(u16, String, Vec<u8>), 
     };
     let b =
         cx.d.traffic
-            .read_body(id, side, true, 0, DIFF_BODY)
+            .read_body_at(id, side, version, true, 0, DIFF_BODY)
             .map_err(proxy_err)?;
     Ok((status, content_type, b.data))
 }
 
 /// `kage_diff::compare` of two recorded exchanges on `side`.
-fn diff_ids_side(cx: &Cx, a: &str, b: &str, side: BodySide) -> Result<Value, CallError> {
+fn diff_ids_side(
+    cx: &Cx,
+    a: (&str, Version),
+    b: (&str, Version),
+    side: BodySide,
+) -> Result<Value, CallError> {
     let (sa, ca, ba) = part_of(cx, a, side)?;
     let (sb, cb, bb) = part_of(cx, b, side)?;
     let r = kage_diff::compare(
@@ -550,7 +587,7 @@ fn diff_ids_side(cx: &Cx, a: &str, b: &str, side: BodySide) -> Result<Value, Cal
 
 /// `kage_diff::compare` of two recorded responses.
 pub(crate) fn diff_ids(cx: &Cx, a: &str, b: &str) -> Result<Value, CallError> {
-    diff_ids_side(cx, a, b, BodySide::Resp)
+    diff_ids_side(cx, (a, Version::Wire), (b, Version::Wire), BodySide::Resp)
 }
 
 /// A session's `budget.requests` cap. A cap above i64::MAX is as good as none, but still a
@@ -726,6 +763,7 @@ async fn prepare_draft(cx: &Cx, d: Draft) -> Result<(Draft, Probes), CallError> 
                 raw,
                 recorded: true,
                 placeholders: Vec::new(),
+                known: d.known,
             },
             secrets,
         ))
@@ -791,11 +829,23 @@ async fn send_prepared(
         persona,
         profile,
         parent_id: d.parent,
+        known: d.known,
         tag: cx.s.tag.clone(),
         origin,
         after_persona,
         ..ReplayRequest::default()
     };
+    // What gets checked is where it goes, not a placeholder.
+    let d = std::sync::Arc::clone(&cx.d);
+    let req_back = tokio::task::spawn_blocking(move || {
+        let done = d.traffic.put_back(&mut req);
+        done.map(|()| req)
+    });
+    let mut req = req_back
+        .await
+        .map_err(|e| CallError::runtime(e.to_string()))?
+        .map_err(proxy_err)?;
+    let url = req.url.clone();
     crate::egress::check(cx, &url).await?;
     // A raw request goes where its own request line and Host say: that URL is checked too
     // (and is the one a scan check's request list shows).
@@ -871,10 +921,12 @@ async fn send_prepared(
     let _permit = pool.acquire(&host, cx.job.as_deref()).await?;
     spend_async(cx, 1).await?;
     let deadline = tokio::time::Instant::now() + timeout;
+    let known = req.known.clone();
     let shown = cx.sent.as_ref().map(|_| match &req.raw {
         Some(raw) => (raw_method(raw), raw_url.unwrap_or_else(|| url.clone())),
         None => (req.method.clone(), url.clone()),
     });
+    let shown = shown.map(|(m, u)| (m, known.shown_url(&u)));
     let started = std::time::Instant::now();
     let res = match cx.d.traffic.replay(req, Some(deadline)).await {
         Ok(r) => r,
@@ -1120,10 +1172,10 @@ fn fingerprint_send(
     }
 }
 
-/// A response's status line and headers as HTTP/1 text, for redirect resolution.
+/// A response's status line and headers as received, as HTTP/1 text, for redirect resolution.
 pub(crate) fn response_head(r: &ReplayResult) -> String {
     let mut s = format!("HTTP/1.1 {} x\r\n", r.status);
-    for h in &r.headers {
+    for h in r.received_headers() {
         s.push_str(&h.name);
         s.push_str(": ");
         s.push_str(&h.value);
@@ -1168,11 +1220,16 @@ fn structured_redirect_draft(next: &str, next_url: String, parent: String) -> Dr
         .filter(|m| !m.is_empty())
         .unwrap_or("GET")
         .to_owned();
+    let to = url::Url::parse(&next_url);
+    let own_host = to.as_ref().map_or("", |to| {
+        &to[url::Position::BeforeHost..url::Position::AfterPort]
+    });
     let headers: Vec<(String, String)> = lines
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-        .filter(|(k, _)| {
-            !k.eq_ignore_ascii_case("host")
+        .filter(|(k, v)| {
+            // A `Host` that is not the URL's is one the sender set.
+            !(k.eq_ignore_ascii_case("host") && v == own_host)
                 && !k.eq_ignore_ascii_case("content-length")
                 && !k.eq_ignore_ascii_case("transfer-encoding")
         })
@@ -1185,7 +1242,7 @@ fn structured_redirect_draft(next: &str, next_url: String, parent: String) -> Dr
         parent,
         raw: None,
         recorded: true,
-        placeholders: Vec::new(),
+        ..Draft::default()
     }
 }
 
@@ -1215,12 +1272,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("http.send", Effect::Sends)
             .takes_secrets()
-            .doc("Repeater: send a request as this session (recorded with origin=repeater, the session tag and the parent link) and return the new exchange with a response fingerprint (title, redirect, cookie names, words, notable headers), a diff against `diff` (or the parent) and the OAST probes its {{oast}} placeholders created. Placeholders {{acct:NAME.FIELD}}, {{secret:LABEL}}, {{oast[:label]}}, {{mail:BOX}} expand at send time; vault values are masked in later views. Out-of-scope targets are sent and warned about (scope-out event). Send as a persona to apply its headers and cookie jar.")
+            .doc("Repeater: send a request as this session (recorded with origin=repeater, the session tag and the parent link) and return the new exchange with a response fingerprint (title, redirect, cookie names, words, notable headers), a diff against `diff` (or the parent) and the OAST probes its {{oast}} placeholders created. Placeholders {{acct:NAME.FIELD}}, {{secret:LABEL}}, {{oast[:label]}}, {{mail:BOX}} expand at send time; vault values are masked in later views. Out-of-scope targets are sent and warned about (scope-out event). Send as a persona to apply its headers and cookie jar. A `<sensitive>` left in from an exchange a sensitive rule wrote to is replaced by what the client sent there, in a raw request to where the rule sends it by what the rule writes: put_back names those fields. The reply never shows what the rule writes.")
             .opt_arg("req", "Request", "the request (Exchange.to_req(), request(...), or a map)")
             .returns("Exchange")
             .example(r#"http.send(base.to_req().path("/api/users/2"), #{persona: "alice", diff: base.id})"#)
             .opts(&[
                 ("from", "string", "exchange id/handle to start from (instead of req)"),
+                ("version", "string", "with from: wire (default: the request the server got) or original (as the client sent it, before Intercept, rules and hooks)"),
                 ("url", "string", "target URL (replaces the request's)"),
                 ("method", "string", "method"),
                 ("path", "string", "replace the URL path (and query with ?)"),
@@ -1303,6 +1361,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let mut hops = vec![Hop { id: res.exchange_id.clone(), status: res.status, url: url.clone() }];
             let mut follow_note = None;
             if let (Some(policy), Some(draft)) = (&follow, draft.as_mut()) {
+                draft.url.clone_from(&url);
+                let (d, id) = (std::sync::Arc::clone(&cx.d), parent.clone());
+                let masked = tokio::task::spawn_blocking(move || d.traffic.masked_request(&id, true))
+                    .await
+                    .map_err(|e| CallError::runtime(e.to_string()))?
+                    .map_err(proxy_err)?;
                 let hop_parent = if res.exchange_id.is_empty() { parent.clone() } else { res.exchange_id.clone() };
                 while REDIRECTS.contains(&res.status) {
                     if hops.len() > policy.max as usize {
@@ -1323,6 +1387,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         break;
                     };
                     if !(policy.allow)(&next_url) {
+                        let next_url = res.secrets.shown_url(&next_url);
                         follow_note = Some(format!("redirect to {next_url} not followed ({})", a.str_or("follow_redirects", "never")));
                         break;
                     }
@@ -1343,17 +1408,29 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     // domain-matched anyway).
                     let same_origin = url::Url::parse(&draft.url)
                         .is_ok_and(|u| super::redirects::endpoint_of(&u) == origin);
+                    // `draft` keeps the placeholders: what a sensitive rule writes is filled in
+                    // for each hop, only where the rule sends it.
+                    let mut hop = draft.clone();
+                    hop.known = res.secrets.clone();
+                    if let Some(m) = &masked
+                        && let Some(raw) = hop.raw.take()
+                    {
+                        let raw = m.fill(raw.into_bytes(), &hop.url).map_err(CallError::usage)?;
+                        hop.raw = Some(String::from_utf8_lossy(&raw).into_owned());
+                    }
                     let hop_persona = persona.clone().filter(|_| same_origin);
                     let (hop_mode, hop_profile) = redirect_hop_mode(mode, profile.clone(), &draft.url);
                     let (r, _, u) = send_prepared(
                         &cx,
-                        draft.clone(),
+                        hop,
                         Probes::default(),
                         hop_opts(hop_mode, hop_profile, hop_persona, draft.raw.is_some()),
                     )
-                    .await?;
-                    hops.push(Hop { id: r.exchange_id.clone(), status: r.status, url: u.clone() });
-                    (res, url) = (r, u);
+                    .await
+                    .map_err(|e| CallError { message: res.secrets.shown(e.message.clone()), ..e })?;
+                    let shown = r.secrets.shown_url(&u);
+                    hops.push(Hop { id: r.exchange_id.clone(), status: r.status, url: shown.clone() });
+                    (res, url) = (r, shown);
                 }
             }
             let diff_base = a.str("diff").or_else(|| (!parent.is_empty()).then(|| parent.clone()));
@@ -1370,6 +1447,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             });
             if res.truncated {
                 out["truncated"] = json!(true);
+            }
+            if !res.put_back.is_empty() {
+                out["put_back"] = json!(res.put_back);
             }
             if !parent.is_empty() {
                 out["parent"] = json!(parent);
@@ -1500,7 +1580,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 "single_packet" => {
                     let mut texts = Vec::with_capacity(drafts.len());
                     let mut endpoints = Vec::with_capacity(drafts.len());
+                    let mut parents = Vec::with_capacity(drafts.len());
                     for d in drafts {
+                        parents.push(d.parent.clone());
                         let (t, e, expanded_url, probes) = group_text(&cx, d).await?;
                         crate::egress::check(&cx, &expanded_url).await?;
                         collect_probes(&probes);
@@ -1513,7 +1595,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         Some(ReplayHttp::Http1) => "threaded",
                         _ => "http2",
                     };
-                    for p in super::jobs::single_packet(&cx, texts, endpoint, engine, persona.clone(), timeout).await? {
+                    for p in super::jobs::single_packet(&cx, texts, parents, endpoint, engine, persona.clone(), timeout).await? {
                         let mut v = json!({"i": p.i, "order": p.order, "id": p.id, "s": p.status, "ms": p.ms, "len": p.length});
                         if !p.error.is_empty() {
                             v["error"] = json!(p.error);
@@ -1553,7 +1635,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("diff", Effect::Reads)
-            .doc("Compares two recorded responses: similarity (0..1, masked Jaccard), body kind, status equality and changed JSON paths.")
+            .doc("Compares two recorded responses (or two versions of one: a handle may end in ?version=original or ?version=edited): similarity (0..1, masked Jaccard), body kind, status equality and changed JSON paths.")
             .arg("a", "any", "exchange id, handle or Exchange")
             .arg("b", "any", "exchange id, handle or Exchange")
             .returns("map")
@@ -1564,13 +1646,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
-                let id = |k: &str| -> Result<String, CallError> {
+                let id = |k: &str| -> Result<(String, Version), CallError> {
                     let raw = match v.get(k) {
                         Some(Value::Object(o)) => o.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
                         Some(Value::String(s)) => s.clone(),
                         _ => String::new(),
                     };
-                    Ok(ex_id(&Args::new("diff", &json!({"id": raw})), "id")?.id)
+                    let raw = json!({"id": raw});
+                    let a = Args::new("diff", &raw);
+                    let h = ex_id(&a, "id")?;
+                    let version = version_of(&a, &h)?;
+                    Ok((h.id, version))
                 };
                 let a = Args::new("diff", &v);
                 let unit = match a.str("text_diff").as_deref() {
@@ -1585,14 +1671,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     o => return Err(CallError::usage(format!("side must be req or res, got {o:?}"))),
                 };
                 let context = usize::try_from(a.i64_or("context", 3)?.clamp(0, 100)).unwrap_or(3);
-                let (ia, ib) = (id("a")?, id("b")?);
-                let mut out = diff_ids_side(&cx, &ia, &ib, side)?;
+                let (a, b) = (id("a")?, id("b")?);
+                let (a, b) = ((a.0.as_str(), a.1), (b.0.as_str(), b.1));
+                let mut out = diff_ids_side(&cx, a, b, side)?;
                 if let Some(unit) = unit {
-                    let body = |id: &str| -> Result<String, CallError> {
-                        let b = cx.d.traffic.read_body(id, side, true, 0, DIFF_BODY).map_err(proxy_err)?;
+                    let body = |(id, version)| -> Result<String, CallError> {
+                        let b = cx.d.traffic.read_body_at(id, side, version, true, 0, DIFF_BODY).map_err(proxy_err)?;
                         Ok(b.text().into_owned())
                     };
-                    let td = kage_diff::text::text_diff(&body(&ia)?, &body(&ib)?, unit, context, 50);
+                    let td = kage_diff::text::text_diff(&body(a)?, &body(b)?, unit, context, 50);
                     out["text"] = serde_json::to_value(&td).unwrap_or_default();
                 }
                 Ok(out)
@@ -2129,6 +2216,8 @@ mod tests {
                 ("X-A".into(), "2".into()),
             ]
         );
+        let to_ip = structured_redirect_draft(next, "http://10.0.0.5/done?x=1".into(), "p1".into());
+        assert_eq!(to_ip.headers[0], ("Host".into(), "target.test".into()));
         assert_eq!(
             redirect_hop_mode(
                 ReplayMode::Fingerprint,

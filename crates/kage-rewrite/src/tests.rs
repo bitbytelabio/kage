@@ -840,7 +840,9 @@ fn apply_ws_respects_direction_and_skips_binary() {
     );
     let hs = request("GET", "http://a.test/ws", "");
     assert_eq!(
-        s.apply_ws(&hs, true, false, b"a secret", None).as_deref(),
+        s.apply_ws(&hs, true, false, b"a secret", None)
+            .map(|r| r.body)
+            .as_deref(),
         Some(&b"a XXX"[..])
     );
     assert_eq!(
@@ -885,11 +887,11 @@ fn apply_ws_respects_direction_and_skips_binary() {
         ],
         Options::default(),
     );
-    assert_eq!(
-        both.apply_ws(&hs, false, false, b"a", None).as_deref(),
-        Some(&b"set"[..]),
-        "the higher priority rule applies last"
-    );
+    let r = both
+        .apply_ws(&hs, false, false, b"a", None)
+        .expect("changed");
+    assert_eq!(r.body, b"set", "the higher priority rule applies last");
+    assert_eq!(r.rules.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
 }
 
 #[test]

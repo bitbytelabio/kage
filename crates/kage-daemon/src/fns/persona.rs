@@ -1,6 +1,7 @@
 //! `persona.*`: identities (headers + cookie jar + refresh macro) that sends, jobs and the
 //! authorization matrix act as; persisted in the state DB; account-backed logins.
 
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -273,6 +274,7 @@ fn summary_json(
         "key": key,
         "generation": generation,
         "headers": state.headers.iter().map(|(k, v)| json!([k, show(v)])).collect::<Vec<_>>(),
+        "authorization": state.authorization.iter().map(|(site, v)| (site, show(v))).collect::<BTreeMap<_, _>>(),
         "cookies": state.cookies.iter().map(|c| json!({"name": c.name, "value": show(&c.value), "domain": c.domain, "path": c.path})).collect::<Vec<_>>(),
         "refresh": mac.as_ref().map(|m| &m.exchange_id),
         "refresh_steps": mac.as_ref().filter(|m| m.browser.is_none()).map_or(0, |m| m.steps.len().max(1)),
@@ -641,7 +643,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let sessions = cx.d.traffic.sessions();
             sessions.upsert(Persona {
                 key: key.clone(),
-                state: PersonaState { headers: headers_arg(&a), cookies },
+                state: PersonaState { headers: headers_arg(&a), cookies, ..PersonaState::default() },
                 refresh: refresh.clone(),
                 refresh_on_status: refresh_on.clone(),
                 generation: 0,
@@ -777,6 +779,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let key = a.str("persona").unwrap_or_else(|| account.clone());
             let extract = extract_arg(&a)?;
             let from = super::history::ex_id(&a, "from")?;
+            let version = super::history::version_of(&a, &from)?;
             let from_id = from.id.clone();
             let body_override = a.text("body");
             let set_headers: Vec<(String, String)> = a
@@ -798,10 +801,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     d.vault
                         .account_get(&acct)
                         .map_err(super::vault::vault_err)?;
-                    let parts = d.traffic.exchange_parts(&fid).map_err(crate::util::proxy_err)?;
+                    let version = d.traffic.request_version(&fid, version).map_err(crate::util::proxy_err)?;
+                    let parts = d.traffic.exchange_parts_at(&fid, version).map_err(crate::util::proxy_err)?;
                     let body = if need_body {
                         d.traffic
-                            .read_body(&fid, kage_proxy::BodySide::Req, false, 0, 0)
+                            .read_body_at(&fid, kage_proxy::BodySide::Req, version, false, 0, 0)
                             .map_err(crate::util::proxy_err)?
                             .data
                     } else {
@@ -1013,8 +1017,8 @@ fn build_login_draft(
         && !existing.cookies.is_empty()
     {
         let jar_only = PersonaState {
-            headers: Vec::new(),
             cookies: existing.cookies,
+            ..PersonaState::default()
         };
         jar_only.apply(url, &mut headers);
     }
@@ -1031,7 +1035,7 @@ fn build_login_draft(
         parent: from_id.to_owned(),
         raw: None,
         recorded: true,
-        placeholders: Vec::new(),
+        ..Draft::default()
     })
 }
 
@@ -1483,6 +1487,7 @@ pub(super) mod tests {
                         ..SessionCookie::default()
                     },
                 ],
+                ..PersonaState::default()
             },
             ..Persona::default()
         });

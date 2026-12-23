@@ -99,6 +99,8 @@ mod tools;
 mod traffic;
 #[path = "transfer.rs"]
 mod transfer;
+#[path = "versions.rs"]
+mod versions;
 #[path = "websocket.rs"]
 mod websocket;
 #[path = "widgets.rs"]

@@ -2,18 +2,27 @@
 //! spill/blob/index/FTS path as proxy traffic.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use http::Uri;
 use kage_engine::uri_hostname;
+use kage_query::Sides;
 use kage_query::url::template_path;
 use kage_rewrite as rewrite;
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, RecordError, RecordStep, Result};
+use crate::rewrite::edits::hide_answer;
+use crate::rewrite::flow::write_trace;
+use crate::rewrite::mask::MASK_PATH;
+use crate::rewrite::secrets::Secrets;
+use crate::rewrite::unmask::MaskedRequest;
+use crate::store::fts_queue::FtsJob;
+use crate::store::text_index::{BodyText, IndexText};
 use crate::store::{
-    ExchangeEvent, RecordMeta, RecordTiming, StoredFp, Traffic, header_lines_map, unix_now,
-    valid_header_name,
+    Changes, ExchangeEvent, NewExchange, PreparedBody, RecordMeta, RecordTiming, StoredBody,
+    StoredFp, Traffic, unix_now, valid_header_name,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -58,6 +67,20 @@ pub struct RawExchange {
     /// HTTP version of the request (`HTTP/1.1`, `HTTP/2`, `HTTP/3`); empty derives from the
     /// request head's start line.
     pub proto: String,
+    /// The request [`MaskedRequest::fill`] put values of sensitive rules into: they are not
+    /// stored.
+    pub written: Option<Arc<MaskedRequest>>,
+    /// What sensitive rules wrote to the requests that led to this one, which a redirect may
+    /// repeat: not stored either.
+    pub known: Secrets,
+}
+
+/// The request head `head` with `target` in its first line.
+fn with_target(head: &str, target: &str) -> String {
+    let (line, fields) = head.split_once('\n').unwrap_or((head, ""));
+    let method = line.split(' ').next().unwrap_or_default();
+    let proto = line.rsplit(' ').next().unwrap_or_default();
+    format!("{method} {target} {proto}\n{fields}")
 }
 
 impl Traffic {
@@ -85,7 +108,7 @@ impl Traffic {
     /// with.
     pub(crate) fn record_raw_with_fp(
         &self,
-        e: RawExchange,
+        mut e: RawExchange,
         fp: Option<StoredFp>,
     ) -> Result<String> {
         // Kept byte for byte like a proxied target (`http::Uri`), not normalized.
@@ -112,35 +135,77 @@ impl Traffic {
             validate_external_headers(&e.response_headers)?;
         }
         let status = if e.status == 0 && !raw { 200 } else { e.status };
-        let req_headers = to_header_map(&e.request_headers);
-        let resp_headers = to_header_map(&e.response_headers);
-
         let host = uri_hostname(&u).to_ascii_lowercase();
-        let req_head = match &e.request_head_raw {
-            Some(raw) => raw.clone(),
+        let mut req_head = match e.request_head_raw.take() {
+            Some(raw) => raw,
             None => format!(
                 "{method} {} HTTP/1.1\n{}",
                 rewrite::request_uri(&u),
-                header_lines_map(&req_headers)
+                head_lines(&e.request_headers)
             ),
         };
-        let resp_head = format!("HTTP {status}\n{}", header_lines_map(&resp_headers));
-        let first = |m: &BTreeMap<String, Vec<String>>| {
-            m.get("content-type")
-                .and_then(|v| v.first())
-                .cloned()
+        let mut resp_head = format!("HTTP {status}\n{}", head_lines(&e.response_headers));
+        let mut u = u;
+        let mut secrets = std::mem::take(&mut e.known);
+        if let Some(w) = &e.written {
+            secrets = secrets.and(w.secrets());
+        }
+        let hidden_url = secrets.hide_url(&u);
+        if let Some(hidden) = &hidden_url {
+            req_head = with_target(&req_head, rewrite::request_uri(hidden));
+            u = hidden.clone();
+        }
+        let raw_url = u.to_string();
+        let changes = e.written.take().and_then(|w| {
+            w.hide_sent(
+                &mut req_head,
+                &mut e.request_body,
+                &mut resp_head,
+                &mut e.response_body,
+                (&method, &raw_url),
+            )
+        });
+        let mut changes = changes.unwrap_or_default();
+        // An Intruder row comes with its URL hidden.
+        if hidden_url.is_some() || (!secrets.is_empty() && raw_url.contains(&MASK_PATH[1..])) {
+            changes.masked = changes.masked.or(Sides::REQ);
+        }
+        if secrets.hide_message(&mut req_head, &mut e.request_body).any {
+            changes.masked = changes.masked.or(Sides::REQ);
+        }
+        let lines = &mut changes.lines;
+        if hide_answer(&secrets, &mut resp_head, &mut e.response_body, lines) {
+            changes.masked = changes.masked.or(Sides::RESP);
+        }
+        let first = |headers: &[(String, String)]| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| head_safe(v).into_owned())
                 .unwrap_or_default()
         };
-        let req_ct = first(&req_headers);
-        let resp_ct = first(&resp_headers);
+        let req_ct = first(&e.request_headers);
+        let resp_ct = first(&e.response_headers);
 
-        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
-        let req_b = self.spill(&e.request_body, &req_ct);
-        let resp_b = self.spill(&e.response_body, &resp_ct);
+        // Hashing, compression and index text need no lock.
+        let req_body = self.prepare_body(&e.request_body, &req_ct);
+        let resp_body = self.prepare_body(&e.response_body, &resp_ct);
+        let trace = self.prepare_trace(&changes.lines);
+        let others = self.prepare_others(&changes, &e.request_body, &e.response_body);
+        let index = self.fts.then(|| {
+            IndexText::new(
+                &raw_url,
+                &req_head,
+                &BodyText::of(&req_head, &e.request_body),
+                &resp_head,
+                &BodyText::of(&resp_head, &e.response_body),
+            )
+        });
 
+        let guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        // Taken under the lock: ids of one second sort in the order they are committed.
         let now = unix_now();
         let id = self.new_exchange_id(now);
-        let raw_url = u.to_string();
         let tmpl = template_path(u.path());
         let proto = if e.proto.trim().is_empty() {
             crate::store::head_proto(&req_head).to_owned()
@@ -163,27 +228,40 @@ impl Traffic {
             timing: RecordTiming::default(),
         };
 
-        if let Err(err) = self.insert_exchange(
-            &id,
-            now,
-            &host,
-            &method,
-            &tmpl,
-            &raw_url,
+        let req_body = self.adopt_body(req_body);
+        let resp_body = self.adopt_body(resp_body);
+        let marks = changes.marks();
+        let row = NewExchange {
+            id: &id,
+            ts: now,
+            host: &host,
+            method: &method,
+            url_template: &tmpl,
+            url: &raw_url,
             status,
-            &resp_ct,
-            e.request_body.len(),
-            e.response_body.len(),
-            &req_head,
-            &req_b,
-            &resp_head,
-            &resp_b,
-            &meta,
-        ) {
-            error!(url = %raw_url, err = %err, "[traffic] failed to ingest external exchange");
-            return Err(err.into());
+            content_type: &resp_ct,
+            req_len: e.request_body.len() as i64,
+            resp_len: e.response_body.len() as i64,
+            req_head: &req_head,
+            req_body: &req_body,
+            resp_head: &resp_head,
+            resp_body: &resp_body,
+            proto: &proto,
+            meta: &meta,
+            index: index.as_ref(),
+            marks,
+        };
+        let trace: Vec<_> = trace.into_iter().map(|b| self.adopt_body(b)).collect();
+        match self.insert_one(&row, &changes, &trace, others) {
+            Ok(job) => {
+                drop(guard);
+                self.index_later(job);
+            }
+            Err(err) => {
+                error!(url = %raw_url, err = %err, "[traffic] failed to ingest external exchange");
+                return Err(err.into());
+            }
         }
-        drop(_guard);
         self.emit(ExchangeEvent {
             id: id.clone(),
             ts: now,
@@ -198,9 +276,30 @@ impl Traffic {
             status,
             content_type: resp_ct,
             resp_len: e.response_body.len() as i64,
+            rewritten: !marks.edited.is_empty(),
+            edited: marks.edited,
             ..ExchangeEvent::default()
         });
         Ok(id)
+    }
+
+    /// Inserts one exchange in a transaction of its own (under the write lock).
+    fn insert_one(
+        &self,
+        row: &NewExchange<'_>,
+        changes: &Changes,
+        trace: &[StoredBody<'_>],
+        others: Vec<Option<PreparedBody<'_>>>,
+    ) -> Result<Option<FtsJob>, RecordError> {
+        let mut tx = self
+            .db
+            .begin()
+            .map_err(RecordError::at(RecordStep::BeginTx))?;
+        let job = self.insert_exchange(&mut tx, row)?;
+        write_trace(&mut tx, row.id, &changes.lines, trace)?;
+        self.write_others(&tx, row.id, changes, others)?;
+        tx.commit().map_err(RecordError::at(RecordStep::Commit))?;
+        Ok(job)
     }
 }
 
@@ -216,15 +315,15 @@ fn validate_external_headers(h: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
-/// Groups headers by lowercase name, keeping repeated values in order.
-fn to_header_map(pairs: &[(String, String)]) -> BTreeMap<String, Vec<String>> {
-    let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
+/// The head lines of `pairs`, names and order as given.
+fn head_lines(pairs: &[(String, String)]) -> String {
+    let mut out = String::new();
     for (k, v) in pairs {
-        m.entry(head_safe(k).to_ascii_lowercase())
-            .or_default()
-            .push(head_safe(v).into_owned());
+        for part in [&*head_safe(k), ": ", &*head_safe(v), "\n"] {
+            out.push_str(part);
+        }
     }
-    m
+    out
 }
 
 /// `s` with CR, LF and NUL spelled `\r`, `\n`, `\0`: a stored head holds one header per line.

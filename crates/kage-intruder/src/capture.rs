@@ -84,6 +84,8 @@ fn endpoint_url(endpoint: &str, target: &str) -> String {
         None if target.starts_with('?') => std::borrow::Cow::Owned(format!("/{target}")),
         None => std::borrow::Cow::Borrowed("/"),
     };
+    // The placeholder of a hidden secret is no reason to lose the URL.
+    let suffix = suffix.replace("<sensitive>", "%3Csensitive%3E");
     if is_valid_uri_path_and_query(&suffix) {
         format!("{endpoint}{suffix}")
     } else {

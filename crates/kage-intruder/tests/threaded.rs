@@ -896,8 +896,8 @@ struct TestPersona {
 }
 
 impl RunPersona for TestPersona {
-    fn apply(&self, scheme: &str, req: Vec<u8>) -> Result<Vec<u8>, String> {
-        assert_eq!(scheme, "http");
+    fn apply(&self, to: &url::Url, req: Vec<u8>) -> Result<Vec<u8>, String> {
+        assert_eq!(to.scheme(), "http");
         let at = find(&req, b"\r\n\r\n").ok_or("no head")?;
         let mut out = req[..at + 2].to_vec();
         out.extend_from_slice(b"X-Persona: admin\r\n");
@@ -905,8 +905,8 @@ impl RunPersona for TestPersona {
         Ok(out)
     }
 
-    fn learn(&self, scheme: &str, request: &[u8], set_cookies: &[&str]) {
-        assert_eq!(scheme, "http");
+    fn learn(&self, to: &url::Url, request: &[u8], set_cookies: &[&str]) {
+        assert_eq!(to.scheme(), "http");
         assert!(find(request, b"X-Persona: admin").is_some());
         self.learned
             .lock()

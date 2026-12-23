@@ -230,6 +230,7 @@ pub(super) async fn handle_tcp(
     let tunnel = Tunnel {
         client: stream,
         remote: src,
+        traffic: host.traffic().clone(),
         authority: authority.clone(),
         connect_headers: tag_headers(&owner.tag),
         upstream,

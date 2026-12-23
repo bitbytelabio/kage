@@ -63,7 +63,8 @@ Long work goes to jobs: `kage job start script --source @FILE`.
 |---|---|
 | list / page | `kage ls --host H --status 2xx --since 10m --limit 20 [--cursor C]`; `kage ls --q 'host:t.com status:5xx -ext:js' [--hl red] [--note TEXT]` (query language below) |
 | history | `kage history annotate ID --hl red --note 'idor?'`, `kage history rm --hosts ads.example.com`, `kage history rm --all`, `kage history rm --ids ID1,ID2`, `kage history get ID`; `kage history query ID1,ID2 'resp:"token"'` says which of those ids match |
-| view | `kage show ID [--part resp] [--grep RE -C 2] [--range 2048:] [--reveal]` |
+| view | `kage show ID [--part resp] [--grep RE -C 2] [--range 2048:] [--reveal] [--original\|--edited]` |
+| edited traffic | every view shows the request the server got and the response it gave. A row with `edited` or `dropped` (req, resp) was changed or stopped on the way by Intercept, a rule or a hook: `kage show ID` says by whom, `--original` shows the request as the client sent it, `--edited` the response as the client got it, `kage history edits ID` lists the editors. `<sensitive>` stands for what a sensitive rule wrote: it was sent, not stored; `kage send ID --hooks` has the rule write it again, without it the client's own value goes out; raw sends, scans and Intruder jobs carry the rule's value where the placeholder stands, but only to the origin the rule sends it to (elsewhere the client's); replies, rows and logs show `<sensitive>`. `kage://ex/ID?version=original` names that version wherever an exchange id goes: `kage send`, `kage diff ID 'kage://ex/ID?version=original' --side req --text-diff line`, `kage export snippet`, `kage job start` |
 | search | `kage search TEXT [--in resp]` |
 | map | `kage map --host H` |
 | replay | `kage send ID --set-header 'X: y' [--persona P] [--diff ID] [--path /x] [--raw @req.txt]`; `kage diff A B`; `kage http send_group '[{"from":ID},{"from":ID2}]' --mode sequence\|parallel\|single_packet` (2–50 items); `kage http profiles` → use one as `--fingerprint profile:<id>` |
@@ -110,7 +111,7 @@ frames); plain words joined by commas are a list (`--ids a,b`), anything else is
 Query language (`kage ls --q`, `history.query`, the desktop filters): bare words match URL,
 method, MIME type, tag, note and tool; keys `host:` `method:` `status:4xx,500` `ext:` `mime:`
 `class:json` `tag:` `tool:` `path:` `url:` `query:` `len:>1000` `id:` `parent:` `params:yes`
-`edited:yes` `proto:2` `ip:10.0.` `tls:yes` `hl:red|any|none` `note:text|any|none`, and over heads and bodies `req:` `resp:`
+`edited:yes|req|resp` `dropped:yes|req|resp` `original:text` (the request before it was edited) `proto:2` `ip:10.0.` `tls:yes` `hl:red|any|none` `note:text|any|none`, and over heads and bodies `req:` `resp:`
 `body:` `header:` `reqbody:` `respbody:` `reqheader:` `respheader:` `any:` (a value or
 `/regex/`). Combine with a space or `AND`, `OR`, `NOT` or `-term`, and `( )`; quote values with
 spaces or parentheses; commas OR values (`method:GET,POST`).
@@ -153,6 +154,7 @@ Each persisted line ends in `seq=N`; `kage watch --since N` resumes after a rest
 - **Captcha**: key `kage secret set 2captcha.api_key K`; daily cap `captcha.cap` (exit 7 beyond).
 - **Live traffic shaping**: `rewrite add` / `hook add` apply to every proxied flow (and
   `send --hooks`); dry-run first with `rewrite test ID` / `hook test ID`, audit with `rewrite trace ID`.
+  Never cite an edited response (`--edited`) as the target's answer: it is what the client was shown.
   Rhai filters see `f.method`, `f.host`, `f.path`, `f.query`, `f.url`, `f.status`, `f.req_headers`,
   `f.resp_headers`, `f.req_body`, `f.resp_body`, `f.ws_text`, `f.phase`, `f.tag`, `f.origin`.
 - **WebSocket**: `icpt on --websocket --filter 'f.ws_text.contains("transfer")'` holds matching

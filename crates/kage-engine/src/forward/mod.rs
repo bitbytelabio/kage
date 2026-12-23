@@ -14,6 +14,7 @@ pub(crate) use mitm::{
 };
 #[cfg(feature = "browser-fingerprint")]
 pub(crate) use request::SendFailure;
+pub use response::client_response_headers;
 pub(crate) use response::{build_client_response, empty_response, proxy_auth_required_response};
 
 use std::sync::Arc;
@@ -28,10 +29,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::addon::{Addon, BodyStream};
 use crate::breakpoint::{Breakpoint, Verdict};
 use crate::ca::SelfSignCa;
-use crate::connection::ConnContext;
+use crate::connection::{ConnContext, ServerConn};
 use crate::detect::{body_allowed_for_status, uri_host_port};
 use crate::error::{ProxyError, ProxyErrorKind};
-use crate::flow::{Flow, FlowDoneGuard, FlowResponse, Headers, SseData};
+use crate::flow::{Flow, FlowDoneGuard, FlowResponse, Headers, ReceivedHead, SseData};
 use crate::sse::SseBodyStream;
 use crate::upstream::UpstreamRequestInfo;
 use body::{
@@ -45,6 +46,7 @@ use hooks::{
 };
 use request::{
     build_flow_request, build_outgoing_request, send_on_transport, send_separate_upstream,
+    upstream_head,
 };
 use response::{is_upstream_close, strip_connection_close_header};
 
@@ -335,9 +337,15 @@ pub(crate) const H1_POOL_MAX_IDLE: usize = 8;
 /// What a pooled connection reaches: `(scheme, host:port, upstream proxy URL)`.
 pub(crate) type H1Key = (String, String, Option<String>);
 
+/// A pooled connection and, when its pool serves several targets, whose it is.
+type H1Conn = (
+    hyper::client::conn::http1::SendRequest<HttpBody>,
+    Option<Arc<ServerConn>>,
+);
+
 struct H1Slot {
     key: H1Key,
-    sender: hyper::client::conn::http1::SendRequest<HttpBody>,
+    conn: H1Conn,
 }
 
 /// Plain HTTP/1.1 upstream connections of one client connection. A connection is lent out
@@ -350,26 +358,19 @@ pub(crate) struct H1Pool {
 
 impl H1Pool {
     /// A ready, open connection for `key` (most recent first); closed ones are dropped.
-    pub(crate) fn take(
-        &self,
-        key: &H1Key,
-    ) -> Option<hyper::client::conn::http1::SendRequest<HttpBody>> {
+    pub(crate) fn take(&self, key: &H1Key) -> Option<H1Conn> {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        idle.retain(|s| !s.sender.is_closed());
+        idle.retain(|s| !s.conn.0.is_closed());
         let i = idle
             .iter()
-            .rposition(|s| &s.key == key && s.sender.is_ready())?;
-        Some(idle.remove(i).sender)
+            .rposition(|s| &s.key == key && s.conn.0.is_ready())?;
+        Some(idle.remove(i).conn)
     }
 
-    /// Keeps `sender` for reuse once its response is read; the oldest goes past the cap.
-    pub(crate) fn put(
-        &self,
-        key: H1Key,
-        sender: hyper::client::conn::http1::SendRequest<HttpBody>,
-    ) {
+    /// Keeps `conn` for reuse once its response is read; the oldest goes past the cap.
+    pub(crate) fn put(&self, key: H1Key, conn: H1Conn) {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        idle.push(H1Slot { key, sender });
+        idle.push(H1Slot { key, conn });
         if idle.len() > H1_POOL_MAX_IDLE {
             idle.remove(0);
         }
@@ -392,7 +393,7 @@ impl PooledH1 {
     ) -> Result<Response<hyper::body::Incoming>, ProxyError> {
         let mut sender = loop {
             match self.idle.take(&self.key) {
-                Some(mut s) => {
+                Some((mut s, _)) => {
                     if s.ready().await.is_ok() {
                         break s;
                     }
@@ -409,7 +410,7 @@ impl PooledH1 {
             .await
             .map_err(|e| crate::detect::map_hyper_error(&e, is_head))?;
         if !is_upstream_close(&resp) {
-            self.idle.put(self.key.clone(), sender);
+            self.idle.put(self.key.clone(), (sender, None));
         }
         Ok(resp)
     }
@@ -591,12 +592,15 @@ pub(crate) async fn forward_flow(
         }
     };
 
+    if !addons.is_empty() {
+        flow.upstream = Some(upstream_head(&outgoing_req));
+    }
     flow.timings.upstream_start = Some(std::time::Instant::now());
     // 5. Send upstream.
     let upstream_res = if use_separate {
         send_separate_upstream(&core, &conn_ctx, &flow.request, outgoing_req).await
     } else {
-        send_on_transport(
+        let res = send_on_transport(
             &core,
             &conn_ctx,
             &transport,
@@ -604,10 +608,11 @@ pub(crate) async fn forward_flow(
             outgoing_req,
             replay,
         )
-        .await
+        .await;
+        res.map(|r| (r, conn_ctx.server_addr()))
     };
 
-    let proxy_res = match upstream_res {
+    let (proxy_res, peer) = match upstream_res {
         Ok(r) => r,
         Err(err) => {
             run_request_error(&addons, &flow, &err).await;
@@ -643,6 +648,13 @@ pub(crate) async fn forward_flow(
         strip_connection_close_header(&mut resp_headers);
     }
     let status_code = proxy_res.status().as_u16();
+    if !addons.is_empty() {
+        flow.received = Some(ReceivedHead {
+            status: status_code,
+            headers: proxy_res.headers().clone(),
+            peer,
+        });
+    }
     let mut flow_resp = FlowResponse::new(status_code, resp_headers);
     flow_resp.close = upstream_close;
     flow.response = Some(flow_resp);

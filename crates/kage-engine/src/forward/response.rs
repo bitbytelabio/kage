@@ -8,7 +8,7 @@ use super::body::{
 };
 use crate::addon::BodyStream;
 use crate::detect::body_allowed_for_status;
-use crate::flow::{FlowDoneGuard, FlowResponse, Headers};
+use crate::flow::{Flow, FlowDoneGuard, FlowResponse, Headers};
 
 pub(super) fn is_upstream_close<B>(resp: &Response<B>) -> bool {
     let has_close = resp
@@ -206,6 +206,39 @@ pub(crate) fn build_client_response(
     }
 
     out
+}
+
+/// The header fields the client of `flow` gets with its response as it stands: what
+/// `build_client_response` sends. `None` without a response.
+pub fn client_response_headers(flow: &Flow) -> Option<HeaderMap> {
+    let mut resp = flow.response.clone()?;
+    let stream: Option<BodyStream> = flow.stream.then(|| {
+        resp.body = None;
+        Box::pin(futures_util::stream::empty()) as BodyStream
+    });
+    let client_version = match flow.request.raw.proto.as_str() {
+        "HTTP/2.0" => Version::HTTP_2,
+        "HTTP/3" => Version::HTTP_3,
+        "HTTP/1.0" => Version::HTTP_10,
+        _ => Version::HTTP_11,
+    };
+    let (mut parts, _) = build_client_response(
+        &flow.request.method,
+        resp,
+        stream,
+        None,
+        None,
+        client_version,
+    )
+    .into_parts();
+    if flow.stream && client_version == Version::HTTP_11 {
+        // hyper frames it.
+        parts.headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+    }
+    Some(parts.headers)
 }
 
 pub(crate) fn empty_response(status: StatusCode) -> Response<HttpBody> {

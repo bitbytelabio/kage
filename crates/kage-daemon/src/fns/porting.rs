@@ -235,7 +235,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .example("export.snippet(\"<id>\", #{format: \"python\"})")
             .arg("id", "string", "exchange id or handle")
             .returns("map")
-            .opts(&[("format", "string", "curl (default), python or http")])
+            .opts(&[
+                ("format", "string", "curl (default), python or http"),
+                ("version", "string", super::history::VERSION_DOC),
+            ])
+            .enum_values("version", super::history::VERSIONS)
             .enum_values("format", &["curl", "python", "http"]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -245,7 +249,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let text = cx
                     .d
                     .traffic
-                    .export_snippet(&h.id, format)
+                    .export_snippet_at(&h.id, super::history::version_of(&a, &h)?, format)
                     .map_err(proxy_err)?
                     .ok_or_else(|| CallError::not_found(format!("no exchange {}", h.id)))?;
                 if !cx.exec {

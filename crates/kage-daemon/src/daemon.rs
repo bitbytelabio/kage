@@ -1353,7 +1353,7 @@ async fn pump(d: Arc<Daemon>) {
                     if !ev.tag.is_empty() {
                         d.sessions.touch_tag(&ev.tag);
                     }
-                    if to_scan.len() < 5000 && ![kage_proxy::origin::INTRUDER, kage_proxy::origin::AUTHZ, kage_proxy::origin::SEQUENCER, kage_proxy::origin::DNS, kage_proxy::origin::SCANNER].contains(&ev.origin.as_str()) {
+                    if to_scan.len() < 5000 && !ev.dropped.has(kage_query::Sides::REQ) && ![kage_proxy::origin::INTRUDER, kage_proxy::origin::AUTHZ, kage_proxy::origin::SEQUENCER, kage_proxy::origin::DNS, kage_proxy::origin::SCANNER].contains(&ev.origin.as_str()) {
                         to_scan.push(ev.id.clone());
                     }
                     if to_tap.len() < crate::fns::tap::MAX_PENDING && !d.taps.is_empty() {

@@ -7,10 +7,11 @@ use std::sync::{Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use kage_rewrite::TraceLine;
 use tracing::warn;
 
 use super::Traffic;
+use super::text_index::BodyText;
+use super::versions::Changes;
 use super::views::{RequestView, ResponseView};
 use super::write::{RecordMeta, SpooledBody};
 
@@ -28,12 +29,12 @@ pub(crate) struct WriteJob {
     pub ts: i64,
     pub rq: RequestView,
     pub rs: ResponseView,
-    pub lines: Vec<TraceLine>,
+    pub changes: Changes,
     pub meta: RecordMeta,
     /// Decoded request body text for the full-text index, when it was encoded.
-    pub req_index: Option<String>,
+    pub req_text: Option<BodyText>,
     /// Decoded response body text for the full-text index, when it was encoded.
-    pub resp_index: Option<String>,
+    pub resp_text: Option<BodyText>,
     /// The request body teed to disk while it streamed (`rq.body` is then empty).
     pub req_spool: Option<SpooledBody>,
     /// The response body teed to disk while it streamed (`rs.body` is then empty).

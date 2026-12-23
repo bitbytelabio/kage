@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use kage_engine::WsInject;
 use kage_hook::{Filter, FilterInput};
-use kage_proxy::{ReplayHeader, StreamMessage, WsOpenRequest};
+use kage_proxy::{ReplayHeader, StreamMessage, Version, WsOpenRequest};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_view::{Handle, Kind};
 use regex::Regex;
 use serde_json::{Value, json};
 
 use super::expand::{expand_text, oast_probes};
-use super::history::ex_id;
+use super::history::{VERSIONS, ex_id, version_of};
 use super::http::{header_list, spend_async};
 use crate::daemon::{Cx, Daemon};
 use crate::util::proxy_err;
@@ -80,6 +80,7 @@ pub(super) async fn handshake_headers(
         let h = ex_id(a, "from")?;
         parent.clone_from(&h.id);
         let d = Arc::clone(&cx.d);
+        // A handshake is never edited: it has one version.
         let parts = tokio::task::spawn_blocking(move || d.traffic.exchange_parts(&h.id))
             .await
             .map_err(|e| CallError::runtime(e.to_string()))?
@@ -349,6 +350,18 @@ fn msg_json(
         v["event_id"] = json!(m.event_id);
         v["retry"] = json!(m.retry);
     }
+    if m.edited {
+        v["edited"] = json!(true);
+    }
+    if m.dropped {
+        v["dropped"] = json!(true);
+    }
+    if m.masked {
+        v["masked"] = json!(true);
+    }
+    if !m.edited_by.is_empty() {
+        v["edited_by"] = json!(m.edited_by);
+    }
     v
 }
 
@@ -368,6 +381,20 @@ fn mask_pairs(cx: &Cx) -> Option<Vec<(String, String)>> {
     (!cx.s.reveal_always())
         .then(|| cx.d.mask_pairs(&cx.s))
         .filter(|p| !p.is_empty())
+}
+
+/// The option that picks the version of edited messages.
+const VERSION_OPT: (&str, &str, &str) = (
+    "version",
+    "string",
+    "of edited messages: wire (default: to the server as it got them, from the server as it sent them), original (as their sender sent them) or edited (as the other side got them)",
+);
+
+/// The WebSocket `a.id` names and the version of its messages asked for.
+fn exchange_version(a: &Args<'_>) -> Result<(String, Version), CallError> {
+    let h = ex_id(a, "id")?;
+    let version = version_of(a, &h)?;
+    Ok((h.id, version))
 }
 
 fn exchange(a: &Args<'_>) -> Result<String, CallError> {
@@ -499,23 +526,25 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("ws.messages", Effect::Reads)
-            .doc("Recorded messages of a WebSocket (live or closed) in order: seq, ts, dir (c2s = to server, s2c = to client, meta = recording-limit note), type (text, binary, meta; event for a server-sent event stream, with event, event_id and retry), size, data (text, or base64 when base64=true; at most 4 KiB, clipped=true when shorter than the message: ws.message reads one whole), truncated (stored cut at 1 MiB). Vault values masked. type, regex and filter keep only matching messages of each page of rows (meta rows go): a page may hold fewer items than rows. meta {total, messages, next, scanned (rows read), errors (filter runs that failed)}: pass next as offset.")
+            .doc("Recorded messages of a WebSocket (live or closed) in order: seq, ts, dir (c2s = to server, s2c = to client, meta = recording-limit note), type (text, binary, meta; event for a server-sent event stream, with event, event_id and retry), size, data (text, or base64 when base64=true; at most 4 KiB, clipped=true when shorter than the message: ws.message reads one whole), truncated (stored cut at 1 MiB); edited, dropped (not passed on) and edited_by [{kind, id, name}] on a message Intercept, a rule or a hook changed or stopped. Vault values masked. type, regex and filter keep only matching messages of each page of rows (meta rows go): a page may hold fewer items than rows. meta {total, messages, next, scanned (rows read), errors (filter runs that failed)}: pass next as offset.")
             .arg("id", "string", "the WebSocket's exchange id or handle")
             .returns("map")
             .opts(&[
                 ("offset", "int", "rows to skip (default 0)"),
                 ("limit", "int", "rows (default 1000, at most 1000)"),
                 ("dir", "string", "only c2s or s2c (meta rows stay)"),
+                VERSION_OPT,
                 ("type", "string", "text, binary or event (SSE)"),
                 ("regex", "string", "only messages whose content (as UTF-8 text) matches this regex (at most 1024 bytes)"),
                 ("filter", "string", "Rhai over f.ws_text, f.ws_binary, f.ws_from_client, f.url, f.host, f.path"),
             ])
             .enum_values("dir", &["c2s", "s2c"])
-            .enum_values("type", &["text", "binary", "event"]),
+            .enum_values("type", &["text", "binary", "event"])
+            .enum_values("version", VERSIONS),
         |cx: Cx, v| {
             super::blocking(cx, move |cx| {
                 let a = Args::new("ws.messages", &v);
-                let id = exchange(&a)?;
+                let (id, version) = exchange_version(&a)?;
                 let offset = a.i64_or("offset", 0)?.max(0);
                 let limit = a.i64_or("limit", PAGE_MAX)?.clamp(1, PAGE_MAX);
                 let dir = a.str_or("dir", "");
@@ -523,9 +552,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let page = cx
                     .d
                     .traffic
-                    .stream_message_page_by_direction(
+                    .stream_message_page_at(
                         &id,
                         &dir,
+                        version,
                         i32::try_from(offset).unwrap_or(i32::MAX),
                         i32::try_from(limit).unwrap_or(1000),
                     )
@@ -546,7 +576,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     // 1 MiB stored).
                     let clipped = payload_bytes(m).len() < usize::try_from(m.size).unwrap_or(0);
                     let whole = if clipped && (pairs.is_some() || filters.reads_content()) {
-                        cx.d.traffic.stream_message(&id, m.seq).map_err(proxy_err)?
+                        cx.d.traffic.stream_message_at(&id, m.seq, version).map_err(proxy_err)?
                     } else {
                         None
                     };
@@ -602,16 +632,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .doc("One recorded WebSocket message whole (ws.messages clips at 4 KiB): the fields of ws.messages. Vault values masked.")
             .arg("id", "string", "the WebSocket's exchange id or handle")
             .arg("seq", "int", "the message's seq from ws.messages")
+            .opts(&[VERSION_OPT])
+            .enum_values("version", VERSIONS)
             .returns("map"),
         |cx: Cx, v| {
             super::blocking(cx, move |cx| {
                 let a = Args::new("ws.message", &v);
-                let id = exchange(&a)?;
+                let (id, version) = exchange_version(&a)?;
                 let seq = a.i64("seq")?.ok_or_else(|| CallError::usage("seq is required"))?;
                 let m = cx
                     .d
                     .traffic
-                    .stream_message(&id, seq)
+                    .stream_message_at(&id, seq, version)
                     .map_err(proxy_err)?
                     .ok_or_else(|| {
                         CallError::not_found(format!("no message {seq} in {}", Handle::exchange(&id)))

@@ -95,8 +95,8 @@
 //! by name.
 //!
 //! Besides scripts: [`payloads`] builds payload sets and processes them, [`classic`] plans the
-//! classic attacks over marked positions, and [`shape`] changes a recorded request the way an
-//! active-scan probe does.
+//! classic attacks over marked positions, [`rank`] clusters a run's rows and scores the ones
+//! that stand out, and [`shape`] changes a recorded request the way an active-scan probe does.
 
 #![forbid(unsafe_code)]
 
@@ -112,6 +112,7 @@ mod gate;
 mod h2;
 mod log;
 pub mod payloads;
+pub mod rank;
 mod record;
 mod scope;
 mod script;
@@ -129,7 +130,8 @@ pub use scope::{gated_resolve, gated_resolve_for, gated_resolve_udp};
 pub use script::http::{redirect, remove_header, set_header, set_request_line};
 pub use script::insertion::{InsertionPoint, insert_payload, insertion_points};
 pub use script::{
-    CheckRequest, Limits, OnResponse, OpenFile, Redirects, Resolve, RunConfig, RunOutcome,
-    RunPersona, SendSlot, SendSlots, TableSink, UpstreamFor, check, run,
+    CheckRequest, EditRequest, FillRequest, HideSecrets, Limits, OnResponse, OpenFile, Redirects,
+    Resolve, RunConfig, RunOutcome, RunPersona, SendSlot, SendSlots, TableSink, UpstreamFor, check,
+    run,
 };
 pub use tokio_util::sync::CancellationToken;

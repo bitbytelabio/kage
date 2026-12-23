@@ -36,6 +36,26 @@ pub struct Set {
     errors: Option<Arc<ErrorLog>>,
 }
 
+/// What [`Set::apply_ws`] made of a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsRewrite {
+    /// The new message.
+    pub body: Vec<u8>,
+    /// The rules that changed it, in order.
+    pub rules: Vec<WsEditor>,
+}
+
+/// A rule that changed a WebSocket message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsEditor {
+    pub id: i64,
+    pub name: String,
+    /// One of its actions is sensitive: the message may hold a value nothing should store.
+    pub sensitive: bool,
+    /// The values its sensitive actions are configured with, without replacement templates.
+    pub secrets: Vec<String>,
+}
+
 impl Set {
     /// The snapshot of the enabled rules. An enabled rule that fails
     /// validation is left out and reported by [`Set::load_errors`].
@@ -75,12 +95,13 @@ impl Set {
         binary: bool,
         body: &[u8],
         in_scope: Option<bool>,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<WsRewrite> {
         if self.ws.is_empty() || binary || body.len() > MAX_BODY_SIZE {
             return None;
         }
         let no_resp = Response::default();
         let mut buf: Option<Vec<u8>> = None;
+        let mut rules = Vec::new();
         for r in &self.ws {
             if !r.scope_matches(in_scope)
                 || r.direction.is_some_and(|d| d != from_client)
@@ -111,9 +132,16 @@ impl Set {
             }
             if !failed && next.is_some() {
                 buf = next;
+                rules.push(WsEditor {
+                    id: r.id,
+                    name: trace::snapshot_name(&r.snapshot),
+                    sensitive: r.actions.iter().any(|a| a.sensitive),
+                    secrets: r.actions.iter().filter_map(|a| a.secret()).collect(),
+                });
             }
         }
         buf.filter(|b| b.as_slice() != body)
+            .map(|body| WsRewrite { body, rules })
     }
 
     /// The number of rules the snapshot runs in a phase.

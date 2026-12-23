@@ -395,11 +395,27 @@ async fn handle_socks5_conn(
         return;
     }
 
-    if cmd == SOCKS5_CMD_UDP_ASSOCIATE {
-        let mut connect_headers = Headers::new();
-        if let Some(auth) = proxy_authorization {
-            connect_headers.set("Proxy-Authorization", auth);
-        }
+    let mut connect_headers = Headers::new();
+    if let Some(auth) = proxy_authorization {
+        connect_headers.set("Proxy-Authorization", auth);
+    }
+    let udp = cmd == SOCKS5_CMD_UDP_ASSOCIATE;
+    let target_addr = join_host_port(&host, &port.to_string());
+    let url = if udp {
+        format!("udp://{target_addr}")
+    } else {
+        target_addr.clone()
+    };
+    let guarded = srv
+        .t
+        .upgrade()
+        .map(|t| t.tunnel_guarded(url, &connect_headers));
+    if let Some(Err(why)) = guarded {
+        debug!(%remote, target = %target_addr, %why, "[traffic/socks5] refused by the guard");
+        let _ = write_socks5_reply(&mut client, SOCKS5_REP_NOT_ALLOWED, None).await;
+        return;
+    }
+    if udp {
         handle_udp_associate(srv, client, remote, atyp, host, port, connect_headers).await;
         return;
     }
@@ -409,7 +425,6 @@ async fn handle_socks5_conn(
         return;
     };
 
-    let target_addr = join_host_port(&host, &port.to_string());
     let upstream = match dial_socks5_target(&srv, &target_addr).await {
         Ok(c) => c,
         Err(rep) => {
@@ -426,10 +441,6 @@ async fn handle_socks5_conn(
     }
 
     let started_at = SystemTime::now();
-    let mut connect_headers = Headers::new();
-    if let Some(auth) = proxy_authorization {
-        connect_headers.set("Proxy-Authorization", auth);
-    }
     let relay = Relay {
         max_bytes: srv.cfg.max_bytes_per_dir,
         idle: srv.cfg.idle_timeout,
@@ -467,6 +478,7 @@ async fn handle_socks5_conn(
     let tunnel = Tunnel {
         client,
         remote,
+        traffic: srv.t.clone(),
         authority: target_addr,
         connect_headers,
         upstream,
@@ -795,6 +807,7 @@ pub(crate) fn mitm_proxy(t: &Weak<Traffic>, mitm: bool) -> Option<Arc<kage_engin
 pub(crate) struct Tunnel<C> {
     pub(crate) client: C,
     pub(crate) remote: SocketAddr,
+    pub(crate) traffic: Weak<Traffic>,
     /// `host:port` the client asked for (SOCKS5) or was headed to (transparent, WireGuard).
     pub(crate) authority: String,
     /// Headers the MITM proxy's addons see on the tunnel's CONNECT (SOCKS5 credentials, the
@@ -807,8 +820,9 @@ pub(crate) struct Tunnel<C> {
 
 /// Serves `tunnel` through `proxy` when given; relays what the proxy hands back (or
 /// everything, without one) and returns its client→server and server→client captures. `None`
-/// when the proxy served it as HTTP(S): the exchanges are recorded. A served tunnel ends once
-/// no byte moved for the relay's idle timeout.
+/// when the proxy served it as HTTP(S), whose exchanges are recorded, or when the request guard
+/// refused the tunnel or bytes nobody could read in it. A served tunnel ends once no byte moved
+/// for the relay's idle timeout.
 pub(crate) async fn tunnel_or_relay<C>(
     proxy: Option<Arc<kage_engine::Proxy>>,
     tunnel: Tunnel<C>,
@@ -817,7 +831,20 @@ pub(crate) async fn tunnel_or_relay<C>(
 where
     C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    let asked = tunnel.traffic.upgrade().map_or(Ok(false), |t| {
+        t.tunnel_guarded(tunnel.authority.clone(), &tunnel.connect_headers)
+    });
+    let must_inspect = match asked {
+        Ok(must) => must,
+        Err(why) => {
+            debug!(remote = %tunnel.remote, target = %tunnel.authority, %why, "[traffic] tunnel refused by the guard");
+            return None;
+        }
+    };
     let Some(proxy) = proxy else {
+        if must_inspect {
+            return None;
+        }
         return Some(relay_pair(tunnel.client, tunnel.upstream, relay).await);
     };
     let upstream: kage_engine::BoxUpstreamIo = Box::new(ConnIo(tunnel.upstream));
@@ -837,6 +864,7 @@ where
     };
     match served {
         TunnelOutcome::Handled => None,
+        TunnelOutcome::Opaque { .. } if must_inspect => None,
         TunnelOutcome::Opaque { client, upstream } => {
             Some(relay_pair(client, upstream, relay).await)
         }

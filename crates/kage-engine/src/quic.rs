@@ -713,7 +713,7 @@ pub(crate) async fn tcp_upstream(
         key,
         dial,
     };
-    pooled.idle.put(pooled.key.clone(), sender);
+    pooled.idle.put(pooled.key.clone(), (sender, None));
     Ok(UpstreamTransport::PooledH1(Arc::new(pooled)))
 }
 

@@ -472,6 +472,7 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     let tunnel = Tunnel {
         client,
         remote,
+        traffic: srv.t.clone(),
         authority: target_addr.clone(),
         connect_headers: Headers::new(),
         upstream,

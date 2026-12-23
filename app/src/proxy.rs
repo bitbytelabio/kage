@@ -44,7 +44,7 @@ use super::{
     shared::{self, Debounce, Handoff, Items, ToolEvent},
     traffic::Traffic,
     websocket::{self, WsHandoff, WsMsg, WsPage},
-    widgets, ws_transcript,
+    widgets,
 };
 
 const TABS: [&str; 4] = [
@@ -732,7 +732,7 @@ pub(super) struct ProxyView {
     /// 0 Message, 1 Handshake.
     ws_pane: usize,
     ws_msgs_task: Option<Task<()>>,
-    ws_msg_task: Option<Task<()>>,
+    ws_copy_task: Option<Task<()>>,
     ws_msgs_debounce: Debounce,
     /// Throttles reloading while the search text is typed.
     ws_search_debounce: Debounce,
@@ -935,15 +935,7 @@ impl ProxyView {
         let more_view = view.clone();
         let ws_more_flag: Rc<std::cell::Cell<bool>> = Rc::default();
         let ws_msg_table = grid::state(
-            Grid::new(&[
-                ("#", 56.),
-                ("Direction", 110.),
-                ("Type", 70.),
-                ("Length", 80.),
-                ("Time", 80.),
-                ("Message", 600.),
-            ])
-            .menu(Rc::new(move |key, menu, _, cx| {
+            Grid::new(&websocket::COLS).menu(Rc::new(move |key, menu, _, cx| {
                 let Some(view) = msg_view.upgrade() else {
                     return menu;
                 };
@@ -954,7 +946,7 @@ impl ProxyView {
                 let socket = view.ws_sockets.iter().find(|s| s.id() == id);
                 let url = socket.map(|s| s.url.clone()).unwrap_or_default();
                 let can_ws_handoff = msg_allows_ws_handoff(socket.map(|s| s.kind.as_str()), m);
-                let data = m.data.clone();
+                let (copy_view, copy) = (msg_view.clone(), (id.clone(), m.clone()));
                 let mut menu = menu;
                 if can_ws_handoff {
                     let handoff = WsHandoff {
@@ -975,13 +967,9 @@ impl ProxyView {
                         .item(send(Tool::Intruder, "Send to Intruder"));
                 }
                 menu.item(
-                    PopupMenuItem::new(if m.clipped {
-                        "Copy message preview"
-                    } else {
-                        "Copy message"
-                    })
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(data.clone()))
+                    PopupMenuItem::new("Copy message").on_click(move |_, window, cx| {
+                        let (id, m) = copy.clone();
+                        let _ = copy_view.update(cx, |v, cx| v.copy_message(id, m, window, cx));
                     }),
                 )
             })),
@@ -1279,7 +1267,7 @@ impl ProxyView {
             ws_msg_view,
             ws_pane: 1,
             ws_msgs_task: None,
-            ws_msg_task: None,
+            ws_copy_task: None,
             ws_msgs_debounce: Debounce::default(),
             ws_search_debounce: Debounce::default(),
             ws_error: None,
@@ -2444,6 +2432,7 @@ impl ProxyView {
         widgets::split_button(
             "intercept-drop",
             widgets::button("intercept-drop-run", current.label(), cx)
+                .tooltip("Not passed on; history keeps it, marked as dropped")
                 .disabled(busy || !self.can_drop())
                 .on_click(cx.listener(|view, _, window, cx| view.drop_held(window, cx))),
             false,
@@ -3225,7 +3214,6 @@ impl ProxyView {
         self.ws_more_flag.set(false);
         self.ws_msg_selected = None;
         self.ws_msgs_task = None;
-        self.ws_msg_task = None;
         self.ws_msgs_debounce.cancel();
         self.ws_error = None;
         self.ws_msg_view
@@ -3347,43 +3335,41 @@ impl ProxyView {
         cx.notify();
     }
 
-    /// Shows message `key` of `ws_msgs`; a clipped one is read whole.
+    /// Shows message `key` of `ws_msgs`.
     fn select_message(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(m), Some(id)) = (self.ws_msgs.get(key).cloned(), self.ws_selected.clone()) else {
+        let (Some(m), Some(id)) = (self.ws_msgs.get(key), self.ws_selected.as_deref()) else {
             return;
         };
         if self.ws_msg_selected == Some(m.seq) {
             return;
         }
-        let (seq, clipped) = (m.seq, m.clipped);
-        self.ws_msg_selected = Some(seq);
+        self.ws_msg_selected = Some(m.seq);
         self.ws_pane = 0;
-        ws_transcript::show(&self.ws_msg_view, &m, window, cx);
-        self.ws_msg_task = clipped.then(|| {
-            shared::request(
-                window,
-                cx,
-                false,
-                "ws.message",
-                json!({"id": id, "seq": seq}),
-                move |view: &mut Self, result: Result<WsMsg, String>, window, cx| {
-                    if view.ws_msg_selected != Some(seq) {
-                        return;
-                    }
-                    view.ws_msg_task = None;
-                    match result {
-                        Ok(full) => {
-                            ws_transcript::show(&view.ws_msg_view, &full, window, cx);
-                            if let Some(m) = view.ws_msgs.get_mut(key).filter(|m| m.seq == seq) {
-                                *m = full;
-                            }
-                        }
-                        Err(e) => view.ws_error = Some(e),
-                    }
-                },
-            )
-        });
+        self.ws_msg_view
+            .update(cx, |v, cx| v.show_frame(id, m, window, cx));
         cx.notify();
+    }
+
+    /// Copies message `m` of socket `id`, read whole when the row holds only its start.
+    fn copy_message(&mut self, id: String, m: WsMsg, window: &mut Window, cx: &mut Context<Self>) {
+        if !m.clipped {
+            cx.write_to_clipboard(ClipboardItem::new_string(m.data));
+            return;
+        }
+        self.ws_copy_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "ws.message",
+            json!({"id": id, "seq": m.seq}),
+            |view: &mut Self, result: Result<WsMsg, String>, _, cx| {
+                view.ws_copy_task = None;
+                match result {
+                    Ok(m) => cx.write_to_clipboard(ClipboardItem::new_string(m.data)),
+                    Err(e) => view.ws_error = Some(format!("Cannot copy the message: {e}")),
+                }
+            },
+        ));
     }
 
     /// The recording-limit note of the selected socket's `meta` rows.
@@ -3583,15 +3569,8 @@ impl ProxyView {
                     ))
                     .when(truncated, |el| {
                         el.child(
-                            div()
+                            widgets::badge("Truncated", t.warning)
                                 .id("ws-truncated")
-                                .flex_none()
-                                .px_2()
-                                .rounded_full()
-                                .text_xs()
-                                .text_color(t.warning)
-                                .bg(t.warning.alpha(0.15))
-                                .child("Truncated")
                                 .tooltip(|window, cx| {
                                     Tooltip::new(
                                         "kaged stored only the first 1 MiB of this message",
@@ -3601,16 +3580,7 @@ impl ProxyView {
                         )
                     })
                     .when_some(self.ws_meta_note(), |el, note| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .px_2()
-                                .rounded_full()
-                                .text_xs()
-                                .text_color(t.warning)
-                                .bg(t.warning.alpha(0.15))
-                                .child(note),
-                        )
+                        el.child(widgets::badge(note, t.warning))
                     })
                     .child(div().flex_1())
                     .when_some(close_id, |el, id| {

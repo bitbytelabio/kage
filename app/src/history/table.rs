@@ -18,6 +18,7 @@ use gpui::{
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         resizable_panel,
         table::{Column, ColumnSort, TableDelegate, TableEvent, TableState},
+        tooltip::Tooltip,
         v_flex, v_resizable,
     },
     prelude::*,
@@ -36,7 +37,7 @@ use super::super::{
     preferences::{Tool, ViewPrefs},
     shared::{self, Handoff, ToolEvent},
     traffic::{self, Removal, Traffic},
-    widgets,
+    versions, widgets,
 };
 use super::filter::Filter;
 use serde::Deserialize;
@@ -144,7 +145,7 @@ impl Col {
             Col::Protocol => 80.,
             Col::Tls => 48.,
             Col::Ip => 130.,
-            Col::Edited => 52.,
+            Col::Edited => 120.,
             Col::Length => 80.,
             Col::Mime => 140.,
             Col::Ext => 80.,
@@ -186,7 +187,7 @@ impl Col {
             }
             .to_owned(),
             Col::Ip => row.ip.clone(),
-            Col::Edited => if row.rw { "✎" } else { "" }.to_owned(),
+            Col::Edited => versions::mark(row.edited, row.dropped),
             Col::Length => row.len.to_string(),
             Col::Mime => row
                 .ct
@@ -213,7 +214,6 @@ impl Col {
             Col::Length => Key::Int(row.len),
             Col::Time => Key::Int(row.t),
             Col::Params => Key::Int(traffic::has_params(row).into()),
-            Col::Edited => Key::Int(row.rw.into()),
             _ => Key::Text(self.text(row)),
         }
     }
@@ -932,18 +932,31 @@ impl TableDelegate for HistoryTable {
         let tone = match (col, row.map(|r| r.s)) {
             (Col::Status, Some(s)) if s >= 500 => Some(t.danger),
             (Col::Status, Some(s)) if s >= 400 => Some(t.warning),
+            (Col::Edited, _) if row.is_some_and(|r| !r.dropped.is_empty()) => Some(t.danger),
             _ => None,
         };
+        let words = row
+            .filter(|_| col == Col::Edited)
+            .map(|r| versions::mark_words(r.edited, r.dropped, r.original_only))
+            .filter(|w| !w.is_empty());
         div()
+            .id(("cell", col_ix))
             .w_full()
             .truncate()
             .when_some(tone, |d, c| d.text_color(c))
             .child(text)
+            .when_some(words, |d, w| {
+                d.tooltip(move |window, cx| Tooltip::new(w.clone()).build(window, cx))
+            })
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<SharedString> {
         let row = self.src(cx).get(*self.rows.get(row_ix)?)?;
-        Some(self.cols[col_ix].text(row).into())
+        let label = match self.cols[col_ix] {
+            Col::Edited => versions::mark_words(row.edited, row.dropped, row.original_only),
+            col => col.text(row),
+        };
+        Some(label.into())
     }
 
     fn context_menu(
@@ -1179,7 +1192,7 @@ fn server_ls_args(s: &ServerSearch) -> Value {
     args
 }
 
-/// One `rewrite.trace` line.
+/// One `rewrite.trace` line: what a rule, a hook or Intercept did.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 struct TraceRow {
@@ -1193,6 +1206,20 @@ struct TraceRow {
     outcome: String,
     reason: String,
     after: String,
+    /// The name the rule or hook had then.
+    name: String,
+}
+
+impl TraceRow {
+    /// The Rule cell: `rule 3 name`, `hook 2 name`; empty for Intercept.
+    fn rule(&self) -> String {
+        let (kind, id) = match (self.hook_id, self.rule_id) {
+            (0, 0) => return self.name.clone(),
+            (0, rule) => ("rule", rule),
+            (hook, _) => ("hook", hook),
+        };
+        format!("{kind} {id} {}", self.name).trim_end().to_owned()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1334,7 +1361,7 @@ pub(in crate::desktop) struct HistoryPane {
     /// it, a note changed elsewhere replaces it.
     note_shown: String,
     note_task: Option<Task<()>>,
-    /// The selected exchange's rewrite trace (rows edited by a rule or hook).
+    /// The selected exchange's rewrite trace (edited or dropped rows).
     trace: Option<Vec<TraceRow>>,
     trace_open: bool,
     trace_task: Option<Task<()>>,
@@ -2298,24 +2325,24 @@ impl HistoryPane {
             return;
         }
         let Row {
-            id, url, note, rw, ..
+            id,
+            note,
+            edited,
+            dropped,
+            ..
         } = row;
         self.selected = Some(id.clone());
         fill(&self.note, note.clone(), window, cx);
         self.note_shown = note;
         self.trace = None;
         self.trace_task = None;
-        if rw {
+        if !(edited.is_empty() && dropped.is_empty()) {
             self.load_trace(id.clone(), window, cx);
         }
-        self.request.update(cx, |v, cx| {
-            v.load(Some(id.clone()), window, cx);
-            v.set_url(Some(url.clone()));
-        });
-        self.response.update(cx, |v, cx| {
-            v.load(Some(id), window, cx);
-            v.set_url(Some(url));
-        });
+        self.request
+            .update(cx, |v, cx| v.load(Some(id.clone()), window, cx));
+        self.response
+            .update(cx, |v, cx| v.load(Some(id), window, cx));
         cx.notify();
     }
 
@@ -2339,19 +2366,12 @@ impl HistoryPane {
                             .iter()
                             .enumerate()
                             .map(|(i, l)| {
-                                let rule = if l.hook_id != 0 {
-                                    format!("hook {}", l.hook_id)
-                                } else if l.rule_id != 0 {
-                                    format!("rule {}", l.rule_id)
-                                } else {
-                                    String::new()
-                                };
                                 GridRow::new(
                                     i,
                                     [
                                         l.phase.clone(),
                                         l.source_kind.clone(),
-                                        rule,
+                                        l.rule(),
                                         l.action.clone(),
                                         l.field.clone(),
                                         l.outcome.clone(),
@@ -3011,8 +3031,8 @@ impl HistoryPane {
             })
     }
 
-    /// "Rewrite trace (n)" over the selected exchange's rule and hook lines, collapsed by
-    /// default; `None` unless a rule or hook edited it.
+    /// "Rewrite trace (n)" over what rules, hooks and Intercept did to the selected exchange,
+    /// collapsed by default; `None` unless it was edited or dropped.
     fn trace_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
         let n = self.trace.as_ref()?.len();
         let open = self.trace_open;

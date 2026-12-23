@@ -12,13 +12,23 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use jiff::{SignedDuration, Timestamp};
-use kage_engine::{Breakpoint, BreakpointFuture, Flow, Headers, Verdict, WsFrame};
+use kage_engine::{Breakpoint, BreakpointFuture, Flow, Headers, MessageEditor, Verdict, WsFrame};
 use kage_hook::{Filter, FilterInput};
+use kage_query::Sides;
+use kage_rewrite::{
+    ACTION_DROP, ACTION_EDIT, OUTCOME_APPLIED, PHASE_REQUEST, PHASE_RESPONSE,
+    SOURCE_KIND_INTERCEPT, TraceLine,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::encoding::decode_body_exact;
+use crate::rewrite::cover::{Cover, cover, cover_message};
+use crate::rewrite::edits::{self, FlowEdits};
+use crate::rewrite::flow::WsChange;
+use crate::rewrite::secrets::Secrets;
+use crate::store::RequestView;
 
 /// Source tags by client connection id, filled by `Sink` from `Proxy-Authorization`.
 pub(crate) type TagMap = Arc<Mutex<HashMap<[u8; 16], String>>>;
@@ -70,7 +80,8 @@ pub enum InterceptPhase {
     Ws,
 }
 
-/// A held request or response as shown to the operator.
+/// A held request or response as shown to the operator: [`MASK`](crate::MASK) stands for what a
+/// sensitive rule wrote.
 #[derive(Debug, Clone, Serialize)]
 pub struct InterceptItem {
     pub id: u64,
@@ -100,7 +111,8 @@ pub struct InterceptItem {
     pub encoding: String,
 }
 
-/// Operator changes applied when forwarding; `None` fields stay unchanged. `method` and `url`
+/// Operator changes applied when forwarding; `None` fields stay unchanged, and so does what a
+/// placeholder left in a field stands for. `method` and `url`
 /// apply to requests, `status` to responses; a WebSocket message takes `body` only.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct InterceptEdit {
@@ -170,6 +182,11 @@ pub enum InterceptError {
     WsEdit,
     #[error("only a held request can have its response held")]
     NotRequest,
+    /// A placeholder of a sensitive rule's value cannot be replaced; the message stays held.
+    #[error(
+        "<sensitive> in {0} stands for a value that cannot be told there. Nothing was sent, the message is still held: type the value itself, or leave the field as it was shown"
+    )]
+    Placeholder(String),
 }
 
 /// A validated [`InterceptEdit`].
@@ -441,6 +458,8 @@ struct Held {
     /// Held on request ([`Intercept::forward_and_hold_response`]), not by the config: a config
     /// change does not release it.
     forced: bool,
+    /// What sensitive rules wrote to it, which `item` does not show.
+    cover: Option<Cover>,
 }
 
 struct State {
@@ -536,6 +555,8 @@ pub struct Intercept {
     on_hold: Mutex<Option<HoldHook>>,
     /// Further narrows what selected sources hold and for how long.
     filter: Mutex<Option<HoldFilter>>,
+    /// What sensitive rules wrote to the messages of open WebSockets.
+    ws_secrets: Mutex<HashMap<[u8; 16], Secrets>>,
     /// Annotations set on held flows, until their exchange is recorded (or dropped).
     notes: Mutex<HashMap<[u8; 16], (Annotation, std::time::Instant)>>,
 }
@@ -710,7 +731,22 @@ impl Intercept {
             on_hold: Mutex::new(None),
             filter: Mutex::new(None),
             notes: Mutex::new(HashMap::new()),
+            ws_secrets: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Notes what a sensitive rule wrote to a message (`before` it did) of the WebSocket `flow`.
+    pub(crate) fn learn_ws(&self, flow: [u8; 16], change: &WsChange, before: &[u8]) {
+        let configured = change.by.iter().flat_map(|b| b.secrets.iter().cloned());
+        let configured: Vec<String> = configured.collect();
+        let mut all = self.ws_secrets.lock().unwrap_or_else(|e| e.into_inner());
+        let secrets = all.entry(flow).or_default();
+        secrets.learn_message(&change.body, before, &configured);
+    }
+
+    pub(crate) fn forget_ws(&self, flow: &[u8; 16]) {
+        let mut all = self.ws_secrets.lock().unwrap_or_else(|e| e.into_inner());
+        all.remove(flow);
     }
 
     fn notes(&self) -> MutexGuard<'_, HashMap<[u8; 16], (Annotation, std::time::Instant)>> {
@@ -854,7 +890,7 @@ impl Intercept {
     /// Forwards held item `id`, applying `edit` when given. An invalid edit leaves the item
     /// held.
     pub fn forward(&self, id: u64, edit: Option<InterceptEdit>) -> Result<(), InterceptError> {
-        let edit = edit.map(Edit::parse).transpose()?;
+        let edit = self.uncovered(id, edit)?.map(Edit::parse).transpose()?;
         if let Some(e) = &edit
             && !e.is_body_only()
             && self
@@ -868,7 +904,23 @@ impl Intercept {
         self.release(id, Decision::Forward(edit))
     }
 
-    /// Drops held item `id`: its client gets an empty `502`.
+    /// `edit` with what sensitive rules wrote to item `id` where its placeholders still stand.
+    fn uncovered(
+        &self,
+        id: u64,
+        mut edit: Option<InterceptEdit>,
+    ) -> Result<Option<InterceptEdit>, InterceptError> {
+        let st = self.lock();
+        if let (Some(edit), Some(h)) = (&mut edit, st.held.get(&id))
+            && let Some(cover) = &h.cover
+        {
+            cover.uncover(edit).map_err(InterceptError::Placeholder)?;
+        }
+        Ok(edit)
+    }
+
+    /// Drops held item `id`: its client gets an empty `502`, and the exchange is recorded as
+    /// dropped (a dropped WebSocket message goes nowhere and is recorded as such).
     pub fn drop_item(&self, id: u64) -> Result<(), InterceptError> {
         self.release(id, Decision::Drop)
     }
@@ -882,7 +934,7 @@ impl Intercept {
         edit: Option<InterceptEdit>,
         hold: Hold,
     ) -> Result<(), InterceptError> {
-        let edit = edit.map(Edit::parse).transpose()?;
+        let edit = self.uncovered(id, edit)?.map(Edit::parse).transpose()?;
         let h = {
             let mut st = self.lock();
             let h = st.held.get(&id).ok_or(InterceptError::NotFound)?;
@@ -915,11 +967,7 @@ impl Intercept {
         let held = std::mem::take(&mut self.lock().held);
         let n = held.len();
         for h in held.into_values() {
-            let decision = d();
-            if matches!(decision, Decision::Drop) {
-                self.notes().remove(&h.flow);
-            }
-            let _ = h.tx.send(decision);
+            let _ = h.tx.send(d());
         }
         n
     }
@@ -955,16 +1003,12 @@ impl Intercept {
             .held
             .remove(&id)
             .ok_or(InterceptError::NotFound)?;
-        // A dropped flow is not recorded: its annotation goes with it.
-        if matches!(d, Decision::Drop) {
-            self.notes().remove(&h.flow);
-        }
         // The client may be gone; its flow then needs no decision.
         let _ = h.tx.send(d);
         Ok(())
     }
 
-    fn tag_of(&self, flow: &Flow) -> String {
+    pub(crate) fn tag_of(&self, flow: &Flow) -> String {
         self.tags
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1037,6 +1081,7 @@ impl Intercept {
         flow: [u8; 16],
         forced: bool,
         item: Arc<InterceptItem>,
+        cover: Option<Cover>,
     ) -> Park {
         let (tx, rx) = oneshot::channel();
         let id = item.id;
@@ -1058,6 +1103,7 @@ impl Intercept {
                 owners,
                 flow,
                 forced,
+                cover,
             },
         );
         drop(st);
@@ -1083,15 +1129,16 @@ impl Intercept {
         mut forced: bool,
         mut epoch: u64,
         mut hold: Option<Hold>,
-        mut build: impl FnMut(u64, u64) -> InterceptItem,
+        mut build: impl FnMut(u64, u64) -> (InterceptItem, Option<Cover>),
         mut refilter: impl FnMut(Option<&BTreeSet<String>>) -> (bool, Option<Hold>),
     ) -> Option<(u64, oneshot::Receiver<Decision>, u64)> {
         for _ in 0..MAX_REFILTER {
             let h = hold?;
             let timeout_secs = h.timeout_secs.min(MAX_TIMEOUT_SECS);
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let item = Arc::new(build(id, timeout_secs));
-            match self.park(tag, phase, epoch, h.owners, flow, forced, item) {
+            let (item, cover) = blocking(|| build(id, timeout_secs));
+            let item = Arc::new(item);
+            match self.park(tag, phase, epoch, h.owners, flow, forced, item, cover) {
                 Park::Held(id, rx) => return Some((id, rx, timeout_secs)),
                 Park::Unselected => return None,
                 Park::Stale(e, disowned) => {
@@ -1174,7 +1221,9 @@ impl Intercept {
                             .retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
                         item.encoding.clone_from(&encoding_text);
                     }
-                    item
+                    let edits = flow_ref.ext.get::<FlowEdits>();
+                    let cover = edits.and_then(|e| cover(&mut item, e));
+                    (item, cover)
                 },
                 |disowned| {
                     if let Some(fh) = &mut forced_hold
@@ -1218,6 +1267,7 @@ impl Intercept {
             restore_encoding(flow, phase, encoded);
             return Verdict::Forward;
         };
+        let received = Received::of(flow, phase);
         if was_decoded && let Some(h) = phase_headers(flow, phase) {
             h.del("Content-Encoding");
         }
@@ -1227,10 +1277,21 @@ impl Intercept {
                 Verdict::Forward
             }
             Some(Decision::Forward(Some(edit))) => {
+                let body = match &encoded {
+                    Some(e) => e.body.clone(),
+                    None => phase_body(flow, phase).unwrap_or_default().to_vec(),
+                };
                 forward_edit(flow, phase, edit, encoded);
+                received.log_edit(flow, body);
                 Verdict::Forward
             }
-            Some(Decision::Drop) => Verdict::Drop,
+            Some(Decision::Drop) => {
+                restore_encoding(flow, phase, encoded);
+                let e = FlowEdits::of(flow);
+                e.dropped = received.side;
+                e.lines.push(hand_line(received.side, ACTION_DROP, ""));
+                Verdict::Drop
+            }
         }
     }
 
@@ -1264,7 +1325,11 @@ impl Intercept {
                     item.direction = if frame_ref.from_client { "c2s" } else { "s2c" }.to_owned();
                     item.binary = frame_ref.binary;
                     (item.body, item.body_base64) = body_text(&frame_ref.content);
-                    item
+                    let all = self.ws_secrets.lock().unwrap_or_else(|e| e.into_inner());
+                    let secrets = all.get(&flow.id).cloned();
+                    drop(all);
+                    let cover = secrets.and_then(|s| cover_message(&mut item, &s));
+                    (item, cover)
                 },
                 |_| (false, filter(frame_ref)),
             )
@@ -1275,13 +1340,130 @@ impl Intercept {
         match self.decision(id, rx, timeout_secs).await {
             None | Some(Decision::Forward(None)) => Verdict::Forward,
             Some(Decision::Forward(Some(edit))) => {
-                if let Some(b) = edit.body {
-                    frame.content = b;
+                if let Some(b) = edit.body.filter(|b| *b != frame.content) {
+                    frame.original = Some(std::mem::replace(&mut frame.content, b));
+                    frame.edited_by.push(by_hand());
                 }
                 Verdict::Forward
             }
-            Some(Decision::Drop) => Verdict::Drop,
+            Some(Decision::Drop) => {
+                frame.edited_by.push(by_hand());
+                Verdict::Drop
+            }
         }
+    }
+}
+
+/// Who edits and drops messages held in Intercept.
+fn by_hand() -> MessageEditor {
+    MessageEditor {
+        kind: SOURCE_KIND_INTERCEPT,
+        id: 0,
+        name: String::new(),
+        sensitive: false,
+        secrets: Vec::new(),
+    }
+}
+
+/// The trace line of an edit (of `field`) or a drop by hand. It names what changed, not the
+/// new value: that is in the recorded message, where credentials are redacted.
+fn hand_line(side: Sides, action: &str, field: &str) -> TraceLine {
+    TraceLine {
+        phase: if side == Sides::RESP {
+            PHASE_RESPONSE
+        } else {
+            PHASE_REQUEST
+        }
+        .to_owned(),
+        source_kind: SOURCE_KIND_INTERCEPT.to_owned(),
+        action: action.to_owned(),
+        field: field.to_owned(),
+        outcome: OUTCOME_APPLIED.to_owned(),
+        ..TraceLine::default()
+    }
+}
+
+/// A held request or response as it came in, to tell what the operator changed.
+struct Received {
+    side: Sides,
+    request: RequestView,
+    status: u16,
+    header: Headers,
+}
+
+impl Received {
+    fn of(flow: &Flow, phase: InterceptPhase) -> Self {
+        match (phase, &flow.response) {
+            (InterceptPhase::Response, Some(r)) => Self {
+                side: Sides::RESP,
+                request: RequestView::default(),
+                status: r.status_code,
+                header: r.header.clone(),
+            },
+            _ => Self {
+                side: Sides::REQ,
+                request: RequestView::as_it_stands(&flow.request),
+                status: 0,
+                header: flow.request.header.clone(),
+            },
+        }
+    }
+
+    /// Logs the edit that made this (with body `body`) what `flow` now holds.
+    fn log_edit(self, flow: &mut Flow, body: Vec<u8>) {
+        let mut fields: Vec<String> = Vec::new();
+        let (header, new_body) = if self.side == Sides::REQ {
+            let r = &flow.request;
+            if r.method != self.request.method {
+                fields.push("method".to_owned());
+            }
+            if Some(&r.url) != self.request.url.as_ref() {
+                fields.push("url".to_owned());
+            }
+            (&r.header, r.body.as_slice())
+        } else {
+            let Some(r) = &flow.response else { return };
+            if r.status_code != self.status {
+                fields.push("status".to_owned());
+            }
+            (&r.header, r.body.as_deref().unwrap_or_default())
+        };
+        let names: BTreeSet<&String> = header.0.keys().chain(self.header.0.keys()).collect();
+        for k in names {
+            if header.0.get(k) != self.header.0.get(k) {
+                fields.push(format!("header:{k}"));
+            }
+        }
+        if new_body != body {
+            fields.push("body".to_owned());
+        }
+        let changed = if self.side == Sides::REQ {
+            edits::request_changed(flow, self.request, body)
+        } else {
+            let replaced = fields.last().is_some_and(|f| f == "body");
+            if !fields.is_empty() {
+                edits::response_changed(flow, replaced.then_some(body));
+            }
+            !fields.is_empty()
+        };
+        if !changed {
+            return;
+        }
+        if fields.is_empty() {
+            // Only the order of the headers.
+            fields.push("headers".to_owned());
+        }
+        let lines = &mut FlowEdits::of(flow).lines;
+        lines.extend(fields.iter().map(|f| hand_line(self.side, ACTION_EDIT, f)));
+    }
+}
+
+/// The body of the message `phase` holds.
+fn phase_body(flow: &Flow, phase: InterceptPhase) -> Option<&[u8]> {
+    match phase {
+        InterceptPhase::Request => Some(&flow.request.body),
+        InterceptPhase::Response => flow.response.as_ref()?.body.as_deref(),
+        InterceptPhase::Ws => None,
     }
 }
 
@@ -1463,7 +1645,7 @@ fn new_item(
 }
 
 /// A body as text: UTF-8 as is, else base64 (`true`).
-fn body_text(body: &[u8]) -> (String, bool) {
+pub(crate) fn body_text(body: &[u8]) -> (String, bool) {
     match std::str::from_utf8(body) {
         Ok(s) => (s.to_owned(), false),
         Err(_) => (STANDARD.encode(body), true),
@@ -1643,6 +1825,7 @@ mod tests {
             from_client,
             binary: false,
             content: b"x".to_vec(),
+            ..WsFrame::default()
         };
         let (down, up) = (frame(false), frame(true));
         assert!(s2c.matches(&ctx(InterceptPhase::Ws, Some(&down)), url));

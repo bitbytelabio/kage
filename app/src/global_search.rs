@@ -15,6 +15,7 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_query::Sides;
 use kage_scope::{HostVerdict, ScopeFile, ScopeRules};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -25,7 +26,7 @@ use super::{
     live::{Issue, ScopeInfo},
     preferences::Tool,
     shared::{self, Debounce, Handoff, ToolEvent},
-    widgets,
+    versions, widgets,
 };
 
 const SIDES: [&str; 3] = ["Any", "Request", "Response"];
@@ -44,6 +45,8 @@ struct Hit {
     s: i64,
     snip: String,
     note: String,
+    edited: Sides,
+    dropped: Sides,
 }
 
 #[derive(Deserialize)]
@@ -432,14 +435,15 @@ impl GlobalSearch {
                     .flex_1()
                     .min_w_0()
                     .child(div().truncate().child(format!(
-                        "{} {} {}",
+                        "{} {} {} {}",
                         hit.m,
                         hit.url,
                         if hit.s > 0 {
                             hit.s.to_string()
                         } else {
                             String::new()
-                        }
+                        },
+                        versions::mark(hit.edited, hit.dropped)
                     )))
                     .when(!detail.is_empty(), |el| {
                         el.child(div().truncate().text_color(muted).child(detail))

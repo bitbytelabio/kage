@@ -267,16 +267,28 @@ impl Proxy {
         if let Ok(local) = listener.local_addr() {
             *self.bound_addr.write().unwrap_or_else(|e| e.into_inner()) = Some(local);
         }
+        self.accept(listener, None).await;
+        Ok(())
+    }
 
+    /// Serves `listener` as another port of this proxy, whose clients all are `source`
+    /// ([`ClientConn::source`]). It is for clients that cannot name themselves: a browser sends
+    /// `Proxy-Authorization` only after a `407`, an app on a phone never. Ends with the proxy or
+    /// when the future is dropped; connections already open go on.
+    pub async fn serve_tagged(&self, listener: TcpListener, source: Arc<str>) {
+        self.accept(listener, Some(source)).await;
+    }
+
+    async fn accept(&self, listener: TcpListener, source: Option<Arc<str>>) {
         let mut shutdown_rx = self.shutdown.subscribe();
         loop {
             if *shutdown_rx.borrow() {
-                return Ok(());
+                return;
             }
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
-                        return Ok(());
+                        return;
                     }
                 }
                 res = listener.accept() => {
@@ -288,9 +300,9 @@ impl Proxy {
                             continue;
                         }
                     };
-                    let core = Arc::clone(&self.core);
+                    let (core, source) = (Arc::clone(&self.core), source.clone());
                     tokio::spawn(async move {
-                        handle_client_connection(core, stream, remote).await;
+                        handle_client_connection(core, stream, remote, source).await;
                     });
                 }
             }
@@ -601,14 +613,44 @@ where
     for addon in core.addons_snapshot() {
         addon.client_connected(&client_conn);
     }
-    let _disconnect_guard = ClientDisconnectGuard {
+    let disconnect_guard = Arc::new(ClientDisconnectGuard {
         core: Arc::clone(&core),
         client: client_conn,
-    };
+    });
     run_connect_hooks(&core, &conn_ctx, &authority, connect_url, connect_headers).await;
+    conn_ctx.set_server_conn(server_conn);
+    for addon in core.addons_snapshot() {
+        addon.server_connected(&conn_ctx);
+    }
+    let redial = conn_ctx.tunnel_dial();
+    let client = PrefixedStream::new(initial, client);
+    serve_tunneled_http(
+        core,
+        conn_ctx,
+        authority,
+        client,
+        upstream,
+        redial,
+        disconnect_guard,
+    )
+    .await;
+    TunnelOutcome::Handled
+}
 
-    // Plain HTTP over the connection the front end dialed (and gated): a `Host` naming
-    // another server cannot redirect it.
+/// Serves the plain HTTP/1 a client sends in its tunnel to `authority` over `upstream`, the
+/// connection dialed (and gated) for it, or one `redial` opens: a `Host` naming another server
+/// cannot redirect it.
+async fn serve_tunneled_http<C>(
+    core: Arc<ProxyCore>,
+    conn_ctx: Arc<ConnContext>,
+    authority: String,
+    client: PrefixedStream<C>,
+    upstream: BoxUpstreamIo,
+    redial: Option<TunnelDialFn>,
+    disconnect_guard: Arc<ClientDisconnectGuard>,
+) where
+    C: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
     let (sender, h1_conn) = match hyper::client::conn::http1::Builder::new()
         .title_case_headers(true)
         .preserve_header_case(true)
@@ -618,15 +660,11 @@ where
         Ok(pair) => pair,
         Err(err) => {
             debug!("tunneled upstream h1 handshake failed: {err}");
-            return TunnelOutcome::Handled;
+            return;
         }
     };
-    conn_ctx.set_server_conn(server_conn);
-    for addon in core.addons_snapshot() {
-        addon.server_connected(&conn_ctx);
-    }
     spawn_upstream_conn(&core, &conn_ctx, h1_conn);
-    let redial_fn: Option<H1DialFn> = conn_ctx.tunnel_dial().map(|dial| {
+    let redial_fn: Option<H1DialFn> = redial.map(|dial| {
         let core_r = Arc::clone(&core);
         let ctx_r = Arc::clone(&conn_ctx);
         let auth_r = authority.clone();
@@ -659,12 +697,34 @@ where
         f
     });
     let transport = UpstreamTransport::MitmH1(Arc::new(H1Upstream::new(sender, redial_fn)));
-    let service = service_fn(move |req: Request<Incoming>| {
+    let tunnel_target = conn_ctx
+        .must_inspect()
+        .then(|| authority.strip_suffix(":80").unwrap_or(&authority).parse())
+        .and_then(Result::<http::uri::Authority, _>::ok);
+    let service = service_fn(move |mut req: Request<Incoming>| {
         let core = Arc::clone(&core);
         let ctx = Arc::clone(&conn_ctx);
         let transport = transport.clone();
         let authority = authority.clone();
+        let guard = Arc::clone(&disconnect_guard);
+        // Whoever has to see everything is told where it goes, not what its `Host` says.
+        if let Some(target) = &tunnel_target {
+            let mut parts = std::mem::take(req.uri_mut()).into_parts();
+            parts.scheme = Some(http::uri::Scheme::HTTP);
+            parts.authority = Some(target.clone());
+            parts
+                .path_and_query
+                .get_or_insert_with(|| http::uri::PathAndQuery::from_static("/"));
+            // INFALLIBLE: it has all its parts.
+            *req.uri_mut() = Uri::from_parts(parts).unwrap_or_default();
+        }
         async move {
+            if crate::websocket::is_ws_upgrade(req.headers(), req.version()) {
+                return Ok(crate::forward::upgrade_websocket(
+                    core, ctx, &authority, false, guard, None, req,
+                )
+                .await);
+            }
             Ok::<Response<HttpBody>, Infallible>(
                 forward_flow(
                     core,
@@ -684,12 +744,12 @@ where
         .preserve_header_case(true)
         .keep_alive(true);
     if let Err(err) = builder
-        .serve_connection(TokioIo::new(PrefixedStream::new(initial, client)), service)
+        .serve_connection(TokioIo::new(client), service)
+        .with_upgrades()
         .await
     {
         debug!("tunneled HTTP connection ended: {err}");
     }
-    TunnelOutcome::Handled
 }
 
 /// Shows a front end's tunnel to addons as a CONNECT request with `connect_headers`.
@@ -729,6 +789,8 @@ pub(crate) async fn run_connect_hooks(
 /// How long a tunnel waits for the client's first bytes before relaying it as is (a protocol
 /// where the server speaks first).
 pub const TUNNEL_PEEK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// That wait in a tunnel that is not relayed unread ([`ConnContext::require_inspection`]).
+const INSPECTED_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// An HTTP/1 request line start: 3 to 16 uppercase letters and a space (covers WebDAV/extension methods).
 fn looks_like_http1(b: &[u8]) -> bool {
@@ -758,16 +820,25 @@ impl Drop for ClientDisconnectGuard {
     }
 }
 
-async fn handle_client_connection(core: Arc<ProxyCore>, stream: TcpStream, remote: SocketAddr) {
+async fn handle_client_connection(
+    core: Arc<ProxyCore>,
+    stream: TcpStream,
+    remote: SocketAddr,
+    source: Option<Arc<str>>,
+) {
     let local = stream.local_addr().ok();
-    if core.invisible.load(Ordering::Relaxed)
+    if source.is_none()
+        && core.invisible.load(Ordering::Relaxed)
         && let Some(sni) = peek_tls_sni(&stream).await
     {
         let port = original_dst_port(&stream, local).unwrap_or(443);
         serve_invisible_tls(core, stream, remote, local, sni, port).await;
         return;
     }
-    let client_conn = Arc::new(ClientConn::new(Some(remote)));
+    let client_conn = Arc::new(ClientConn {
+        source,
+        ..ClientConn::new(Some(remote))
+    });
     let conn_ctx = Arc::new(ConnContext::new(Arc::clone(&client_conn)));
 
     for addon in core.addons_snapshot() {
@@ -1290,6 +1361,12 @@ async fn handle_connect(
         }
     }
 
+    // An addon that has to see everything outweighs a passthrough that set in meanwhile.
+    let should_intercept = should_intercept || conn_ctx.must_inspect();
+    conn_ctx
+        .intercept
+        .store(should_intercept, Ordering::Relaxed);
+
     // Dial-first CONNECT for both passthrough and MITM.
     let target_addr = match crate::detect::split_host_port(&authority) {
         (_, Some(_)) => authority.clone(),
@@ -1393,7 +1470,13 @@ async fn handle_connect(
         let mut tmp = [0u8; 4096];
         let mut up_tmp = [0u8; 4096];
         let mut upstream = upstream;
-        let peek_deadline = tokio::time::Instant::now() + TUNNEL_PEEK_TIMEOUT;
+        let must_inspect = conn_ctx.must_inspect();
+        let peek_deadline = tokio::time::Instant::now()
+            + if must_inspect {
+                INSPECTED_IDLE_TIMEOUT
+            } else {
+                TUNNEL_PEEK_TIMEOUT
+            };
         let mut client_eof = false;
         while initial.len() < 3 && up_initial.is_empty() {
             let step = tokio::time::timeout_at(peek_deadline, async {
@@ -1444,6 +1527,34 @@ async fn handle_connect(
                 prefixed,
                 upstream,
                 target,
+                disconnect_guard,
+            )
+            .await;
+            return;
+        }
+
+        if must_inspect {
+            flow.finish();
+            if !up_initial.is_empty() || initial.is_empty() {
+                debug!("CONNECT {authority}: not HTTP, and not relayed unread");
+                return;
+            }
+            let redial: TunnelDialFn = {
+                let core = Arc::clone(&core);
+                Arc::new(move |_| {
+                    let (core, proxy_url, target) =
+                        (Arc::clone(&core), proxy_url.clone(), target_addr.clone());
+                    Box::pin(async move { core.dial(proxy_url.as_ref(), &target).await })
+                })
+            };
+            let client = PrefixedStream::new(initial, client_io);
+            serve_tunneled_http(
+                core,
+                conn_ctx,
+                authority,
+                client,
+                upstream,
+                Some(redial),
                 disconnect_guard,
             )
             .await;

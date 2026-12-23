@@ -1446,8 +1446,8 @@ mod tests {
             .find(|r| r.url == "dns://wg-override.test/?type=A")
             .expect("recorded udp dns exchange");
         let (req_raw, resp_raw) = tr.get(&row.id).expect("get");
-        assert!(req_raw.contains("x-dns-transport: udp"), "{req_raw}");
-        assert!(resp_raw.contains("x-kage-dns: override"), "{resp_raw}");
+        assert!(req_raw.contains("X-Dns-Transport: udp"), "{req_raw}");
+        assert!(resp_raw.contains("X-Kage-Dns: override"), "{resp_raw}");
 
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);

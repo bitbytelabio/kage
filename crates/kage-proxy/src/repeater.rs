@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,8 @@ use reqwest::{Certificate, Method, Proxy, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{InvalidReplay, ReplayError, ReplayFailure};
+use crate::rewrite::secrets::{Secrets, SharedSecrets};
+use crate::rewrite::unmask::MaskedRequest;
 use crate::store::{StoredFp, Traffic, host_only, valid_header_name};
 
 /// Default `repeater.max_request_mib`.
@@ -66,6 +69,10 @@ pub(crate) struct NonceInfo {
     pub parent_id: String,
     /// Resolves to the committed exchange id once recording finishes (dropped on skip/error).
     pub replay_tx: Option<tokio::sync::oneshot::Sender<String>>,
+    /// Filled with what sensitive rules write to the request and its answer.
+    pub tell: SharedSecrets,
+    /// What they wrote to the requests this one follows from.
+    pub known: Secrets,
 }
 
 pub(crate) fn register_replay_nonce(info: NonceInfo) -> Result<String, ReplayError> {
@@ -204,6 +211,38 @@ pub type RawEdit = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 /// and macro edits. An error refuses the send ([`ReplayError::Blocked`]).
 pub type WireCheck = Arc<dyn Fn(&str, &str, &[u8]) -> Result<(), String> + Send + Sync>;
 
+/// How far a replay got, to tell a caller that gave up on it.
+#[derive(Debug, Default)]
+pub struct ReplayProgress(AtomicU8);
+
+/// See [`ReplayProgress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayStage {
+    /// Nothing went to the target yet.
+    Waiting,
+    /// A direct replay is opening its connection (TCP, TLS).
+    Connecting,
+    /// Handed to the capture proxy, which does not say how far it got.
+    Proxied,
+    /// The connection is open and the request on its way or sent.
+    Sent,
+}
+
+impl ReplayProgress {
+    pub fn stage(&self) -> ReplayStage {
+        match self.0.load(Ordering::Relaxed) {
+            0 => ReplayStage::Waiting,
+            1 => ReplayStage::Connecting,
+            2 => ReplayStage::Proxied,
+            _ => ReplayStage::Sent,
+        }
+    }
+
+    fn set(&self, stage: ReplayStage) {
+        self.0.store(stage as u8, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ReplayRequest {
     pub method: String,
@@ -246,6 +285,21 @@ pub struct ReplayRequest {
     pub origin: String,
     /// Reapplied to `raw` after every persona application (refresh retries too).
     pub after_persona: Option<RawEdit>,
+    /// The fields [`Traffic::put_back`] replaced a placeholder in; the reply names them.
+    pub put_back: Vec<String>,
+    /// What sensitive rules wrote to the requests this one follows from
+    /// ([`ReplayResult::secrets`]): a redirect may repeat it, and it is neither stored nor shown.
+    pub known: Secrets,
+    /// Told how far the replay gets.
+    pub progress: Option<Arc<ReplayProgress>>,
+}
+
+impl ReplayRequest {
+    fn reached(&self, stage: ReplayStage) {
+        if let Some(p) = &self.progress {
+            p.set(stage);
+        }
+    }
 }
 
 impl std::fmt::Debug for ReplayRequest {
@@ -295,6 +349,79 @@ pub struct ReplayResult {
     /// The response bytes as received (HTTP/1) or synthesized (HTTP/2); not serialized.
     #[serde(skip)]
     pub raw_bytes: Vec<u8>,
+    /// Fields of the request that held the placeholder of a value of a sensitive rule
+    /// ([`MASK`](crate::MASK)) and were sent with the client's value instead, or in a raw request
+    /// to where the rule sends it with the rule's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub put_back: Vec<String>,
+    /// The response headers as received, when a value of a sensitive rule was hidden in
+    /// `headers`: read [`ReplayResult::received_headers`]. Never shown; not serialized.
+    #[serde(skip)]
+    pub received: Vec<ReplayHeader>,
+    /// What sensitive rules wrote to the request, those it follows from and the answer; for
+    /// [`ReplayRequest::known`] of the next one, and to show its URL.
+    #[serde(skip)]
+    pub secrets: Secrets,
+}
+
+impl ReplayResult {
+    /// The response headers as received, to act on them (follow a `Location`, keep a cookie);
+    /// they may hold what a sensitive rule wrote, so what is shown is `headers`.
+    pub fn received_headers(&self) -> &[ReplayHeader] {
+        if self.received.is_empty() {
+            &self.headers
+        } else {
+            &self.received
+        }
+    }
+
+    /// Hides what the rules wrote to a request filled in from `m` in the answer to it.
+    #[must_use]
+    pub fn without_secrets_of(self, m: &MaskedRequest) -> Self {
+        self.without(m.secrets().clone())
+    }
+
+    fn without(mut self, secrets: Secrets) -> Self {
+        if secrets.is_empty() {
+            return self;
+        }
+        let before = self.headers.clone();
+        for h in &mut self.headers {
+            secrets.hide_text(&mut h.value);
+        }
+        if self.headers != before && self.received.is_empty() {
+            self.received = before;
+        }
+        secrets.hide_text(&mut self.raw);
+        let in_body = secrets.hide_in(&mut self.body);
+        if !secrets.hide_in(&mut self.raw_bytes) && in_body && !self.raw_bytes.is_empty() {
+            // Compressed: only the decoded body can go without the value.
+            let head = kage_wire::http1::split_message(&self.raw_bytes).map_or(0, |m| m.2);
+            self.raw_bytes.truncate(head);
+            self.raw_bytes.extend_from_slice(&self.body);
+        }
+        self.secrets = secrets;
+        self
+    }
+}
+
+/// `e` without `secrets`: its URL may repeat them, and a malformed answer is quoted in it.
+fn error_without(e: ReplayError, secrets: &Secrets) -> ReplayError {
+    match e {
+        ReplayError::Failed {
+            method,
+            target,
+            source,
+        } => ReplayError::Failed {
+            method,
+            target: secrets.shown_url(&target),
+            source: match source {
+                ReplayFailure::Wire(text) => ReplayFailure::Wire(secrets.shown(text)),
+                other => other,
+            },
+        },
+        e => e,
+    }
 }
 
 fn is_replay_dropped(canonical: &str) -> bool {
@@ -311,6 +438,9 @@ fn is_replay_dropped(canonical: &str) -> bool {
             | "Expect"
     ) || canonical.eq_ignore_ascii_case(REPLAY_NONCE_HEADER)
 }
+
+/// What is left of a replay's time to hand back the answer it already has.
+const ANSWER_MARGIN: Duration = Duration::from_millis(250);
 
 /// Runs `fut` until `deadline`; `None` when the deadline passed first.
 async fn until<F: Future>(deadline: Option<tokio::time::Instant>, fut: F) -> Option<F::Output> {
@@ -378,23 +508,30 @@ impl Traffic {
                 .collect();
             mac.logged_out_by(url.as_str(), status, &headers, &res.body)
         };
-        if !logged_out {
+        if !logged_out || self.sessions.just_refreshed(&key, generation) {
             return Ok(res);
         }
-        if let Err(err) = self
-            .refresh_persona(
-                &key,
-                Some(gate),
-                base.macro_expand.clone(),
-                base.macro_browser.clone(),
-                Some(generation),
-                deadline,
-            )
-            .await
-        {
-            // The answer received is still the answer: a denial stays a denial.
-            tracing::warn!(persona = %key, err = %err, "[traffic] persona refresh failed");
-            return Ok(res);
+        let refreshed = self.refresh_persona(
+            &key,
+            Some(gate),
+            base.macro_expand.clone(),
+            base.macro_browser.clone(),
+            Some(generation),
+            deadline,
+        );
+        // The answer received is still the answer, so it is not lost to a sign-in that takes too
+        // long: a denial stays a denial.
+        let give_up = deadline.map(|d| d.checked_sub(ANSWER_MARGIN).unwrap_or(d));
+        match until(give_up, refreshed).await {
+            Some(Ok(_)) => {}
+            Some(Err(err)) => {
+                tracing::warn!(persona = %key, err = %err, "[traffic] persona refresh failed");
+                return Ok(res);
+            }
+            None => {
+                tracing::warn!(persona = %key, "[traffic] persona refresh ran out of time");
+                return Ok(res);
+            }
         }
         let mut retry = base;
         self.apply_persona(&key, &url, &mut retry)?;
@@ -418,12 +555,11 @@ impl Traffic {
             if self.sessions.snapshot(key).is_none() {
                 return Err(missing());
             }
-            let applied = self
-                .sessions
-                .apply_raw_h1(key, url.scheme(), raw)
-                .ok_or_else(|| InvalidReplay::RawRequest {
+            let applied = self.sessions.apply_raw_h1(key, url, raw).ok_or_else(|| {
+                InvalidReplay::RawRequest {
                     reason: "no blank line ends the request head".to_owned(),
-                })?;
+                }
+            })?;
             req.raw = Some(match &req.after_persona {
                 Some(edit) => {
                     edit(&applied).map_err(|reason| InvalidReplay::RawRequest { reason })?
@@ -446,7 +582,7 @@ impl Traffic {
 
     fn learn_persona(&self, key: &str, url: &url::Url, res: &ReplayResult) {
         let cookies: Vec<&str> = res
-            .headers
+            .received_headers()
             .iter()
             .filter(|h| h.name.eq_ignore_ascii_case("set-cookie"))
             .map(|h| h.value.as_str())
@@ -670,7 +806,7 @@ impl Traffic {
             .map_err(|e| format!("macro replay: {e}"))?;
         drop(admit);
         let resp_headers = res
-            .headers
+            .received_headers()
             .iter()
             .map(|h| (h.name.clone(), h.value.clone()))
             .collect();
@@ -693,13 +829,41 @@ impl Traffic {
             .unwrap_or_default()
     }
 
+    /// The parent exchange of `req` when values of sensitive rules are masked in it. A raw request
+    /// goes past the rules, so what they write is worked out for it.
+    async fn masked_parent(self: &Arc<Self>, req: &ReplayRequest) -> Option<Arc<MaskedRequest>> {
+        if req.parent_id.is_empty() {
+            return None;
+        }
+        let (t, id, rules) = (Arc::clone(self), req.parent_id.clone(), req.raw.is_some());
+        let read = tokio::task::spawn_blocking(move || t.masked_request(&id, rules)).await;
+        let err = match read {
+            Ok(Ok(m)) => return m,
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => e.to_string(),
+        };
+        tracing::warn!(%err, "[traffic] cannot read the parent exchange, sent as given");
+        None
+    }
+
     async fn replay_once(
         self: &Arc<Self>,
-        req: ReplayRequest,
+        mut req: ReplayRequest,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ReplayResult, ReplayError> {
+        let written = self.masked_parent(&req).await;
+        if let Some(m) = &written {
+            let unclear = |reason| InvalidReplay::Placeholder { reason };
+            m.put_back(&mut req).map_err(unclear)?;
+            if let Some(raw) = req.raw.take() {
+                let raw = m.fill_raw(raw, &req.url, &mut req.put_back);
+                req.raw = Some(raw.map_err(unclear)?);
+            }
+        }
+        let put_back = std::mem::take(&mut req.put_back);
         let (mode, fp) = self.resolve_mode(&req).await?;
-        match mode {
+        let known = req.known.clone();
+        let (res, wrote) = match mode {
             ReplayMode::Proxy => {
                 if req.raw.is_some() {
                     return Err(InvalidReplay::RawNeedsDirect {
@@ -707,16 +871,30 @@ impl Traffic {
                     }
                     .into());
                 }
-                self.replay_proxy(req, deadline).await
+                let tell = SharedSecrets::default();
+                let res = self.replay_proxy(req, deadline, &tell).await;
+                let wrote = tell.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                (res, wrote)
             }
-            _ => self.send_direct(req, mode, fp, deadline).await,
-        }
+            _ => {
+                let wrote = written.as_ref().map(|m| m.secrets().clone());
+                let res = self.send_direct(req, mode, fp, written, deadline).await;
+                (res, wrote.unwrap_or_default())
+            }
+        };
+        let wrote = wrote.and(&known);
+        let res = match res {
+            Ok(r) => Ok(r.without(wrote)),
+            Err(e) => Err(error_without(e, &wrote)),
+        };
+        res.map(|r| ReplayResult { put_back, ..r })
     }
 
     async fn replay_proxy(
         &self,
         req: ReplayRequest,
         deadline: Option<tokio::time::Instant>,
+        tell: &SharedSecrets,
     ) -> Result<ReplayResult, ReplayError> {
         let limits = self.replay_limits();
         let method = req.method.trim();
@@ -837,6 +1015,8 @@ impl Traffic {
                 origin,
                 parent_id: req.parent_id.clone(),
                 replay_tx: Some(tx),
+                tell: Arc::clone(tell),
+                known: req.known.clone(),
             })?;
             let value = HeaderValue::from_str(&nonce)
                 .map_err(|source| ReplayError::NonceHeader { source })?;
@@ -856,6 +1036,9 @@ impl Traffic {
             target: target.to_string(),
             source,
         };
+        if let Some(p) = &req.progress {
+            p.set(ReplayStage::Proxied);
+        }
         let start = Instant::now();
         let mut resp = until(deadline, http_req.send())
             .await
@@ -959,6 +1142,9 @@ impl Traffic {
             },
             ja4: String::new(),
             raw_bytes: Vec::new(),
+            put_back: Vec::new(),
+            received: Vec::new(),
+            secrets: Secrets::default(),
         })
     }
 
@@ -1256,6 +1442,7 @@ impl Traffic {
         req: ReplayRequest,
         mode: ReplayMode,
         fp: Option<StoredClientFp>,
+        written: Option<Arc<MaskedRequest>>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ReplayResult, ReplayError> {
         let limits = self.replay_limits();
@@ -1279,6 +1466,24 @@ impl Traffic {
         if let Some(check) = &req.wire_check {
             check(&scheme, &authority, &wire.bytes)
                 .map_err(|reason| ReplayError::Blocked { reason })?;
+        }
+        if !req.tag.is_empty()
+            && let Some((start, fields, _)) = kage_wire::http1::split_message(&wire.bytes)
+        {
+            let mut headers = kage_engine::Headers::new();
+            for (name, value) in fields {
+                headers.add(&String::from_utf8_lossy(name), value.to_vec());
+            }
+            // Where the request line says it goes, on the connection to `target`.
+            let path = start.split(|&b| b == b' ').nth(1).unwrap_or_default();
+            let path = String::from_utf8_lossy(path);
+            let url = if path.contains("://") {
+                path.into_owned()
+            } else {
+                format!("{scheme}://{authority}{path}")
+            };
+            let body = &wire.bytes[wire.head_end..];
+            self.guard_direct(&req.tag, &wire.method, url, &headers, body)?;
         }
         let fail = |source: ReplayFailure| ReplayError::Failed {
             method: wire.method.clone(),
@@ -1311,6 +1516,7 @@ impl Traffic {
                 .max(Duration::from_millis(1))
         };
         let body = &wire.bytes[wire.head_end..];
+        req.reached(ReplayStage::Connecting);
         let mut sent_fp = stored_fp(fp.as_ref(), req.http_version == Some(ReplayHttp::Http3));
         if req.http_version == Some(ReplayHttp::Http3) {
             if scheme != "https" {
@@ -1338,6 +1544,8 @@ impl Traffic {
                     .map_err(|_| fail(ReplayFailure::Timeout))?
                     .map_err(wire_fail)?;
                     let host = uri_hostname(&target).to_owned();
+                    // Dials and sends in one: counted as sent, which is the careful answer.
+                    req.reached(ReplayStage::Sent);
                     let ((status, headers, data, truncated, decoded), ja4) = fp_h3_send(
                         addrs,
                         &host,
@@ -1373,6 +1581,7 @@ impl Traffic {
                     )
                     .await
                     .map_err(wire_fail)?;
+                    req.reached(ReplayStage::Sent);
                     let r = kage_wire::send_h3(conn, &fields, body, remaining(), limits.response)
                         .await
                         .map_err(wire_fail)?;
@@ -1393,7 +1602,9 @@ impl Traffic {
                 sent_fp = None;
             }
             return Ok(self
-                .direct_result(&req, &wire, &target, mode, start, outcome, ja4, sent_fp)
+                .direct_result(
+                    &req, &wire, &target, mode, start, outcome, ja4, sent_fp, written,
+                )
                 .await);
         }
         let io = kage_wire::dial(
@@ -1448,6 +1659,7 @@ impl Traffic {
             (io, want_h2 && fp.is_none())
         };
 
+        req.reached(ReplayStage::Sent);
         let outcome = if h2 {
             let (mut fields, _) = kage_wire::h1_to_h2_fields(&wire.bytes, &scheme, &authority)
                 .map_err(|e| InvalidReplay::RawRequest {
@@ -1484,7 +1696,9 @@ impl Traffic {
             }
         };
         Ok(self
-            .direct_result(&req, &wire, &target, mode, start, outcome, ja4, sent_fp)
+            .direct_result(
+                &req, &wire, &target, mode, start, outcome, ja4, sent_fp, written,
+            )
             .await)
     }
 
@@ -1500,10 +1714,11 @@ impl Traffic {
         outcome: DirectOutcome,
         ja4: String,
         sent_fp: Option<StoredFp>,
+        written: Option<Arc<MaskedRequest>>,
     ) -> ReplayResult {
         let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         let exchange_id = self
-            .record_direct(req, wire, target, &outcome, sent_fp)
+            .record_direct(req, wire, target, &outcome, sent_fp, written)
             .await;
         ReplayResult {
             status: i32::from(outcome.status),
@@ -1525,6 +1740,9 @@ impl Traffic {
             http_version: outcome.http,
             ja4,
             raw_bytes: outcome.raw,
+            put_back: Vec::new(),
+            received: Vec::new(),
+            secrets: Secrets::default(),
         }
     }
 
@@ -1537,6 +1755,7 @@ impl Traffic {
         target: &Uri,
         outcome: &DirectOutcome,
         sent_fp: Option<StoredFp>,
+        written: Option<Arc<MaskedRequest>>,
     ) -> String {
         let (status, resp_headers, resp_body) = (outcome.status, &outcome.headers, &outcome.body);
         let head = &wire.bytes[..wire.head_end];
@@ -1593,6 +1812,8 @@ impl Traffic {
             parent_id: req.parent_id.clone(),
             request_head_raw: Some(head_text),
             proto: proto.to_owned(),
+            written,
+            known: req.known.clone(),
         };
         let t = Arc::clone(self);
         match tokio::task::spawn_blocking(move || t.record_raw_with_fp(exchange, sent_fp)).await {
@@ -2111,7 +2332,7 @@ mod tests {
             false,
         );
         let id_h2 = tr
-            .record_direct(&req, &wire_h2, &target, &out_h2, None)
+            .record_direct(&req, &wire_h2, &target, &out_h2, None, None)
             .await;
         assert!(!id_h2.is_empty());
         let parts_h2 = tr.exchange_parts(&id_h2).expect("parts h2");
@@ -2141,7 +2362,7 @@ mod tests {
             false,
         );
         let id_h3 = tr
-            .record_direct(&req, &wire_h3, &target, &out_h3, None)
+            .record_direct(&req, &wire_h3, &target, &out_h3, None, None)
             .await;
         let parts_h3 = tr.exchange_parts(&id_h3).expect("parts h3");
         assert_eq!(parts_h3.meta.proto, "HTTP/3");

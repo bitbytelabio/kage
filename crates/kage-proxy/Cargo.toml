@@ -38,6 +38,7 @@ kage-scope = { workspace = true }
 kage-session = { workspace = true }
 kage-view = { workspace = true }
 kage-wire = { workspace = true }
+memchr = { workspace = true }
 netstack-smoltcp = { workspace = true }
 pem = { workspace = true }
 percent-encoding = { workspace = true }
@@ -76,6 +77,10 @@ nix = { workspace = true, features = ["net", "socket", "uio"] }
 kage-scope = { workspace = true }
 etherparse = { workspace = true }
 kage-quic = { workspace = true, features = ["testing"] }
+
+[[bench]]
+name = "store"
+harness = false
 
 [lints]
 workspace = true

@@ -12,8 +12,10 @@ fn main() {
     embed("scripts", "rhai", "examples.rs");
 }
 
-/// Writes `$OUT_DIR/{out}` as a `&[(stem, include_str!(abs path))]` expression over the
-/// `*.{ext}` files directly in `$CARGO_MANIFEST_DIR/{dir}`, sorted by stem.
+/// Writes `$OUT_DIR/{out}` as a `&[(stem, include_str!(path))]` expression over the `*.{ext}`
+/// files directly in `$CARGO_MANIFEST_DIR/{dir}`, sorted by stem. The paths name
+/// `CARGO_MANIFEST_DIR` rather than spell it out: cargo keeps this output when the checkout
+/// moves.
 fn embed(dir: &str, ext: &str, out: &str) {
     let manifest_dir =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -30,15 +32,18 @@ fn embed(dir: &str, ext: &str, out: &str) {
             .and_then(|s| s.to_str())
             .expect("UTF-8 file name")
             .to_owned();
-        files.push((stem, path));
+        files.push(stem);
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort();
 
     let mut s = String::from("&[\n");
-    for (stem, path) in &files {
-        let path = path.to_str().expect("UTF-8 path");
-        writeln!(s, "    ({stem:?}, include_str!({path:?})),")
-            .expect("String writes are infallible");
+    for stem in &files {
+        let path = format!("/{dir}/{stem}.{ext}");
+        writeln!(
+            s,
+            "    ({stem:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {path:?}))),"
+        )
+        .expect("String writes are infallible");
     }
     s.push_str("]\n");
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));

@@ -203,6 +203,7 @@ async fn handle(srv: Arc<TcpReverseServer>, client: TcpStream) {
     let tunnel = Tunnel {
         client,
         remote,
+        traffic: srv.t.clone(),
         authority: target.clone(),
         connect_headers,
         upstream,

@@ -21,6 +21,8 @@ pub struct ClientConn {
     pub negotiated_protocol: Mutex<String>,
     /// Connect to upstream before issuing leaf cert (default `true`).
     pub upstream_cert: AtomicBool,
+    /// Who the client is according to the port it connected to ([`crate::Proxy::serve_tagged`]).
+    pub source: Option<Arc<str>>,
 }
 
 impl ClientConn {
@@ -31,6 +33,7 @@ impl ClientConn {
             tls: AtomicBool::new(false),
             negotiated_protocol: Mutex::new(String::new()),
             upstream_cert: AtomicBool::new(true),
+            source: None,
         }
     }
 
@@ -122,6 +125,8 @@ pub struct ConnContext {
     /// Set for connections served by `Proxy::serve_tunnel`: how to dial the tunnel's target
     /// again through its front end.
     pub(crate) tunnel_dial: OnceLock<TunnelDial>,
+    /// See [`Self::require_inspection`].
+    must_inspect: AtomicBool,
     /// Client TLS ClientHello SNI captured on a MITM tunnel, if non-empty.
     pub(crate) client_sni: OnceLock<String>,
 }
@@ -177,12 +182,24 @@ impl ConnContext {
             #[cfg(feature = "browser-fingerprint")]
             quic_dump: OnceLock::new(),
             tunnel_dial: OnceLock::new(),
+            must_inspect: AtomicBool::new(false),
             client_sni: OnceLock::new(),
         }
     }
 
     pub fn id(&self) -> [u8; 16] {
         self.client_conn.id
+    }
+
+    /// Every byte of this connection's tunnels must pass the addons as a request or a message:
+    /// plain HTTP in a `CONNECT` tunnel is served like HTTPS, and what is neither HTTP nor TLS
+    /// is not relayed. Set by an addon in `request_headers` of the `CONNECT`.
+    pub fn require_inspection(&self) {
+        self.must_inspect.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn must_inspect(&self) -> bool {
+        self.must_inspect.load(Ordering::Relaxed)
     }
 
     pub fn set_server_conn(&self, conn: Arc<ServerConn>) {
@@ -242,6 +259,15 @@ impl ConnContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Address of the server connection, when known.
+    pub fn server_addr(&self) -> Option<SocketAddr> {
+        self.server_conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|c| c.remote_addr)
     }
 
     pub(crate) fn tunnel_dial(&self) -> Option<crate::TunnelDialFn> {

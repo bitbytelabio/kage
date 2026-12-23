@@ -8,8 +8,9 @@ use kage_engine::Headers;
 use regex::bytes::Regex;
 use rusqlite::{ToSql, params};
 
-use super::agent::IN_SCOPE_SQL;
+use super::agent::{BodySide, IN_SCOPE_SQL};
 use super::schema::{MAX_INDEX_BODY, MIN_TRIGRAM};
+use super::versions::{EDITED_SQL, META_COLS, Version};
 use super::views::{
     ExchangeMeta, HostCount, PageQuery, ScopeFilter, SiteMap, SiteMapNode, SiteMapQuery,
     assemble_raw, scan_exchange_meta,
@@ -24,8 +25,6 @@ use kage_scope::join_host_port;
 pub const REWRITE_FILTER_ALL: &str = "all";
 pub const REWRITE_FILTER_REWRITTEN: &str = "rewritten";
 pub const REWRITE_FILTER_ORIGINAL: &str = "original";
-
-pub(super) const REWRITTEN_EXISTS_SQL: &str = "EXISTS(SELECT 1 FROM exchange_rewrites r WHERE r.exchange_id=exchanges.id AND r.outcome='applied')";
 
 impl Traffic {
     /// Opens a stored blob as a plaintext reader plus its plaintext size: a zstd `.zst`
@@ -89,9 +88,7 @@ impl Traffic {
     pub fn search(&self, host: &str, page: i32, size: i32) -> Result<Vec<ExchangeMeta>> {
         self.flush();
         let size = if size <= 0 || size > 500 { 100 } else { size };
-        let mut q = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip,{REWRITTEN_EXISTS_SQL} FROM exchanges"
-        );
+        let mut q = format!("SELECT {META_COLS} FROM exchanges");
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         if !host.is_empty() {
             q.push_str(" WHERE lower(host)=?");
@@ -108,7 +105,7 @@ impl Traffic {
                 let mut rows = stmt.query(params_refs.as_slice())?;
                 let mut out = Vec::new();
                 while let Some(r) = rows.next()? {
-                    out.push(scan_exchange_meta(r, true)?);
+                    out.push(scan_exchange_meta(r)?);
                 }
                 Ok(out)
             })
@@ -241,8 +238,9 @@ impl Traffic {
         if let Some(q) = &self.ftsq {
             q.wait();
         }
+        // Credential lines as recorded are indexed apart (`text_index`).
         Some((
-            "rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)",
+            "rowid IN (WITH q(term) AS (SELECT ?) SELECT f.rowid FROM q JOIN ex_fts f ON f.content MATCH q.term UNION ALL SELECT c.rowid FROM q JOIN ex_fts_cred c ON c.content MATCH q.term)",
             fts_quote(term),
         ))
     }
@@ -303,7 +301,7 @@ impl Traffic {
             add(cond, sargs);
         }
         if let Some(cond) = rewrite_filter_sql(&f.rewritten) {
-            add(cond, Vec::new());
+            add(&cond, Vec::new());
         }
         let o = f.origin.trim();
         if !o.is_empty() {
@@ -435,7 +433,7 @@ impl Traffic {
             "DESC"
         };
         let sel = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip,{REWRITTEN_EXISTS_SQL} FROM exchanges{where_clause} ORDER BY {col} {dir}, id DESC LIMIT ? OFFSET ?"
+            "SELECT {META_COLS} FROM exchanges{where_clause} ORDER BY {col} {dir}, id DESC LIMIT ? OFFSET ?"
         );
         let mut qargs = args;
         qargs.push(Box::new(i64::from(size)));
@@ -447,7 +445,7 @@ impl Traffic {
             let mut rs = stmt.query(qrefs.as_slice())?;
             let mut out = Vec::new();
             while let Some(r) = rs.next()? {
-                out.push(scan_exchange_meta(r, true)?);
+                out.push(scan_exchange_meta(r)?);
             }
             Ok(out)
         })?;
@@ -457,15 +455,68 @@ impl Traffic {
     /// Returns the metadata row of one exchange by ID.
     pub fn meta(&self, id: &str) -> Result<ExchangeMeta> {
         self.flush();
-        let sql = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip,{REWRITTEN_EXISTS_SQL} FROM exchanges WHERE id=?"
-        );
+        let sql = format!("SELECT {META_COLS} FROM exchanges WHERE id=?");
         self.db
-            .query_row(&sql, params![id], |r| scan_exchange_meta(r, true))
+            .query_row(&sql, params![id], scan_exchange_meta)
             .map_err(Error::from)
     }
 
-    /// Returns `(req_text, resp_text)` of one exchange by ID (DB or legacy disk fallback).
+    /// The exchanges recorded around the second `id` names, for an id that is not stored: first
+    /// the one with its counter (which no other exchange of that time has, so the second was
+    /// mistyped), then by how close they were. Empty for text that is no id.
+    pub fn near_id(&self, id: &str, limit: usize) -> Result<Vec<ExchangeMeta>> {
+        /// Seconds looked at before and after.
+        const AROUND: i64 = 60;
+        let Some((at, counter)) = id.trim().split_once('-') else {
+            return Ok(Vec::new());
+        };
+        let Ok(at) = at.parse::<i64>() else {
+            return Ok(Vec::new());
+        };
+        self.flush();
+        let sql = format!(
+            "SELECT {META_COLS} FROM exchanges WHERE id>=? AND id<? ORDER BY substr(id,instr(id,'-')+1)<>?, abs(CAST(id AS INTEGER)-?), id LIMIT ?"
+        );
+        Ok(self.db.with_conn(|c| {
+            let mut stmt = c.prepare_cached(&sql)?;
+            stmt.query_map(
+                params![
+                    at.saturating_sub(AROUND).to_string(),
+                    at.saturating_add(AROUND + 1).to_string(),
+                    counter,
+                    at,
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                scan_exchange_meta,
+            )?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(DbError::from)
+        })?)
+    }
+
+    /// [`Traffic::get`] of the exchange in `version`.
+    pub fn get_at(&self, id: &str, version: Version) -> Result<(String, String)> {
+        let (mut req, mut resp) = self.get(id)?;
+        for (side, raw) in [(BodySide::Req, &mut req), (BodySide::Resp, &mut resp)] {
+            let Some(o) = self.version_apart(id, side, version)? else {
+                continue;
+            };
+            if o.same_body {
+                let main = self.exchange_parts(id)?;
+                let head = match side {
+                    BodySide::Req => main.req_head,
+                    BodySide::Resp => main.resp_head,
+                };
+                raw.replace_range(..head.len(), &o.head);
+            } else {
+                *raw = assemble_raw(&o.head, &o.body, o.blob.as_deref(), o.len);
+            }
+        }
+        Ok((req, resp))
+    }
+
+    /// Returns `(req_text, resp_text)` of one exchange by ID (DB or legacy disk fallback): the
+    /// request the server got and the response it gave.
     pub fn get(&self, id: &str) -> Result<(String, String)> {
         self.flush();
         let res = self.db.query_row(
@@ -562,7 +613,7 @@ impl Traffic {
             ),
         };
         let sql = format!(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip,{REWRITTEN_EXISTS_SQL} FROM exchanges WHERE {cond} ORDER BY ts ASC, id ASC LIMIT ?"
+            "SELECT {META_COLS} FROM exchanges WHERE {cond} ORDER BY ts ASC, id ASC LIMIT ?"
         );
         let mut args = args;
         args.push(Box::new(limit));
@@ -573,7 +624,7 @@ impl Traffic {
                 let mut rows = stmt.query(refs.as_slice())?;
                 let mut out = Vec::new();
                 while let Some(r) = rows.next()? {
-                    out.push(scan_exchange_meta(r, true)?);
+                    out.push(scan_exchange_meta(r)?);
                 }
                 Ok(out)
             })
@@ -685,9 +736,7 @@ impl Traffic {
         self.flush();
         let limit = if limit <= 0 { 3 } else { limit.min(10) };
         let page = page.max(0);
-        let mut q = String::from(
-            "SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,origin,tag,parent_id,proto,ip FROM exchanges WHERE 1=1",
-        );
+        let mut q = format!("SELECT {META_COLS} FROM exchanges WHERE 1=1");
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         if !host.is_empty() {
             let (host_name, port) = normalize_search_host(host)?;
@@ -761,7 +810,7 @@ impl Traffic {
                 let mut rows = stmt.query(refs.as_slice())?;
                 let mut out = Vec::new();
                 while let Some(r) = rows.next()? {
-                    out.push(scan_exchange_meta(r, false)?);
+                    out.push(scan_exchange_meta(r)?);
                 }
                 Ok(out)
             })
@@ -820,12 +869,10 @@ pub(super) fn status_filter(s: &str) -> Option<(&'static str, Vec<Box<dyn ToSql>
     None
 }
 
-pub(super) fn rewrite_filter_sql(s: &str) -> Option<&'static str> {
+pub(super) fn rewrite_filter_sql(s: &str) -> Option<String> {
     match s.trim().to_lowercase().as_str() {
-        REWRITE_FILTER_REWRITTEN | "true" | "1" => Some(REWRITTEN_EXISTS_SQL),
-        REWRITE_FILTER_ORIGINAL | "false" | "0" => Some(
-            "NOT EXISTS(SELECT 1 FROM exchange_rewrites r WHERE r.exchange_id=exchanges.id AND r.outcome='applied')",
-        ),
+        REWRITE_FILTER_REWRITTEN | "true" | "1" => Some(format!("{EDITED_SQL}<>0")),
+        REWRITE_FILTER_ORIGINAL | "false" | "0" => Some(format!("{EDITED_SQL}=0")),
         _ => None,
     }
 }

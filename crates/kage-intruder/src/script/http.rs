@@ -324,8 +324,9 @@ pub(super) fn set_body(msg: &str, body: &str) -> Result<String, String> {
 
 /// The request that follows `resp`'s redirect (301, 302, 303, 307, 308) from `req`, sent to
 /// `endpoint` (`scheme://host:port`): its absolute URL and text. 301/302/303 turn a non-HEAD
-/// request into a body-less GET; 307/308 keep the method and body. Cookies stay as they are on
-/// the same origin; to another origin (or http from https) `Authorization`, `Cookie` and
+/// request into a body-less GET; 307/308 keep the method and body. A Location without a host
+/// stays at `endpoint`, whichever host `req` named, and keeps its `Host`. Cookies stay as they are
+/// on the same origin; to another origin (or http from https) `Authorization`, `Cookie` and
 /// `Proxy-Authorization` are dropped, as browsers do. `{` and `}` from the Location are
 /// percent-encoded, so server text never forms a `{{placeholder}}`.
 pub fn redirect(req: &str, resp: &str, endpoint: &str) -> Option<(String, String)> {
@@ -339,12 +340,11 @@ pub fn redirect(req: &str, resp: &str, endpoint: &str) -> Option<(String, String
     let first = split_eol(req.split_inclusive('\n').next()?).0;
     let mut parts = first.splitn(3, ' ');
     let (method, target) = (parts.next()?, parts.next()?);
-    let base = if target.starts_with("http://") || target.starts_with("https://") {
-        url::Url::parse(target)
-    } else {
-        url::Url::parse(&format!("{endpoint}{target}"))
-    }
-    .ok()?;
+    let absolute = url::Url::parse(target).ok().filter(url::Url::has_host);
+    let path = absolute.as_ref().map_or(target, |url| {
+        &url[url::Position::BeforePath..url::Position::AfterQuery]
+    });
+    let base = url::Url::parse(&format!("{endpoint}{path}")).ok()?;
     let mut next = base.join(location.trim()).ok()?;
     if !matches!(next.scheme(), "http" | "https") || next.host_str().is_none() {
         return None;
@@ -355,7 +355,12 @@ pub fn redirect(req: &str, resp: &str, endpoint: &str) -> Option<(String, String
     let authority = &next[url::Position::BeforeHost..url::Position::AfterPort];
     let to_get = matches!(status, 301..=303) && !method.eq_ignore_ascii_case("HEAD");
     let mut out = set_request_line(req, if to_get { "GET" } else { method }, &target).ok()?;
-    out = set_header(&out, "Host", authority).ok()?;
+    // `//host/x` and `https:/x` name a host or a scheme.
+    let at = url::Url::parse(&format!("{}://other.invalid", base.scheme())).ok()?;
+    let names_host = at.join(location.trim()).ok()?.origin() != at.origin();
+    if names_host || header(&out, "host").is_none() {
+        out = set_header(&out, "Host", authority).ok()?;
+    }
     if next.origin() != base.origin() {
         for name in ["Authorization", "Cookie", "Proxy-Authorization"] {
             out = remove_header(&out, name).ok()?;
@@ -435,6 +440,45 @@ mod tests {
                 !other.contains("Authorization") && !other.contains("Cookie"),
                 "{loc}: {other}"
             );
+        }
+    }
+
+    /// Regression: a relative Location was resolved against the host the request line named, which
+    /// took the cookies of the endpoint along, and a virtual host was asked once only.
+    #[test]
+    fn a_redirect_without_a_host_stays_where_the_connection_goes() {
+        let to = |loc: &str| format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\n\r\n");
+        let absolute =
+            "GET http://other.test/a/b?c HTTP/1.1\r\nHost: other.test\r\nCookie: sid=1\r\n\r\n";
+        for (location, want) in [
+            ("/next", "https://app.test/next"),
+            ("next", "https://app.test/a/next"),
+            ("?d", "https://app.test/a/b?d"),
+        ] {
+            let (url, next) = redirect(absolute, &to(location), "https://app.test:443").unwrap();
+            assert_eq!(url, want);
+            assert!(next.contains("Cookie: sid=1"), "{next}");
+        }
+        let (url, next) =
+            redirect(absolute, &to("http://other.test/next"), "https://app.test").unwrap();
+        assert_eq!(url, "http://other.test/next");
+        assert!(!next.contains("Cookie"), "{next}");
+
+        let virtual_host = "GET / HTTP/1.1\r\nHost: vhost.test\r\n\r\n";
+        for (location, url, host) in [
+            ("/next", "https://10.0.0.5/next", "vhost.test"),
+            ("//10.0.0.5/next", "https://10.0.0.5/next", "10.0.0.5"),
+            ("https://10.0.0.5/next", "https://10.0.0.5/next", "10.0.0.5"),
+            (
+                "https://vhost.test/next",
+                "https://vhost.test/next",
+                "vhost.test",
+            ),
+            ("//cdn.test/next", "https://cdn.test/next", "cdn.test"),
+        ] {
+            let got = redirect(virtual_host, &to(location), "https://10.0.0.5:443").unwrap();
+            let text = format!("GET /next HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            assert_eq!(got, (url.to_owned(), text), "{location}");
         }
     }
 

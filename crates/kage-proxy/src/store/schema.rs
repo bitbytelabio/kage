@@ -8,6 +8,7 @@ use tracing::{info, warn};
 
 use crate::store::fts_queue::FTS_PENDING_SCHEMA;
 use crate::store::sqlite_pool::{DbError, PooledConn, SqlitePool, row_opt_string, row_string};
+use crate::store::text_index::drop_stale_credentials;
 
 pub(super) const INDEX_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS exchanges (
@@ -66,14 +67,42 @@ CREATE TABLE IF NOT EXISTS stream_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_stream_messages_ex ON stream_messages(exchange_id, seq);
 
--- Rewrite-rule trace of an exchange, in order. The exchange row keeps what the
--- client sent and what the target answered; these rows say what the rules
--- changed on the way. An exchange is rewritten when it has an 'applied' row.
+-- The other version of an edited side: exchanges and exchange_bodies hold the request the
+-- server got and the response it gave, this the request as the client sent it ('req') or
+-- the response as the client got it ('resp').
+CREATE TABLE IF NOT EXISTS exchange_versions (
+  exchange_id TEXT NOT NULL,
+  side        TEXT NOT NULL,                -- 'req' | 'resp'
+  method      TEXT NOT NULL DEFAULT '',
+  url         TEXT NOT NULL DEFAULT '',
+  status      INTEGER NOT NULL DEFAULT 0,
+  head        TEXT NOT NULL,
+  same_body   INTEGER NOT NULL,             -- 1: the body is the one in exchange_bodies
+  len         INTEGER NOT NULL DEFAULT 0,
+  body        BLOB,
+  blob        TEXT,
+  PRIMARY KEY (exchange_id, side)
+);
+
+-- WebSocket messages that were edited or dropped: stream_messages holds the version the
+-- server got or sent, this the other one (NULL payload: dropped, there is none).
+CREATE TABLE IF NOT EXISTS stream_message_edits (
+  exchange_id  TEXT NOT NULL,
+  seq          INTEGER NOT NULL,
+  dropped      INTEGER NOT NULL DEFAULT 0,
+  edited_by    TEXT NOT NULL DEFAULT '[]',  -- JSON [{kind,id,name}]
+  size         INTEGER NOT NULL DEFAULT 0,
+  payload      BLOB,
+  payload_blob TEXT,
+  PRIMARY KEY (exchange_id, seq)
+);
+
+-- Trace of the rules, hooks and hand edits applied to an exchange, in order.
 CREATE TABLE IF NOT EXISTS exchange_rewrites (
   exchange_id   TEXT NOT NULL,
   seq           INTEGER NOT NULL,
   phase         TEXT NOT NULL,              -- 'request' | 'response'
-  source_kind   TEXT NOT NULL DEFAULT 'rule', -- 'rule' | 'hook'
+  source_kind   TEXT NOT NULL DEFAULT 'rule', -- 'rule' | 'hook' | 'intercept'
   rule_id       INTEGER,                    -- NULL on a global or hook line
   hook_id       INTEGER,                    -- NULL on a rule or global line
   hook_version  INTEGER,                    -- NULL on a rule or global line
@@ -88,6 +117,16 @@ CREATE TABLE IF NOT EXISTS exchange_rewrites (
   after_blob    TEXT,
   PRIMARY KEY (exchange_id, seq)
 );
+
+-- The exchanges in each export of Traffic::export_hosts_to_delete, with the host each had in
+-- it: a pending deletion takes these and no others, whatever is recorded, moved to another
+-- host or restored since.
+CREATE TABLE IF NOT EXISTS archive_exports (
+  mark INTEGER NOT NULL,
+  id   TEXT NOT NULL,
+  host TEXT NOT NULL,
+  PRIMARY KEY (mark, id)
+) WITHOUT ROWID;
 
 -- Raw TCP streams relayed through the opt-in SOCKS5 CONNECT listener (P4.1a).
 CREATE TABLE IF NOT EXISTS raw_tcp_streams (
@@ -127,7 +166,8 @@ CREATE INDEX IF NOT EXISTS idx_raw_udp_host  ON raw_udp_datagrams(host);
 CREATE INDEX IF NOT EXISTS idx_raw_udp_ts    ON raw_udp_datagrams(ts DESC, id DESC);
 "#;
 
-pub(super) const FTS_SCHEMA: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS ex_fts USING fts5(\n  content, tokenize='trigram', content='', contentless_delete=1\n);";
+/// The full-text index: what each table holds is told in `text_index`.
+pub(super) const FTS_SCHEMA: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS ex_fts USING fts5(\n  content, tokenize='trigram', content='', contentless_delete=1\n);\nCREATE VIRTUAL TABLE IF NOT EXISTS ex_fts_cred USING fts5(\n  content, tokenize='trigram', content='', contentless_delete=1\n);";
 
 pub(super) const MAX_INLINE_BODY: usize = 256 * 1024;
 
@@ -180,6 +220,8 @@ pub(super) fn init_index(db: &SqlitePool) -> Result<(bool, bool), DbError> {
         return Ok((false, inc_vac));
     }
     conn.exec_batch(FTS_PENDING_SCHEMA)?;
+    ensure_pending_credentials_column(&conn)?;
+    drop_stale_credentials(conn.conn_ref())?;
     conn.exec_batch(super::agent::AGENT_SCHEMA)?;
     super::agent::ensure_issue_columns(&conn)?;
     Ok((true, inc_vac))
@@ -227,6 +269,22 @@ fn backfill_url_templates(conn: &PooledConn) -> Result<(), DbError> {
     tx.execute_batch("PRAGMA user_version=1")?;
     tx.commit()?;
     info!("url_template backfill: {changed} exchanges");
+    Ok(())
+}
+
+/// Adds the credential lines to an `ex_fts_pending` table created before `ex_fts_cred`: the
+/// `content` of its rows still holds the heads as recorded.
+fn ensure_pending_credentials_column(conn: &PooledConn) -> Result<(), DbError> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ex_fts_pending') WHERE name='credentials')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        conn.exec_batch(
+            "ALTER TABLE ex_fts_pending ADD COLUMN credentials TEXT NOT NULL DEFAULT ''",
+        )?;
+    }
     Ok(())
 }
 
@@ -314,6 +372,13 @@ fn ensure_exchanges_meta_columns(conn: &PooledConn) -> Result<(), DbError> {
             "receive_us",
             "ALTER TABLE exchanges ADD COLUMN receive_us INTEGER NOT NULL DEFAULT -1",
         ),
+        // Revision of the row's full-text entry (`text_index`); 0: none of the current format.
+        (
+            "fts_rev",
+            "ALTER TABLE exchanges ADD COLUMN fts_rev INTEGER NOT NULL DEFAULT 0",
+        ),
+        // Edited and dropped sides (`versions::Marks`); NULL on rows of a version without it.
+        ("edited", "ALTER TABLE exchanges ADD COLUMN edited INTEGER"),
     ] {
         if !existing.contains(name) {
             conn.exec_batch(ddl)?;
@@ -322,6 +387,7 @@ fn ensure_exchanges_meta_columns(conn: &PooledConn) -> Result<(), DbError> {
     conn.exec_batch(
         "CREATE INDEX IF NOT EXISTS idx_ex_parent ON exchanges(parent_id) WHERE parent_id<>'';\n\
          CREATE INDEX IF NOT EXISTS idx_ex_origin ON exchanges(origin);\n\
+         CREATE INDEX IF NOT EXISTS idx_ex_unconverted ON exchanges(id) WHERE edited IS NULL;\n\
          -- Client TLS/HTTP-2 fingerprints, one row per client configuration; rows no exchange references are pruned when the store opens.\n\
          CREATE TABLE IF NOT EXISTS client_fingerprints (\n\
            id        TEXT PRIMARY KEY,\n\

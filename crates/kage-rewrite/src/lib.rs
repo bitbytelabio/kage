@@ -23,8 +23,8 @@ mod set;
 mod trace;
 
 pub use engine::{
-    ApplyResult, Header, Input, IsBinary, Request, Response, header_get, header_values,
-    request_uri, with_path_and_query,
+    ApplyResult, FIELD_RESPONSE, FIELD_TARGET, Header, Input, IsBinary, Request, Response,
+    header_get, header_values, request_uri, with_path_and_query,
 };
 pub use error::{ActionError, Error, PatternError, Result};
 pub use matcher::{CompiledMatchers, body_allowed, compile_matchers, parse_path_query};
@@ -37,13 +37,13 @@ pub use rule::{
     PHASE_WS_MESSAGE, RewriteRule, has_connection_header, header_target, header_value,
     is_valid_token, validate,
 };
-pub use set::{ErrorLog, LastError, Options, Set};
+pub use set::{ErrorLog, LastError, Options, Set, WsEditor, WsRewrite};
 pub use trace::{
-    ERR_CLASS_EXPANSION, ERR_CLASS_INVALID_STATUS, ERR_CLASS_INVALID_URL, ERR_CLASS_PANIC,
-    ERR_CLASS_TRANSPORT, OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED, REASON_BINARY,
-    REASON_BODY_TOO_LARGE, REASON_CONNECTION_HEADER, REASON_CONTENT_ENCODING,
-    REASON_NO_BODY_ALLOWED, REASON_STREAM, SOURCE_KIND_HOOK, SOURCE_KIND_RULE, TraceLine,
-    fingerprint, sha256_hex,
+    ACTION_DROP, ACTION_EDIT, ERR_CLASS_EXPANSION, ERR_CLASS_INVALID_STATUS, ERR_CLASS_INVALID_URL,
+    ERR_CLASS_PANIC, ERR_CLASS_TRANSPORT, OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED,
+    REASON_BINARY, REASON_BODY_TOO_LARGE, REASON_CONNECTION_HEADER, REASON_CONTENT_ENCODING,
+    REASON_NO_BODY_ALLOWED, REASON_STREAM, SOURCE_KIND_GUARD, SOURCE_KIND_HOOK,
+    SOURCE_KIND_INTERCEPT, SOURCE_KIND_RULE, TraceLine, fingerprint, sha256_hex, snapshot_name,
 };
 
 #[cfg(test)]

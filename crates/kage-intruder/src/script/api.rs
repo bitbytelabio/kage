@@ -21,7 +21,7 @@ use crate::engine::{
 use crate::engine::{single_packet, single_packet_h3};
 use crate::gate::Gate;
 use crate::h2::translate::to_h2;
-use crate::record::{ReqRecord, TableRow};
+use crate::record::{Filled, ReqRecord, TableRow};
 use crate::template::{expand, literal, random_string, substitute_random};
 use kage_wire::bytes::{latin1_decode, wire_bytes};
 
@@ -539,14 +539,32 @@ pub(super) fn queue(
         expand(&substitute_random(&template), &words, o.fix_content_length)?
     };
     if let Some(persona) = &shared.persona {
-        expanded = persona
-            .apply(core.cfg.endpoint.scheme.as_str(), expanded)
+        let to = core.cfg.endpoint.url();
+        expanded = to
+            .map_err(|e| e.to_string())
+            .and_then(|to| persona.apply(&to, expanded))
             .map_err(|e| format!("{what}: {e}"))?;
     }
-    let bytes: Arc<[u8]> = expanded.into();
+    let refused = |e: String| format!("{what}: {}", shared.shown(e));
+    let mut filled = None;
+    let bytes: Arc<[u8]> = match &shared.edit_request {
+        Some(edit) => {
+            let before: Arc<[u8]> = expanded.as_slice().into();
+            let sent = (edit.fill)(expanded, &core.cfg.endpoint.to_string()).map_err(refused)?;
+            let sent: Arc<[u8]> = sent.into();
+            if sent != before {
+                filled = Some(Filled {
+                    before,
+                    sent: Arc::clone(&sent),
+                });
+            }
+            sent
+        }
+        None => expanded.into(),
+    };
     // A bad escape fails the queue call, not the row.
     if o.kettled {
-        to_h2(&bytes, &core.cfg.endpoint, true).map_err(|e| format!("{what}: {e}"))?;
+        to_h2(&bytes, &core.cfg.endpoint, true).map_err(|e| refused(e.to_string()))?;
     }
     if let Some(check) = &shared.check_request {
         let started = Instant::now();
@@ -563,7 +581,7 @@ pub(super) fn queue(
                 c.touch();
             }
         }
-        checked.map_err(|e| format!("{what}: {e}"))?;
+        checked.map_err(refused)?;
     }
     let head_request = bytes.starts_with(b"HEAD ");
     let record = ReqRecord {
@@ -573,7 +591,8 @@ pub(super) fn queue(
         gate: o.gate.clone(),
         learn: o.learn,
         template,
-        request: Arc::clone(&bytes),
+        request: shared.shown_request(&bytes),
+        filled,
         endpoint: core.cfg.endpoint.to_string(),
         ..ReqRecord::default()
     };
@@ -1175,7 +1194,7 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
     engine.register_fn("persona_learn", move |req: ReqHandle| -> Fallible<i64> {
         let persona = s.persona.as_ref().ok_or("persona_learn: no persona")?;
         let rec = lock(&req.rec);
-        let Some(response) = rec.response.as_deref() else {
+        let Some(response) = rec.received() else {
             return Ok(0);
         };
         let values: Vec<&str> = kage_wire::http1::split_message(response)
@@ -1187,11 +1206,9 @@ fn register_helpers(engine: &mut Engine, shared: &Arc<RunShared>) {
                     .collect()
             })
             .unwrap_or_default();
-        persona.learn(
-            req.engine.cfg.endpoint.scheme.as_str(),
-            &rec.request,
-            &values,
-        );
+        let to = req.engine.cfg.endpoint.url();
+        let to = to.map_err(|e| format!("persona_learn: {e}"))?;
+        persona.learn(&to, rec.sent(), &values);
         Ok(values.len() as i64)
     });
     let s = Arc::clone(shared);

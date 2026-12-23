@@ -44,6 +44,9 @@ pub enum Error {
     #[error(transparent)]
     ProxyUrl(#[from] ProxyUrlError),
 
+    /// A placeholder of a sensitive rule's value cannot be replaced; nothing was sent.
+    #[error("{reason}")]
+    Placeholder { reason: String },
     #[error("host is a required parameter")]
     HostRequired,
     #[error("cannot parse host: {raw:?}")]
@@ -211,6 +214,7 @@ pub enum RecordStep {
     WriteBody,
     RegisterBlobRef,
     WriteRewriteTrace,
+    WriteVersion,
     QueueFullText,
     WriteFullText,
     Commit,
@@ -227,6 +231,7 @@ impl RecordStep {
             Self::WriteBody => "writing body",
             Self::RegisterBlobRef => "registering blob reference",
             Self::WriteRewriteTrace => "writing rewrite trace",
+            Self::WriteVersion => "writing the other version",
             Self::QueueFullText => "queueing full-text index",
             Self::WriteFullText => "writing full-text index",
             Self::Commit => "committing",
@@ -407,6 +412,9 @@ pub enum InvalidReplay {
     InvalidHost { host: String },
     #[error("raw request: {reason}")]
     RawRequest { reason: String },
+    /// A placeholder of a sensitive rule's value cannot be replaced.
+    #[error("{reason}")]
+    Placeholder { reason: String },
     #[error("mode {mode} cannot send a raw request")]
     RawNeedsDirect { mode: &'static str },
 }
@@ -538,6 +546,8 @@ pub enum CleanupError {
     DeleteStreamMessages { source: DbError },
     #[error("delete rewrite trace: {source}")]
     DeleteRewriteTrace { source: DbError },
+    #[error("delete other versions: {source}")]
+    DeleteVersions { source: DbError },
     #[error("delete blob references: {source}")]
     DeleteBlobRefs { source: DbError },
     #[error("delete scope view rows: {source}")]

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rhai::{AST, Array, CallFnOptions, Dynamic, Engine, Map, Scope};
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::Error;
 use crate::engine::{EngineCore, Event, lock};
@@ -70,13 +71,28 @@ pub type OnResponse = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 
 /// The identity a run sends as (a SATO task persona).
 pub trait RunPersona: Send + Sync {
-    /// Rewrites each request as it is queued or sent, after payload substitution and before
-    /// `CheckRequest`, with the engine endpoint's scheme; an error fails that call.
-    fn apply(&self, scheme: &str, request: Vec<u8>) -> Result<Vec<u8>, String>;
-    /// `persona_learn(req)`: the `Set-Cookie` values of the response to `request`.
-    fn learn(&self, scheme: &str, request: &[u8], set_cookies: &[&str]);
+    /// Rewrites each request as it is queued or sent to `to`, after payload substitution and
+    /// before `CheckRequest`; an error fails that call.
+    fn apply(&self, to: &Url, request: Vec<u8>) -> Result<Vec<u8>, String>;
+    /// `persona_learn(req)`: the `Set-Cookie` values of the response of `to` to `request`.
+    fn learn(&self, to: &Url, request: &[u8], set_cookies: &[&str]);
     /// `persona_refresh()`: blocks the script thread until the persona refreshed.
     fn refresh(&self) -> Result<(), String>;
+}
+
+/// Fills a request in for the `scheme://host:port` it goes to; an error fails the `queue` call.
+pub type FillRequest = Arc<dyn Fn(Vec<u8>, &str) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// A text without the secrets in it; `None` when it has none.
+pub type HideSecrets = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Puts secrets into the requests of a run and keeps them out of all it shows: rows, logs, errors
+/// and what the script reads.
+#[derive(Clone)]
+pub struct EditRequest {
+    /// The last edit of each request before [`CheckRequest`], after the persona's.
+    pub fill: FillRequest,
+    pub hide: HideSecrets,
 }
 
 /// Following 3xx answers like Burp's Redirections: at most `max` hops per request, to URLs
@@ -119,6 +135,8 @@ pub struct RunConfig {
     pub check_request: Option<CheckRequest>,
     /// `None` sends requests as queued; `persona_learn` / `persona_refresh` throw.
     pub persona: Option<Arc<dyn RunPersona>>,
+    /// `None` sends requests as queued.
+    pub edit_request: Option<EditRequest>,
     /// Caps on what the script may use; the default caps nothing.
     pub limits: Limits,
     /// Cancelling it cancels every engine and stops the script.
@@ -221,6 +239,7 @@ pub(crate) struct RunShared {
     tls_policy: Option<kage_engine::UpstreamTlsPolicy>,
     check_request: Option<CheckRequest>,
     persona: Option<Arc<dyn RunPersona>>,
+    edit_request: Option<EditRequest>,
     limits: Limits,
     cancel: CancellationToken,
     pause: Option<tokio::sync::watch::Receiver<bool>>,
@@ -247,6 +266,21 @@ pub(crate) struct RunShared {
 }
 
 impl RunShared {
+    /// `text` without the secrets filled into requests.
+    pub(crate) fn shown(&self, text: String) -> String {
+        let hidden = self
+            .edit_request
+            .as_ref()
+            .and_then(|e| (e.hide)(text.as_bytes()));
+        hidden.map_or(text, |h| String::from_utf8_lossy(&h).into_owned())
+    }
+
+    /// `sent` as the script and the rows get it.
+    pub(crate) fn shown_request(&self, sent: &Arc<[u8]>) -> Arc<[u8]> {
+        let hidden = self.edit_request.as_ref().and_then(|e| (e.hide)(sent));
+        hidden.map_or_else(|| Arc::clone(sent), Arc::from)
+    }
+
     fn ast(&self) -> &AST {
         self.ast
             .get()
@@ -349,6 +383,7 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         tls_policy: config.tls_policy,
         check_request: config.check_request,
         persona: config.persona,
+        edit_request: config.edit_request,
         limits: config.limits,
         cancel: config.cancel,
         pause: config.pause,
@@ -569,6 +604,7 @@ mod tests {
             tls_policy: None,
             check_request: None,
             persona: None,
+            edit_request: None,
             limits: Limits::default(),
             cancel: CancellationToken::new(),
             pause: None,

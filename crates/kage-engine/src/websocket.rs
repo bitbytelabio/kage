@@ -10,6 +10,7 @@
 //! - Bounded message/frame limits, pings answered locally and not forwarded, close sends
 //!   `Close(1000, "")`, message hooked before forwarding.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -33,7 +34,8 @@ use crate::connection::{ConnContext, ServerConn};
 use crate::detect::{parse_http1_request_head, split_host_port, uri_addr, uri_host_port};
 use crate::error::ProxyError;
 use crate::flow::{
-    Flow, FlowDoneGuard, FlowRequest, FlowResponse, Headers, WebSocketData, WsInject,
+    Flow, FlowDoneGuard, FlowRequest, FlowResponse, Headers, ReceivedHead, UpstreamHead,
+    WebSocketData, WebSocketMessage, WsInject,
 };
 use crate::forward::ProxyCore;
 use crate::upstream::{
@@ -104,6 +106,34 @@ pub(crate) fn clone_header_without_ws_handshake(h: &Headers) -> Headers {
         }
     }
     out
+}
+
+/// The heads of an upstream WebSocket handshake as sent and as answered.
+#[derive(Debug, Clone)]
+pub(crate) struct HandshakeHeads {
+    pub(crate) sent: UpstreamHead,
+    pub(crate) received: ReceivedHead,
+}
+
+impl HandshakeHeads {
+    fn new(
+        sent: http::HeaderMap,
+        resp: &tokio_tungstenite::tungstenite::handshake::client::Response,
+        peer: Option<SocketAddr>,
+    ) -> Self {
+        Self {
+            sent: UpstreamHead {
+                version: http::Version::HTTP_11,
+                authority: None,
+                headers: sent,
+            },
+            received: ReceivedHead {
+                status: resp.status().as_u16(),
+                headers: resp.headers().clone(),
+                peer,
+            },
+        }
+    }
 }
 
 /// Extracts negotiable/session response headers (`Sec-WebSocket-Protocol`, `Set-Cookie`) from an
@@ -258,6 +288,7 @@ where
         }
     }
 
+    let sent = upstream_req.headers().clone();
     let (server_ws, resp) = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         tokio_tungstenite::client_async_with_config(upstream_req, server_conn, Some(ws_config())),
@@ -298,11 +329,15 @@ where
     };
 
     conn_ctx.flow_count.fetch_add(1, Ordering::Relaxed);
+    let peer = conn_ctx.server_addr();
     let mut flow = Flow::new(conn_ctx, ws_req);
     flow.response = Some(FlowResponse::new(
         resp.status().as_u16(),
         Headers::from_http_headers(resp.headers()),
     ));
+    let heads = HandshakeHeads::new(sent, &resp, peer);
+    flow.upstream = Some(heads.sent);
+    flow.received = Some(heads.received);
     flow.websocket = Some(Arc::new(WebSocketData::new()));
     let flow = Arc::new(flow);
     let _done_guard = FlowDoneGuard(flow.done());
@@ -444,8 +479,9 @@ fn build_upstream_ws_request(
 }
 
 /// Dials the upstream `wss://` (`tls`) or `ws://` (honoring upstream proxy, `connect_authority`,
-/// and `Host` header edits) and returns the upstream WebSocket stream plus the
-/// `Sec-WebSocket-Accept` value for the client 101 reply.
+/// and `Host` header edits) and returns the upstream WebSocket stream, the
+/// `Sec-WebSocket-Accept` value for the client 101 reply, the URL, the headers that reply
+/// forwards and the handshake as sent and answered.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dial_upstream_wss(
     req: &FlowRequest,
@@ -462,6 +498,7 @@ pub(crate) async fn dial_upstream_wss(
         String,
         Uri,
         Vec<(http::header::HeaderName, http::header::HeaderValue)>,
+        HandshakeHeads,
     ),
     ProxyError,
 > {
@@ -507,6 +544,7 @@ pub(crate) async fn dial_upstream_wss(
     };
 
     let ws_req = build_upstream_ws_request(&target.server_url_str, req)?;
+    let sent = ws_req.headers().clone();
 
     let (server_ws, resp) = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -518,7 +556,8 @@ pub(crate) async fn dial_upstream_wss(
 
     let accept = ws_accept_key(&sec_key);
     let extra_101 = extract_101_forward_headers(&resp);
-    Ok((server_ws, accept, target.parsed_url, extra_101))
+    let heads = HandshakeHeads::new(sent, &resp, conn_ctx.server_addr());
+    Ok((server_ws, accept, target.parsed_url, extra_101, heads))
 }
 
 /// TLS for an upstream `wss://` dial: the client's mirrored fingerprint (ALPN `http/1.1`, as
@@ -594,6 +633,7 @@ pub(crate) async fn run_upgraded_wss<C, S>(
     server_ws: WebSocketStream<S>,
     base_req: FlowRequest,
     wss_url: Uri,
+    heads: Option<HandshakeHeads>,
     conn_ctx: Arc<ConnContext>,
     addons: Vec<Arc<dyn Addon>>,
     breakpoint: Option<Arc<dyn Breakpoint>>,
@@ -608,6 +648,10 @@ where
     let mut new_req = base_req;
     new_req.url = wss_url;
     let mut flow = Flow::new(conn_ctx, new_req);
+    if let Some(h) = heads {
+        flow.upstream = Some(h.sent);
+        flow.received = Some(h.received);
+    }
     flow.websocket = Some(Arc::new(WebSocketData::new()));
     let flow = Arc::new(flow);
     let _done_guard = FlowDoneGuard(flow.done());
@@ -688,23 +732,30 @@ impl Relay {
     /// Runs the breakpoint (unless `injected`), logs the message, runs the addons, and returns
     /// what to forward (`None`: dropped).
     async fn process(&self, mut frame: WsFrame, injected: bool) -> Option<Message> {
-        if !injected
-            && let Some(bp) = &self.breakpoint
-            && bp.websocket_message(&self.flow, &mut frame).await == Verdict::Drop
-        {
-            return None;
-        }
+        let dropped = match &self.breakpoint {
+            Some(bp) if !injected => {
+                bp.websocket_message(&self.flow, &mut frame).await == Verdict::Drop
+            }
+            _ => false,
+        };
         let _h = self.hook_lock.lock().await;
         let msg_type = if frame.binary { 2 } else { 1 };
-        let from_client = frame.from_client;
         let idx = self.flow.websocket.as_ref().map(|ws| {
-            if injected {
-                ws.add_injected(msg_type, frame.content.clone(), from_client)
-            } else {
-                ws.add_message(msg_type, frame.content.clone(), from_client)
-            }
+            ws.log(WebSocketMessage {
+                msg_type,
+                content: frame.content.clone(),
+                original: frame.original.take(),
+                edited_by: std::mem::take(&mut frame.edited_by),
+                from_client: frame.from_client,
+                timestamp: std::time::SystemTime::now(),
+                dropped,
+                injected,
+            })
         });
         run_ws_hook_blocking(&self.addons, Arc::clone(&self.flow), WsHook::Message).await;
+        if dropped {
+            return None;
+        }
         hooked_message(self.flow.websocket.as_deref(), idx, frame_message(frame))
     }
 }
@@ -756,11 +807,13 @@ where
                         from_client: true,
                         binary: false,
                         content: text.as_bytes().to_vec(),
+                        ..WsFrame::default()
                     },
                     Ok(Message::Binary(bin)) => WsFrame {
                         from_client: true,
                         binary: true,
                         content: bin.to_vec(),
+                        ..WsFrame::default()
                     },
                     Ok(Message::Ping(payload)) => {
                         // Gorilla answers pings locally and does not forward them.
@@ -797,11 +850,13 @@ where
                         from_client: false,
                         binary: false,
                         content: text.as_bytes().to_vec(),
+                        ..WsFrame::default()
                     },
                     Ok(Message::Binary(bin)) => WsFrame {
                         from_client: false,
                         binary: true,
                         content: bin.to_vec(),
+                        ..WsFrame::default()
                     },
                     Ok(Message::Ping(payload)) => {
                         let _ = server_sink.lock().await.send(Message::Pong(payload)).await;
@@ -843,6 +898,7 @@ where
                             from_client: to_server,
                             binary,
                             content,
+                            ..WsFrame::default()
                         };
                         let Some(out) = relay.process(frame, true).await else {
                             continue;
@@ -1318,6 +1374,7 @@ mod plain_ws_tests {
             server_ws_proxy,
             req,
             "ws://a.test/ws".parse().expect("uri"),
+            None,
             ctx,
             vec![Arc::new(EndSpy(Arc::clone(&ended)))],
             None,

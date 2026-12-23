@@ -9,6 +9,9 @@ pub(crate) mod perms;
 pub(crate) mod query;
 mod schema;
 pub(crate) mod sqlite_pool;
+pub(crate) mod text_index;
+mod upgrade;
+pub(crate) mod versions;
 mod views;
 mod write;
 mod writer;
@@ -31,17 +34,20 @@ pub(crate) use schema::{
     MAX_STREAM_PAYLOAD, MIN_TRIGRAM, RECLAIM_BUDGET, RECLAIM_CHUNK_PAGES, RECLAIM_MAX_STEPS,
     RECLAIM_MERGE_PAGES, RECLAIM_MERGE_STEPS,
 };
+pub use text_index::{Narrowing, SearchView};
+pub(crate) use versions::{Changes, OtherVersion};
+pub use versions::{EditedBy, Edits, Version};
 pub use views::{
     ExchangeEvent, ExchangeMeta, HostCount, PageQuery, ScopeFilter, SiteMap, SiteMapNode,
     SiteMapQuery, clip_bytes, truncate_utf8,
 };
 pub(crate) use views::{
-    RequestView, ResponseView, binary_tag, flow_request_view, flow_response_view, header_lines,
-    header_lines_map, opt_nonempty, request_head, valid_header_name,
+    RequestView, ResponseView, binary_tag, cut_to_length, opt_nonempty, valid_header_name,
 };
 pub(crate) use write::{
-    INSERT_EXCHANGE_SQL, RecordMeta, RecordTiming, SpoolTmp, SpooledBody, StoredBody, StoredFp,
-    WriteLock, WriteLockGuard, clear_replaced_exchange, head_proto, micros, sha256_hex,
+    INSERT_EXCHANGE_SQL, NewExchange, PreparedBody, RecordMeta, RecordTiming, SpoolTmp,
+    SpooledBody, StoredBody, StoredFp, WriteLock, WriteLockErr, WriteLockGuard,
+    clear_replaced_exchange, head_proto, micros, sha256_hex,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -68,7 +74,7 @@ use crate::internal_page::InternalPage;
 use crate::listener::socks5::Socks5Server;
 use crate::listener::transparent::TransparentServer;
 use crate::pace::{NoopPacer, Pacer};
-use crate::rewrite::flow::{Sink, SnapTable};
+use crate::rewrite::flow::Sink;
 use crate::rewrite::hooks::HookSet;
 use crate::store::fts_queue::FtsQueue;
 use crate::store::sqlite_pool::SqlitePool;
@@ -86,7 +92,7 @@ const PIN_STRIKE_WINDOW: Duration = Duration::from_secs(30);
 const PASS_WARNED_CAP: usize = 4096;
 
 /// Core Traffic subsystem: owns the MITM proxy (`kage-engine`), SQLite index, blob store,
-/// rewrite rules, tamper hooks, background FTS queue, snapshot sweeper, and optional
+/// rewrite rules, tamper hooks, background FTS queue, and optional
 /// SOCKS5 / transparent / WireGuard listeners.
 pub struct Traffic {
     pub(crate) dir: PathBuf,
@@ -103,7 +109,6 @@ pub struct Traffic {
     pub(crate) reclaiming: Arc<AtomicBool>,
     pub(crate) closed: Arc<(Mutex<bool>, Condvar)>,
     pub(crate) reaping: Mutex<Vec<JoinHandle<()>>>,
-    pub(crate) sweeping: Mutex<Option<JoinHandle<()>>>,
     pub(crate) pass: Mutex<HashMap<String, Instant>>,
     /// Hosts whose passthrough fallback was already logged at WARN; repeats log at DEBUG.
     pub(crate) pass_warned: Mutex<HashSet<String>>,
@@ -112,7 +117,6 @@ pub struct Traffic {
     pub(crate) upstream: RwLock<Option<url::Url>>,
     pub(crate) rewrite_rules: ArcSwapOption<rewrite::Set>,
     pub(crate) tamper_hooks: ArcSwapOption<HookSet>,
-    pub(crate) snaps: Arc<SnapTable>,
     pub(crate) socks: Mutex<Option<Arc<Socks5Server>>>,
     pub(crate) transparent: Mutex<Option<Arc<TransparentServer>>>,
     pub(crate) tcp_reverse: Mutex<Vec<Arc<crate::listener::tcp_reverse::TcpReverseServer>>>,
@@ -143,6 +147,8 @@ pub struct Traffic {
     pub(crate) ws_stop: tokio_util::sync::CancellationToken,
     /// Operator network rules (passthrough lists, upstream routes).
     pub(crate) net: RwLock<crate::net_rules::NetRules>,
+    /// Vetoes requests of tagged clients.
+    pub(crate) guard: RwLock<Option<crate::guard::RequestGuard>>,
     /// Proxied traffic is recorded ([`Traffic::set_capture`]); tool traffic always is.
     capture: std::sync::atomic::AtomicBool,
     /// [`crate::repeater::ReplayLimits::body`] ([`Traffic::set_replay_limits`]).
@@ -274,7 +280,6 @@ impl Traffic {
         };
 
         let closed = Arc::new((Mutex::new(false), Condvar::new()));
-        let snaps = Arc::new(SnapTable::new());
         let tags: TagMap = Arc::new(Mutex::new(HashMap::new()));
         let intercept = Arc::new(Intercept::new(Arc::clone(&tags)));
 
@@ -300,14 +305,12 @@ impl Traffic {
             reclaiming: Arc::new(AtomicBool::new(false)),
             closed: Arc::clone(&closed),
             reaping: Mutex::new(Vec::new()),
-            sweeping: Mutex::new(None),
             pass: Mutex::new(HashMap::new()),
             pass_warned: Mutex::new(HashSet::new()),
             pin_strikes: Mutex::new(HashMap::new()),
             upstream: RwLock::new(None),
             rewrite_rules: ArcSwapOption::empty(),
             tamper_hooks: ArcSwapOption::empty(),
-            snaps: Arc::clone(&snaps),
             socks: Mutex::new(None),
             transparent: Mutex::new(None),
             tcp_reverse: Mutex::new(Vec::new()),
@@ -331,6 +334,7 @@ impl Traffic {
             ws_live: Mutex::new(HashMap::new()),
             ws_stop: tokio_util::sync::CancellationToken::new(),
             net: RwLock::new(crate::net_rules::NetRules::default()),
+            guard: RwLock::new(None),
             capture: std::sync::atomic::AtomicBool::new(true),
             replay_body: std::sync::atomic::AtomicUsize::new(
                 crate::repeater::DEFAULT_MAX_REPLAY_BODY,
@@ -395,32 +399,12 @@ impl Traffic {
                 page_tags,
             )));
         }
-        proxy.set_breakpoint(Some(intercept));
+        proxy.set_breakpoint(Some(Arc::new(crate::guard::GuardedIntercept {
+            intercept,
+            traffic: Arc::downgrade(&traffic),
+        })));
 
-        // Start snapshot sweeper background thread (stopped by `close`).
-        let closed_sw = Arc::clone(&closed);
-        let snaps_sw = Arc::clone(&snaps);
-        let sweep_handle = std::thread::Builder::new()
-            .name("kage-proxy-sweep".to_owned())
-            .spawn(move || {
-                let (lock, cvar) = &*closed_sw;
-                loop {
-                    let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if *g {
-                        return;
-                    }
-                    let (g2, _) = cvar
-                        .wait_timeout(g, Duration::from_secs(1))
-                        .unwrap_or_else(|e| e.into_inner());
-                    if *g2 {
-                        return;
-                    }
-                    drop(g2);
-                    snaps_sw.tick();
-                }
-            })
-            .ok();
-        *traffic.sweeping.lock().unwrap_or_else(|e| e.into_inner()) = sweep_handle;
+        traffic.start_upgrade();
 
         Ok(traffic)
     }
@@ -478,6 +462,13 @@ impl Traffic {
     /// Runs the MITM proxy on a pre-bound `TcpListener` (useful in tests).
     pub async fn serve_listener(&self, listener: tokio::net::TcpListener) -> Result<()> {
         Ok(self.proxy.serve_listener(listener).await?)
+    }
+
+    /// Serves `listener` as another port of the proxy, whose traffic all has the source tag
+    /// `tag`: for browsers and apps, which do not send one as the password of the proxy. Ends
+    /// with the proxy or when the future is dropped.
+    pub async fn serve_tagged(&self, listener: tokio::net::TcpListener, tag: &str) {
+        self.proxy.serve_tagged(listener, tag.into()).await;
     }
 
     /// Atomically configures or clears the global upstream egress proxy URL.
@@ -603,14 +594,6 @@ impl Traffic {
         let handles: Vec<JoinHandle<()>> =
             std::mem::take(&mut *self.reaping.lock().unwrap_or_else(|e| e.into_inner()));
         for h in handles {
-            let _ = h.join();
-        }
-        if let Some(h) = self
-            .sweeping
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
             let _ = h.join();
         }
         self.writer.close();

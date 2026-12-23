@@ -35,7 +35,6 @@ pub(super) struct WsTranscript {
     table: Entity<TableState<Grid>>,
     viewer: Entity<MessageView>,
     page: Option<Task<()>>,
-    select_load: Option<Task<()>>,
     selected: Option<i64>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -46,15 +45,7 @@ impl WsTranscript {
         let more: Rc<Cell<bool>> = Rc::default();
         let view = cx.weak_entity();
         let table = grid::state(
-            Grid::new(&[
-                ("#", 50.),
-                ("Direction", 110.),
-                ("Type", 70.),
-                ("Length", 70.),
-                ("Time", 80.),
-                ("Message", 400.),
-            ])
-            .paged(
+            Grid::new(&websocket::COLS).paged(
                 more.clone(),
                 Rc::new(move |window, cx| {
                     let _ = view.update(cx, |v, cx| v.fetch(window, cx));
@@ -86,7 +77,6 @@ impl WsTranscript {
             table,
             viewer,
             page: None,
-            select_load: None,
             selected: None,
             error: None,
             _subscriptions: subscriptions,
@@ -100,7 +90,6 @@ impl WsTranscript {
         self.loaded = 0;
         self.more.set(false);
         self.page = None;
-        self.select_load = None;
         self.selected = None;
         self.error = None;
         self.viewer.update(cx, |v, cx| v.load(None, window, cx));
@@ -168,52 +157,19 @@ impl WsTranscript {
         cx.notify();
     }
 
-    /// Shows frame `key`; a clipped one is read whole.
+    /// Shows frame `key`.
     fn select(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(m), Some(id)) = (self.msgs.get(key).cloned(), self.id.clone()) else {
+        let (Some(m), Some(id)) = (self.msgs.get(key), self.id.as_deref()) else {
             return;
         };
         if self.selected == Some(m.seq) {
             return;
         }
         self.selected = Some(m.seq);
-        show(&self.viewer, &m, window, cx);
-        let seq = m.seq;
-        self.select_load = m.clipped.then(|| {
-            shared::request(
-                window,
-                cx,
-                false,
-                "ws.message",
-                json!({"id": id, "seq": seq}),
-                move |view: &mut Self, result: Result<WsMsg, String>, window, cx| {
-                    view.select_load = None;
-                    if view.selected != Some(seq) {
-                        return;
-                    }
-                    match result {
-                        Ok(full) => {
-                            show(&view.viewer, &full, window, cx);
-                            if let Some(m) = view.msgs.get_mut(key).filter(|m| m.seq == seq) {
-                                *m = full;
-                            }
-                        }
-                        Err(e) => view.error = Some(e),
-                    }
-                    cx.notify();
-                },
-            )
-        });
+        self.viewer
+            .update(cx, |v, cx| v.show_frame(id, m, window, cx));
         cx.notify();
     }
-}
-
-/// Shows recorded frame `m` in a read-only frame viewer.
-pub(super) fn show(viewer: &Entity<MessageView>, m: &WsMsg, window: &mut Window, cx: &mut App) {
-    let size = u64::try_from(m.size).unwrap_or(0);
-    viewer.update(cx, |v, cx| {
-        v.show_frame(&m.data, m.base64, size, m.truncated, window, cx)
-    });
 }
 
 impl Render for WsTranscript {

@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use url::Url;
+
 use crate::WireError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +110,12 @@ impl Endpoint {
             format!("{}:{}", self.host_display(), self.port)
         }
     }
+
+    /// The URL of its root.
+    pub fn url(&self) -> Result<Url, WireError> {
+        Url::parse(&self.to_string())
+            .map_err(|e| WireError::Endpoint(format!("invalid endpoint {self}: {e}")))
+    }
 }
 
 impl fmt::Display for Endpoint {
@@ -136,7 +144,9 @@ mod tests {
         assert_eq!(e.authority(), "h");
         let e = Endpoint::parse("http://h:8080/x?y").unwrap();
         assert_eq!((e.port, e.authority()), (8080, "h:8080".to_owned()));
+        assert_eq!(e.url().unwrap().as_str(), "http://h:8080/");
         let e = Endpoint::parse("https://[::1]:8443").unwrap();
+        assert_eq!(e.url().unwrap().as_str(), "https://[::1]:8443/");
         assert_eq!(e.host, "::1");
         assert_eq!(e.to_string(), "https://[::1]:8443");
         assert_eq!(

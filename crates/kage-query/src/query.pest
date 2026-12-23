@@ -32,7 +32,12 @@ keyword = _{ "OR" | "AND" | "NOT" | "||" | "|" | "&&" | "&" | "!" }
 
 // One whitespace-separated word: bare runs and quoted runs glued together. `"` toggles
 // quoting (an unclosed quote runs to the end); unquoted `(` and `)` end the word.
-atom   = ${ !(keyword ~ boundary) ~ (quoted | bare)+ }
+atom   = ${ !(keyword ~ boundary) ~ (regexp | (quoted | bare)+) }
+// A header or body key with a `/regex/`: quotes and parentheses in it are the regex's.
+regexp = @{ deep_key ~ ":/" ~ (!("/" ~ boundary) ~ !WHITESPACE ~ ANY)+ ~ "/" ~ &boundary }
+deep_key = _{
+    (^"req" | ^"resp") ~ (^"body" | ^"header")? | ^"body" | ^"header" | ^"any" | ^"original"
+}
 quoted = ${ "\"" ~ inner ~ "\""? }
 inner  = @{ (!"\"" ~ ANY)* }
 bare   = @{ (!(WHITESPACE | "\"" | "(" | ")") ~ ANY)+ }

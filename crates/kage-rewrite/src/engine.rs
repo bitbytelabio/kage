@@ -112,9 +112,14 @@ pub struct ApplyResult {
     pub changed: bool,
     /// The trace, in order.
     pub lines: Vec<TraceLine>,
-    /// Fields written by a sensitive action in this phase, so downstream tampering hooks keep
-    /// them HMAC-masked in the trace. `None` when there are none.
+    /// Fields written by a sensitive action in this phase, as [`TraceLine::field`] names them
+    /// ([`FIELD_TARGET`] for a changed scheme and authority): later hooks keep them HMAC-masked
+    /// in the trace, and whoever stores the message leaves their values out. `None` when there
+    /// are none.
     pub tainted: Option<BTreeSet<String>>,
+    /// The values the sensitive actions of the rules that applied are configured with, without
+    /// replacement templates.
+    pub secrets: Vec<String>,
     /// Request phase: a `respond` action answered the request; the caller sends this response
     /// instead of contacting the target. Rules after the one that answered did not run.
     pub respond: Option<Response>,
@@ -124,7 +129,10 @@ const FIELD_METHOD: &str = "method";
 const FIELD_URL: &str = "url";
 const FIELD_BODY: &str = "body";
 const FIELD_STATUS: &str = "status";
-const FIELD_RESPONSE: &str = "response";
+/// In [`ApplyResult::tainted`]: the answer a `respond` action gave.
+pub const FIELD_RESPONSE: &str = "response";
+/// In [`ApplyResult::tainted`]: the scheme and authority of the request, `Host` included.
+pub const FIELD_TARGET: &str = "target";
 
 /// The request and response the rules see.
 struct State {
@@ -142,6 +150,7 @@ struct Run<'s, 'f> {
     st: State,
     /// Fields a sensitive action wrote.
     tainted: BTreeSet<String>,
+    secrets: Vec<String>,
     /// Rules whose snapshot is already on a line.
     seen: HashSet<i64>,
     lines: Vec<TraceLine>,
@@ -182,6 +191,7 @@ impl Set {
                 resp: response,
             },
             tainted: BTreeSet::new(),
+            secrets: Vec::new(),
             seen: HashSet::new(),
             lines: Vec::new(),
             changed: false,
@@ -210,6 +220,7 @@ impl Set {
             changed: x.changed,
             lines: x.lines,
             tainted: (!x.tainted.is_empty()).then_some(x.tainted),
+            secrets: x.secrets,
             respond: x.respond,
         }
     }
@@ -265,6 +276,8 @@ impl Run<'_, '_> {
         self.commit(ov);
         self.changed = true;
         self.tainted.extend(taint);
+        self.secrets
+            .extend(r.actions.iter().filter_map(CompiledAction::secret));
         for l in lines {
             self.emit(r, l);
         }
@@ -743,7 +756,7 @@ impl Work<'_, '_, '_> {
     fn note(&self, a: &CompiledAction, before: Option<&[u8]>, after: Option<&[u8]>) -> TraceLine {
         let field = a.field();
         // A first line holds the method too.
-        let tainted = self.tainted(&field)
+        let tainted = self.tainted(taint_of(a, &field))
             || (a.typ == ACTION_REPLACE_FIRST_LINE && self.tainted(FIELD_METHOD));
         let secret = tainted || a.sensitive;
         let mut l = TraceLine {
@@ -766,8 +779,9 @@ impl Work<'_, '_, '_> {
 
     /// Records the line of `note` and the taint a sensitive action leaves on its field.
     fn push(&mut self, a: &CompiledAction, line: TraceLine) {
-        if a.sensitive && !self.tainted(&line.field) {
-            self.taint.push(line.field.clone());
+        let field = taint_of(a, &line.field);
+        if a.sensitive && !self.tainted(field) {
+            self.taint.push(field.to_owned());
         }
         self.lines.push(line);
     }
@@ -775,6 +789,15 @@ impl Work<'_, '_, '_> {
     /// Whether a sensitive action of the phase (an earlier rule's or this one's) wrote `field`.
     fn tainted(&self, field: &str) -> bool {
         self.x.tainted.contains(field) || self.taint.iter().any(|f| f == field)
+    }
+}
+
+/// What `a`, whose trace field is `field`, taints when it is sensitive.
+fn taint_of<'a>(a: &CompiledAction, field: &'a str) -> &'a str {
+    if a.typ == ACTION_SET_TARGET {
+        FIELD_TARGET
+    } else {
+        field
     }
 }
 

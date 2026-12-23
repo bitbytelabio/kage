@@ -7,6 +7,8 @@ use serde::Serialize;
 use kage_wire::bytes::latin1_decode;
 use kage_wire::http1::{skip_interim, status_code};
 
+use crate::script::HideSecrets;
+
 /// Response attributes computed once per response.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Stats {
@@ -24,9 +26,14 @@ pub(crate) struct ReqRecord {
     pub(crate) learn: u32,
     /// The template as passed to `queue`, before `$randomplz` and payload substitution.
     pub(crate) template: rhai::ImmutableString,
+    /// As shown: without the secrets [`EditRequest`](crate::EditRequest) filled in.
     pub(crate) request: Arc<[u8]>,
+    /// The bytes sent and those before the secrets were filled in, when there are any.
+    pub(crate) filled: Option<Filled>,
     /// Write through [`ReqRecord::set_response`] so the cached stats follow.
     pub(crate) response: Option<Vec<u8>>,
+    /// The response as received, when secrets were hidden in `response`.
+    pub(crate) received: Option<Vec<u8>>,
     /// Filled lazily from `response`; visible only so `..ReqRecord::default()` works crate-wide.
     pub(crate) stats: OnceLock<Stats>,
     pub(crate) error: Option<String>,
@@ -44,13 +51,47 @@ pub(crate) struct ReqRecord {
     pub(crate) hops: Vec<TableRow>,
 }
 
+/// A request before and after secrets were filled in.
+#[derive(Debug, Clone)]
+pub(crate) struct Filled {
+    pub(crate) before: Arc<[u8]>,
+    pub(crate) sent: Arc<[u8]>,
+}
+
 impl ReqRecord {
+    /// The request as sent.
+    pub(crate) fn sent(&self) -> &[u8] {
+        self.filled.as_ref().map_or(&self.request, |f| &f.sent)
+    }
+
+    /// The response as received, to act on: it may hold secrets.
+    pub(crate) fn received(&self) -> Option<&[u8]> {
+        self.received.as_deref().or(self.response.as_deref())
+    }
+
+    /// Hides secrets in what came back.
+    pub(crate) fn hide(&mut self, hide: &HideSecrets) {
+        if let Some(e) = &mut self.error
+            && let Some(h) = hide(e.as_bytes())
+        {
+            *e = String::from_utf8_lossy(&h).into_owned();
+        }
+        if let Some(r) = &self.response
+            && let Some(h) = hide(r)
+        {
+            let received = self.response.take();
+            self.set_response(Some(h));
+            self.received = received;
+        }
+    }
+
     fn response(&self) -> &[u8] {
         self.response.as_deref().unwrap_or_default()
     }
 
     pub(crate) fn set_response(&mut self, response: Option<Vec<u8>>) {
         self.response = response;
+        self.received = None;
         self.stats = OnceLock::new();
     }
 
@@ -121,7 +162,7 @@ pub struct TableRow {
     pub error: Option<String>,
     /// `scheme://host:port` of the engine that sent the request.
     pub endpoint: String,
-    /// The request as sent, Latin-1 decoded.
+    /// The request as sent (without filled-in secrets), Latin-1 decoded.
     pub request: String,
     /// The response head plus decoded body, Latin-1 decoded; `None` when the request failed.
     pub response: Option<String>,

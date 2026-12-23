@@ -16,11 +16,13 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use futures_util::Stream;
-use kage_engine::{BodyStream, Headers, ProxyError};
+use kage_engine::{BodyStream, ProxyError};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::PollSender;
 
+use crate::rewrite::secrets::{Hider, Secrets, without_field};
+use crate::store::agent::{coded_reader, head_headers_joined};
 use crate::store::perms::create_dir_0700;
 use crate::store::{SpoolTmp, SpooledBody, Traffic};
 
@@ -35,6 +37,12 @@ const SPOOL_BUF: usize = 256 << 10;
 #[derive(Debug)]
 pub(crate) struct SpoolOutcome {
     pub body: SpooledBody,
+    /// Secrets were left out of it.
+    pub hid: bool,
+    /// It is kept without its `Content-Encoding`, which hid them.
+    pub decoded: bool,
+    /// What follows what is kept was too large, or did not decode.
+    pub cut: bool,
     /// The stream reached its end (not an error or a drop).
     pub complete: bool,
     /// Why the body was not stored (`body` then holds nothing but its length).
@@ -43,19 +51,20 @@ pub(crate) struct SpoolOutcome {
     pub ended: Instant,
 }
 
-/// Wraps `inner` so its chunks are also written to disk; the receiver resolves once the
+/// Wraps `inner`, the body of the message with the stored head `head`, so its chunks are also written to disk; the receiver resolves once the
 /// stream ended and the body is ready to record, or fails when the traffic store went away
-/// first.
+/// first. The values of `secrets` are left out: of a compressed body once all of it is there.
 pub(crate) fn tee(
     t: &Arc<Traffic>,
     inner: BodyStream,
-    header: Headers,
+    head: String,
+    secrets: Secrets,
 ) -> (BodyStream, oneshot::Receiver<SpoolOutcome>) {
     let (tx, mut rx) = mpsc::channel::<Bytes>(SPOOL_QUEUE);
     let (out_tx, out_rx) = oneshot::channel();
     let end: Arc<OnceLock<(bool, Instant)>> = Arc::new(OnceLock::new());
     let weak = Arc::downgrade(t);
-    let mut writer = Writer::new(t.dir.join("_blobs").join("spool"));
+    let mut writer = Writer::new(t.dir.join("_blobs").join("spool"), secrets, &head);
     let end_c = Arc::clone(&end);
     tokio::spawn(async move {
         while let Some(first) = rx.recv().await {
@@ -84,7 +93,7 @@ pub(crate) fn tee(
             return;
         };
         let Ok(outcome) =
-            tokio::task::spawn_blocking(move || writer.finish(&t, &header, complete, ended)).await
+            tokio::task::spawn_blocking(move || writer.finish(&t, &head, complete, ended)).await
         else {
             return;
         };
@@ -106,10 +115,18 @@ struct Writer {
     hasher: Sha256,
     len: u64,
     error: Option<String>,
+    hider: Option<Hider>,
+    /// Those to look for once the body is decoded.
+    within: Option<Secrets>,
 }
 
+/// Most bytes kept of a decoded body.
+const MAX_DECODED: u64 = 1 << 30;
+
 impl Writer {
-    fn new(dir: PathBuf) -> Self {
+    fn new(dir: PathBuf, secrets: Secrets, head: &str) -> Self {
+        let any = !secrets.is_empty();
+        let coded = any && !head_headers_joined(head, "Content-Encoding").is_empty();
         Self {
             dir,
             file: None,
@@ -117,10 +134,24 @@ impl Writer {
             hasher: Sha256::new(),
             len: 0,
             error: None,
+            hider: (any && !coded).then(|| Hider::new(secrets.clone())),
+            within: coded.then_some(secrets),
         }
     }
 
     fn write(&mut self, c: &[u8]) {
+        let Some(h) = &mut self.hider else {
+            return self.store(c);
+        };
+        let mut out = Vec::with_capacity(c.len());
+        h.push(c, &mut out);
+        self.store(&out);
+    }
+
+    fn store(&mut self, c: &[u8]) {
+        if c.is_empty() {
+            return;
+        }
         self.len += c.len() as u64;
         if self.error.is_some() {
             return;
@@ -160,23 +191,60 @@ impl Writer {
         Ok(())
     }
 
-    fn finish(
-        mut self,
-        t: &Traffic,
-        header: &Headers,
-        complete: bool,
-        ended: Instant,
-    ) -> SpoolOutcome {
+    /// Writes out what is buffered.
+    fn close(&mut self) {
         if let Some(mut f) = self.file.take()
             && let Err(e) = f.flush()
             && self.error.is_none()
         {
             self.error = Some(e.to_string());
         }
+    }
+
+    /// The compressed body written here, decoded and without the secrets, whether its end is
+    /// missing and whether it was decoded; `None` when it holds none.
+    fn without_secrets(&mut self, head: &str) -> Option<(Self, bool, bool)> {
+        let secrets = self.within.take()?;
+        let raw = self.raw.as_ref().filter(|_| self.error.is_none())?;
+        let mut plain = Self::new(self.dir.clone(), Secrets::default(), "");
+        let file = match File::open(&raw.0) {
+            Ok(f) => f,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return None;
+            }
+        };
+        let (reader, coded) = coded_reader(head, Box::new(std::io::BufReader::new(file)));
+        let hid = secrets.hide_coded(reader, MAX_DECODED, |b| {
+            plain.store(b);
+            plain.error.is_none()
+        });
+        plain.close();
+        hid.any.then_some((plain, hid.cut, coded))
+    }
+
+    fn finish(mut self, t: &Traffic, head: &str, complete: bool, ended: Instant) -> SpoolOutcome {
+        let mut hid = false;
+        if let Some(mut h) = self.hider.take() {
+            let mut out = Vec::new();
+            h.end(&mut out);
+            self.store(&out);
+            hid = h.hid;
+        }
+        self.close();
+        let mut cut = false;
+        let mut decoded = false;
+        let mut plain_head = None;
+        if let Some((plain, was_cut, coded)) = self.without_secrets(head) {
+            self = plain;
+            (hid, cut, decoded) = (true, was_cut, coded);
+            plain_head = coded.then(|| without_field(head, "Content-Encoding"));
+        }
+        let head = plain_head.as_deref().unwrap_or(head);
         let body = match (&self.error, &self.raw) {
             (None, Some(raw)) => {
                 let hash = hex::encode(self.hasher.finalize_reset());
-                match t.prepare_spool(&raw.0, self.len, hash, header) {
+                match t.prepare_spool(&raw.0, self.len, hash, head) {
                     Ok(b) => b,
                     Err(e) => {
                         self.error = Some(e.to_string());
@@ -190,6 +258,9 @@ impl Writer {
         drop(self.raw.take());
         SpoolOutcome {
             body,
+            hid,
+            decoded,
+            cut,
             complete,
             error: self.error,
             ended,

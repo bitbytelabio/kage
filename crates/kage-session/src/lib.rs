@@ -8,11 +8,11 @@
 pub mod authz;
 pub mod recorder;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,10 @@ use url::Url;
 
 /// Statuses that trigger a refresh when a persona sets none.
 pub const DEFAULT_REFRESH_ON: [u16; 3] = [401, 419, 440];
+
+/// How long after a refresh no answer starts another: a test of what a persona may not do is
+/// denied again and again, and each denial would sign it in once more.
+pub const REFRESH_REST: Duration = Duration::from_secs(30);
 
 /// One cookie of a persona's jar (RFC 6265 storage model, simplified).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,25 +45,85 @@ pub struct SessionCookie {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersonaState {
+    /// Sent to every host.
     pub headers: Vec<(String, String)>,
     pub cookies: Vec<SessionCookie>,
+    /// The `Authorization` learned from traffic to each site (registrable domain, or address),
+    /// sent to that site only: a page also talks to hosts that must not get the target's token,
+    /// and their own must not reach the target.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub authorization: BTreeMap<String, String>,
 }
 
 impl PersonaState {
     /// Replaces `Cookie` and this state's header names in `headers` with its headers and its
     /// cookies matching `url`.
     pub fn apply(&self, url: &Url, headers: &mut Vec<(String, String)>) {
-        headers.retain(|(n, _)| {
-            !n.eq_ignore_ascii_case("cookie")
-                && !self
-                    .headers
-                    .iter()
-                    .any(|(pn, _)| pn.eq_ignore_ascii_case(n))
-        });
-        headers.extend(self.headers.iter().cloned());
+        headers.retain(|(n, _)| !n.eq_ignore_ascii_case("cookie") && !self.sets_header(n));
+        headers.extend(
+            self.headers_for(Some(url))
+                .map(|(n, v)| (n.to_owned(), v.to_owned())),
+        );
         if let Some(cookie) = cookie_header(&self.cookies, url) {
             headers.push(("Cookie".to_owned(), cookie));
         }
+    }
+
+    /// Whether the persona decides what header `name` says (`Cookie` aside).
+    fn sets_header(&self, name: &str) -> bool {
+        self.header_names().any(|n| n.eq_ignore_ascii_case(name))
+    }
+
+    /// The names of the headers the persona sends, to some site or to all.
+    pub fn header_names(&self) -> impl Iterator<Item = &str> {
+        let learned = !self.authorization.is_empty() && self.explicit(AUTHORIZATION).is_none();
+        self.headers
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .chain(learned.then_some(AUTHORIZATION))
+    }
+
+    fn explicit(&self, name: &str) -> Option<&str> {
+        let found = self
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name));
+        found.map(|(_, v)| v.as_str())
+    }
+
+    /// The headers a request to `url` gets, without `Cookie`.
+    fn headers_for(&self, url: Option<&Url>) -> impl Iterator<Item = (&str, &str)> {
+        let learned = url.and_then(|u| self.authorization.get(&site_of(u)));
+        self.headers
+            .iter()
+            .filter(move |(n, _)| learned.is_none() || !n.eq_ignore_ascii_case(AUTHORIZATION))
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .chain(learned.map(|v| (AUTHORIZATION, v.as_str())))
+    }
+
+    /// Whether the persona is somebody at `url`: it has a cookie or a learned `Authorization`
+    /// for it. Headers for every host do not count.
+    pub fn is_known_at(&self, url: &Url) -> bool {
+        self.authorization.contains_key(&site_of(url))
+            || cookie_header(&self.cookies, url).is_some()
+    }
+
+    /// Sets header `name` for every host; whether it changed. A new `Authorization` replaces the
+    /// learned ones, which are older.
+    pub fn set_header(&mut self, name: &str, value: &str) -> bool {
+        let forgot = name.eq_ignore_ascii_case(AUTHORIZATION)
+            && !std::mem::take(&mut self.authorization).is_empty();
+        set_header(&mut self.headers, name, value) || forgot
+    }
+
+    fn learn_authorization(&mut self, url: &Url, value: &str) -> bool {
+        let site = site_of(url);
+        let known = self.authorization.get(&site).map(String::as_str);
+        if known.or_else(|| self.explicit(AUTHORIZATION)) == Some(value) {
+            return false;
+        }
+        self.authorization.insert(site, value.to_owned());
+        true
     }
 
     /// Stores the `Set-Cookie` values a response from `url` sent (expired ones removed);
@@ -328,7 +392,7 @@ impl PersonaState {
             changed += usize::from(put_cookie(&mut self.cookies, c));
         }
         for (n, v) in &h.headers {
-            changed += usize::from(set_header(&mut self.headers, n, v));
+            changed += usize::from(self.set_header(n, v));
         }
         changed
     }
@@ -608,6 +672,8 @@ struct Slot {
     failures: AtomicU64,
     /// Why the last refresh run failed.
     last_failure: Mutex<String>,
+    /// When the last refresh run signed the persona in.
+    refreshed_at: Mutex<Option<Instant>>,
 }
 
 /// The personas of a process, keyed by the embedder (`t<task>/<name>`), plus which capture
@@ -656,6 +722,7 @@ impl Registry {
             dirty: AtomicBool::new(false),
             failures: AtomicU64::new(0),
             last_failure: Mutex::new(String::new()),
+            refreshed_at: Mutex::new(None),
         });
         self.inner
             .write()
@@ -744,28 +811,29 @@ impl Registry {
 
     /// [`Self::apply_headers`] on a raw HTTP/1 request: the `Cookie` and persona header lines
     /// are dropped and the persona's lines added before the blank line; every other byte
-    /// (order, case, line endings, duplicates) is kept. `None` when the persona does not exist
-    /// or `raw` has no head.
-    pub fn apply_raw_h1(&self, key: &str, scheme: &str, raw: &[u8]) -> Option<Vec<u8>> {
+    /// (order, case, line endings, duplicates) is kept. The headers and cookies are those for
+    /// `to`, which the request is sent to, whatever host it names: a session never goes to
+    /// another host, and a test of the `Host` header keeps its session. `None` when the persona
+    /// does not exist or `raw` has no head.
+    pub fn apply_raw_h1(&self, key: &str, to: &Url, raw: &[u8]) -> Option<Vec<u8>> {
         let slot = self.slot(key)?;
         let state = slot.state.read().unwrap_or_else(|e| e.into_inner());
         let (head_end, eol, lines) = head_lines(raw)?;
-        let url = raw_h1_url(scheme, &lines);
+        let url = raw_h1_url(to, &lines);
         let mut out = Vec::with_capacity(raw.len() + 256);
         for (i, line) in lines.iter().enumerate() {
             if i > 0
                 && let Some((n, _)) = split_header_bytes(line)
                 && (n.eq_ignore_ascii_case(b"cookie")
                     || state
-                        .headers
-                        .iter()
-                        .any(|(pn, _)| pn.as_bytes().eq_ignore_ascii_case(n)))
+                        .header_names()
+                        .any(|pn| pn.as_bytes().eq_ignore_ascii_case(n)))
             {
                 continue;
             }
             out.extend_from_slice(line);
         }
-        for (n, v) in &state.headers {
+        for (n, v) in state.headers_for(Some(&url)) {
             let n = sanitize_h1_header_token(n);
             let v = sanitize_h1_header_value(v);
             if n.is_empty() {
@@ -774,7 +842,7 @@ impl Registry {
             out.extend_from_slice(format!("{n}: {v}").as_bytes());
             out.extend_from_slice(eol);
         }
-        if let Some(cookie) = url.as_ref().and_then(|u| cookie_header(&state.cookies, u)) {
+        if let Some(cookie) = cookie_header(&state.cookies, &url) {
             let cookie = sanitize_h1_header_value(&cookie);
             out.extend_from_slice(format!("Cookie: {cookie}").as_bytes());
             out.extend_from_slice(eol);
@@ -783,18 +851,14 @@ impl Registry {
         Some(out)
     }
 
-    /// [`Self::learn_response`] for a response to the raw HTTP/1 request `raw`, its URL derived
-    /// as in [`Self::apply_raw_h1`]. Does nothing when the URL cannot be derived or the persona
-    /// does not exist.
-    pub fn learn_raw_h1(&self, key: &str, scheme: &str, raw: &[u8], set_cookie_values: &[&str]) {
+    /// [`Self::learn_response`] for a response to the raw HTTP/1 request `raw` sent to `to`.
+    /// Does nothing when `raw` has no head or the persona does not exist.
+    pub fn learn_raw_h1(&self, key: &str, to: &Url, raw: &[u8], set_cookie_values: &[&str]) {
         if set_cookie_values.is_empty() {
             return;
         }
-        let Some((_, _, lines)) = head_lines(raw) else {
-            return;
-        };
-        if let Some(url) = raw_h1_url(scheme, &lines) {
-            self.learn_response(key, &url, set_cookie_values);
+        if let Some((_, _, lines)) = head_lines(raw) {
+            self.learn_response(key, &raw_h1_url(to, &lines), set_cookie_values);
         }
     }
 
@@ -813,7 +877,7 @@ impl Registry {
         let mut pairs: Vec<(&str, &str)> = Vec::new();
         for (n, v) in headers {
             if n.eq_ignore_ascii_case("authorization") {
-                changed |= set_header(&mut state.headers, "Authorization", v);
+                changed |= state.learn_authorization(url, v);
             } else if n.eq_ignore_ascii_case("cookie") {
                 for pair in v.split(';') {
                     let Some((name, value)) = pair.split_once('=') else {
@@ -952,9 +1016,21 @@ impl Registry {
             &mut slot.state.write().unwrap_or_else(|e| e.into_inner()),
         );
         let generation = current + 1;
+        *slot.refreshed_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         slot.generation.store(generation, Ordering::Release);
         slot.dirty.store(true, Ordering::Release);
         Ok(generation)
+    }
+
+    /// Whether an answer to persona `key` as it was at `generation` stands although it looks
+    /// logged out: the persona signed in less than [`REFRESH_REST`] ago, so what was denied is
+    /// denied to it.
+    pub fn just_refreshed(&self, key: &str, generation: u64) -> bool {
+        self.slot(key).is_some_and(|slot| {
+            let at = *slot.refreshed_at.lock().unwrap_or_else(|e| e.into_inner());
+            slot.generation.load(Ordering::Acquire) == generation
+                && at.is_some_and(|at| at.elapsed() < REFRESH_REST)
+        })
     }
 
     /// The personas changed since the last call, with their state and generation.
@@ -1018,7 +1094,7 @@ pub fn extract(
                 );
             }
             ExtractTo::Header { name, template } => {
-                set_header(&mut state.headers, name, &template.replace("{}", &value));
+                state.set_header(name, &template.replace("{}", &value));
             }
         }
         n += 1;
@@ -1065,55 +1141,25 @@ fn sanitize_h1_header_value(s: &str) -> String {
         .collect()
 }
 
-/// The URL of a raw HTTP/1 request: an absolute request target as is, else
-/// `{scheme}://{host}{target}`, `host` from `Host`, else from a `:authority:` line (an
-/// HTTP/2 request written as text, as kage-intruder's kettled requests are).
-fn raw_h1_url(scheme: &str, lines: &[&[u8]]) -> Option<Url> {
-    let request_line = lines.first().copied().unwrap_or_default().trim_ascii();
-    let target = request_line
-        .split(|&b| b == b' ')
-        .filter(|p| !p.is_empty())
-        .nth(1)
-        .map(|t| String::from_utf8_lossy(t).into_owned())
-        .unwrap_or_default();
-    if let Some(pos) = target.find("://") {
-        let s = &target[..pos];
-        let valid_scheme = !s.is_empty()
-            && s.as_bytes()[0].is_ascii_alphabetic()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
-        if valid_scheme {
-            return Url::parse(&target).ok();
+/// The URL of a raw HTTP/1 request sent to `to`: the path and query of its request target there.
+fn raw_h1_url(to: &Url, lines: &[&[u8]]) -> Url {
+    let line = String::from_utf8_lossy(lines.first().copied().unwrap_or_default());
+    let target = line.split_ascii_whitespace().nth(1).unwrap_or_default();
+    // `http://host/path`
+    let path = match target.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains(['/', '?']) => {
+            rest.find(['/', '?']).map_or("", |at| &rest[at..])
         }
-    }
-    const AUTHORITY: &[u8] = b":authority:";
-    let host = lines
-        .iter()
-        .skip(1)
-        .find_map(|l| {
-            let (n, v) = split_header_bytes(l)?;
-            n.eq_ignore_ascii_case(b"host")
-                .then(|| std::str::from_utf8(v).ok().map(str::to_owned))
-                .flatten()
-        })
-        .or_else(|| {
-            lines.iter().skip(1).find_map(|l| {
-                let prefix = l.get(..AUTHORITY.len())?;
-                prefix
-                    .eq_ignore_ascii_case(AUTHORITY)
-                    .then(|| std::str::from_utf8(l[AUTHORITY.len()..].trim_ascii()).ok())
-                    .flatten()
-                    .map(str::to_owned)
-            })
-        })?;
-    let target: std::borrow::Cow<'_, str> = if target.starts_with('/') {
-        std::borrow::Cow::Borrowed(target.as_str())
-    } else if target.starts_with('?') {
-        std::borrow::Cow::Owned(format!("/{target}"))
-    } else {
-        std::borrow::Cow::Borrowed("/")
+        _ => target,
     };
-    Url::parse(&format!("{scheme}://{host}{target}")).ok()
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let path = if path.starts_with(['/', '?']) {
+        path
+    } else {
+        ""
+    };
+    let origin = to.origin().ascii_serialization();
+    Url::parse(&format!("{origin}{slash}{path}")).unwrap_or_else(|_| to.clone())
 }
 
 /// `name: value` of a head line (ASCII whitespace and line endings trimmed).
@@ -1146,7 +1192,7 @@ fn merge(base: &PersonaState, next: PersonaState, cur: &mut PersonaState) {
             .iter()
             .any(|(bn, bv)| bn.eq_ignore_ascii_case(&n) && *bv == v);
         if !unchanged {
-            set_header(&mut cur.headers, &n, &v);
+            cur.set_header(&n, &v);
         }
     }
     for c in next.cookies {
@@ -1189,6 +1235,21 @@ fn put_cookie(jar: &mut Vec<SessionCookie>, c: SessionCookie) -> bool {
             jar.push(c);
             true
         }
+    }
+}
+
+const AUTHORIZATION: &str = "Authorization";
+
+/// The registrable domain of `url`'s host; the host itself when it has none (an address, a
+/// single label).
+fn site_of(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if is_ip_host(&host) {
+        return host;
+    }
+    match psl::domain_str(&host) {
+        Some(domain) => domain.to_owned(),
+        None => host,
     }
 }
 
@@ -1571,16 +1632,22 @@ mod tests {
             state: PersonaState {
                 headers: vec![("Authorization".into(), "Bearer A".into())],
                 cookies: vec![cookie("sid", "app.test", true, "/", false)],
+                ..PersonaState::default()
             },
             ..Persona::default()
         });
         let raw = b"POST /x HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\nCookie: old=1\r\nauthorization: Basic Zm9v\r\nTransfer-Encoding : identity\r\n\r\n0\r\n\r\n";
-        let out = reg.apply_raw_h1("t1/admin", "http", raw).expect("persona");
+        let out = reg
+            .apply_raw_h1("t1/admin", &url("http://app.test/"), raw)
+            .expect("persona");
         assert_eq!(
             String::from_utf8(out).expect("utf8"),
             "POST /x HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding : identity\r\nAuthorization: Bearer A\r\nCookie: sid=v\r\n\r\n0\r\n\r\n"
         );
-        assert!(reg.apply_raw_h1("missing", "http", raw).is_none());
+        assert!(
+            reg.apply_raw_h1("missing", &url("http://app.test/"), raw)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1605,53 +1672,60 @@ mod tests {
                 .find(|c| c.name == "sid")
                 .map(|c| c.value.clone())
         };
-        reg.learn_raw_h1(
-            "t1/a",
-            "http",
-            b"GET /x HTTP/1.1\r\nHost: t\r\n\r\n",
-            &["sid=new; Path=/"],
-        );
+        let at = url("http://t/");
+        let raw = b"GET /x HTTP/1.1\r\nHost: t\r\n\r\n";
+        reg.learn_raw_h1("t1/a", &at, raw, &["sid=new; Path=/"]);
         assert_eq!(sid(&reg).as_deref(), Some("new"));
-        reg.learn_raw_h1(
-            "t1/a",
-            "http",
-            b"GET /x HTTP/1.1\r\n\r\n",
-            &["sid=other; Path=/"],
-        );
-        assert_eq!(sid(&reg).as_deref(), Some("new"));
+        // The answer came from `t`, whatever host the request named.
+        let raw = b"GET /x HTTP/1.1\r\nHost: bank.test\r\n\r\n";
+        reg.learn_raw_h1("t1/a", &at, raw, &["sid=newer; Path=/"]);
+        assert_eq!(sid(&reg).as_deref(), Some("newer"));
+        let (state, _) = reg.snapshot("t1/a").expect("snapshot");
+        assert_eq!(state.cookies.len(), 1, "{:?}", state.cookies);
+        reg.learn_raw_h1("t1/a", &at, b"no head", &["sid=none; Path=/"]);
+        assert_eq!(sid(&reg).as_deref(), Some("newer"));
     }
 
+    /// Regression: a session followed the `Host` a raw request named, so a test of that header
+    /// lost its session or was refused, and one that named another site took that site's.
     #[test]
-    fn raw_h1_without_host_uses_authority_line() {
+    fn a_raw_request_carries_the_session_of_where_it_goes() {
         let reg = Registry::new();
         reg.upsert(Persona {
             key: "k".into(),
             state: PersonaState {
-                cookies: vec![cookie("sid", "app.test", true, "/", false)],
+                cookies: vec![
+                    cookie("sid", "app.test", true, "/", false),
+                    cookie("bank", "bank.test", true, "/", false),
+                ],
                 ..PersonaState::default()
             },
             ..Persona::default()
         });
-        let raw = b"GET /x HTTP/1.1\r\n:authority: app.test\r\n\r\n";
-        let out = reg.apply_raw_h1("k", "https", raw).expect("persona");
-        assert_eq!(
-            String::from_utf8(out).expect("utf8"),
-            "GET /x HTTP/1.1\r\n:authority: app.test\r\nCookie: sid=v\r\n\r\n"
-        );
-        reg.learn_raw_h1("k", "https", raw, &["n=1; Path=/"]);
-        let (state, _) = reg.snapshot("k").expect("snapshot");
-        assert!(
-            state
-                .cookies
-                .iter()
-                .any(|c| c.name == "n" && c.domain == "app.test"),
-            "{:?}",
-            state.cookies
-        );
-        // `Host` still wins over `:authority`.
-        let both = b"GET /x HTTP/1.1\r\nHost: other.test\r\n:authority: app.test\r\n\r\n";
-        let out = reg.apply_raw_h1("k", "https", both).expect("persona");
-        assert!(!String::from_utf8(out).expect("utf8").contains("Cookie:"));
+        let sent = |to: &str, raw: &str| {
+            let out = reg
+                .apply_raw_h1("k", &url(to), raw.as_bytes())
+                .expect("persona");
+            String::from_utf8(out).expect("utf8")
+        };
+        for head in [
+            "GET /x HTTP/1.1\r\nHost: app.test\r\n",
+            "GET /x HTTP/1.1\r\nHost: localhost\r\n",
+            "GET /x HTTP/1.1\r\nHost: bank.test\r\n",
+            "GET /x HTTP/1.1\r\nHost: app.test\r\nHost: bank.test\r\n",
+            "GET /x HTTP/1.1\r\n",
+            "GET /x HTTP/1.1\r\n:authority: bank.test\r\n",
+            "GET http://169.254.169.254/latest HTTP/1.1\r\nHost: app.test\r\n",
+            "GET //bank.test/ HTTP/1.1\r\nHost: app.test\r\n",
+            "GET @bank.test/ HTTP/1.1\r\nHost: app.test\r\n",
+        ] {
+            assert_eq!(
+                sent("https://app.test/", &format!("{head}\r\n")),
+                format!("{head}Cookie: sid=v\r\n\r\n")
+            );
+        }
+        let raw = "GET /x HTTP/1.1\r\nHost: app.test\r\n\r\n";
+        assert_eq!(sent("https://other.test/", raw), raw);
     }
 
     #[test]
@@ -1677,7 +1751,7 @@ mod tests {
         );
         let (state, generation) = reg.snapshot("k").expect("snapshot");
         assert_eq!(generation, 0);
-        assert_eq!(state.headers, [("Authorization".into(), "Bearer X".into())]);
+        assert_eq!(state.authorization["app.test"], "Bearer X");
         let names: Vec<&str> = state.cookies.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["b", "sid"]);
         assert_eq!(reg.take_dirty().len(), 1);
@@ -1719,6 +1793,62 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(st.headers, [("Authorization".into(), "Bearer B".into())]);
         assert_eq!(st.cookies[0].value, "c9");
+    }
+
+    /// A page of the target also calls analytics and login providers with tokens of their own.
+    #[test]
+    fn a_learned_authorization_stays_with_its_site() {
+        let reg = Registry::new();
+        reg.upsert(Persona {
+            key: "k".into(),
+            ..Persona::default()
+        });
+        let learn = |at: &str, value: &str| {
+            reg.learn_request("k", &url(at), &[("Authorization".into(), value.into())]);
+        };
+        let sent = |to: &str| {
+            let mut headers = vec![("authorization".to_owned(), "Bearer SOMEONE-ELSE".to_owned())];
+            assert!(reg.apply_headers("k", &url(to), &mut headers));
+            headers.pop().map(|(_, v)| v)
+        };
+        learn("https://api.shop.example/me", "Bearer SHOP");
+        learn("https://eu.metrics.test/track", "Basic METRICS");
+        assert_eq!(
+            sent("https://www.shop.example/").as_deref(),
+            Some("Bearer SHOP")
+        );
+        assert_eq!(
+            sent("https://metrics.test/").as_deref(),
+            Some("Basic METRICS")
+        );
+        assert_eq!(
+            sent("https://other.test/"),
+            None,
+            "another's token stayed on"
+        );
+        let raw =
+            b"GET / HTTP/1.1\r\nHost: other.test\r\nAuthorization: Bearer SOMEONE-ELSE\r\n\r\n";
+        let other = url("https://other.test/");
+        let raw = reg.apply_raw_h1("k", &other, raw).expect("a head");
+        assert_eq!(raw, b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
+
+        let state = reg.snapshot("k").expect("snapshot").0;
+        assert!(state.is_known_at(&url("https://shop.example/")));
+        assert!(!state.is_known_at(&url("https://other.test/")));
+        assert_eq!(state.header_names().collect::<Vec<_>>(), ["Authorization"]);
+
+        // What a login or the user sets is newer than what was learned, and goes everywhere.
+        reg.update_state("k", |s| s.set_header("Authorization", "Bearer NEW"));
+        assert_eq!(
+            sent("https://www.shop.example/").as_deref(),
+            Some("Bearer NEW")
+        );
+        learn("https://www.shop.example/", "Bearer NEWER");
+        assert_eq!(
+            sent("https://api.shop.example/").as_deref(),
+            Some("Bearer NEWER")
+        );
+        assert_eq!(sent("https://other.test/").as_deref(), Some("Bearer NEW"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1840,9 +1970,9 @@ mod tests {
         assert!(!st.cookies[0].host_only);
         assert!(st.cookies[0].secure);
 
-        // Origin-form request with `://` in query must still resolve against `Host: api.app.test`.
+        // An origin-form target with `://` in its query is still a path.
         let raw = b"GET /redirect?next=https://evil.test/ HTTP/1.1\r\nHost: api.app.test\r\n\r\n";
-        let out = reg.apply_raw_h1("k", "https", raw).unwrap();
+        let out = reg.apply_raw_h1("k", &sub, raw).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Cookie: sid=v2\r\n"), "{text}");
     }
@@ -2038,6 +2168,7 @@ mod tests {
                         ..cookie("api", "app.test", true, "/api", false)
                     },
                 ],
+                ..PersonaState::default()
             },
             ..Persona::default()
         });
@@ -2052,7 +2183,8 @@ mod tests {
         raw.push(0xff);
         raw.extend_from_slice(b"\r\n\r\n");
 
-        let out = reg.apply_raw_h1("k", "https", &raw).expect("persona");
+        let at = url("https://app.test/");
+        let out = reg.apply_raw_h1("k", &at, &raw).expect("persona");
         assert!(
             !out.windows(b"old=".len()).any(|w| w == b"old="),
             "old non-UTF-8 Cookie must be stripped"
@@ -2079,7 +2211,7 @@ mod tests {
         for host in ["app.test", "app.test:8443"] {
             let opt = format!("OPTIONS * HTTP/1.1\r\nHost: {host}\r\nCookie: stale=1\r\n\r\n");
             let out = String::from_utf8(
-                reg.apply_raw_h1("k", "https", opt.as_bytes())
+                reg.apply_raw_h1("k", &url(&format!("https://{host}/")), opt.as_bytes())
                     .expect("persona"),
             )
             .expect("utf8");
@@ -2087,7 +2219,7 @@ mod tests {
             assert!(out.contains("Cookie: root=rootv\r\n"), "{out}");
         }
         let opt = b"OPTIONS * HTTP/1.1\r\nHost: app.test:8443\r\n\r\n";
-        reg.learn_raw_h1("k", "https", opt, &["learned=1"]);
+        reg.learn_raw_h1("k", &at, opt, &["learned=1"]);
         let st = reg.snapshot("k").expect("snapshot").0;
         assert!(
             st.cookies
@@ -2099,8 +2231,8 @@ mod tests {
 
         // Multi-space request line still extracts `/api/items` and sends `/api`-scoped cookie.
         let multi = b"GET   /api/items   HTTP/1.1\r\nHost: app.test\r\n\r\n";
-        let out = String::from_utf8(reg.apply_raw_h1("k", "https", multi).expect("persona"))
-            .expect("utf8");
+        let out =
+            String::from_utf8(reg.apply_raw_h1("k", &at, multi).expect("persona")).expect("utf8");
         assert!(out.contains("api=apiv"), "{out}");
         assert!(out.contains("root=rootv"), "{out}");
 
@@ -2109,8 +2241,8 @@ mod tests {
             &b"GET ?a=1 HTTP/1.1\r\nHost: app.test\r\n\r\n"[..],
             &b"CONNECT app.test:443 HTTP/1.1\r\nHost: app.test:443\r\n\r\n"[..],
         ] {
-            let out = String::from_utf8(reg.apply_raw_h1("k", "https", req).expect("persona"))
-                .expect("utf8");
+            let out =
+                String::from_utf8(reg.apply_raw_h1("k", &at, req).expect("persona")).expect("utf8");
             assert!(out.contains("Cookie: root=rootv"), "{out}");
         }
     }

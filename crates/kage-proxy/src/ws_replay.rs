@@ -9,7 +9,6 @@ use std::time::{Duration, Instant, SystemTime};
 use futures_util::{SinkExt, StreamExt};
 use http::Uri;
 use http::header::{HeaderName, HeaderValue};
-use kage_engine::Headers;
 use serde::Serialize;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -19,7 +18,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use crate::capture::stream::{StreamMessage, WS_BINARY, WS_TEXT};
 use crate::error::{InvalidReplay, ReplayError, ReplayFailure};
 use crate::repeater::{ReplayHeader, StoredClientFp, fp_tls_h1};
-use crate::store::{RequestView, Traffic};
+use crate::store::{RequestView, ResponseView, Traffic};
 
 /// Messages one replay may send.
 pub const MAX_WS_REPLAY_MESSAGES: usize = 200;
@@ -115,11 +114,23 @@ impl Traffic {
         let start = Instant::now();
         let deadline =
             deadline.unwrap_or_else(|| tokio::time::Instant::now() + DEFAULT_WS_REPLAY_TIMEOUT);
-        let (ws, target, sent_headers) = match self
-            .ws_connect(&req.url, &req.headers, req.resolve.as_ref(), None, deadline)
+        let (ws, target, sent_headers, received) = match self
+            .ws_connect(
+                &req.tag,
+                &req.url,
+                &req.headers,
+                req.resolve.as_ref(),
+                None,
+                deadline,
+            )
             .await?
         {
-            Upgrade::Open { ws, target, sent } => (*ws, target, sent),
+            Upgrade::Open {
+                ws,
+                target,
+                sent,
+                received,
+            } => (*ws, target, sent, received),
             Upgrade::Refused(status) => {
                 return Ok(WsReplayResult {
                     status,
@@ -140,13 +151,8 @@ impl Traffic {
         });
         let convo = converse(ws, req.messages, idle, deadline).await;
 
-        let rq = RequestView {
-            method: "GET".to_owned(),
-            url: Some(target),
-            proto: "HTTP/1.1".to_owned(),
-            header: to_headers(&sent_headers),
-            ..RequestView::default()
-        };
+        let rq = RequestView::on_the_wire("GET", target, "HTTP/1.1", None, &sent_headers);
+        let rs = ResponseView::of(101, &received);
         let origin = if req.origin.is_empty() {
             crate::origin::REPEATER.to_owned()
         } else {
@@ -157,7 +163,7 @@ impl Traffic {
         let log = convo.log;
         let id = tokio::task::spawn_blocking(move || {
             store
-                .record_ws_replay(&rq, &tag, &origin, &parent_id, log)
+                .record_ws_replay(&rq, &rs, &tag, &origin, &parent_id, log)
                 .map_err(|e| e.to_string())
         })
         .await
@@ -192,11 +198,13 @@ impl Traffic {
 
 /// A WebSocket handshake's outcome.
 pub(crate) enum Upgrade<S> {
-    /// Upgraded: the connection, the `http(s)` form of the URL and the handshake headers sent.
+    /// Upgraded: the connection, the `http(s)` form of the URL and the handshake headers sent
+    /// and received.
     Open {
         ws: Box<WebSocketStream<S>>,
         target: Uri,
         sent: http::HeaderMap,
+        received: http::HeaderMap,
     },
     /// The server answered the upgrade with this HTTP status.
     Refused(i32),
@@ -206,9 +214,11 @@ impl Traffic {
     /// Dials `url` (`ws`, `wss`, `http` or `https`; through the upstream proxy when one is
     /// set) and runs the WebSocket handshake with `headers`, by `deadline`. With `fingerprint`
     /// a `wss` handshake mirrors that browser's TLS hello (unless a client certificate is
-    /// configured for the host: the mirroring stack presents none).
+    /// configured for the host: the mirroring stack presents none). The guard of `tag` rules on
+    /// the handshake.
     pub(crate) async fn ws_connect(
         self: &Arc<Self>,
+        tag: &str,
         url: &str,
         headers: &[ReplayHeader],
         resolve: Option<&kage_wire::Resolve>,
@@ -267,6 +277,8 @@ impl Traffic {
             request.headers_mut().append(name, value);
         }
         let sent = request.headers().clone();
+        let headers = kage_engine::Headers::from_http_headers(&sent);
+        self.guard_direct(tag, "GET", target.to_string(), &headers, b"")?;
 
         let budget = deadline
             .checked_duration_since(tokio::time::Instant::now())
@@ -332,10 +344,11 @@ impl Traffic {
         .await
         .map_err(|_| fail(ReplayFailure::Timeout))?;
         match handshake {
-            Ok((ws, _)) => Ok(Upgrade::Open {
+            Ok((ws, answer)) => Ok(Upgrade::Open {
                 ws: Box::new(ws),
                 target,
                 sent,
+                received: answer.headers().clone(),
             }),
             Err(WsError::Http(resp)) => Ok(Upgrade::Refused(i32::from(resp.status().as_u16()))),
             Err(e) => Err(fail(ReplayFailure::Wire(e.to_string()))),
@@ -357,17 +370,6 @@ fn urls(raw: &str) -> Result<(String, String), InvalidReplay> {
 
 fn elapsed_ms(start: Instant) -> i64 {
     i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX)
-}
-
-fn to_headers(h: &http::HeaderMap) -> Headers {
-    let mut out = Headers::new();
-    for (name, value) in h {
-        if name == http::header::HOST {
-            continue;
-        }
-        out.add(name.as_str(), value.as_bytes().to_vec());
-    }
-    out
 }
 
 struct Conversation {

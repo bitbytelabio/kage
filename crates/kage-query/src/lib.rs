@@ -7,9 +7,11 @@
 //! by the caller, so the desktop can leave them [`Tri::Unknown`] and ask kaged.
 //!
 //! [`filter`] turns the history filter settings into query terms; [`sitemap`] reads the site
-//! map nodes kaged sends and tells which URLs a node selects.
+//! map nodes kaged sends and tells which URLs a node selects. [`literal`] reads the literals a
+//! regex requires, for stores that narrow a search with a substring index.
 
 pub mod filter;
+pub mod literal;
 pub mod mime;
 pub mod sitemap;
 pub mod url;
@@ -30,6 +32,68 @@ mod grammar {
 
 use grammar::{QueryParser, Rule};
 
+/// A set of the two sides of an exchange, written `""`, `req`, `resp` or `req,resp`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Sides(u8);
+
+impl Sides {
+    pub const NONE: Self = Self(0);
+    pub const REQ: Self = Self(1);
+    pub const RESP: Self = Self(2);
+
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether the two share a side.
+    #[must_use]
+    pub fn has(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    #[must_use]
+    pub fn or(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match (self.has(Self::REQ), self.has(Self::RESP)) {
+            (false, false) => "",
+            (true, false) => "req",
+            (false, true) => "resp",
+            (true, true) => "req,resp",
+        }
+    }
+
+    /// Reads what [`Sides::as_str`] writes.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "" => Self::NONE,
+            "req" => Self::REQ,
+            "resp" => Self::RESP,
+            "req,resp" => Self::REQ.or(Self::RESP),
+            _ => return None,
+        })
+    }
+}
+
+impl serde::Serialize for Sides {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Sides {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        Self::parse(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("not sides of an exchange: {s:?}")))
+    }
+}
+
 /// The metadata of one recorded exchange that a query reads.
 pub trait Exchange {
     fn id(&self) -> &str;
@@ -44,8 +108,11 @@ pub trait Exchange {
     /// The highlight color, `""` when none.
     fn hl(&self) -> &str;
     fn note(&self) -> &str;
-    /// Whether a rewrite rule or hook changed the exchange.
-    fn edited(&self) -> bool;
+    /// The sides Intercept, a rewrite rule or a hook changed.
+    fn edited(&self) -> Sides;
+    /// The sides that were not passed on: a request the server never got, a response the
+    /// client never got.
+    fn dropped(&self) -> Sides;
     /// HTTP version of the request (`HTTP/1.1`, `HTTP/2.0`); `""` when not recorded.
     fn proto(&self) -> &str;
     /// Upstream server address; `""` when not recorded.
@@ -100,6 +167,27 @@ impl Fields {
     pub const RESP_HEAD: Self = Self(8);
     pub const RESP_BODY: Self = Self(16);
     pub const ALL: Self = Self(31);
+    /// The URL, head and body of the request as the client sent it, before any edit.
+    pub const ORIGINAL: Self = Self(32);
+
+    /// The fields a header or body key of the query language searches (`req`, `respbody`,
+    /// `any`, …); `None` for any other key.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "req" => Self::URL.or(Self::REQ_HEAD).or(Self::REQ_BODY),
+            "resp" => Self::RESP_HEAD.or(Self::RESP_BODY),
+            "body" => Self::REQ_BODY.or(Self::RESP_BODY),
+            "header" => Self::REQ_HEAD.or(Self::RESP_HEAD),
+            "reqbody" => Self::REQ_BODY,
+            "respbody" => Self::RESP_BODY,
+            "reqheader" => Self::REQ_HEAD,
+            "respheader" => Self::RESP_HEAD,
+            "any" | "body_contains" => Self::ALL,
+            "original" => Self::ORIGINAL,
+            _ => return None,
+        })
+    }
 
     #[must_use]
     pub fn has(self, f: Self) -> bool {
@@ -417,7 +505,10 @@ enum Leaf {
     Hl(Vec<String>),
     Note(Presence),
     Params(bool),
-    Edited(bool),
+    /// Changed on one of the sides (`true`), or on none of them.
+    Edited(Sides, bool),
+    /// Not passed on on one of the sides (`true`), or on none of them.
+    Dropped(Sides, bool),
     Proto(Vec<String>),
     Ip(Vec<String>),
     /// Sent over TLS (`https://` or `wss://`).
@@ -461,7 +552,8 @@ impl Leaf {
                         .any(|m| m.eq_ignore_ascii_case(x.method()));
                 has == *want
             }
-            Leaf::Edited(want) => x.edited() == *want,
+            Leaf::Edited(sides, want) => x.edited().has(*sides) == *want,
+            Leaf::Dropped(sides, want) => x.dropped().has(*sides) == *want,
             Leaf::Proto(v) => any(v, x.proto()),
             Leaf::Ip(v) => any(v, x.ip()),
             Leaf::Tls(want) => {
@@ -487,7 +579,9 @@ fn regex_reason(e: &regex::Error) -> String {
     last.strip_prefix("error: ").unwrap_or(last).to_owned()
 }
 
-fn compile(pattern: &str, case: bool) -> Result<Regex, String> {
+/// Compiles a regex as the header and body terms of a query do, matching any case unless
+/// `case`; errors are sentences a filter bar can show.
+pub fn compile(pattern: &str, case: bool) -> Result<Regex, String> {
     RegexBuilder::new(pattern)
         .case_insensitive(!case)
         .size_limit(1 << 20)
@@ -503,20 +597,13 @@ fn yes_no(v: &str) -> Option<bool> {
     }
 }
 
-/// The fields a header/body key searches.
-fn deep_fields(key: &str) -> Option<Fields> {
-    Some(match key {
-        "req" => Fields::URL.or(Fields::REQ_HEAD).or(Fields::REQ_BODY),
-        "resp" => Fields::RESP_HEAD.or(Fields::RESP_BODY),
-        "body" => Fields::REQ_BODY.or(Fields::RESP_BODY),
-        "header" => Fields::REQ_HEAD.or(Fields::RESP_HEAD),
-        "reqbody" => Fields::REQ_BODY,
-        "respbody" => Fields::RESP_BODY,
-        "reqheader" => Fields::REQ_HEAD,
-        "respheader" => Fields::RESP_HEAD,
-        "any" => Fields::ALL,
-        _ => return None,
-    })
+/// `req` or `resp` (that side), or yes/no for either side.
+fn sides(v: &str) -> Option<(Sides, bool)> {
+    match v.to_ascii_lowercase().as_str() {
+        "req" | "request" => Some((Sides::REQ, true)),
+        "resp" | "response" => Some((Sides::RESP, true)),
+        v => yes_no(v).map(|want| (Sides::REQ.or(Sides::RESP), want)),
+    }
 }
 
 struct Builder {
@@ -677,7 +764,8 @@ impl Builder {
             "tag" => nonempty(list()).map(Leaf::Tag),
             "origin" | "tool" => nonempty(list()).map(Leaf::Origin),
             "path" => nonempty(list()).map(Leaf::Path),
-            "url" => nonempty(list()).map(Leaf::Url),
+            // The names the same filters have as tool parameters.
+            "url" | "contains" => nonempty(list()).map(Leaf::Url),
             "query" => nonempty(list()).map(Leaf::QueryString),
             "len" => Len::parse(value).map(Leaf::Len),
             "id" => nonempty(list()).map(Leaf::Id),
@@ -695,11 +783,12 @@ impl Builder {
                 }))
             }
             "params" => yes_no(value).map(Leaf::Params),
-            "edited" => yes_no(value).map(Leaf::Edited),
+            "edited" => sides(value).map(|(s, want)| Leaf::Edited(s, want)),
+            "dropped" => sides(value).map(|(s, want)| Leaf::Dropped(s, want)),
             "proto" | "protocol" => nonempty(list()).map(Leaf::Proto),
             "ip" => nonempty(list()).map(Leaf::Ip),
             "tls" => yes_no(value).map(Leaf::Tls),
-            _ => match deep_fields(key) {
+            _ => match Fields::from_key(key) {
                 Some(fields) => {
                     let pattern = match value.strip_prefix('/').and_then(|v| v.strip_suffix('/')) {
                         Some(re) if value.len() >= 2 => re.to_owned(),

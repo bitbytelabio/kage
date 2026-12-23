@@ -5,10 +5,12 @@
 
 #![forbid(unsafe_code)]
 
+mod aggregate;
 mod capture;
 mod encoding;
 mod error;
 mod export;
+mod guard;
 mod intercept;
 mod internal_page;
 mod listener;
@@ -23,6 +25,7 @@ mod ws_client;
 mod ws_live;
 mod ws_replay;
 
+pub use aggregate::{Extracted, ExtractedValue, Group, GroupBy, Grouped, Selection, Top};
 pub use capture::external::{ExternalExchange, RawExchange};
 pub use capture::stream::{StreamMessage, StreamMessagePage, stream_tool_preview};
 pub use encoding::{
@@ -48,6 +51,7 @@ pub use export::spec::{
     DEFAULT_SPEC_MAX_OPERATIONS, MAX_SPEC_BYTES, SpecImportError, SpecImportOptions,
     SpecImportResult, spec_targets,
 };
+pub use guard::{GuardedRequest, RequestGuard};
 pub use intercept::{
     AnnotateError, Annotation, HOLD_FILTER_BUDGET, Hold, HoldCtx, HoldFilter, HoldHook, Intercept,
     InterceptConfig, InterceptEdit, InterceptError, InterceptItem, InterceptPhase, InterceptSource,
@@ -58,6 +62,7 @@ pub use kage_engine::{
     ClientCertRule, Pkcs11Spec, UpstreamH3, UpstreamTlsPolicy, load_ca_bundle, load_client_cert,
     load_pkcs11_key, p12_to_pem,
 };
+pub use kage_query::Sides;
 pub use kage_wire::Resolve;
 pub use listener::dns::DnsConfig;
 #[cfg(target_os = "linux")]
@@ -98,23 +103,26 @@ pub use query::{
 pub use repeater::{
     DEFAULT_MAX_REPLAY_BODY, DEFAULT_MAX_REPLAY_RESPONSE, FingerprintSummary, MAX_REPLAY_HEADERS,
     MAX_REPLAY_LIMIT, MacroAdmit, MacroBrowser, MacroExpand, MacroGate, REPLAY_NONCE_HEADER,
-    RawEdit, ReplayHeader, ReplayHttp, ReplayLimits, ReplayMode, ReplayRequest, ReplayResult,
-    WireCheck,
+    RawEdit, ReplayHeader, ReplayHttp, ReplayLimits, ReplayMode, ReplayProgress, ReplayRequest,
+    ReplayResult, ReplayStage, WireCheck,
 };
-pub use rewrite::flow::{RewriteStats, RewriteTraceRow, SnapTable};
+pub use rewrite::flow::RewriteTraceRow;
 pub use rewrite::hooks::{
     DEFAULT_HOOK_TIMEOUT, DEFAULT_PHASE_HOOK_TIMEOUT, HookDef, HookSet, WsApply, compile_hooks,
     dry_run_hook, dry_run_ws_hook, validate_hook_def,
 };
+pub use rewrite::mask::MASK;
+pub use rewrite::secrets::Secrets;
+pub use rewrite::unmask::MaskedRequest;
 pub use store::cleanup::{ArchiveHostDelete, HostDeleteStage};
 pub use store::evidence::{EvidenceExchange, ProbeResponse, ScanView};
 pub use store::sqlite_pool::{DbError, PooledConn, SqlitePool, TextBytes, TxGuard};
 pub use store::{
-    BlobLocation, BodyRead, BodySide, ExchangeEvent, ExchangeMeta, ExchangeParts, HostCount,
-    IssueQuery, IssueRow, ListPage, NewHost, NewIssue, PageQuery, REWRITE_FILTER_ALL,
-    REWRITE_FILTER_ORIGINAL, REWRITE_FILTER_REWRITTEN, ScopeAuditRow, ScopeFilter, SiteMap,
-    SiteMapNode, SiteMapQuery, StoredEvent, Traffic, TrafficOptions, severity_rank,
-    validate_proxy_url,
+    BlobLocation, BodyRead, BodySide, EditedBy, Edits, ExchangeEvent, ExchangeMeta, ExchangeParts,
+    HostCount, IssueQuery, IssueRow, ListPage, Narrowing, NewHost, NewIssue, PageQuery,
+    REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL, REWRITE_FILTER_REWRITTEN, ScopeAuditRow,
+    ScopeFilter, SearchView, SiteMap, SiteMapNode, SiteMapQuery, StoredEvent, Traffic,
+    TrafficOptions, Version, severity_rank, validate_proxy_url,
 };
 pub use store::{MAX_BLOB_READ, MAX_DECODED_TOTAL, clamp_range, clip_bytes, truncate_utf8};
 pub use ws_client::{WsOpenRequest, WsOpened};

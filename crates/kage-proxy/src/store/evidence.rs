@@ -12,9 +12,10 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{BoxError, Error, Result};
 use crate::store::sqlite_pool::{DbError, row_bytes, row_opt_string, row_string};
-use crate::store::{Traffic, sha256_hex};
+use crate::store::{Edits, Traffic, sha256_hex};
 
-/// Complete captured exchange handed to the callback inside [`Traffic::read_evidence`].
+/// Complete captured exchange handed to the callback inside [`Traffic::read_evidence`]: the
+/// request the server got and the response it gave.
 pub struct EvidenceExchange<'a> {
     pub id: String,
     pub url: String,
@@ -30,6 +31,8 @@ pub struct EvidenceExchange<'a> {
     pub resp_hash: String,
     pub request: Box<dyn Read + 'a>,
     pub response: Box<dyn Read + 'a>,
+    /// What the client sent or got otherwise, and who changed it.
+    pub edits: Edits,
 }
 
 /// One exchange as the passive scanner reads it: heads as stored, bodies whole (up to the
@@ -175,6 +178,7 @@ impl Traffic {
             },
         )?;
 
+        let edits = self.committed_edits(id)?;
         let body_res = self.db.query_row(
             "SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?",
             params![id],
@@ -212,6 +216,7 @@ impl Traffic {
                     resp_hash: String::new(),
                     request: Box::new(req_reader),
                     response: Box::new(resp_reader),
+                    edits,
                 })
                 .map_err(Error::EvidenceConsumer)
             }
@@ -246,6 +251,7 @@ impl Traffic {
                     resp_hash,
                     request: req_reader,
                     response: resp_reader,
+                    edits,
                 })
                 .map_err(Error::EvidenceConsumer)
             }

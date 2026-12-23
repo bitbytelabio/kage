@@ -11,11 +11,12 @@ use std::time::Instant;
 
 use rusqlite::{ToSql, params};
 use serde::{Deserialize, Serialize};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::error::{BoxError, CleanupError, Error, Result};
 use crate::export::archive::unique_archive_hosts;
-use crate::store::sqlite_pool::{DbError, PooledConn, TxGuard, row_string};
+use crate::store::sqlite_pool::{DbError, PooledConn, SqlitePool, TxGuard, row_string};
+use crate::store::text_index::delete_entries;
 use crate::store::{
     AUTO_VACUUM_INCREMENTAL, BLOB_REF_RE, RECLAIM_BUDGET, RECLAIM_CHUNK_PAGES, RECLAIM_MAX_STEPS,
     RECLAIM_MERGE_PAGES, RECLAIM_MERGE_STEPS, Traffic, create_dir_0700,
@@ -33,6 +34,8 @@ type StagePathsResult = Result<
 pub(crate) struct StagedTrafficPath {
     pub source: PathBuf,
     pub staged: PathBuf,
+    /// Recorded exchanges read files of the tree when it was staged.
+    pub referenced: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,7 +49,11 @@ struct HostDeleteStageJournal {
     hosts: Vec<String>,
     #[serde(default)]
     moves: Vec<HostDeleteStageMove>,
-    /// Highest exchange rowid the deletion covers; absent = every row of the hosts (old journals).
+    /// The export an archive deletion covers ([`Traffic::export_hosts_to_delete`]). Older
+    /// journals name a row id instead, which SQLite may have given to another exchange since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<i64>,
+    /// That row id, for an older version reading this journal: 0, so that it deletes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upto: Option<i64>,
 }
@@ -59,6 +66,16 @@ fn is_zero_i64(v: &i64) -> bool {
 struct HostDeleteStageMove {
     source: String,
     staged: String,
+    #[serde(default)]
+    referenced: bool,
+}
+
+/// A stage found by [`Traffic::recover_host_delete_stages`], its rows dealt with.
+struct LeftStage {
+    dir: PathBuf,
+    moves: Vec<StagedTrafficPath>,
+    /// The exchanges of its hosts are deleted.
+    deleted: bool,
 }
 
 /// Reversible exact-host deletion stage holding the Traffic write lock and open SQLite tx
@@ -148,17 +165,27 @@ pub struct ArchiveHostDelete {
     hosts: Vec<String>,
     stage_dir: Option<PathBuf>,
     moves: Vec<StagedTrafficPath>,
-    /// Highest exchange rowid to delete (see [`Traffic::host_delete_mark`]).
-    upto: i64,
+    /// The export it covers ([`Traffic::export_hosts_to_delete`]).
+    mark: i64,
+    db: SqlitePool,
 }
 
 impl ArchiveHostDelete {
     /// Moves the staged legacy trees back and removes the journal; the index was never touched.
+    /// A tree whose exchanges were deleted meanwhile stays in the stage, for the recovery on the
+    /// next start to remove.
     pub fn abort(self) -> Result<()> {
-        match restore_trees(self.stage_dir.as_deref(), &self.moves) {
-            Ok(()) => Ok(()),
-            Err(errs) => Error::from_all(errs),
+        let mut stage_dir = self.stage_dir;
+        let mut moves = self.moves;
+        if let Ok(in_use) = trees_in_use(&self.db) {
+            let all = moves.len();
+            moves.retain(|mv| !mv.referenced || mv.is_in(&in_use));
+            stage_dir = stage_dir.filter(|_| moves.len() == all);
         }
+        restore_trees(stage_dir.as_deref(), &moves).or_else(Error::from_all)?;
+        self.db
+            .exec("DELETE FROM archive_exports WHERE mark=?", [self.mark])?;
+        Ok(())
     }
 
     /// Deletes the hosts' exchanges in batches of `ARCHIVE_DELETE_BATCH`, each under its own
@@ -166,45 +193,21 @@ impl ArchiveHostDelete {
     /// blob GC. Returns the rows deleted. On error the journal stays, so startup recovery
     /// finishes the deletion.
     pub fn finish(self, traffic: &Traffic) -> Result<i64> {
-        traffic.flush();
-        let mut ids: Vec<String> = Vec::new();
-        for chunk in self.hosts.chunks(500) {
-            let sql = format!(
-                "SELECT id FROM exchanges WHERE lower(host) IN ({}) AND rowid <= {}",
-                vec!["?"; chunk.len()].join(","),
-                self.upto
-            );
-            let args: Vec<&dyn ToSql> = chunk.iter().map(|h| h as &dyn ToSql).collect();
-            traffic.db.with_conn(|c| {
-                let mut stmt = c.prepare(&sql)?;
-                let mut rows = stmt.query(args.as_slice())?;
-                while let Some(r) = rows.next()? {
-                    ids.push(row_string(r, 0)?);
-                }
-                Ok(())
-            })?;
-        }
+        let ids = traffic.exported_ids(&self.hosts, self.mark)?;
         let mut deleted = 0i64;
         for chunk in ids.chunks(ARCHIVE_DELETE_BATCH) {
-            let clause = format!("id IN ({})", vec!["?"; chunk.len()].join(","));
-            let args: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
             let _w = traffic.wmu.lock().unwrap_or_else(|e| e.into_inner());
-            let mut tx = traffic.db.begin()?;
-            let n = traffic.delete_where(&mut tx, &clause, &args)?;
-            tx.commit()
-                .map_err(|source| CleanupError::CommitIndexDeletion { source })?;
-            if n > 0 {
-                traffic.scope_rows_deleted();
-            }
-            deleted += n;
+            deleted += traffic.delete_exported(chunk, self.mark)?;
         }
-        if let Some(sd) = self.stage_dir {
-            // The rows are gone: the reaped trees must stop pinning blobs in the GC below.
-            let _ = fs::remove_file(sd.join(HOST_DELETE_STAGE_JOURNAL_NAME));
-            traffic.reap_stage(sd);
+        let _w = traffic.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sd) = self.stage_dir
+            && traffic.reap_stage(sd)
+        {
+            traffic
+                .db
+                .exec("DELETE FROM archive_exports WHERE mark=?", [self.mark])?;
         }
         traffic.reclaim();
-        let _w = traffic.wmu.lock().unwrap_or_else(|e| e.into_inner());
         traffic
             .gc_blobs()
             .map_err(|source| CleanupError::ReclaimBlob { source })?;
@@ -217,6 +220,7 @@ impl Traffic {
     pub fn delete_host(&self, host: &str) -> Result<i64> {
         self.flush();
         let like = format!("%{}%", crate::store::query::escape_like(host));
+        self.upgrade_hosts("host LIKE ? ESCAPE '\\'", &[&like as &dyn ToSql])?;
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let legacy = self.host_trees("host LIKE ? ESCAPE '\\'", &[&like as &dyn ToSql])?;
         let mut tx = self.db.begin()?;
@@ -313,8 +317,9 @@ impl Traffic {
     /// Prepares a reversible exact-host deletion stage.
     pub fn stage_delete_hosts_exact<'a>(&'a self, hosts: &[String]) -> Result<HostDeleteStage<'a>> {
         self.flush();
-        let wmu_guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let unique = normalize_exact_hosts(hosts);
+        self.upgrade_exact_hosts(&unique)?;
+        let wmu_guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         // Only the trees of hosts the index records: a caller's name never maps to a
         // directory by itself (the store may share its root with the project's files).
         let legacy = self.host_trees_in(&unique)?;
@@ -345,46 +350,108 @@ impl Traffic {
         })
     }
 
-    /// Highest exchange rowid recorded so far. Take it before `export_hosts` and pass it to
-    /// [`Self::prepare_archive_host_delete`] so only exchanges the export could see are deleted.
-    pub fn host_delete_mark(&self) -> Result<i64> {
-        self.flush();
-        Ok(self
-            .db
-            .query_row("SELECT coalesce(max(rowid),0) FROM exchanges", [], |r| {
-                r.get(0)
-            })?)
+    /// [`Traffic::upgrade_hosts`] for exact lowercase names.
+    pub(crate) fn upgrade_exact_hosts(&self, hosts: &[String]) -> Result<()> {
+        let list = serde_json::Value::from(hosts).to_string();
+        self.upgrade_hosts("lower(host) IN (SELECT value FROM json_each(?))", &[&list])
+    }
+
+    /// Notes `exported`, the id and host of each exchange of an export, for a later deletion;
+    /// returns the mark that names it.
+    pub(crate) fn note_export<'e>(
+        &self,
+        exported: impl Iterator<Item = (&'e str, &'e str)>,
+    ) -> Result<i64> {
+        // Random: a power failure can lose the rows of a mark that a journal names, and no
+        // later export may take its place.
+        let mark = (uuid::Uuid::new_v4().as_u128() >> 65) as i64;
+        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tx = self.db.begin()?;
+        for (id, host) in exported {
+            tx.exec(
+                "INSERT OR IGNORE INTO archive_exports(mark,id,host) VALUES(?,?,?)",
+                params![mark, id, host.to_ascii_lowercase()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(mark)
+    }
+
+    /// The exchanges export `mark` holds of `hosts`.
+    fn exported_ids(&self, hosts: &[String], mark: i64) -> Result<Vec<String>, DbError> {
+        let hosts = serde_json::Value::from(hosts).to_string();
+        self.db.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id FROM archive_exports WHERE mark=? AND host IN (SELECT value FROM json_each(?))",
+            )?;
+            stmt.query_map(params![mark, hosts], |r| row_string(r, 0))?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(DbError::from)
+        })
+    }
+
+    /// Deletes those of `ids` that export `mark` still names: not an exchange restored from an
+    /// archive since. The caller holds the write lock.
+    fn delete_exported(&self, ids: &[String], mark: i64) -> Result<i64> {
+        let list = serde_json::Value::from(ids).to_string();
+        let mut tx = self.db.begin()?;
+        let deleted = self.delete_where(
+            &mut tx,
+            "id IN (SELECT x.id FROM json_each(?) j JOIN archive_exports x ON x.mark=? AND x.id=j.value)",
+            &[&list, &mark],
+        )?;
+        tx.commit()
+            .map_err(|source| CleanupError::CommitIndexDeletion { source })?;
+        if deleted > 0 {
+            self.scope_rows_deleted();
+        }
+        Ok(deleted)
+    }
+
+    /// Takes the exchanges `ids`, just restored from an archive, out of every pending deletion.
+    pub(crate) fn keep_restored(tx: &TxGuard, ids: &[&str]) -> Result<(), DbError> {
+        tx.exec(
+            "DELETE FROM archive_exports WHERE id IN (SELECT value FROM json_each(?))",
+            [serde_json::Value::from(ids).to_string()],
+        )?;
+        Ok(())
     }
 
     /// Journals an exact-host deletion linked to a task archive without touching the index;
     /// the write lock is held only while the legacy trees move into the stage. Only exchanges
-    /// up to `upto` (a [`Self::host_delete_mark`]) are deleted.
+    /// export `mark` ([`Self::export_hosts_to_delete`]) holds are deleted.
     pub fn prepare_archive_host_delete(
         &self,
         hosts: &[String],
         archive_id: i64,
         task_id: i64,
-        upto: i64,
+        mark: i64,
     ) -> Result<ArchiveHostDelete> {
-        if archive_id <= 0 || task_id <= 0 || upto < 0 {
+        if archive_id <= 0 || task_id <= 0 {
             return Err(CleanupError::InvalidArchiveIds.into());
         }
         let unique = normalize_exact_hosts(hosts);
         // Only the trees of hosts the index records (see `stage_delete_hosts_exact`).
         let legacy = self.host_trees_in(&unique)?;
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
-        match self.stage_trees_for_archive(&legacy, &unique, archive_id, task_id, Some(upto)) {
+        match self.stage_trees_for_archive(&legacy, &unique, archive_id, task_id, Some(mark)) {
             Ok((stage_dir, moves)) => Ok(ArchiveHostDelete {
                 hosts: unique,
                 stage_dir,
                 moves,
-                upto,
+                mark,
+                db: self.db.clone(),
             }),
             Err((err, sd, mv)) => Err(with_restore_errors(err, restore_trees(sd.as_deref(), &mv))),
         }
     }
 
     /// Resolves filesystem moves & archive journals left under `_delete_staging` after a crash.
+    /// Exports without a journal are forgotten, so call it before the first
+    /// [`Self::export_hosts_to_delete`].
+    ///
+    /// Trees come back only with the exchanges that read them. Only the exchanges the journal's
+    /// export names are deleted; when it names none, those there are stay, with a warning.
     ///
     /// `archive_committed(archive_id, task_id)` reports whether the archive of a staged deletion
     /// committed; its errors are reported as [`CleanupError::ArchiveStateResolver`].
@@ -394,14 +461,15 @@ impl Traffic {
     {
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let parent = self.dir.join("_delete_staging");
-        let entries = match fs::read_dir(&parent) {
-            Ok(e) => e,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        let entries: Vec<_> = match fs::read_dir(&parent) {
+            Ok(e) => e.collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
 
         let mut errs: Vec<Error> = Vec::new();
-        let mut needs_gc = false;
+        let mut stages: Vec<LeftStage> = Vec::new();
+        let mut marks: Vec<(PathBuf, i64)> = Vec::new();
 
         for entry in entries {
             let entry = match entry {
@@ -453,6 +521,10 @@ impl Traffic {
                 continue;
             }
 
+            if let Some(mark) = journal.mark {
+                marks.push((stage_dir.clone(), mark));
+            }
+
             let mut moves = Vec::with_capacity(journal.moves.len());
             let mut move_bad = false;
             for mv in &journal.moves {
@@ -473,6 +545,7 @@ impl Traffic {
                     Ok(_) => moves.push(StagedTrafficPath {
                         source: src,
                         staged: stg,
+                        referenced: mv.referenced,
                     }),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => {
@@ -486,7 +559,7 @@ impl Traffic {
                 continue;
             }
 
-            let committed = if journal.archive_id > 0 {
+            if journal.archive_id > 0 {
                 let Some(cb) = &archive_committed else {
                     errs.push(
                         CleanupError::NoArchiveStateResolver {
@@ -497,49 +570,86 @@ impl Traffic {
                     continue;
                 };
                 match cb(journal.archive_id, journal.task_id) {
-                    Ok(c) => c,
+                    Ok(true) => {
+                        if let Err(e) = self.delete_archived(&journal) {
+                            errs.push(e);
+                            continue;
+                        }
+                    }
+                    Ok(false) => {}
                     Err(e) => {
                         errs.push(CleanupError::ArchiveStateResolver(e).into());
                         continue;
                     }
                 }
-            } else if !journal.hosts.is_empty() {
-                match self.hosts_have_no_exchanges(&journal.hosts) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        errs.push(e.into());
-                        continue;
-                    }
-                }
-            } else {
-                false
-            };
-
-            if !committed {
-                if let Err(re) = restore_trees(Some(&stage_dir), &moves) {
-                    errs.extend(re);
-                }
-                continue;
             }
-
-            if let Err(e) = self.delete_archived_hosts(&journal.hosts, journal.upto) {
-                errs.push(e);
-                continue;
+            match self.hosts_have_no_exchanges(&journal.hosts) {
+                Ok(none) => stages.push(LeftStage {
+                    dir: stage_dir,
+                    moves,
+                    deleted: none && !journal.hosts.is_empty(),
+                }),
+                Err(e) => errs.push(e.into()),
             }
-            if let Err(e) = fs::remove_dir_all(&stage_dir) {
-                errs.push(e.into());
-                continue;
-            }
-            needs_gc = true;
         }
 
-        if needs_gc {
+        if !stages.is_empty() {
+            if let Err(e) = self.settle_stages(stages, &mut errs) {
+                errs.push(e.into());
+            }
             self.reclaim();
             if let Err(e) = self.gc_blobs() {
                 errs.push(e.into());
             }
         }
+        let used: Vec<i64> = marks
+            .into_iter()
+            .filter(|(dir, _)| dir.exists())
+            .map(|(_, mark)| mark)
+            .collect();
+        self.db.exec(
+            "DELETE FROM archive_exports WHERE mark NOT IN (SELECT value FROM json_each(?))",
+            [serde_json::Value::from(used).to_string()],
+        )?;
         Error::from_all(errs)
+    }
+
+    /// Deletes what the journal of a committed archive covers, if it still tells.
+    fn delete_archived(&self, journal: &HostDeleteStageJournal) -> Result<()> {
+        let mark = journal.mark.unwrap_or_default();
+        let ids = self.exported_ids(&journal.hosts, mark)?;
+        for chunk in ids.chunks(ARCHIVE_DELETE_BATCH) {
+            self.delete_exported(chunk, mark)?;
+        }
+        if ids.is_empty() && !self.hosts_have_no_exchanges(&journal.hosts)? {
+            warn!(
+                archive = journal.archive_id,
+                hosts = ?journal.hosts,
+                "[traffic] exchanges of archived hosts kept: the unfinished deletion does not name them"
+            );
+        }
+        Ok(())
+    }
+
+    /// Moves the trees of `stages` back that belong to exchanges still there, or to none, and
+    /// removes the stages with the others.
+    fn settle_stages(&self, stages: Vec<LeftStage>, errs: &mut Vec<Error>) -> Result<(), DbError> {
+        if !self.sync_index()? {
+            warn!(
+                "[traffic] staged host deletions left until the next start: the index is being read"
+            );
+            return Ok(());
+        }
+        let in_use = trees_in_use(&self.db)?;
+        for mut stage in stages {
+            stage
+                .moves
+                .retain(|mv| mv.is_in(&in_use) || !(stage.deleted || mv.referenced));
+            if let Err(e) = restore_trees(Some(&stage.dir), &stage.moves) {
+                errs.extend(e);
+            }
+        }
+        Ok(())
     }
 
     fn hosts_have_no_exchanges(&self, hosts: &[String]) -> Result<bool, DbError> {
@@ -557,21 +667,7 @@ impl Traffic {
         Ok(true)
     }
 
-    fn delete_archived_hosts(&self, hosts: &[String], upto: Option<i64>) -> Result<()> {
-        let clause = match upto {
-            None => "lower(host)=?".to_owned(),
-            Some(upto) => format!("lower(host)=? AND rowid <= {upto}"),
-        };
-        let mut tx = self.db.begin()?;
-        for host in hosts {
-            let norm = host.trim().to_ascii_lowercase();
-            self.delete_where(&mut tx, &clause, &[&norm as &dyn ToSql])?;
-        }
-        tx.commit()?;
-        self.scope_rows_deleted();
-        Ok(())
-    }
-
+    /// Deletes the exchanges `where_clause` selects with everything that belongs to them.
     pub(crate) fn delete_where(
         &self,
         tx: &mut TxGuard,
@@ -579,20 +675,8 @@ impl Traffic {
         args: &[&dyn ToSql],
     ) -> Result<i64, CleanupError> {
         if self.fts {
-            tx.exec(
-                &format!(
-                    "DELETE FROM ex_fts WHERE rowid IN (SELECT rowid FROM exchanges WHERE {where_clause})"
-                ),
-                args,
-            )
-            .map_err(|source| CleanupError::DeleteFullText { source })?;
-            tx.exec(
-                &format!(
-                    "DELETE FROM ex_fts_pending WHERE rowid IN (SELECT rowid FROM exchanges WHERE {where_clause})"
-                ),
-                args,
-            )
-            .map_err(|source| CleanupError::DeleteFullText { source })?;
+            delete_entries(tx, where_clause, args)
+                .map_err(|source| CleanupError::DeleteFullText { source })?;
         }
         tx.exec(
             &format!(
@@ -615,6 +699,15 @@ impl Traffic {
             args,
         )
         .map_err(|source| CleanupError::DeleteRewriteTrace { source })?;
+        for table in ["exchange_versions", "stream_message_edits"] {
+            tx.exec(
+                &format!(
+                    "DELETE FROM {table} WHERE exchange_id IN (SELECT id FROM exchanges WHERE {where_clause})"
+                ),
+                args,
+            )
+            .map_err(|source| CleanupError::DeleteVersions { source })?;
+        }
         tx.exec(
             &format!(
                 "DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE {where_clause})"
@@ -679,7 +772,7 @@ impl Traffic {
         hosts: &[String],
         archive_id: i64,
         task_id: i64,
-        upto: Option<i64>,
+        mark: Option<i64>,
     ) -> StagePathsResult {
         let mut seen = HashSet::with_capacity(dirs.len());
         let mut planned: Vec<StagedTrafficPath> = Vec::with_capacity(dirs.len());
@@ -691,6 +784,7 @@ impl Traffic {
                 Ok(_) => planned.push(StagedTrafficPath {
                     source: source.clone(),
                     staged: PathBuf::new(),
+                    referenced: false,
                 }),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
@@ -711,6 +805,19 @@ impl Traffic {
             return Ok((None, Vec::new()));
         }
 
+        if !planned.is_empty() {
+            match trees_in_use(&self.db) {
+                Ok(in_use) => {
+                    for mv in &mut planned {
+                        mv.referenced = mv.is_in(&in_use);
+                    }
+                }
+                Err(source) => {
+                    return Err((CleanupError::DeleteIndexRows { source }, None, Vec::new()));
+                }
+            }
+        }
+
         let parent = self.dir.join("_delete_staging");
         if let Err(source) = create_dir_0700(&parent) {
             return Err((CleanupError::CreateStagingDir { source }, None, Vec::new()));
@@ -726,7 +833,8 @@ impl Traffic {
             task_id,
             hosts: unique_hosts,
             moves: Vec::with_capacity(planned.len()),
-            upto,
+            mark,
+            upto: mark.map(|_| 0),
         };
         for (i, item) in planned.iter_mut().enumerate() {
             let base = item
@@ -738,6 +846,7 @@ impl Traffic {
             journal.moves.push(HostDeleteStageMove {
                 source: item.source.to_string_lossy().into_owned(),
                 staged: item.staged.to_string_lossy().into_owned(),
+                referenced: item.referenced,
             });
         }
         if let Err(e) = write_host_delete_stage_journal(
@@ -765,7 +874,33 @@ impl Traffic {
         Ok((Some(stage_dir), moves))
     }
 
-    fn reap_stage(&self, stage_dir: PathBuf) {
+    /// Brings every commit so far to disk, which `synchronous=NORMAL` leaves to checkpoints, and
+    /// tells whether that worked: not while a reader holds on to an older state. Files that
+    /// deleted rows referred to go only after it, or a power failure could bring back the rows
+    /// without them. The caller holds the write lock.
+    fn sync_index(&self) -> Result<bool, DbError> {
+        self.db.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
+            let (busy, frames, done): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok(busy == 0 && frames == done)
+        })
+    }
+
+    /// Removes the staged trees of a committed deletion in the background. The journal goes
+    /// first: a stage without one is a finished deletion, which recovery reaps and which pins
+    /// no blobs. `false`: the stage stays for recovery.
+    fn reap_stage(&self, stage_dir: PathBuf) -> bool {
+        match self.sync_index() {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!(dir = %stage_dir.display(), "[traffic] legacy traffic directory left until the next start: the index is being read");
+                return false;
+            }
+            Err(err) => {
+                error!(dir = %stage_dir.display(), err = %err, "[traffic] legacy traffic directory left until the next start");
+                return false;
+            }
+        }
+        let _ = fs::remove_file(stage_dir.join(HOST_DELETE_STAGE_JOURNAL_NAME));
         self.spawn_reaping(move || {
             if let Err(err) = fs::remove_dir_all(&stage_dir) {
                 error!(
@@ -775,6 +910,7 @@ impl Traffic {
                 );
             }
         });
+        true
     }
 
     pub(crate) fn index_bytes(&self) -> i64 {
@@ -796,7 +932,7 @@ impl Traffic {
     pub(crate) fn compact_index(&self) -> Result<()> {
         let conn = self.db.conn()?;
         if self.fts {
-            conn.exec_batch("INSERT INTO ex_fts(ex_fts) VALUES('optimize');")
+            conn.exec_batch("INSERT INTO ex_fts(ex_fts) VALUES('optimize'); INSERT INTO ex_fts_cred(ex_fts_cred) VALUES('optimize');")
                 .map_err(|source| CleanupError::MergeFullText { source })?;
         }
         conn.exec_batch("PRAGMA auto_vacuum=incremental;")?;
@@ -885,7 +1021,13 @@ impl Traffic {
         }
     }
 
+    /// Removes the blobs nothing refers to. While a reader holds back [`Self::sync_index`] they
+    /// stay for the next call.
     pub(crate) fn gc_blobs(&self) -> Result<(), DbError> {
+        if !self.sync_index()? {
+            warn!("[traffic] unused blobs left for the next deletion: the index is being read");
+            return Ok(());
+        }
         let mut refs: HashSet<String> = self.db.with_conn(|c| {
             let mut stmt = c.prepare("SELECT DISTINCT hash FROM blob_refs")?;
             let mut rows = stmt.query([])?;
@@ -946,14 +1088,41 @@ impl Traffic {
     }
 }
 
+impl StagedTrafficPath {
+    /// Whether the tree is one of `in_use` ([`trees_in_use`]).
+    fn is_in(&self, in_use: &HashSet<String>) -> bool {
+        self.source
+            .file_name()
+            .is_some_and(|name| in_use.contains(&name.to_string_lossy().to_lowercase()))
+    }
+}
+
+/// The directories of the store, lowercase, that recorded exchanges read their files from.
+fn trees_in_use(db: &SqlitePool) -> Result<HashSet<String>, DbError> {
+    db.with_conn(|c| {
+        let mut stmt = c.prepare("SELECT DISTINCT path FROM exchanges WHERE path<>''")?;
+        let mut rows = stmt.query([])?;
+        let mut names = HashSet::new();
+        while let Some(r) = rows.next()? {
+            let path = normalize_lexically(Path::new(row_string(r, 0)?.trim()));
+            if let Some(Component::Normal(name)) = path.components().next() {
+                names.insert(name.to_string_lossy().to_lowercase());
+            }
+        }
+        Ok(names)
+    })
+}
+
 fn reclaim_chunk(conn: &PooledConn, fts: bool, inc_vac: bool, merges: &mut i32) -> Result<bool> {
     let mut progressed = false;
     if fts && *merges > 0 {
-        conn.exec(
+        for sql in [
             "INSERT INTO ex_fts(ex_fts, rank) VALUES('merge', ?)",
-            params![-RECLAIM_MERGE_PAGES],
-        )
-        .map_err(|source| CleanupError::MergeFullText { source })?;
+            "INSERT INTO ex_fts_cred(ex_fts_cred, rank) VALUES('merge', ?)",
+        ] {
+            conn.exec(sql, params![-RECLAIM_MERGE_PAGES])
+                .map_err(|source| CleanupError::MergeFullText { source })?;
+        }
         *merges -= 1;
         progressed = true;
     }
@@ -1234,6 +1403,7 @@ fn with_restore_errors(err: impl Into<Error>, restored: Result<(), Vec<Error>>) 
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::Duration;
@@ -1362,6 +1532,13 @@ mod tests {
         .expect("record");
     }
 
+    /// Exports `a.test` and `b.test` to be deleted; the mark that names the export.
+    fn exported(tr: &Traffic) -> i64 {
+        let out = tr.dir.join(format!("export-{}", uuid::Uuid::new_v4()));
+        let hosts = ["a.test".to_owned(), "b.test".to_owned()];
+        tr.export_hosts_to_delete(&hosts, &out).expect("export").1
+    }
+
     fn has_rows(tr: &Traffic, host: &str) -> bool {
         !tr.hosts_have_no_exchanges(&[host.into()]).expect("count")
     }
@@ -1377,7 +1554,7 @@ mod tests {
     #[test]
     fn archive_host_delete_holds_no_write_lock_until_finish() {
         let (tr, dir) = seeded("arch-del");
-        let mark = tr.host_delete_mark().expect("mark");
+        let mark = exported(&tr);
         let p = tr
             .prepare_archive_host_delete(&[" A.test ".into()], 7, 9, mark)
             .expect("prepare");
@@ -1393,7 +1570,11 @@ mod tests {
             journal.contains(r#""archive_id":7,"task_id":9,"hosts":["a.test"]"#),
             "{journal}"
         );
-        assert!(journal.contains(&format!(r#""upto":{mark}"#)), "{journal}");
+        // An older version reads `upto` as a row id: it must cover nothing.
+        assert!(
+            journal.contains(&format!(r#""mark":{mark},"upto":0"#)),
+            "{journal}"
+        );
 
         // Recording goes on while the deletion is pending.
         let (tx, rx) = mpsc::channel();
@@ -1417,7 +1598,7 @@ mod tests {
     #[test]
     fn archive_host_delete_abort_keeps_rows_and_journal_goes() {
         let (tr, dir) = seeded("arch-abort");
-        let mark = tr.host_delete_mark().expect("mark");
+        let mark = exported(&tr);
         let p = tr
             .prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)
             .expect("prepare");
@@ -1443,7 +1624,7 @@ mod tests {
     fn archive_host_delete_left_journal_is_recovered() {
         for committed in [true, false] {
             let (tr, dir) = seeded(&format!("arch-recover-{committed}"));
-            let mark = tr.host_delete_mark().expect("mark");
+            let mark = exported(&tr);
             let p = tr
                 .prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)
                 .expect("prepare");
@@ -1476,9 +1657,9 @@ mod tests {
     }
 
     #[test]
-    fn archive_host_delete_keeps_rows_recorded_after_the_mark() {
+    fn archive_host_delete_keeps_rows_recorded_after_the_export() {
         let (tr, dir) = seeded("arch-mark");
-        let mark = tr.host_delete_mark().expect("mark");
+        let mark = exported(&tr);
         let p = tr
             .prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)
             .expect("prepare");
@@ -1491,7 +1672,7 @@ mod tests {
 
         // Same through crash recovery.
         let (tr, dir) = seeded("arch-mark-recover");
-        let mark = tr.host_delete_mark().expect("mark");
+        let mark = exported(&tr);
         let p = tr
             .prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)
             .expect("prepare");
@@ -1505,7 +1686,7 @@ mod tests {
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
 
-        // A mark taken on an empty store bounds the delete too: nothing existed to archive.
+        // An export of an empty store covers nothing.
         let dir = std::env::temp_dir().join(format!(
             "kage-arch-mark-empty-{}-{}",
             std::process::id(),
@@ -1513,8 +1694,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
-        let mark = tr.host_delete_mark().expect("mark");
-        assert_eq!(mark, 0, "empty store");
+        let mark = exported(&tr);
         let p = tr
             .prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)
             .expect("prepare");
@@ -1550,7 +1730,7 @@ mod tests {
         std::fs::create_dir_all(blob.parent().expect("parent")).expect("mkdir blobs");
         std::fs::write(&blob, b"blob").expect("blob");
 
-        let mark = tr.host_delete_mark().expect("mark");
+        let mark = exported(&tr);
         let p = tr
             .prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)
             .expect("prepare");
@@ -1589,5 +1769,306 @@ mod tests {
         assert_eq!(res, Ok(Ok(3)));
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Records an exchange whose body is spilled to a blob and one stored as a legacy tree, and
+    /// brings both into the database file. The background reclaim, which checkpoints too, stays
+    /// off.
+    fn seeded_with_files(name: &str) -> (Arc<Traffic>, PathBuf, String) {
+        let (tr, dir) = seeded(name);
+        let big = tr
+            .record_raw(RawExchange {
+                method: "GET".into(),
+                url: "https://a.test/big".into(),
+                status: 200,
+                response_body: vec![b'b'; 300 << 10],
+                ..RawExchange::default()
+            })
+            .expect("record");
+        std::fs::create_dir_all(dir.join("a.test/x")).expect("legacy tree");
+        tr.db
+            .exec(
+                "UPDATE exchanges SET path='a.test/x' WHERE url='https://a.test/0'",
+                [],
+            )
+            .expect("legacy row");
+        tr.ftsq.as_ref().expect("index").wait();
+        tr.reclaiming.store(true, Ordering::Release);
+        tr.db
+            .exec("PRAGMA wal_checkpoint(TRUNCATE)", [])
+            .expect("checkpoint");
+        (tr, dir, big)
+    }
+
+    /// The blobs and legacy trees the index refers to when its WAL is lost, as in a power
+    /// failure before it is synced, and those of them that are gone.
+    fn files_without_wal(tr: &Traffic, dir: &Path) -> (usize, Vec<String>) {
+        let copy = dir.join("_index").join("without-wal.sqlite");
+        std::fs::copy(dir.join("_index").join("index.sqlite"), &copy).expect("copy index");
+        let c = rusqlite::Connection::open(&copy).expect("open copy");
+        let named = |sql: &str| -> Vec<String> {
+            let mut stmt = c.prepare(sql).expect("prepare");
+            let rows = stmt.query_map([], |r| r.get(0)).expect("query");
+            rows.collect::<Result<_, _>>().expect("rows")
+        };
+        let blobs = named("SELECT resp_blob FROM exchange_bodies WHERE resp_blob<>''");
+        let trees = named("SELECT path FROM exchanges WHERE path<>''");
+        let count = blobs.len() + trees.len();
+        let mut gone: Vec<String> = blobs
+            .into_iter()
+            .filter(|h| tr.open_blob(h).is_err())
+            .collect();
+        gone.extend(trees.into_iter().filter(|t| !dir.join(t).exists()));
+        (count, gone)
+    }
+
+    #[test]
+    fn files_go_only_after_the_deletion_is_on_disk() {
+        type Delete = fn(&Traffic, &str) -> crate::Result<i64>;
+        let ways: [(&str, Delete); 5] = [
+            ("ids", |tr, big| tr.delete_ids(&[big.to_owned()])),
+            ("host", |tr, _| tr.delete_host("a.test")),
+            ("hosts", |tr, _| tr.delete_hosts_exact(&["a.test".into()])),
+            ("archive", |tr, _| {
+                let mark = exported(tr);
+                tr.prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)?
+                    .finish(tr)
+            }),
+            ("recovery", |tr, _| {
+                let mark = exported(tr);
+                drop(tr.prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)?);
+                tr.recover_host_delete_stages(Some(|_, _| Ok(true)))?;
+                Ok(1)
+            }),
+        ];
+        for (name, delete) in ways {
+            let (tr, dir, big) = seeded_with_files(&format!("durable-{name}"));
+            assert_eq!(files_without_wal(&tr, &dir), (2, Vec::new()), "{name}");
+            assert!(delete(&tr, &big).expect(name) > 0, "{name} deletes");
+            for reaper in std::mem::take(&mut *tr.reaping.lock().expect("reaping")) {
+                reaper.join().expect("reaper");
+            }
+            let (_, gone) = files_without_wal(&tr, &dir);
+            assert!(
+                gone.is_empty(),
+                "{name}: rows without their files: {gone:?}"
+            );
+            tr.close().expect("close");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A reader still on the state before the deletion keeps the checkpoint from finishing:
+    /// blobs wait for the next GC, staged trees for the recovery on the next start.
+    #[test]
+    fn files_stay_while_a_reader_holds_back_the_checkpoint() {
+        let hosts = ["a.test".to_owned()];
+        for way in ["hosts", "archive", "recovery"] {
+            let (tr, dir, big) = seeded_with_files(&format!("durable-reader-{way}"));
+            let parts = tr.exchange_parts(&big).expect("parts");
+            let blob = parts.resp_blob.expect("spilled");
+            // No connection waits for the reader.
+            let conns: Vec<_> = (0..8).map(|_| tr.db.conn().expect("connection")).collect();
+            for c in &conns {
+                c.conn_ref().busy_timeout(Duration::ZERO).expect("timeout");
+            }
+            drop(conns);
+            let reader = tr.db.begin_read().expect("begin");
+            let rows: i64 = reader
+                .query_row("SELECT COUNT(*) FROM exchanges", [], |r| r.get(0))
+                .expect("read");
+            assert_eq!(rows, 5);
+
+            let committed = Some(|_, _| Ok(true));
+            if way == "hosts" {
+                assert_eq!(tr.delete_hosts_exact(&hosts).expect("delete"), 4);
+            } else {
+                let mark = exported(&tr);
+                let staged = tr
+                    .prepare_archive_host_delete(&hosts, 7, 9, mark)
+                    .expect("prepare");
+                if way == "archive" {
+                    assert_eq!(staged.finish(&tr).expect("finish"), 4);
+                } else {
+                    drop(staged);
+                    tr.recover_host_delete_stages(committed).expect("recover");
+                }
+            }
+            for reaper in std::mem::take(&mut *tr.reaping.lock().expect("reaping")) {
+                reaper.join().expect("reaper");
+            }
+            assert!(!has_rows(&tr, "a.test"), "{way}: the rows are deleted");
+            assert!(tr.open_blob(&blob).is_ok(), "{way}: may still be lost");
+            assert_eq!(staging_entries(&dir).len(), 1, "{way}: the tree too");
+
+            drop(reader);
+            tr.recover_host_delete_stages(committed).expect("recover");
+            assert!(tr.open_blob(&blob).is_err(), "{way}: collected later");
+            assert!(staging_entries(&dir).is_empty(), "{way}: reaped later");
+            assert!(!dir.join("a.test/x").exists(), "{way}: not restored");
+            tr.close().expect("close");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn committed(_archive: i64, _task: i64) -> Result<bool, BoxError> {
+        Ok(true)
+    }
+
+    fn not_committed(_archive: i64, _task: i64) -> Result<bool, BoxError> {
+        Ok(false)
+    }
+
+    fn urls(tr: &Traffic) -> Vec<String> {
+        tr.flush();
+        tr.db
+            .with_conn(|c| {
+                let mut stmt = c.prepare("SELECT url FROM exchanges ORDER BY url")?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .expect("urls")
+    }
+
+    fn prepare(tr: &Traffic, mark: i64) -> super::ArchiveHostDelete {
+        tr.prepare_archive_host_delete(&["a.test".into()], 7, 9, mark)
+            .expect("prepare")
+    }
+
+    /// Frees the highest row id and records an exchange of the archived host under it.
+    fn reuse_newest_row_id(tr: &Traffic) {
+        let newest = || -> i64 {
+            tr.db
+                .query_row("SELECT MAX(rowid) FROM exchanges", [], |r| r.get(0))
+                .expect("row id")
+        };
+        let before = newest();
+        tr.delete_host("b.test").expect("delete");
+        record(tr, "https://a.test/new");
+        assert_eq!(newest(), before, "the row id is used again");
+    }
+
+    #[test]
+    fn archive_host_delete_spares_exchanges_under_reused_row_ids() {
+        for step in ["before prepare", "before finish", "before recovery"] {
+            let (tr, dir) = seeded("arch-reuse");
+            let mark = exported(&tr);
+            if step == "before prepare" {
+                reuse_newest_row_id(&tr);
+            }
+            let p = prepare(&tr, mark);
+            if step != "before prepare" {
+                reuse_newest_row_id(&tr);
+            }
+            if step == "before recovery" {
+                drop(p);
+                tr.recover_host_delete_stages(Some(committed))
+                    .expect("recover");
+            } else {
+                assert_eq!(p.finish(&tr).expect("finish"), 3, "{step}");
+            }
+            assert_eq!(urls(&tr), ["https://a.test/new"], "{step}");
+            tr.close().expect("close");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An older version deletes and records exchanges in between.
+    #[test]
+    fn a_deletion_another_version_ran_into_takes_only_what_was_exported() {
+        let (tr, dir) = seeded("arch-outdated");
+        drop(prepare(&tr, exported(&tr)));
+        tr.db
+            .exec("DELETE FROM exchanges WHERE host='b.test'", [])
+            .expect("delete");
+        record(&tr, "https://a.test/new");
+        tr.recover_host_delete_stages(Some(committed))
+            .expect("recover");
+        assert_eq!(urls(&tr), ["https://a.test/new"]);
+        assert!(staging_entries(&dir).is_empty());
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_journal_without_a_mark_deletes_nothing() {
+        for upto in ["", r#","upto":4"#] {
+            let (tr, dir) = seeded("arch-old-journal");
+            let stage = dir.join("_delete_staging/hosts-old");
+            std::fs::create_dir_all(&stage).expect("stage");
+            let journal = format!(
+                r#"{{"version":1,"archive_id":7,"task_id":9,"hosts":["a.test"],"moves":[]{upto}}}"#
+            );
+            std::fs::write(stage.join("journal.json"), journal).expect("journal");
+            tr.recover_host_delete_stages(Some(committed))
+                .expect("recover");
+            assert_eq!(count_rows(&tr, "a.test"), 3, "{upto:?}");
+            assert!(staging_entries(&dir).is_empty(), "{upto:?}");
+            tr.close().expect("close");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn exchanges_restored_from_the_archive_survive_its_journal() {
+        let (tr, dir) = seeded("arch-restored");
+        let out = dir.join("export-out");
+        let hosts = ["a.test".to_owned()];
+        let (count, mark) = tr.export_hosts_to_delete(&hosts, &out).expect("export");
+        assert_eq!(count, 3);
+        drop(prepare(&tr, mark));
+        // One is gone and comes back, the others are still there.
+        let gone: String = tr
+            .db
+            .query_row(
+                "SELECT id FROM exchanges WHERE url='https://a.test/2'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("id");
+        tr.delete_ids(&[gone]).expect("delete");
+        assert_eq!(tr.import_archive(&out).expect("import"), 1);
+        tr.recover_host_delete_stages(Some(committed))
+            .expect("recover");
+        assert_eq!(count_rows(&tr, "a.test"), 3);
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stage comes back with the rows of its trees, not without them.
+    #[test]
+    fn staged_trees_come_back_only_with_their_rows() {
+        for (way, rows_deleted) in [
+            ("recovery", true),
+            ("recovery", false),
+            ("abort", true),
+            ("abort", false),
+        ] {
+            let (tr, dir, _) = seeded_with_files("arch-trees");
+            // Named like a host, but nothing recorded refers to it.
+            std::fs::create_dir_all(dir.join("b.test/notes")).expect("other directory");
+            let mark = exported(&tr);
+            let hosts = ["a.test".to_owned(), "b.test".to_owned()];
+            let p = tr
+                .prepare_archive_host_delete(&hosts, 7, 9, mark)
+                .expect("prepare");
+            assert!(!dir.join("a.test").exists() && !dir.join("b.test").exists());
+            if rows_deleted {
+                tr.delete_host("a.test").expect("delete");
+                record(&tr, "https://a.test/new");
+            }
+            if way == "abort" {
+                p.abort().expect("abort");
+            } else {
+                drop(p);
+            }
+            tr.recover_host_delete_stages(Some(not_committed))
+                .expect("recover");
+            assert_eq!(dir.join("a.test/x").exists(), !rows_deleted, "{way}");
+            assert!(dir.join("b.test/notes").exists(), "{way}: not traffic");
+            assert!(staging_entries(&dir).is_empty(), "{way}");
+            tr.close().expect("close");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

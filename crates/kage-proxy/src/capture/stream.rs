@@ -7,20 +7,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use http::Uri;
 use http::uri::Authority;
-use kage_engine::{Flow, Headers, SseData, WebSocketData, uri_host_port, uri_hostname};
+use kage_engine::{Flow, MessageEditor, SseData, WebSocketData, uri_host_port, uri_hostname};
 use kage_query::url::template_path;
-use kage_rewrite::{self as rewrite, TraceLine};
+use kage_rewrite as rewrite;
 use rusqlite::{ToSql, params};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
 use crate::error::{Error, RecordError, RecordStep, Result};
+use crate::rewrite::edits;
 use crate::rewrite::flow::{Sink, applied_rules, flow_server_ip, write_trace};
-use crate::store::sqlite_pool::{DbError, TextBytes, row_bytes, row_opt_string, row_string};
+use crate::rewrite::mask::MASK;
+use crate::rewrite::secrets::Secrets;
+use crate::store::sqlite_pool::{
+    DbError, TextBytes, TxGuard, row_bytes, row_opt_string, row_string,
+};
+use crate::store::text_index::{BodyText, IndexText};
 use crate::store::{
-    ExchangeEvent, INSERT_EXCHANGE_SQL, MAX_STREAM_BYTES, MAX_STREAM_MESSAGES, MAX_STREAM_PAYLOAD,
-    RequestView, ResponseView, Traffic, binary_tag, clip_bytes, header_lines, opt_nonempty,
-    request_head, truncate_utf8, unix_now,
+    Changes, EditedBy, ExchangeEvent, INSERT_EXCHANGE_SQL, MAX_STREAM_BYTES, MAX_STREAM_MESSAGES,
+    MAX_STREAM_PAYLOAD, PreparedBody, RequestView, ResponseView, StoredBody, Traffic, Version,
+    binary_tag, clip_bytes, head_header, opt_nonempty, truncate_utf8, unix_now,
 };
 
 pub(crate) const WS_TEXT: i32 = 1;
@@ -30,13 +36,14 @@ pub(crate) const MAX_STREAM_INLINE: usize = STREAM_PREVIEW;
 pub(crate) const TOOL_STREAM_PREVIEW: usize = 1024;
 
 /// Provenance and metadata of a recorded stream exchange (WebSocket / SSE).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct StreamStartMeta {
     pub tag: String,
     pub origin: String,
     pub parent_id: String,
     pub ip: String,
     pub annotation: crate::intercept::Annotation,
+    pub changes: Changes,
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +58,9 @@ pub(crate) struct StreamState {
     pub dropped_bytes: i64,
     pub req_bytes: i64,
     pub resp_bytes: i64,
+    /// What sensitive rules wrote to the request or its messages, not to be stored of those that
+    /// follow.
+    pub secrets: Secrets,
 }
 
 struct StreamRow {
@@ -64,9 +74,22 @@ struct StreamRow {
     payload: Vec<u8>,
     truncated: bool,
     ctype: &'static str,
+    edit: Option<RowEdit>,
 }
 
-/// One recorded WebSocket message or SSE event.
+/// What happened to a WebSocket message on its way.
+#[derive(Default)]
+struct RowEdit {
+    dropped: bool,
+    /// A value of a sensitive rule was hidden in what its sender sent.
+    hid: bool,
+    by: Vec<MessageEditor>,
+    /// The other version: what the client sent, or got.
+    other: Option<Vec<u8>>,
+}
+
+/// One recorded WebSocket message or SSE event: a message to the server as it got it, one from
+/// the server as it sent it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamMessage {
     pub seq: i64,
@@ -89,6 +112,19 @@ pub struct StreamMessage {
     pub blob: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
+    /// Changed on its way: [`Version::Original`] and [`Version::Edited`] differ.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub edited: bool,
+    /// Not passed on to the other side.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dropped: bool,
+    /// A sensitive rule changed it, or it repeats what one wrote: [`MASK`](crate::MASK) stands
+    /// for the changed version or the repeated value.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub masked: bool,
+    /// Who changed or dropped it, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edited_by: Vec<EditedBy>,
 }
 
 /// Paginated stream messages with separate row total (`total`, incl. `meta`) and `message_total`.
@@ -119,7 +155,7 @@ impl Sink {
             .unwrap_or_else(|e| e.into_inner())
             .insert(flow.id, Arc::clone(&st_arc));
 
-        let (rq, rs, lines, _res, replay) = self.rewrite_stream(&t, flow, kind);
+        let (replay, bypass) = self.take_replay(flow);
         let (origin, parent_id, replay_tx) = match replay {
             Some(info) => (info.origin, info.parent_id, info.replay_tx),
             None => (crate::origin::PROXY.to_owned(), String::new(), None),
@@ -129,14 +165,26 @@ impl Sink {
         if origin == crate::origin::PROXY && !t.capture_on() {
             return;
         }
+        // Rules, hooks and Intercept never change a handshake.
+        let rq = RequestView::sent(flow);
+        let rs = ResponseView::received(flow);
+        let lines = if bypass {
+            Vec::new()
+        } else {
+            self.handshake_trace(&t, flow)
+        };
         let meta = StreamStartMeta {
             tag: self.conn_tag(flow),
             origin,
             parent_id,
             ip: flow_server_ip(flow),
             annotation,
+            changes: Changes {
+                lines,
+                ..Changes::default()
+            },
         };
-        match t.record_stream_start(&rq, &rs, kind, &lines, &meta) {
+        match t.record_stream_start(&rq, &rs, kind, &meta) {
             Ok(id) => {
                 if let Some(tx) = replay_tx {
                     let _ = tx.send(id.clone());
@@ -153,12 +201,9 @@ impl Sink {
                     );
                 }
                 st.id = id;
-                if kind == "sse" {
-                    st.req_bytes = rq.body.len() as i64;
-                }
             }
             Err(err) => {
-                let (rewritten, rule_ids) = applied_rules(&lines);
+                let (rewritten, rule_ids) = applied_rules(&meta.changes.lines);
                 if rewritten {
                     let host = uri_hostname(&flow.request.url);
                     error!(
@@ -194,32 +239,33 @@ impl Sink {
             self.forget_flow_by_ref(flow);
             return;
         }
-        let (rq, rs, lines, res, replay) = self.rewrite_stream(&t, flow, "sse");
+        let (replay, bypass) = self.take_replay(flow);
+        let ip = flow_server_ip(flow);
+        if !bypass {
+            self.rewrite_sse_head(&t, flow);
+        }
         let (origin, parent_id, replay_tx) = match replay {
             Some(info) => (info.origin, info.parent_id, info.replay_tx),
             None => (crate::origin::PROXY.to_owned(), String::new(), None),
         };
         let annotation = t.intercept().take_note(&flow.id);
-        let should_record = origin != crate::origin::PROXY || t.capture_on();
+        // Capture paused: proxied streams are rewritten, not recorded; tool replays always are.
+        if origin == crate::origin::PROXY && !t.capture_on() {
+            return;
+        }
+        if let Some(e) = flow.ext.get::<edits::FlowEdits>() {
+            st.secrets = e.secrets.clone();
+        }
+        let (rq, rs, changes) = edits::take_record(flow);
         let meta = StreamStartMeta {
             tag: self.conn_tag(flow),
             origin,
             parent_id,
-            ip: flow_server_ip(flow),
+            ip,
             annotation,
+            changes,
         };
-        // Capture paused: proxied streams are rewritten, not recorded; tool replays always are.
-        let rec_res = should_record.then(|| t.record_stream_start(&rq, &rs, "sse", &lines, &meta));
-        if res.changed
-            && let Some(resp) = flow.response.as_mut()
-        {
-            resp.status_code = u16::try_from(res.response.status).unwrap_or(resp.status_code);
-            resp.header = Headers(res.response.header);
-        }
-        let Some(rec_res) = rec_res else {
-            return;
-        };
-        match rec_res {
+        match t.record_stream_start(&rq, &rs, "sse", &meta) {
             Ok(id) => {
                 if let Some(tx) = replay_tx {
                     let _ = tx.send(id.clone());
@@ -228,7 +274,7 @@ impl Sink {
                 st.req_bytes = rq.body.len() as i64;
             }
             Err(err) => {
-                let (rewritten, rule_ids) = applied_rules(&lines);
+                let (rewritten, rule_ids) = applied_rules(&meta.changes.lines);
                 if rewritten {
                     let host = uri_hostname(&flow.request.url);
                     error!(
@@ -334,17 +380,50 @@ impl Sink {
     }
 }
 
-/// Messages added since the last call, without those a tamper hook dropped (never sent).
+/// Messages added since the last call, each in the version the server got or sent.
 fn ws_messages_since(ws: &WebSocketData, st: &mut StreamState) -> Vec<StreamRow> {
     let fresh = ws.messages_since(&mut st.consumed);
     let mut rows = Vec::with_capacity(fresh.len());
-    for m in fresh.into_iter().filter(|m| !m.dropped) {
-        if m.from_client {
-            st.req_bytes += m.content.len() as i64;
-        } else {
-            st.resp_bytes += m.content.len() as i64;
+    for m in fresh {
+        // Whatever a sensitive rule made of it: none of it is stored.
+        let masked = m.edited_by.iter().any(|b| b.sensitive) && m.original.is_some();
+        let mut hid = false;
+        let mut hide = |b: &mut Vec<u8>| hid |= st.secrets.hide_in(b);
+        let mut edited = m.content;
+        let mut original = m.original;
+        // What the client itself sent stays as it came.
+        if !m.from_client {
+            hide(original.as_mut().unwrap_or(&mut edited));
         }
-        rows.push(ws_row(m.from_client, m.msg_type, m.content, m.timestamp));
+        if masked {
+            let made = std::mem::replace(&mut edited, MASK.as_bytes().to_vec());
+            let configured = m.edited_by.iter().flat_map(|b| b.secrets.iter().cloned());
+            let configured: Vec<String> = configured.collect();
+            let before = original.as_deref().unwrap_or_default();
+            st.secrets.learn_message(&made, before, &configured);
+        } else if original.is_some() {
+            hide(&mut edited);
+        }
+        let (wire, other) = match original {
+            // Nothing went out: what its sender sent is all there is.
+            Some(original) if m.dropped => (original, None),
+            Some(original) if m.from_client => (edited, Some(original)),
+            Some(original) => (original, Some(edited)),
+            None => (edited, None),
+        };
+        if !m.from_client {
+            st.resp_bytes += wire.len() as i64;
+        } else if !m.dropped {
+            st.req_bytes += wire.len() as i64;
+        }
+        let mut row = ws_row(m.from_client, m.msg_type, wire, m.timestamp);
+        row.edit = (m.dropped || hid || other.is_some()).then_some(RowEdit {
+            dropped: m.dropped,
+            hid,
+            by: m.edited_by,
+            other,
+        });
+        rows.push(row);
     }
     rows
 }
@@ -371,6 +450,7 @@ fn ws_row(from_client: bool, kind: i32, payload: Vec<u8>, at: SystemTime) -> Str
         payload,
         truncated: false,
         ctype,
+        edit: None,
     }
 }
 
@@ -384,7 +464,8 @@ fn sse_events_since(sse: &SseData, st: &mut StreamState) -> Vec<StreamRow> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let payload = e.data.into_bytes();
+        let mut payload = e.data.into_bytes();
+        let hid = st.secrets.hide_in(&mut payload);
         let size = i32::try_from(payload.len()).unwrap_or(i32::MAX);
         rows.push(StreamRow {
             ts,
@@ -397,6 +478,10 @@ fn sse_events_since(sse: &SseData, st: &mut StreamState) -> Vec<StreamRow> {
             payload,
             truncated: false,
             ctype: "text/event-stream",
+            edit: hid.then(|| RowEdit {
+                hid,
+                ..RowEdit::default()
+            }),
         });
     }
     rows
@@ -441,47 +526,55 @@ impl Traffic {
         rq: &RequestView,
         rs: &ResponseView,
         kind: &str,
-        lines: &[TraceLine],
         meta: &StreamStartMeta,
     ) -> Result<String, RecordError> {
+        let changes = &meta.changes;
+        let marks = changes.marks();
         let now = unix_now();
         let id = self.new_exchange_id(now);
-        let (method, display, tmpl, host, target) = if let Some(u) = &rq.url {
+        let (method, display, tmpl, host) = if let Some(u) = &rq.url {
             let (m, d, tm) = stream_display_url(&rq.method, u, kind);
             let h = uri_hostname(u).to_ascii_lowercase();
-            let tgt = if rq.method.eq_ignore_ascii_case("CONNECT") {
-                uri_host_port(u).to_owned()
-            } else {
-                rewrite::request_uri(u).to_owned()
-            };
-            (m, d, tm, h, tgt)
+            (m, d, tm, h)
         } else {
             (
                 rq.method.clone(),
                 String::new(),
                 String::new(),
                 String::new(),
-                String::new(),
             )
         };
-        let req_head = request_head(rq, &target);
+        let req_head = rq.head.as_str();
         let (status, ct, resp_head) = if kind == "sse" {
             (
                 rs.status,
-                rs.header.get("Content-Type"),
-                format!("HTTP {}\n{}", rs.status, header_lines(&rs.header)),
+                head_header(&rs.head, "Content-Type"),
+                rs.head.clone(),
             )
         } else {
             (
                 101,
                 "websocket".to_owned(),
-                "HTTP/1.1 101 Switching Protocols\n".to_owned(),
+                // The answer's header lines, when it was seen.
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\n{}",
+                    rs.head.split_once('\n').map_or("", |(_, fields)| fields)
+                ),
             )
         };
 
+        let req_b = self.prepare_body(&rq.body, &head_header(req_head, "Content-Type"));
+        let trace = self.prepare_trace(&changes.lines);
+        let others = self.prepare_others(changes, &rq.body, &[]);
+        // The messages are stored apart: the response has no body.
+        let index = self.fts.then(|| {
+            let req_text = BodyText::of(req_head, &rq.body);
+            IndexText::new(&display, req_head, &req_text, &resp_head, &BodyText::none())
+        });
+
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
-        let req_b = self.spill(&rq.body, &rq.header.get("Content-Type"));
-        let trace = self.spill_trace(lines);
+        let req_b = self.adopt_body(req_b);
+        let trace: Vec<_> = trace.into_iter().map(|b| self.adopt_body(b)).collect();
         let mut tx = self
             .db
             .begin()
@@ -509,7 +602,9 @@ impl Traffic {
                 0i64,
                 -1i64,
                 -1i64,
-                -1i64
+                -1i64,
+                index.as_ref().map_or(0, |i| i.rev),
+                marks.bits()
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;
@@ -532,20 +627,12 @@ impl Traffic {
             )
             .map_err(RecordError::at(RecordStep::RegisterBlobRef))?;
         }
-        write_trace(&mut tx, &id, lines, &trace)?;
-        if self.fts {
-            let idx = [
-                display.as_str(),
-                req_head.as_str(),
-                req_b.index.as_str(),
-                resp_head.as_str(),
-            ]
-            .join("\n");
-            tx.exec(
-                "INSERT INTO ex_fts(rowid,content) VALUES(?,?)",
-                params![rowid, TextBytes(idx.as_bytes())],
-            )
-            .map_err(RecordError::at(RecordStep::WriteFullText))?;
+        write_trace(&mut tx, &id, &changes.lines, &trace)?;
+        self.write_others(&tx, &id, changes, others)?;
+        if let Some(index) = &index {
+            index
+                .insert(&tx, rowid)
+                .map_err(RecordError::at(RecordStep::WriteFullText))?;
         }
         tx.commit().map_err(RecordError::at(RecordStep::Commit))?;
         drop(_guard);
@@ -564,9 +651,9 @@ impl Traffic {
             status,
             content_type: ct,
             resp_len: 0,
-            rewritten: lines
-                .iter()
-                .any(|l| l.outcome == kage_rewrite::OUTCOME_APPLIED),
+            rewritten: !marks.edited.is_empty(),
+            edited: marks.edited,
+            dropped: marks.dropped,
             hl: meta.annotation.hl.clone(),
             note: meta.annotation.note.clone(),
         });
@@ -578,6 +665,7 @@ impl Traffic {
     pub(crate) fn record_ws_replay(
         &self,
         rq: &RequestView,
+        rs: &ResponseView,
         tag: &str,
         origin: &str,
         parent_id: &str,
@@ -589,7 +677,7 @@ impl Traffic {
             parent_id: parent_id.to_owned(),
             ..StreamStartMeta::default()
         };
-        let id = self.record_stream_start(rq, &ResponseView::default(), "websocket", &[], &meta)?;
+        let id = self.record_stream_start(rq, rs, "websocket", &meta)?;
         let mut st = StreamState {
             id: id.clone(),
             ..StreamState::default()
@@ -653,17 +741,28 @@ impl Traffic {
             return;
         }
 
+        // Hashing and compression need no lock.
+        let bodies: Vec<_> = keep
+            .iter()
+            .map(|r| {
+                let other = r.edit.as_ref().and_then(|e| e.other.as_deref());
+                (
+                    self.prepare_body_at(&r.payload, r.ctype, MAX_STREAM_INLINE),
+                    other.map(|o| self.prepare_body_at(o, r.ctype, MAX_STREAM_INLINE)),
+                )
+            })
+            .collect();
+
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let mut prepared = Vec::with_capacity(keep.len());
-        for r in keep {
+        for (r, (body, other)) in keep.iter().zip(bodies) {
             st.seq += 1;
-            let mut body = self.spill_at(&r.payload, r.ctype, MAX_STREAM_INLINE);
-            if !body.hash.is_empty() && r.kind != WS_BINARY {
-                // Keep a UTF-8 preview inline for spilled text WS and SSE frames even when
-                // they contain NUL bytes (avoiding `spill_at`'s synthetic `[binary ...]` tag).
-                body.inline = Some(truncate_utf8(&r.payload, STREAM_PREVIEW).into_bytes());
-            }
-            prepared.push((r, st.seq, body));
+            let body = self.adopt_message(r.kind, body, &r.payload);
+            let other = other.map(|o| {
+                let payload = r.edit.as_ref().and_then(|e| e.other.as_deref());
+                self.adopt_message(r.kind, o, payload.unwrap_or_default())
+            });
+            prepared.push((r, st.seq, body, other));
         }
         let meta_seq = if meta.is_some() {
             st.seq += 1;
@@ -679,8 +778,12 @@ impl Traffic {
                 return;
             }
         };
-        for (p, seq, body) in prepared {
+        for (p, seq, body, other) in prepared {
             let inline: &[u8] = body.inline.as_deref().unwrap_or(&[]);
+            if let Err(err) = self.write_message_edit(&tx, &st.id, seq, p, other) {
+                error!(seq = seq, exchange_id = %st.id, err = %err, "[traffic] failed to record stream message edit");
+                return;
+            }
             if let Err(err) = tx.exec(
                 "INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated)\nVALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 params![
@@ -723,6 +826,71 @@ impl Traffic {
         if let Err(err) = tx.commit() {
             error!(exchange_id = %st.id, step = "commit", err = %err, "[traffic] failed to record stream messages");
         }
+    }
+
+    /// Stores a prepared message payload. A spilled text WS or SSE frame keeps a UTF-8 preview
+    /// inline even when it contains NUL bytes (avoiding `prepare_body_at`'s synthetic
+    /// `[binary ...]` tag).
+    fn adopt_message<'p>(
+        &self,
+        kind: i32,
+        body: PreparedBody<'p>,
+        payload: &[u8],
+    ) -> StoredBody<'p> {
+        let mut body = self.adopt_body(body);
+        if !body.hash.is_empty() && kind != WS_BINARY {
+            body.inline = Some(truncate_utf8(payload, STREAM_PREVIEW).into_bytes().into());
+        }
+        body
+    }
+
+    /// Writes what happened to message `seq` on its way, if anything did.
+    fn write_message_edit(
+        &self,
+        tx: &TxGuard,
+        id: &str,
+        seq: i64,
+        row: &StreamRow,
+        other: Option<StoredBody<'_>>,
+    ) -> Result<(), DbError> {
+        let Some(e) = &row.edit else {
+            return Ok(());
+        };
+        let by: Vec<EditedBy> =
+            e.by.iter()
+                .map(|b| EditedBy {
+                    kind: b.kind.to_owned(),
+                    id: b.id,
+                    name: b.name.clone(),
+                    fields: Vec::new(),
+                    sensitive: b.sensitive,
+                })
+                .chain(e.hid.then(|| EditedBy {
+                    kind: KIND_HIDDEN.to_owned(),
+                    ..EditedBy::default()
+                }))
+                .collect();
+        let hash = other.as_ref().and_then(|b| opt_nonempty(&b.hash));
+        tx.exec(
+            "INSERT OR REPLACE INTO stream_message_edits(exchange_id,seq,dropped,edited_by,size,payload,payload_blob) VALUES(?,?,?,?,?,?,?)",
+            params![
+                id,
+                seq,
+                e.dropped,
+                serde_json::to_string(&by).unwrap_or_else(|_| "[]".to_owned()),
+                e.other.as_ref().map_or(0, Vec::len) as i64,
+                // An empty payload is not NULL, which says there is no other version.
+                other.as_ref().map(|b| b.inline.as_deref().unwrap_or_default()),
+                hash
+            ],
+        )?;
+        if let Some(hash) = hash {
+            tx.exec(
+                "INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)",
+                params![hash, id],
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn finish_stream(&self, st: &StreamState) {
@@ -789,9 +957,21 @@ impl Traffic {
         offset: i32,
         limit: i32,
     ) -> Result<StreamMessagePage> {
+        self.stream_message_page_at(exchange_id, direction, Version::Wire, offset, limit)
+    }
+
+    /// [`Traffic::stream_message_page_by_direction`] with edited messages in `version`.
+    pub fn stream_message_page_at(
+        &self,
+        exchange_id: &str,
+        direction: &str,
+        version: Version,
+        offset: i32,
+        limit: i32,
+    ) -> Result<StreamMessagePage> {
         let (cond, dir_arg) = match direction {
             "" => ("", None),
-            "c2s" | "s2c" => (" AND direction IN (?, 'meta')", Some(direction)),
+            "c2s" | "s2c" => (" AND m.direction IN (?, 'meta')", Some(direction)),
             _ => return Err(Error::BadStreamDirection),
         };
         let limit = if limit <= 0 { 50 } else { limit.min(1000) };
@@ -805,7 +985,7 @@ impl Traffic {
 
         let (total, message_total): (i32, i32) = self.db.query_row(
             &format!(
-                "SELECT COUNT(*), COUNT(CASE WHEN direction <> 'meta' THEN 1 END)\nFROM stream_messages WHERE exchange_id=?{cond}"
+                "SELECT COUNT(*), COUNT(CASE WHEN m.direction <> 'meta' THEN 1 END)\nFROM stream_messages m WHERE m.exchange_id=?{cond}"
             ),
             base_refs.as_slice(),
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -818,57 +998,24 @@ impl Traffic {
 
         let raw_rows = self.db.with_conn(|c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated\nFROM stream_messages WHERE exchange_id=?{cond} ORDER BY seq LIMIT ? OFFSET ?"
+                "SELECT {MESSAGE_COLS} FROM stream_messages m LEFT JOIN stream_message_edits e ON e.exchange_id=m.exchange_id AND e.seq=m.seq WHERE m.exchange_id=?{cond} ORDER BY m.seq LIMIT ? OFFSET ?"
             ))?;
             let mut rows = stmt.query(qrefs.as_slice())?;
             let mut list = Vec::new();
             while let Some(r) = rows.next()? {
-                list.push((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    row_string(r, 2)?,
-                    r.get::<_, i32>(3)?,
-                    row_string(r, 4)?,
-                    row_string(r, 5)?,
-                    r.get::<_, i32>(6)?,
-                    r.get::<_, i32>(7)?,
-                    row_bytes(r, 8)?,
-                    row_opt_string(r, 9)?,
-                    r.get::<_, i32>(10)?,
-                ));
+                list.push(MessageRow::read(r, version)?);
             }
             Ok(list)
         })?;
 
         let mut items = Vec::with_capacity(raw_rows.len());
-        for (
-            seq,
-            ts,
-            direction,
-            kind,
-            event,
-            event_id,
-            retry,
-            size,
-            mut payload,
-            blob_opt,
-            truncated,
-        ) in raw_rows
-        {
-            let blob = blob_opt.unwrap_or_default();
-            let msg_type = if direction == "meta" {
-                "meta"
-            } else if kind == WS_BINARY {
-                "binary"
-            } else if kind == WS_TEXT {
-                "text"
-            } else {
-                "event"
-            };
+        for row in raw_rows {
+            let msg_type = row.msg_type();
+            let mut payload = row.payload;
             let (payload_str, encoding) = if msg_type == "binary" {
-                if !blob.is_empty() {
+                if !row.blob.is_empty() {
                     payload = self
-                        .blob_range(&blob, 0, STREAM_PREVIEW as i64)
+                        .blob_range(&row.blob, 0, STREAM_PREVIEW as i64)
                         .map(|(b, _)| b)
                         .unwrap_or_default();
                 }
@@ -879,27 +1026,19 @@ impl Traffic {
                 )
             } else {
                 if msg_type != "meta"
-                    && !blob.is_empty()
-                    && let Ok((b, _)) = self.blob_range(&blob, 0, (STREAM_PREVIEW + 1) as i64)
+                    && !row.blob.is_empty()
+                    && let Ok((b, _)) = self.blob_range(&row.blob, 0, (STREAM_PREVIEW + 1) as i64)
                 {
                     payload = b;
                 }
                 (truncate_utf8(&payload, STREAM_PREVIEW), String::new())
             };
             items.push(StreamMessage {
-                seq,
-                ts,
-                direction,
-                kind,
-                msg_type: msg_type.to_owned(),
-                event,
-                event_id,
-                retry,
-                size,
                 payload: payload_str,
                 encoding,
-                blob,
-                truncated: truncated != 0,
+                blob: row.blob,
+                msg_type: msg_type.to_owned(),
+                ..row.message
             });
         }
 
@@ -913,43 +1052,32 @@ impl Traffic {
     /// One whole stream message (pages clip payloads to 4 KiB); `None` when `seq` is not
     /// recorded for the exchange.
     pub fn stream_message(&self, exchange_id: &str, seq: i64) -> Result<Option<StreamMessage>> {
+        self.stream_message_at(exchange_id, seq, Version::Wire)
+    }
+
+    /// [`Traffic::stream_message`] in `version`.
+    pub fn stream_message_at(
+        &self,
+        exchange_id: &str,
+        seq: i64,
+        version: Version,
+    ) -> Result<Option<StreamMessage>> {
         let row = match self.db.query_row(
-            "SELECT seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated\nFROM stream_messages WHERE exchange_id=? AND seq=?",
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM stream_messages m LEFT JOIN stream_message_edits e ON e.exchange_id=m.exchange_id AND e.seq=m.seq WHERE m.exchange_id=? AND m.seq=?"
+            ),
             params![exchange_id, seq],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(1)?,
-                    row_string(r, 2)?,
-                    r.get::<_, i32>(3)?,
-                    row_string(r, 4)?,
-                    row_string(r, 5)?,
-                    r.get::<_, i32>(6)?,
-                    r.get::<_, i32>(7)?,
-                    row_bytes(r, 8)?,
-                    row_opt_string(r, 9)?,
-                    r.get::<_, i32>(10)?,
-                ))
-            },
+            |r| MessageRow::read(r, version),
         ) {
             Ok(row) => row,
             Err(DbError::NoRows) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let (ts, direction, kind, event, event_id, retry, size, inline, blob, truncated) = row;
-        let blob = blob.unwrap_or_default();
-        let payload = if blob.is_empty() {
-            inline
+        let msg_type = row.msg_type();
+        let payload = if row.blob.is_empty() {
+            row.payload
         } else {
-            self.read_blob(&blob)?
-        };
-        let msg_type = if direction == "meta" {
-            "meta"
-        } else if kind == WS_BINARY {
-            "binary"
-        } else if kind == WS_TEXT {
-            "text"
-        } else {
-            "event"
+            self.read_blob(&row.blob)?
         };
         let (payload, encoding) = if msg_type == "binary" {
             (
@@ -963,19 +1091,11 @@ impl Traffic {
             )
         };
         Ok(Some(StreamMessage {
-            seq,
-            ts,
-            direction,
-            kind,
-            msg_type: msg_type.to_owned(),
-            event,
-            event_id,
-            retry,
-            size,
             payload,
             encoding,
-            blob,
-            truncated: truncated != 0,
+            blob: row.blob,
+            msg_type: msg_type.to_owned(),
+            ..row.message
         }))
     }
 
@@ -1004,6 +1124,67 @@ impl Traffic {
             |r| r.get(0),
         )?;
         Ok((count, kind))
+    }
+}
+
+/// The entry among a message's editors that marks a hidden value of a sensitive rule in it.
+const KIND_HIDDEN: &str = "hidden";
+
+const MESSAGE_COLS: &str = "m.seq,m.ts,m.direction,m.kind,m.event,m.event_id,m.retry,m.size,m.payload,m.payload_blob,m.truncated,e.dropped,e.edited_by,e.size,e.payload,e.payload_blob,e.payload IS NOT NULL";
+
+/// A row of [`MESSAGE_COLS`]: the message without its payload, and that as stored.
+struct MessageRow {
+    message: StreamMessage,
+    payload: Vec<u8>,
+    blob: String,
+}
+
+impl MessageRow {
+    fn read(r: &rusqlite::Row<'_>, version: Version) -> rusqlite::Result<Self> {
+        let direction = row_string(r, 2)?;
+        // `stream_messages` holds what the server got or sent.
+        let other = match version {
+            Version::Wire => false,
+            Version::Original => direction == "c2s",
+            Version::Edited => direction == "s2c",
+        };
+        let edited: bool = r.get(16)?;
+        let at = if other && edited { 13 } else { 7 };
+        let mut edited_by: Vec<EditedBy> = row_opt_string(r, 12)?
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default();
+        let changers = edited_by.len();
+        edited_by.retain(|b| b.kind != KIND_HIDDEN);
+        let hid = edited_by.len() < changers;
+        Ok(Self {
+            message: StreamMessage {
+                seq: r.get(0)?,
+                ts: r.get(1)?,
+                direction,
+                kind: r.get(3)?,
+                event: row_string(r, 4)?,
+                event_id: row_string(r, 5)?,
+                retry: r.get(6)?,
+                size: r.get(at)?,
+                truncated: r.get(10)?,
+                edited,
+                dropped: r.get::<_, Option<bool>>(11)?.unwrap_or(false),
+                masked: hid || (edited && edited_by.iter().any(|b| b.sensitive)),
+                edited_by,
+                ..StreamMessage::default()
+            },
+            payload: row_bytes(r, at + 1)?,
+            blob: row_opt_string(r, at + 2)?.unwrap_or_default(),
+        })
+    }
+
+    fn msg_type(&self) -> &'static str {
+        match (self.message.direction.as_str(), self.message.kind) {
+            ("meta", _) => "meta",
+            (_, WS_BINARY) => "binary",
+            (_, WS_TEXT) => "text",
+            _ => "event",
+        }
     }
 }
 
@@ -1057,7 +1238,9 @@ mod tests {
     use crate::repeater::{NonceInfo, register_replay_nonce};
     use crate::rewrite::flow::Sink;
     use http::Uri;
-    use kage_engine::{Addon, ClientConn, ConnContext, FlowRequest, FlowResponse, ServerConn};
+    use kage_engine::{
+        Addon, ClientConn, ConnContext, FlowRequest, FlowResponse, Headers, ReceivedHead,
+    };
     use std::collections::HashMap;
 
     fn tmp_dir(name: &str) -> std::path::PathBuf {
@@ -1085,21 +1268,19 @@ mod tests {
         let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
         let mut evs = tr.subscribe();
 
-        let mut resp_h = Headers::new();
-        resp_h.set("Content-Type", "text/event-stream");
-        let rq = RequestView {
-            method: "GET".into(),
-            url: Some("https://sse.test/events".parse().expect("uri")),
-            proto: "HTTP/1.1".into(),
-            header: Headers::new(),
-            raw_host: "sse.test".into(),
-            ..RequestView::default()
-        };
-        let rs = ResponseView {
-            status: 200,
-            header: resp_h,
-            body: Vec::new(),
-        };
+        let mut resp_h = http::HeaderMap::new();
+        resp_h.insert(
+            "content-type",
+            http::HeaderValue::from_static("text/event-stream"),
+        );
+        let rq = RequestView::on_the_wire(
+            "GET",
+            "https://sse.test/events".parse().expect("uri"),
+            "HTTP/1.1",
+            None,
+            &http::HeaderMap::new(),
+        );
+        let rs = ResponseView::of(200, &resp_h);
         let meta = StreamStartMeta {
             tag: "tab-1".into(),
             origin: crate::origin::REPEATER.into(),
@@ -1109,9 +1290,10 @@ mod tests {
                 hl: "red".into(),
                 note: "watch this".into(),
             },
+            changes: Changes::default(),
         };
         let id = tr
-            .record_stream_start(&rq, &rs, "sse", &[], &meta)
+            .record_stream_start(&rq, &rs, "sse", &meta)
             .expect("record_stream_start");
         let stored = tr.meta(&id).expect("meta");
         assert_eq!(stored.ip, "203.0.113.10");
@@ -1148,6 +1330,7 @@ mod tests {
             origin: crate::origin::REPEATER.into(),
             parent_id: "parent-sse".into(),
             replay_tx: Some(tx),
+            ..NonceInfo::default()
         })
         .expect("nonce");
 
@@ -1162,13 +1345,12 @@ mod tests {
             "sse.test".into(),
         );
         let conn = Arc::new(ConnContext::new(Arc::new(ClientConn::new(None))));
-        *conn.server_conn.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Arc::new(ServerConn::new(
-                "sse.test:443".into(),
-                None,
-                Some("198.51.100.7:443".parse().expect("sa")),
-            )));
         let mut flow = Flow::new(conn, req);
+        flow.received = Some(ReceivedHead {
+            status: 200,
+            headers: http::HeaderMap::new(),
+            peer: Some("198.51.100.7:443".parse().expect("sa")),
+        });
         let mut resp_h = Headers::new();
         resp_h.set("Content-Type", "text/event-stream");
         flow.response = Some(FlowResponse::with_body(200, resp_h, Vec::new()));
@@ -1200,14 +1382,13 @@ mod tests {
         let dir = tmp_dir("stream-nul");
         let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
 
-        let rq = RequestView {
-            method: "GET".into(),
-            url: Some("ws://chat.test/ws".parse().expect("uri")),
-            proto: "HTTP/1.1".into(),
-            header: Headers::new(),
-            raw_host: "chat.test".into(),
-            ..RequestView::default()
-        };
+        let rq = RequestView::on_the_wire(
+            "GET",
+            "ws://chat.test/ws".parse().expect("uri"),
+            "HTTP/1.1",
+            None,
+            &http::HeaderMap::new(),
+        );
         let mut payload = b"hello\0world ".to_vec();
         payload.extend(std::iter::repeat_n(b'x', STREAM_PREVIEW + 500));
         // Put a 3-byte UTF-8 rune spanning the 4096-byte preview boundary.
@@ -1219,6 +1400,7 @@ mod tests {
         let id = tr
             .record_ws_replay(
                 &rq,
+                &ResponseView::default(),
                 "",
                 crate::origin::PROXY,
                 "",

@@ -13,6 +13,11 @@ use crate::store::cleanup::normalize_lexically;
 
 const MIN_POOL_CONNS: usize = 4;
 const BUSY_TIMEOUT_MS: u64 = 5000;
+/// Waits of [`BUSY_TIMEOUT_MS`] for another process that is writing before a transaction fails.
+const BEGIN_TRIES: usize = 6;
+/// Prepared statements each connection keeps: more than the write path uses, so ad-hoc read
+/// queries do not push its statements out.
+const CACHED_STATEMENTS: usize = 64;
 
 /// Error returned by the SQLite pool, with texts kept byte-identical for stored rows and
 /// clients.
@@ -147,13 +152,14 @@ pub(crate) fn row_opt_string(row: &Row<'_>, idx: usize) -> rusqlite::Result<Opti
 
 /// Executes a parameterized SQL statement and drains every resulting row
 /// (required for `PRAGMA incremental_vacuum`, etc., which
-/// has `column_count() == 0` yet yields `SQLITE_ROW` once per reclaimed page).
+/// has `column_count() == 0` yet yields `SQLITE_ROW` once per reclaimed page). The statement
+/// stays prepared for the next call.
 pub(crate) fn exec_drain<P: Params>(
     conn: &Connection,
     sql: &str,
     params: P,
 ) -> Result<usize, DbError> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let is_pragma = sql
         .trim_start()
         .as_bytes()
@@ -166,6 +172,16 @@ pub(crate) fn exec_drain<P: Params>(
     } else {
         Ok(stmt.execute(params)?)
     }
+}
+
+/// The one row of a query whose statement stays prepared for the next call.
+fn query_row_cached<T, P: Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<T, DbError> {
+    Ok(conn.prepare_cached(sql)?.query_row(params, f)?)
 }
 
 /// Executes a multi-statement SQL script, stepping and draining every statement.
@@ -243,8 +259,28 @@ impl SqlitePool {
         })
     }
 
-    /// Begins an explicit SQLite transaction on a checked-out connection.
+    /// Begins a transaction that writes, once no other one does. It takes the database's write
+    /// lock at once: SQLite refuses it without waiting to a transaction that has read before
+    /// another process wrote.
     pub fn begin(&self) -> Result<TxGuard, DbError> {
+        let conn = self.conn()?;
+        for left in (0..BEGIN_TRIES).rev() {
+            match conn.conn_ref().execute_batch("BEGIN IMMEDIATE") {
+                Err(e) if left > 0 && e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {}
+                res => {
+                    res?;
+                    break;
+                }
+            }
+        }
+        Ok(TxGuard {
+            conn: Some(conn),
+            finished: false,
+        })
+    }
+
+    /// Begins a transaction that only reads: everything as of its first statement.
+    pub fn begin_read(&self) -> Result<TxGuard, DbError> {
         let conn = self.conn()?;
         conn.conn_ref().execute_batch("BEGIN")?;
         Ok(TxGuard {
@@ -274,7 +310,7 @@ impl SqlitePool {
         params: P,
         f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, DbError> {
-        self.with_conn(|c| c.query_row(sql, params, f).map_err(DbError::from))
+        self.with_conn(|c| query_row_cached(c, sql, params, f))
     }
 
     /// Marks the pool closed and drops all idle connections.
@@ -303,7 +339,10 @@ fn open_one(dsn: &str) -> Result<Connection, DbError> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(dsn, flags)?;
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
-    conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+    conn.set_prepared_statement_cache_capacity(CACHED_STATEMENTS);
+    // NORMAL syncs the WAL at checkpoints, not on every commit: a power failure can lose the last
+    // commits but never corrupts the database.
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
     Ok(conn)
 }
 
@@ -333,9 +372,7 @@ impl PooledConn {
         params: P,
         f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, DbError> {
-        self.conn_ref()
-            .query_row(sql, params, f)
-            .map_err(DbError::from)
+        query_row_cached(self.conn_ref(), sql, params, f)
     }
     /// Drops the underlying connection without returning it to the pool (used when a
     /// transaction rollback fails and the connection may still have dirty state).
@@ -374,9 +411,7 @@ impl TxGuard {
         params: P,
         f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, DbError> {
-        self.conn_ref()
-            .query_row(sql, params, f)
-            .map_err(DbError::from)
+        query_row_cached(self.conn_ref(), sql, params, f)
     }
 
     pub fn last_insert_rowid(&self) -> i64 {

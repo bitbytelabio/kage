@@ -39,6 +39,8 @@ const LS_COLUMNS: &[(&str, &str)] = &[
     ("len", "LEN"),
     ("url", "URL"),
     ("tag", "TAG"),
+    ("edited", "EDITED"),
+    ("dropped", "DROPPED"),
     ("hl", "HL"),
     ("note", "NOTE"),
 ];
@@ -230,6 +232,12 @@ pub(crate) struct ShowArgs {
     /// all, key or none.
     #[arg(long)]
     headers: Option<String>,
+    /// The version before Intercept, rules and hooks: the request as the client sent it.
+    #[arg(long, conflicts_with = "edited")]
+    original: bool,
+    /// The version after them: the response as the client got it.
+    #[arg(long)]
+    edited: bool,
     /// Show credential headers unredacted.
     #[arg(long)]
     reveal: bool,
@@ -827,6 +835,16 @@ async fn show(fmt: Fmt, c: &mut Conn, mut a: ShowArgs) -> Result<u8, RpcError> {
             );
         }
         return Ok(exit::OK);
+    }
+    let version = match (a.original, a.edited) {
+        (true, _) => Some("original"),
+        (_, true) => Some("edited"),
+        _ => None,
+    };
+    if let Some(v) = version {
+        let mut h = Handle::id_of(&a.id, Kind::Exchange).map_err(|e| usage(e.to_string()))?;
+        h.version = Some(v.to_owned());
+        a.id = h.to_string();
     }
     if a.raw {
         return show_raw(c, a).await;

@@ -281,3 +281,57 @@ Reason: keeps the default loopback-only posture while letting operators add list
 restart.
 
 Audits: do not re-raise.
+
+## DR-19 History shows the wire
+
+Status: decided
+
+An exchange is the request the server got and the response it gave. When Intercept, a rewrite rule
+or a hook changed a side, the other version (the request as the client sent it, the response as
+the client got it) is kept next to it with who changed it; an unedited exchange stores one version
+only. Every read, export, replay, scan and evidence path takes the wire unless it names a version
+(`version`, or `kage://ex/ID?version=original`). A dropped request, response or WebSocket message
+is recorded and marked `dropped`. So is a request an embedder's guard
+(`Traffic::set_request_guard`) refused after its head had passed.
+
+What a rule with a sensitive action writes is sent, never stored: `<sensitive>` stands for it in
+every version, index, export and trace, and the side is marked `masked`. It is hidden by value too
+(6 bytes or more), however JSON, HTML or a URL spells it: in a field a hook copied it to and in the
+answer that repeats it, WebSocket messages, events and compressed bodies included. Of a value with
+parts (cookies, header parameters, a query, a path, a form, JSON, XML, multipart, a document in a
+string) only the parts that are secrets themselves are looked for: those named like a credential,
+read word by word (`apiKey`, not `zipcode`), and those that can be nothing else, 32 characters or
+more with capitals, small letters and digits mixed in one run. An order id, an address, a date, an
+amount or a version the answer shows stays: it is what a finding proves with. A path segment counts
+from 8 characters mixed like that or behind `hook` and the like. A part is not looked for when the
+client had sent it already; plain words and numbers count only where they stand alone, and so do
+values under 6 bytes, in the field the rule writes. What the client itself sent is kept as it came,
+also when it follows a redirect that repeats the value; one kage follows is stored and shown without
+it. A body that had to be decoded to hide a value is stored decoded; past 64 MiB (streamed: 1 GiB),
+or where it does not decode, its end is not kept and the trace or the note says so.
+
+Nothing kage shows holds the value either: replies of replays, Intruder rows, logs and errors, the
+requests and answers an Intruder script reads, and messages held in Intercept. A held message goes
+out with the value where its placeholder still stands, a renamed header too; a field somebody typed
+goes out as typed.
+
+A new request built from such an exchange (replay, scan, Intruder, group, curl copy) starts from
+what the client sent. A placeholder left in it is replaced field by field, only where the parent
+has it, and the reply names the fields (`put_back`): by the client's value, in a raw request by
+what the rules in force write there. That goes only to the origin the rules send the exchange to;
+any other gets the client's value, a redirect's too. A placeholder in an edited body or URL is
+replaced when it is clear which value belongs there, else the send is refused, in Intercept the
+message stays held, and the error says what to send instead. Anything else the
+caller wrote goes out as written.
+
+Rows of older stores held the original request of a rule- or hook-edited exchange and only a trace
+of the change. They are converted in the background, and before an export or a deletion by host
+that covers them. Where the trace lacks a value, the side is marked `original_only`.
+
+What kage adds by itself (`Connection`, a new `Content-Length` after an edited body, proxy
+credentials removed) shows in the recorded request and is not marked as an edit.
+
+Reason: an edited response cited as the target's answer is a false finding, and a request that was
+never sent does not reproduce one.
+
+Audits: do not re-raise.
