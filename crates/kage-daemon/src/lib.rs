@@ -50,11 +50,6 @@ pub fn functions() -> &'static [kage_script::FnDesc] {
     DESCS.get_or_init(|| fns::build().descs().cloned().collect())
 }
 
-/// The bundled example scripts `(name, text)`.
-pub fn examples() -> &'static [(&'static str, &'static str)] {
-    kage_script::engine::RefIndex::examples()
-}
-
 fn local_engine() -> kage_script::engine::Engine<daemon::Cx> {
     let rt = tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
         // Callers outside a runtime only read docs; a throwaway runtime serves the handle.
