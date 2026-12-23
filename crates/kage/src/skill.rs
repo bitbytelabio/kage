@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use clap::builder::PossibleValuesParser;
 use kage_rpc::{RpcError, exit};
 use serde_json::json;
 
@@ -9,29 +10,8 @@ use crate::output::{self, Fmt};
 
 const SKILL_MD: &str = include_str!("../../../skills/kage/SKILL.md");
 
-/// `references/<name>.md`.
-const REFERENCES: [(&str, &str); 5] = [
-    (
-        "proxy",
-        include_str!("../../../skills/kage/references/proxy.md"),
-    ),
-    (
-        "traffic",
-        include_str!("../../../skills/kage/references/traffic.md"),
-    ),
-    (
-        "attack",
-        include_str!("../../../skills/kage/references/attack.md"),
-    ),
-    (
-        "identity",
-        include_str!("../../../skills/kage/references/identity.md"),
-    ),
-    (
-        "project",
-        include_str!("../../../skills/kage/references/project.md"),
-    ),
-];
+/// `(name, text)` of every `references/<name>.md`, sorted by name (see `build.rs`).
+const REFERENCES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/references.rs"));
 
 #[derive(clap::Subcommand)]
 pub(crate) enum SkillCmd {
@@ -46,7 +26,7 @@ pub(crate) enum SkillCmd {
     },
     /// Print SKILL.md, or one of its references.
     Show {
-        #[arg(value_parser = REFERENCES.map(|(name, _)| name))]
+        #[arg(value_parser = PossibleValuesParser::new(REFERENCES.iter().map(|(name, _)| *name)))]
         reference: Option<String>,
     },
 }
