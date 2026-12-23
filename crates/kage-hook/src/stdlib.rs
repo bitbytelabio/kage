@@ -42,6 +42,33 @@ pub(crate) const BASE64_STD_LENIENT: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
+/// Changes `s` with `edit` and returns it.
+fn edited(s: &mut ImmutableString, edit: impl FnOnce(&str) -> String) -> ImmutableString {
+    *s = edit(s).into();
+    s.clone()
+}
+
+/// Rhai's own `replace` and `trim` change the string and return nothing, so
+/// `s = s.replace(a, b)`, which works in most languages, leaves `s` empty. These return it too.
+fn register_edits(engine: &mut Engine) {
+    engine
+        .register_fn("trim", |s: &mut ImmutableString| {
+            edited(s, |s| s.trim().to_owned())
+        })
+        .register_fn("replace", |s: &mut ImmutableString, a: &str, b: &str| {
+            edited(s, |s| s.replace(a, b))
+        })
+        .register_fn("replace", |s: &mut ImmutableString, a: &str, b: char| {
+            edited(s, |s| s.replace(a, b.encode_utf8(&mut [0; 4])))
+        })
+        .register_fn("replace", |s: &mut ImmutableString, a: char, b: &str| {
+            edited(s, |s| s.replace(a, b))
+        })
+        .register_fn("replace", |s: &mut ImmutableString, a: char, b: char| {
+            edited(s, |s| s.replace(a, b.encode_utf8(&mut [0; 4])))
+        });
+}
+
 /// Compiled patterns, oldest first.
 type RegexCache = VecDeque<(Box<str>, Regex)>;
 
@@ -50,6 +77,7 @@ thread_local! {
 }
 
 pub(crate) fn register(engine: &mut Engine) {
+    register_edits(engine);
     engine
         .register_fn(
             "regex_is_match",

@@ -1179,6 +1179,28 @@ fn local_rpc_is_off_by_default() {
     assert_matches!(*err, rhai::EvalAltResult::ErrorFunctionNotFound(..));
 }
 
+/// Both ways to write it, the one of Rhai and the one of other languages, do the same.
+#[test]
+fn string_edits_change_the_string_and_return_it() {
+    let mut engine = rhai::Engine::new();
+    crate::register_stdlib(&mut engine);
+    for (edit, want) in [
+        (r#"replace("\n", "\r\n")"#, " a\r\nb "),
+        (r#"replace("a", 'x')"#, " x\nb "),
+        (r#"replace('a', "xy")"#, " xy\nb "),
+        (r#"replace('a', 'x')"#, " x\nb "),
+        ("trim()", "a\nb"),
+    ] {
+        for script in [
+            format!(r#"let s = " a\nb "; s.{edit}; s"#),
+            format!(r#"let s = " a\nb "; s = s.{edit}; s"#),
+            format!(r#"let s = " a\nb "; s.{edit}"#),
+        ] {
+            assert_eq!(engine.eval::<String>(&script).expect(&script), want);
+        }
+    }
+}
+
 fn example(name: &str) -> Program {
     let ex = crate::examples::EXAMPLES
         .iter()
