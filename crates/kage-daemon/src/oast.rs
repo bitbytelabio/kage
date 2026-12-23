@@ -232,6 +232,7 @@ impl Oast {
                 correlation_id: v["correlation_id"].as_str()?.to_owned(),
                 secret_key: v["secret_key"].as_str()?.to_owned(),
                 private_key_der: hex::decode(v["private_key_der"].as_str()?).ok()?,
+                nonce_len: v["nonce_len"].as_u64().unwrap_or(13) as usize,
             };
             Some((v["server"].as_str()?.to_owned(), st))
         })
@@ -243,7 +244,7 @@ impl Oast {
     /// Persists the session in the vault (its private key never lands in `state.sqlite`).
     async fn save(&self, server: &str, s: &Session) {
         let Ok(st) = s.state() else { return };
-        let raw = json!({"server": server, "correlation_id": st.correlation_id, "secret_key": st.secret_key, "private_key_der": hex::encode(&st.private_key_der)}).to_string();
+        let raw = json!({"server": server, "correlation_id": st.correlation_id, "secret_key": st.secret_key, "private_key_der": hex::encode(&st.private_key_der), "nonce_len": st.nonce_len}).to_string();
         let vault = Arc::clone(&self.vault);
         let meta = json!({"server": server});
         let res = tokio::task::spawn_blocking(move || {
@@ -272,8 +273,12 @@ impl Oast {
         let Ok(s) = Session::restore(&pinned, st) else {
             return Ok(None);
         };
-        // The server may have forgotten us (restart, expiry): register again.
-        s.register_again().await.map_err(oast_err)?;
+        // The server may have forgotten us (restart, expiry): register again. A 400
+        // already-registered answer means the session is still alive.
+        match s.register_again().await {
+            Ok(()) | Err(kage_oast::Error::AlreadyRegistered) => {}
+            Err(e) => return Err(oast_err(e)),
+        }
         Ok(Some(Live {
             server,
             token: cfg.token.clone(),
@@ -451,6 +456,17 @@ impl Oast {
         };
         let batch = match s.poll().await {
             Ok(b) => b,
+            Err(kage_oast::Error::Status { status: 400, .. }) => {
+                // The server lost the registration (restart, expiry): register the same ids
+                // again, as `kage oast listen` does, then poll once more.
+                match s.register_again().await {
+                    Ok(()) => match s.poll().await {
+                        Ok(b) => b,
+                        Err(e) => return Err(oast_err(e)),
+                    },
+                    Err(e) => return Err(oast_err(e)),
+                }
+            }
             Err(e) => {
                 // Evict the cached session on transport failure, auth rejection, or server 5xx
                 // so the next call re-resolves, picks up a rotated token, or fails over.
@@ -485,7 +501,7 @@ impl Oast {
         i: &Interaction,
         correlate: &impl Fn(&str) -> String,
     ) -> Result<Option<Hit>, CallError> {
-        let Some(nonce) = i.nonce() else {
+        let Some(nonce) = i.nonce.as_deref() else {
             return Ok(None);
         };
         let nonce = nonce.to_ascii_lowercase();

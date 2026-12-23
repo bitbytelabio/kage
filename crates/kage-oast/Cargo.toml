@@ -10,7 +10,7 @@ description = "Pure-Rust Interactsh v1 client: register, poll and decrypt out-of
 [features]
 default = []
 # In-process Interactsh-compatible mock server for tests of this crate and its callers.
-mock = ["dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
+mock = ["dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util"]
 
 [dependencies]
 aes = { workspace = true }
@@ -25,13 +25,13 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 bytes = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["http1", "server"], optional = true }
 hyper-util = { workspace = true, features = ["tokio"], optional = true }
-tokio = { workspace = true, features = ["net", "rt", "sync"], optional = true }
 
 [dev-dependencies]
 kage-oast = { workspace = true, features = ["mock"] }

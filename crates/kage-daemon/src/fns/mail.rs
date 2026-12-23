@@ -994,6 +994,7 @@ async fn poll_imported(cx: &Cx, id: &str) -> Result<(), CallError> {
             correlation_id: s("correlation_id"),
             secret_key: s("secret_key"),
             private_key_der: der,
+            nonce_len: st["nonce_len"].as_u64().unwrap_or(13) as usize,
         },
     )
     .map_err(|e| CallError::runtime(format!("restore the imported Interactsh session: {e}")))?;

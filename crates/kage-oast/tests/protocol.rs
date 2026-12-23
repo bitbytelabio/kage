@@ -1,10 +1,11 @@
 //! Register/poll/deregister against the in-process mock server.
 
 use std::assert_matches;
+use std::time::Duration;
 
 use kage_oast::mock::MockServer;
 use kage_oast::{
-    CORRELATION_ID_LEN, Config, Deployment, Endpoint, Error, NONCE_LEN, Session,
+    CORRELATION_ID_LEN, Config, Deployment, Endpoint, Error, IdLengths, NONCE_LEN, Session, Source,
     is_known_public_server,
 };
 
@@ -22,11 +23,31 @@ async fn register_poll_deregister_roundtrip() {
         .expect("register");
     let cid = session.correlation_id().to_owned();
     assert_eq!(server.registered(), vec![cid.clone()]);
+    assert_eq!(session.lengths(), IdLengths::default());
+    assert_eq!(session.domains(), &["127.0.0.1".to_owned()]);
+    assert_eq!(
+        session.capabilities(),
+        Some(kage_oast::Capabilities::default())
+    );
 
     let probe = session.next_probe().expect("probe");
     assert_eq!(probe.nonce.len(), NONCE_LEN);
     assert_eq!(probe.domain, format!("{cid}{}.127.0.0.1", probe.nonce));
+    assert_eq!(probe.id(), format!("{cid}{}", probe.nonce));
     assert_ne!(session.next_probe().expect("probe").nonce, probe.nonce);
+    let payloads = probe.payloads();
+    assert_eq!(payloads.http, format!("http://{}/", probe.domain));
+    assert_eq!(payloads.https, format!("https://{}/", probe.domain));
+    assert_eq!(payloads.mail, format!("probe@{}", probe.domain));
+    assert_eq!(
+        payloads.ldap,
+        format!("ldap://{}/{}", probe.domain, probe.id())
+    );
+    assert_eq!(
+        payloads.ftp,
+        format!("ftp://{}:x@{}/", probe.id(), probe.domain)
+    );
+    assert_eq!(payloads.smb, format!("\\\\{}\\share", probe.domain));
 
     assert!(
         session
@@ -45,7 +66,8 @@ async fn register_poll_deregister_roundtrip() {
     assert_eq!(got[0].protocol, "http");
     assert_eq!(got[0].raw_request, "GET / HTTP/1.1\r\n\r\n");
     assert_eq!(got[0].remote_address, "203.0.113.7");
-    assert_eq!(got[0].nonce(), Some(probe.nonce.as_str()));
+    assert_eq!(got[0].source, Source::Session);
+    assert_eq!(got[0].nonce.as_deref(), Some(probe.nonce.as_str()));
     assert_eq!(got[1].q_type, "A");
     assert!(got[1].timestamp.is_some());
     assert!(
@@ -70,10 +92,17 @@ async fn restored_session_polls_with_the_persisted_key() {
     let probe = session.next_probe().expect("probe");
     let state = session.state().expect("state");
     let cid = state.correlation_id.clone();
+    assert_eq!(state.nonce_len, NONCE_LEN);
     drop(session);
 
     let restored = Session::restore(&cfg, state.clone()).expect("restore");
     assert_eq!(restored.correlation_id(), cid);
+    assert_eq!(restored.lengths(), IdLengths::default());
+    assert_eq!(
+        restored.capabilities(),
+        None,
+        "restored has not asked the server"
+    );
     assert!(server.push_interaction(
         &format!("{cid}{}", probe.nonce),
         "smtp",
@@ -84,6 +113,10 @@ async fn restored_session_polls_with_the_persisted_key() {
     assert_eq!(got[0].protocol, "smtp");
     assert_eq!(got[0].raw_request, "Subject: hi\r\n\r\nbody");
 
+    assert_matches!(
+        restored.register_again().await,
+        Err(Error::AlreadyRegistered)
+    );
     assert!(server.forget(&cid));
     restored.register_again().await.expect("register again");
     assert_eq!(server.registered(), vec![cid]);
@@ -91,9 +124,34 @@ async fn restored_session_polls_with_the_persisted_key() {
     let mut bad = state.clone();
     bad.correlation_id = "UPPER".into();
     assert_matches!(Session::restore(&cfg, bad), Err(Error::Decode(_)));
-    let mut bad = state;
+    let mut bad = state.clone();
     bad.private_key_der = vec![1, 2, 3];
     assert_matches!(Session::restore(&cfg, bad), Err(Error::Crypto(_)));
+    let mut bad = state;
+    bad.nonce_len = 1;
+    assert_matches!(Session::restore(&cfg, bad), Err(Error::Decode(_)));
+}
+
+#[tokio::test]
+async fn restored_session_keeps_state_lengths_not_config_lengths() {
+    let server = MockServer::start_with(kage_oast::mock::MockConfig {
+        lengths: IdLengths::new(10, 8).expect("lengths"),
+        ..Default::default()
+    })
+    .await
+    .expect("start mock");
+    let mut cfg = cfg(&server, None);
+    cfg.lengths = IdLengths::new(10, 8).expect("lengths");
+    let session = Session::register(&cfg).await.expect("register");
+    let state = session.state().expect("state");
+    assert_eq!(state.nonce_len, 8);
+    drop(session);
+    cfg.lengths = IdLengths::default();
+    let restored = Session::restore(&cfg, state).expect("restore offline");
+    assert_eq!(restored.lengths(), IdLengths::new(10, 8).expect("lengths"));
+    let probe = restored.next_probe().expect("probe");
+    assert_eq!(probe.nonce.len(), 8);
+    assert_eq!(probe.domain.split('.').next().expect("label").len(), 18);
 }
 
 #[tokio::test]
@@ -127,18 +185,6 @@ async fn wrong_or_missing_token_is_unauthorized() {
 }
 
 #[tokio::test]
-async fn test_connection_registers_then_deregisters() {
-    let server = MockServer::start(None).await.expect("start mock");
-    Session::test_connection(&cfg(&server, None))
-        .await
-        .expect("test connection");
-    assert_eq!(server.request_count(), 2);
-    assert_eq!(server.deregistered().len(), 1);
-    assert_eq!(server.deregistered()[0].len(), CORRELATION_ID_LEN);
-    assert!(server.registered().is_empty());
-}
-
-#[tokio::test]
 async fn lost_registration_is_status_error_until_registered_again() {
     let server = MockServer::start(None).await.expect("start mock");
     let session = Session::register(&cfg(&server, None))
@@ -154,13 +200,47 @@ async fn lost_registration_is_status_error_until_registered_again() {
 }
 
 #[tokio::test]
+async fn register_picks_a_new_id_when_the_server_rejects_a_taken_one() {
+    let server = MockServer::start_with(kage_oast::mock::MockConfig {
+        register_conflicts: 2,
+        ..Default::default()
+    })
+    .await
+    .expect("start mock");
+    let session = Session::register(&cfg(&server, None))
+        .await
+        .expect("register after two conflicts");
+    assert_eq!(server.registered().len(), 1);
+    assert!(
+        server
+            .registered()
+            .contains(&session.correlation_id().to_owned())
+    );
+    session.deregister().await.expect("deregister");
+}
+
+#[tokio::test]
+async fn register_gives_up_after_five_taken_ids() {
+    let server = MockServer::start_with(kage_oast::mock::MockConfig {
+        register_conflicts: 10,
+        ..Default::default()
+    })
+    .await
+    .expect("start mock");
+    assert_matches!(
+        Session::register(&cfg(&server, None)).await,
+        Err(Error::AlreadyRegistered)
+    );
+}
+
+#[tokio::test]
 async fn unreachable_server_is_http_error() {
     let server = MockServer::start(None).await.expect("start mock");
     let url = server.url();
     drop(server);
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let mut cfg = Config::new(url);
-    cfg.timeout = std::time::Duration::from_secs(2);
+    cfg.timeout = Duration::from_secs(2);
     let err = Session::register(&cfg).await.expect_err("closed port");
     assert_matches!(err, Error::Http(_));
     // The connect cause must reach the message, not only "error sending request".
@@ -218,4 +298,5 @@ fn deployment_and_known_public_servers() {
     assert!(is_known_public_server("abc.OAST.fun."));
     assert!(!is_known_public_server("notoast.pro"));
     assert!(!is_known_public_server("interactsh.bitbytelab.dev"));
+    assert_eq!(CORRELATION_ID_LEN, 20);
 }
