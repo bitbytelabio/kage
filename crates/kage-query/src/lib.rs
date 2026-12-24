@@ -229,6 +229,7 @@ pub struct Query {
     root: Option<Node>,
     deep: Vec<Deep>,
     annotations: bool,
+    misread: Vec<String>,
 }
 
 impl Query {
@@ -240,6 +241,7 @@ impl Query {
             opts,
             deep: Vec::new(),
             annotations: false,
+            misread: Vec::new(),
         };
         let mut root = None;
         for p in pairs.next().into_iter().flat_map(Pair::into_inner) {
@@ -253,7 +255,16 @@ impl Query {
             root,
             deep: b.deep,
             annotations: b.annotations,
+            misread: b.misread,
         })
+    }
+
+    /// Names the words that were searched as text although they look like a term, because their
+    /// key does not take their value (`tls:1.3`): such a query usually finds nothing.
+    #[must_use]
+    pub fn note(&self) -> Option<String> {
+        (!self.misread.is_empty())
+            .then(|| format!("Searched as text: {}.", self.misread.join("; ")))
     }
 
     #[must_use]
@@ -606,10 +617,23 @@ fn sides(v: &str) -> Option<(Sides, bool)> {
     }
 }
 
+/// The values that `key:` takes.
+fn takes(key: &str) -> &'static str {
+    match key {
+        "status" => "404, 4xx or 400-403",
+        "class" => "html, script, json, xml, css, image, font, text, binary or unknown",
+        "len" => "1000, >1000, <=1000 or 10-20",
+        "edited" | "dropped" => "yes, no, req or resp",
+        "params" | "tls" => "yes or no",
+        _ => "a value",
+    }
+}
+
 struct Builder {
     opts: TextOpts,
     deep: Vec<Deep>,
     annotations: bool,
+    misread: Vec<String>,
 }
 
 impl Builder {
@@ -796,9 +820,13 @@ impl Builder {
                     };
                     Some(self.deep(fields, &pattern)?)
                 }
-                None => None,
+                None => return Ok(None),
             },
         };
+        if leaf.is_none() {
+            self.misread
+                .push(format!("{key}:{value} ({key} takes {})", takes(key)));
+        }
         Ok(leaf.map(Node::Leaf))
     }
 

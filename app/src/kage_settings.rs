@@ -308,7 +308,7 @@ pub(super) fn parse_list(key: &str, text: &str) -> Result<Value, String> {
 }
 
 /// Text keys of the Kage pages, with their placeholders.
-pub(super) const TEXT_KEYS: [(&str, &str); 15] = [
+pub(super) const TEXT_KEYS: [(&str, &str); 17] = [
     ("proxy.listen", "127.0.0.1:8080"),
     (
         "net.upstream",
@@ -317,6 +317,8 @@ pub(super) const TEXT_KEYS: [(&str, &str); 15] = [
     ("pacer.rps", "10"),
     ("oast.server", "self-hosted Interactsh: host or https://…"),
     ("oast.token", "Interactsh API key (write-only)"),
+    ("oast.id_length", "0 (measured)"),
+    ("oast.nonce_length", "0 (measured)"),
     ("oast.poll_secs", "5"),
     ("fumi.token", "fumi API token (write-only)"),
     ("captcha.api", "https://api.2captcha.com"),
@@ -346,7 +348,11 @@ pub(super) fn key_layer(layer: Layer, key: &str) -> Layer {
 }
 
 /// List keys edited as text, with their placeholders.
-pub(super) const LIST_KEYS: [(&str, &str); 8] = [
+pub(super) const LIST_KEYS: [(&str, &str); 9] = [
+    (
+        "oast.domains",
+        "one domain per line, e.g. oast-a.example.com",
+    ),
     (
         "net.dns_overrides",
         "name => ip   (name: host.example or *.example)",
@@ -402,6 +408,122 @@ mod view {
     }
 
     impl Desktop {
+        /// Runs `oast.check` and shows its result on the Collaborator page.
+        fn check_oast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            if self.settings.oast_check_task.is_some() {
+                return;
+            }
+            self.settings.oast_check = None;
+            self.settings.oast_check_error = None;
+            self.settings.oast_check_task = Some(shared::request(
+                window,
+                cx,
+                true,
+                "oast.check",
+                json!({}),
+                |app: &mut Self, result: Result<Value, String>, _, cx| {
+                    app.settings.oast_check_task = None;
+                    match result {
+                        Ok(v) => app.settings.oast_check = Some(v),
+                        Err(e) => app.settings.oast_check_error = Some(e),
+                    }
+                    cx.notify();
+                },
+            ));
+            cx.notify();
+        }
+
+        /// The last `oast.check` result, readably.
+        fn oast_check_panel(&self, cx: &Context<Self>) -> Option<Div> {
+            let t = cx.theme();
+            let s = &self.settings;
+            if s.oast_check_task.is_some() {
+                return Some(div().px_3().py_2().child(widgets::label("Checking server…", cx)));
+            }
+            if let Some(e) = &s.oast_check_error {
+                return Some(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .child(widgets::banner(e.clone(), t.danger).mx_0()),
+                );
+            }
+            let v = s.oast_check.as_ref()?;
+            let problems: Vec<String> = v["problems"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let mut panel = v_flex().flex_none().gap_1().px_3().py_2();
+            if problems.is_empty() {
+                panel = panel.child(widgets::banner("Server check passed.".to_owned(), t.success).mx_0());
+            } else {
+                for p in problems {
+                    panel = panel.child(widgets::banner(p, t.warning).mx_0());
+                }
+            }
+            if let (Some(c), Some(n)) = (
+                v["lengths"]["correlation"].as_u64(),
+                v["lengths"]["nonce"].as_u64(),
+            ) {
+                panel = panel.child(widgets::label(
+                    format!("Id lengths: {c} correlation + {n} nonce"),
+                    cx,
+                ));
+            }
+            let yes_no = |b: &Value| if b.as_bool() == Some(true) { "yes" } else { "no" };
+            panel = panel.child(widgets::label(
+                format!(
+                    "Dynamic answers: {} · wildcard: {}",
+                    yes_no(&v["dynamic_response"]),
+                    yes_no(&v["wildcard"])
+                ),
+                cx,
+            ));
+            if let Some(caps) = v["capabilities"].as_object() {
+                panel = panel.child(widgets::label(
+                    format!(
+                        "File hosting: {} (max {} bytes, {} files) · FTP: {}",
+                        if caps.get("upload").and_then(Value::as_bool) == Some(true) { "yes" } else { "no" },
+                        caps.get("upload-max-file-size").and_then(Value::as_u64).unwrap_or(0),
+                        caps.get("upload-max-files").and_then(Value::as_u64).unwrap_or(0),
+                        if caps.get("ftp").and_then(Value::as_bool) == Some(true) { "yes" } else { "no" },
+                    ),
+                    cx,
+                ));
+            }
+            for d in v["domains"].as_array().into_iter().flatten() {
+                let domain = d["domain"].as_str().unwrap_or_default();
+                let http = yes_no(&d["http"]);
+                let dns = match d["dns"].as_bool() {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "not checked (proxy)",
+                };
+                panel = panel.child(widgets::label(
+                    format!("Domain {domain}: HTTP hit {http}, DNS delegation {dns}"),
+                    cx,
+                ));
+            }
+            if let Some(listeners) = v["listeners"].as_array() {
+                let list: Vec<String> = listeners
+                    .iter()
+                    .filter_map(|l| {
+                        Some(format!(
+                            "{} {}:{}",
+                            l["name"].as_str()?,
+                            if l["reachable"].as_bool() == Some(true) { "ok" } else { "unreachable" },
+                            l["port"].as_u64()?
+                        ))
+                    })
+                    .collect();
+                panel = panel.child(widgets::label(format!("Listeners: {}", list.join(" · ")), cx));
+            }
+            Some(panel)
+        }
+
         pub(in super::super) fn load_config(
             &mut self,
             window: &mut Window,
@@ -1032,7 +1154,8 @@ mod view {
                 ),
                 Page::Collaborator => (
                     "Collaborator (OAST)",
-                    vec![
+                    {
+                        let mut rows = vec![
                         self.text_row("oast.server", "Interactsh server", None, cx),
                         self.text_row(
                             "oast.token",
@@ -1040,10 +1163,28 @@ mod view {
                             caption("Sent only to the self-hosted Interactsh server above, never to the public pool. Saved in ~/.kage/config.toml for every project; type a new key and press Enter to replace it, Reset removes it."),
                             cx,
                         ),
+                        self.list_row(
+                            "oast.domains",
+                            "Domains",
+                            caption("More payload domains of the same server (-domain a,b,c); the server's host is always one. A known public domain needs Allow public servers."),
+                            cx,
+                        ),
+                        self.text_row(
+                            "oast.id_length",
+                            "Correlation id length",
+                            caption("The server's -cidl (at least 3). Set both lengths, or leave both 0 to measure a self-hosted server once."),
+                            cx,
+                        ),
+                        self.text_row(
+                            "oast.nonce_length",
+                            "Nonce length",
+                            caption("The server's -cidn (at least 3); together with the correlation id length at most 63."),
+                            cx,
+                        ),
                         self.switch_row(
                             "oast.allow_public",
                             "Allow public servers",
-                            caption("Use the public Interactsh pool when no server is set (self-hosting preferred)."),
+                            caption("Use the public Interactsh pool when no server is set, and allow a known public server among the domains (self-hosting preferred)."),
                             cx,
                         ),
                         self.text_row(
@@ -1052,7 +1193,23 @@ mod view {
                             caption("Seconds between polls while probes are live."),
                             cx,
                         ),
-                    ],
+                        h_flex()
+                            .flex_none()
+                            .min_h(px(34.))
+                            .gap_2()
+                            .child(div().w(px(170.)).flex_none().child("Server check"))
+                            .child(
+                                self.button("oast-check", "Check server")
+                                    .disabled(self.settings.config.is_none())
+                                    .loading(self.settings.oast_check_task.is_some())
+                                    .on_click(cx.listener(|app, _, w, cx| app.check_oast(w, cx))),
+                            ),
+                        ];
+                        if let Some(panel) = self.oast_check_panel(cx) {
+                            rows.push(panel);
+                        }
+                        rows
+                    },
                 ),
                 Page::MailCaptcha => (
                     "Mail & Captcha",

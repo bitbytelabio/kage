@@ -180,11 +180,7 @@ impl HostedFile {
 impl Session {
     /// A fresh probe; every call returns a different nonce.
     pub fn next_probe(&self) -> Result<Probe, Error> {
-        let domain = self
-            .domains()
-            .first()
-            .ok_or_else(|| Error::Decode("session has no domains".into()))?;
-        self.next_probe_on(domain)
+        self.next_probe_on(&self.endpoint().host)
     }
 
     /// A fresh probe on `domain`; the error names the configured domains.
@@ -203,12 +199,11 @@ impl Session {
     /// `-wildcard` reports hits on it.
     pub fn short_probe(&self, domain: Option<&str>) -> Result<Probe, Error> {
         let domain = match domain {
-            Some(domain) => self.configured_domain(domain)?.to_owned(),
+            Some(domain) => self.configured_domain(domain)?,
             None => self
                 .domains()
-                .iter()
-                .min_by_key(|d| d.len())
-                .cloned()
+                .into_iter()
+                .min_by_key(String::len)
                 .ok_or_else(|| Error::Decode("session has no domains".into()))?,
         };
         let nonce = crate::id::short_nonce()?;
@@ -220,16 +215,14 @@ impl Session {
 
     fn configured_domain(&self, domain: &str) -> Result<String, Error> {
         let wanted = normalize_domain(domain);
-        self.domains()
-            .iter()
-            .find(|d| **d == wanted)
-            .cloned()
-            .ok_or_else(|| {
-                Error::Decode(format!(
-                    "{domain:?} is not a configured domain (domains: {})",
-                    self.domains().join(", ")
-                ))
-            })
+        let domains = self.domains();
+        if domains.contains(&wanted) {
+            return Ok(wanted);
+        }
+        Err(Error::Decode(format!(
+            "{domain:?} is not a configured domain (domains: {})",
+            domains.join(", ")
+        )))
     }
 }
 

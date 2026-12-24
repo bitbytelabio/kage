@@ -1294,6 +1294,9 @@ fn query_page(
         meta["rhai_errors"] = json!(r.errors);
         meta["rhai_error"] = json!(r.error);
     }
+    if let Some(note) = query.note() {
+        meta["note"] = json!(note);
+    }
     Ok(json!({"items": items, "meta": meta}))
 }
 

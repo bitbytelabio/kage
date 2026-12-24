@@ -188,3 +188,27 @@ async fn check_reports_unauthorized_token() {
     let err = check_server(&cfg).await.expect_err("wrong token");
     assert_matches!(err, Error::Unauthorized);
 }
+
+#[tokio::test]
+async fn lengths_are_measured_on_a_server_with_a_long_backlog() {
+    let lengths = IdLengths::new(10, 8).expect("lengths");
+    let server = MockServer::start_with(MockConfig {
+        lengths,
+        wildcard: true,
+        dynamic_response: true,
+        ..Default::default()
+    })
+    .await
+    .expect("start mock");
+    // Each prefix that is tried is a new client and first gets all of this.
+    let entry = serde_json::json!({
+        "protocol": "http",
+        "full-id": "www.oast-a.test",
+        "raw-request": "x".repeat(100 << 10),
+    });
+    for _ in 0..30 {
+        assert!(server.push_wildcard_entry(entry.to_string().as_bytes()));
+    }
+    let measured = detect_lengths(&Config::new(server.url())).await;
+    assert_eq!(measured.expect("measured"), lengths);
+}

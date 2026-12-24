@@ -2,8 +2,11 @@
 //! the HTTP/3 MITM path, other UDP relayed, DNS to the service address forwarded.
 
 use std::collections::HashMap;
+use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
@@ -13,10 +16,12 @@ use futures_util::StreamExt;
 use kage_engine::{Headers, QuicClientIo, QuicOutcome};
 use netstack_smoltcp::TcpStream;
 use netstack_smoltcp::udp::{ReadHalf, UdpMsg};
-use tokio::sync::{mpsc, watch};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::error;
 
 use super::{StackHost, onboard};
+use crate::listener::dns::DnsClient;
 use crate::listener::quic_reverse::{flow_resolver, relay_opaque};
 use crate::listener::raw_tcp::RawTcpCapture;
 use crate::listener::socks5::{
@@ -49,6 +54,14 @@ fn tag_headers(tag: &str) -> Headers {
         format!("Basic {}", STANDARD.encode(tag)),
     );
     h
+}
+
+fn dns_client(host: &Arc<dyn StackHost>, src: SocketAddrV4) -> DnsClient {
+    let host = Arc::clone(host);
+    DnsClient {
+        addr: SocketAddr::V4(src),
+        tag: Arc::new(move || host.dns_tag(src)),
+    }
 }
 
 /// A destination on the host kage runs on (or no host at all): never dialed for a device, so
@@ -94,6 +107,41 @@ struct TcpCleanup {
 impl Drop for TcpCleanup {
     fn drop(&mut self) {
         super::finish_tcp_track(&self.table, &self.rst_tx, self.src, self.dst, self.id);
+    }
+}
+
+/// A device's connection as the proxy gets it. A WebSocket keeps it after its tunnel is served:
+/// `_open` tells [`handle_tcp`], whose end resets the connection, when nobody holds it any more.
+struct ClientIo {
+    stream: TcpStream,
+    _open: oneshot::Sender<()>,
+}
+
+impl AsyncRead for ClientIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ClientIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -160,9 +208,10 @@ pub(super) async fn handle_tcp(
                 }
             }
             (53, Some(up)) => {
+                let from = dns_client(&host, src4);
                 tokio::select! {
                     () = wait_stop(&mut owner.stop) => {}
-                    () = crate::listener::dns::relay_tcp_dns(t, stream, SocketAddr::V4(src4), up) => {}
+                    () = crate::listener::dns::relay_tcp_dns(t, stream, from, up) => {}
                 }
             }
             _ => {}
@@ -227,8 +276,12 @@ pub(super) async fn handle_tcp(
             })
         })
     };
+    let (open, dropped) = oneshot::channel();
     let tunnel = Tunnel {
-        client: stream,
+        client: ClientIo {
+            stream,
+            _open: open,
+        },
         remote: src,
         traffic: host.traffic().clone(),
         authority: authority.clone(),
@@ -237,6 +290,10 @@ pub(super) async fn handle_tcp(
         redial,
     };
     let Some((c2s_cap, s2c_cap)) = tunnel_or_relay(proxy, tunnel, relay).await else {
+        tokio::select! {
+            _ = dropped => {}
+            () = wait_stop(&mut owner.stop) => {}
+        }
         return;
     };
     let ended_at = SystemTime::now();
@@ -382,22 +439,15 @@ pub(super) async fn serve_udp(
         let proxy = quic.then(|| Arc::clone(&t.proxy));
         let tag = owner.tag;
         let mut peer_stop = owner.stop;
+        let dns_from = dns_client(&host, src);
         let bind_host = Arc::clone(&host);
         let bind_arc: crate::listener::dns::BindUdpFn =
             Arc::new(move |s: &tokio::net::UdpSocket| bind_host.bind_udp(s));
         let flow = async move {
             if dns {
                 if let Some(up) = dns_upstream {
-                    crate::listener::dns::relay_udp_dns(
-                        t,
-                        rx,
-                        reply,
-                        SocketAddr::V4(src),
-                        up,
-                        idle,
-                        bind_arc,
-                    )
-                    .await;
+                    crate::listener::dns::relay_udp_dns(t, rx, reply, dns_from, up, idle, bind_arc)
+                        .await;
                 }
             } else {
                 let outcome = match proxy {

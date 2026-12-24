@@ -483,7 +483,13 @@ async fn host_file_uploads_prints_urls_and_fetch_becomes_a_hit() {
 }
 
 #[tokio::test]
-async fn shared_wildcard_entries_print_source_and_counts_on_stderr() {
+async fn interactions_without_a_payload_are_counted_and_printed_on_request() {
+    for all in [false, true] {
+        shared_and_wildcard_entries(all).await;
+    }
+}
+
+async fn shared_and_wildcard_entries(all: bool) {
     let server = MockServer::start_with(MockConfig {
         wildcard: true,
         ..Default::default()
@@ -504,12 +510,25 @@ async fn shared_wildcard_entries_print_source_and_counts_on_stderr() {
         "--duration",
         "3",
     ]);
+    if all {
+        cmd.arg("--all");
+    }
     let mut run = Running::spawn(&mut cmd);
     let first = run.next_line().await.expect("registered line");
     let ev: serde_json::Value = serde_json::from_str(&first).expect("json");
     let cid = ev["correlation_id"].as_str().expect("cid").to_owned();
 
     assert!(server.push_raw_entry(&cid, b"not json"));
+    let now = jiff::Timestamp::now();
+    let old = serde_json::json!({
+        "protocol": "smb",
+        "unique-id": "",
+        "full-id": "",
+        "raw-request": "user::domain:1122334455667788:aa:bb",
+        "remote-address": "203.0.113.9:4450",
+        "timestamp": "2026-01-02T03:04:05Z",
+    });
+    assert!(server.push_shared_entry(old.to_string().as_bytes()));
     let stranger = serde_json::json!({
         "protocol": "http",
         "unique-id": "b23456789abcdefghijkybndrfg8ejkmc.oast-a.test",
@@ -517,7 +536,7 @@ async fn shared_wildcard_entries_print_source_and_counts_on_stderr() {
         "raw-request": "GET / HTTP/1.1",
         "raw-response": "HTTP/1.1 200 OK",
         "remote-address": "203.0.113.7",
-        "timestamp": "2026-01-02T03:04:05Z",
+        "timestamp": now,
     });
     assert!(server.push_wildcard_entry(stranger.to_string().as_bytes()));
     let short = serde_json::json!({
@@ -527,7 +546,7 @@ async fn shared_wildcard_entries_print_source_and_counts_on_stderr() {
         "raw-request": "GET / HTTP/1.1\r\nHost: abcd.oast-a.test\r\n\r\n",
         "raw-response": "HTTP/1.1 200 OK",
         "remote-address": "203.0.113.7",
-        "timestamp": "2026-01-02T03:04:05Z",
+        "timestamp": now,
     });
     assert!(server.push_wildcard_entry(short.to_string().as_bytes()));
     let shared = serde_json::json!({
@@ -537,7 +556,7 @@ async fn shared_wildcard_entries_print_source_and_counts_on_stderr() {
         "raw-request": "Type=Bind\nAuthenticationChoice=simple\nUser=cn=x\nPass=y\n",
         "raw-response": "",
         "remote-address": "203.0.113.7:38901",
-        "timestamp": "2026-01-02T03:04:05Z",
+        "timestamp": now,
     });
     assert!(server.push_shared_entry(shared.to_string().as_bytes()));
 
@@ -550,18 +569,16 @@ async fn shared_wildcard_entries_print_source_and_counts_on_stderr() {
     }
     let (status, _, stderr) = run.finish().await;
     assert!(status.success(), "{stderr}");
-    let wildcard = interactions
-        .iter()
-        .find(|v| v["full-id"] == "abcd.oast-a.test")
-        .expect("short wildcard interaction");
-    assert_eq!(wildcard["source"], "wildcard");
-    let shared = interactions
-        .iter()
-        .find(|v| v["protocol"] == "ldap")
-        .expect("shared interaction");
-    assert_eq!(shared["source"], "shared");
     assert!(stderr.contains("skipped 1"), "{stderr}");
-    assert!(stderr.contains("foreign 1"), "{stderr}");
+    assert!(stderr.contains("1 of other clients"), "{stderr}");
+    assert!(stderr.contains("1 from before this session"), "{stderr}");
+    assert_eq!(stderr.contains("2 naming no payload"), !all, "{stderr}");
+    let sources: Vec<_> = interactions.iter().map(|v| v["source"].clone()).collect();
+    if all {
+        assert_eq!(sources, ["shared", "wildcard"], "{interactions:?}");
+    } else {
+        assert!(interactions.is_empty(), "{interactions:?}");
+    }
 }
 
 #[tokio::test]

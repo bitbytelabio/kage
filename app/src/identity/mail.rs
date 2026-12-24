@@ -80,12 +80,21 @@ struct MessagePage {
 struct Lists {
     boxes: Vec<Mailbox>,
     accounts: Vec<String>,
+    domains: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct OastDomains {
+    #[serde(default)]
+    domains: Vec<String>,
 }
 
 pub(in crate::desktop) struct MailPanel {
     boxes: Vec<Mailbox>,
     messages: Vec<Message>,
     accounts: Vec<String>,
+    domains: Vec<String>,
+    domain_ix: usize,
     box_table: Entity<TableState<Grid>>,
     msg_table: Entity<TableState<Grid>>,
     /// The selected mailbox's handle.
@@ -202,6 +211,8 @@ impl MailPanel {
             boxes: Vec::new(),
             messages: Vec::new(),
             accounts: Vec::new(),
+            domains: Vec::new(),
+            domain_ix: 0,
             box_table,
             msg_table,
             selected_box: None,
@@ -245,6 +256,8 @@ impl MailPanel {
         self.boxes.clear();
         self.messages.clear();
         self.accounts.clear();
+        self.domains.clear();
+        self.domain_ix = 0;
         self.selected_box = None;
         self.selected_msg = None;
         self.message = None;
@@ -276,11 +289,21 @@ impl MailPanel {
             window,
             cx,
             |mut api| async move {
+                let domains = live::call::<OastDomains>(
+                    &mut api,
+                    true,
+                    "oast.ls",
+                    json!({"limit": 1}),
+                )
+                .await
+                .map(|d| d.domains)
+                .unwrap_or_default();
                 Ok(Lists {
                     boxes: live::call::<Items<Mailbox>>(&mut api, true, "mail.ls", json!({}))
                         .await?
                         .items,
                     accounts: names(&mut api, "account.ls", "name").await?,
+                    domains,
                 })
             },
             |view: &mut Self, result: Result<Lists, String>, window, cx| {
@@ -297,6 +320,10 @@ impl MailPanel {
                             .and_then(|a| lists.accounts.iter().position(|x| *x == a))
                             .map_or(0, |i| i + 1);
                         view.accounts = lists.accounts;
+                        view.domains = lists.domains;
+                        if view.domain_ix >= view.domains.len() {
+                            view.domain_ix = 0;
+                        }
                         view.boxes = lists.boxes;
                         view.rebuild_boxes(cx);
                         view.load_messages(window, cx);
@@ -512,6 +539,11 @@ impl MailPanel {
         if !address.is_empty() {
             args["address"] = json!(address);
         }
+        if PROVIDERS[self.provider] == "oast"
+            && let Some(domain) = self.domains.get(self.domain_ix)
+        {
+            args["domain"] = json!(domain);
+        }
         if let Some(account) = self
             .account_ix
             .checked_sub(1)
@@ -722,6 +754,20 @@ impl MailPanel {
                     cx.notify();
                 },
             ))
+            .when(PROVIDERS[self.provider] != "fumi" && !self.domains.is_empty(), |el| {
+                el.child(widgets::label("Domain", cx)).child(
+                    widgets::choice_list(
+                        "mail-domain",
+                        self.domains.iter().cloned().map(SharedString::from).collect(),
+                        self.domain_ix.min(self.domains.len().saturating_sub(1)),
+                        cx,
+                        |view: &mut Self, i, _, cx| {
+                            view.domain_ix = i;
+                            cx.notify();
+                        },
+                    ),
+                )
+            })
             .child(
                 div()
                     .w(px(160.))

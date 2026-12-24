@@ -20,6 +20,7 @@ mod crypto;
 mod id;
 mod payload;
 mod poll;
+mod poll_body;
 mod upload;
 
 #[cfg(feature = "mock")]
@@ -30,7 +31,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::header::{AUTHORIZATION, DATE, HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode};
 use rsa::PrivateKey;
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,9 @@ use url::Url;
 pub use check::{DomainCheck, Listener, ServerCheck, check_server, detect_lengths};
 pub use id::{CORRELATION_ID_LEN, IdLengths, NONCE_LEN};
 pub use payload::{Answer, HostedFile, Payloads, Probe, UploadFile};
+pub use poll::keep_within;
+
+use poll_body::{PollBody, PollResponse};
 
 /// Errors of the Interactsh client.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +65,12 @@ pub enum Error {
     /// A file upload was refused before or by the server, with the reason and the way on.
     #[error("upload: {0}")]
     Upload(String),
+    /// The server takes no more files for this session (`-upload-max-files`), with its reason:
+    /// another session can host the next one.
+    #[error(
+        "upload: {0}: send it as an HTTP answer instead, or start the server with a higher -upload-max-files"
+    )]
+    SessionFull(String),
     /// The end-to-end server check failed, with what to check.
     #[error("server check: {0}")]
     Check(String),
@@ -100,17 +110,23 @@ pub(crate) fn error_chain(e: &reqwest::Error) -> String {
     msg
 }
 
-/// Largest poll or registration response body read, in bytes.
-pub const MAX_RESPONSE_BYTES: usize = 32 << 20;
+/// Largest response body read, in bytes. A poll has its own limits, per entry.
+const MAX_RESPONSE_BYTES: usize = 1 << 20;
 
-/// The interactions of one poll. Entries that could not be decrypted or parsed are
-/// counted in `skipped` instead of failing the poll: the server has already dropped them.
+/// Most time one poll may take when bytes keep arriving.
+const POLL_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// The interactions of one poll. Entries that could not be decrypted or parsed, or are too large,
+/// are counted in `skipped` instead of failing the poll: the server has already dropped them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PollBatch {
     pub interactions: Vec<Interaction>,
     pub skipped: usize,
     /// Payload hits of other clients of this token, seen in the wildcard bucket and left out.
     pub foreign: usize,
+    /// Shared and wildcard entries from before the registration, left out: a new session is
+    /// first handed all that the server still holds of them.
+    pub backlog: usize,
 }
 
 /// Connection settings of one Interactsh endpoint.
@@ -126,7 +142,7 @@ pub struct Config {
     /// Proxy for every request (`http://`, `https://`, `socks5://`). Without it the
     /// client connects directly and ignores the system proxy environment.
     pub proxy: Option<String>,
-    /// Per-request timeout.
+    /// Per-request timeout; for a poll it is how long the server may stay silent.
     pub timeout: Duration,
     /// Pinned addresses for host names (the server or proxy host): connections to such a
     /// host use only these addresses instead of the system resolver.
@@ -361,18 +377,6 @@ struct DeregisterBody<'a> {
     secret_key: &'a str,
 }
 
-#[derive(Deserialize, Default)]
-pub(crate) struct PollResponse {
-    #[serde(default)]
-    pub(crate) data: Option<Vec<String>>,
-    #[serde(default)]
-    pub(crate) extra: Option<Vec<String>>,
-    #[serde(default, rename = "tlddata", alias = "tld_data")]
-    pub(crate) tld_data: Option<Vec<String>>,
-    #[serde(default)]
-    pub(crate) aes_key: Option<String>,
-}
-
 /// A registered Interactsh session. Dropping it does not deregister.
 pub struct Session {
     client: Client,
@@ -382,9 +386,11 @@ pub struct Session {
     secret_key: String,
     key: PrivateKey,
     public_key: String,
-    domains: Vec<String>,
+    domains: Mutex<Vec<String>>,
     lengths: IdLengths,
     capabilities: Mutex<Option<Capabilities>>,
+    /// The server's clock when this process registered the session; `None` for a restored one.
+    registered_at: Mutex<Option<Timestamp>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -440,6 +446,7 @@ pub(crate) fn connect_parts(
     let mut builder = Client::builder()
         .timeout(cfg.timeout)
         .connect_timeout(cfg.timeout)
+        .read_timeout(cfg.timeout)
         .http1_only()
         .redirect(reqwest::redirect::Policy::none());
     builder = match cfg
@@ -462,13 +469,94 @@ pub(crate) fn connect_parts(
 /// One request with the token header and the response body limit; statuses are left to callers.
 pub(crate) async fn http_raw(
     token: Option<&HeaderValue>,
-    mut req: reqwest::RequestBuilder,
+    req: reqwest::RequestBuilder,
 ) -> Result<(StatusCode, Vec<u8>), Error> {
+    let (status, _, body) = http_with_headers(token, req).await?;
+    Ok((status, body))
+}
+
+async fn open(
+    token: Option<&HeaderValue>,
+    mut req: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, Error> {
     if let Some(token) = token {
         req = req.header(AUTHORIZATION, token.clone());
     }
-    let mut resp = req.send().await?;
+    Ok(req.send().await?)
+}
+
+async fn http_with_headers(
+    token: Option<&HeaderValue>,
+    req: reqwest::RequestBuilder,
+) -> Result<(StatusCode, HeaderMap, Vec<u8>), Error> {
+    let mut resp = open(token, req).await?;
     let status = resp.status();
+    let headers = std::mem::take(resp.headers_mut());
+    let body = read_body(resp).await?;
+    Ok((status, headers, body))
+}
+
+/// Everything the server holds for a session since its last poll. The server forgets the entries as
+/// it answers, so the answer is read for as long as it arrives.
+pub(crate) async fn fetch_entries(
+    client: &Client,
+    endpoint: &Endpoint,
+    token: Option<&HeaderValue>,
+    correlation_id: &str,
+    secret_key: &str,
+) -> Result<PollResponse, Error> {
+    let mut resp = open_poll(client, endpoint, token, correlation_id, secret_key).await?;
+    let mut body = PollBody::default();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => body.feed(&chunk)?,
+            Ok(None) => return body.finish(),
+            Err(e) => return body.cut_off().ok_or_else(|| e.into()),
+        }
+    }
+}
+
+/// Whether a session has entries of its own. What every client is handed is left unread: a new
+/// client gets all of it that the server holds.
+pub(crate) async fn has_entries(
+    client: &Client,
+    endpoint: &Endpoint,
+    token: Option<&HeaderValue>,
+    correlation_id: &str,
+    secret_key: &str,
+) -> Result<bool, Error> {
+    let mut resp = open_poll(client, endpoint, token, correlation_id, secret_key).await?;
+    let mut body = PollBody::default();
+    while let Some(chunk) = resp.chunk().await? {
+        body.feed(&chunk)?;
+        if let Some(found) = body.has_data() {
+            return Ok(found);
+        }
+    }
+    Ok(!body.finish()?.data.is_empty())
+}
+
+async fn open_poll(
+    client: &Client,
+    endpoint: &Endpoint,
+    token: Option<&HeaderValue>,
+    correlation_id: &str,
+    secret_key: &str,
+) -> Result<reqwest::Response, Error> {
+    let mut url = endpoint.url("/poll");
+    url.query_pairs_mut()
+        .append_pair("id", correlation_id)
+        .append_pair("secret", secret_key);
+    let resp = open(token, client.get(url).timeout(POLL_TIMEOUT)).await?;
+    let status = resp.status();
+    if status.is_success() {
+        Ok(resp)
+    } else {
+        Err(status_error(status, &read_body(resp).await?))
+    }
+}
+
+async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>, Error> {
     if resp
         .content_length()
         .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
@@ -482,7 +570,15 @@ pub(crate) async fn http_raw(
         }
         body.extend_from_slice(&chunk);
     }
-    Ok((status, body))
+    Ok(body)
+}
+
+/// The server's own clock, from the `Date` header of a response.
+fn server_time(headers: &HeaderMap) -> Option<Timestamp> {
+    let date = headers.get(DATE)?.to_str().ok()?;
+    jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(date)
+        .ok()
 }
 
 fn truncated_body(body: &[u8]) -> String {
@@ -520,9 +616,10 @@ impl Session {
                 secret_key: uuid::Uuid::new_v4().to_string(),
                 key: key.clone(),
                 public_key: public_key.clone(),
-                domains: domains.clone(),
+                domains: Mutex::new(domains.clone()),
                 lengths,
                 capabilities: Mutex::new(None),
+                registered_at: Mutex::new(None),
             };
             match session.register_again().await {
                 Ok(()) => return Ok(session),
@@ -543,7 +640,7 @@ impl Session {
             correlation_id: &self.correlation_id,
         };
         let req = self.client.post(self.endpoint.url("/register")).json(&body);
-        let (status, body) = self.request_raw(req).await?;
+        let (status, headers, body) = http_with_headers(self.token.as_ref(), req).await?;
         if status == StatusCode::UNAUTHORIZED {
             return Err(Error::Unauthorized);
         }
@@ -563,6 +660,10 @@ impl Session {
             .capabilities
             .lock()
             .expect("capabilities lock is never held across a panic") = response.capabilities;
+        *self
+            .registered_at
+            .lock()
+            .expect("registration time lock is never held across a panic") = server_time(&headers);
         Ok(())
     }
 
@@ -587,9 +688,29 @@ impl Session {
             .expect("capabilities lock is never held across a panic")
     }
 
+    pub(crate) fn registered_at(&self) -> Option<Timestamp> {
+        *self
+            .registered_at
+            .lock()
+            .expect("registration time lock is never held across a panic")
+    }
+
     /// The server's host, then `cfg.domains`, lower case, without repeats.
-    pub fn domains(&self) -> &[String] {
-        &self.domains
+    pub fn domains(&self) -> Vec<String> {
+        self.domains
+            .lock()
+            .expect("domains lock is never held across a panic")
+            .clone()
+    }
+
+    /// Other domains of the server next to its own host, from now on. The registration, the
+    /// probes handed out and their hits stay.
+    pub fn set_domains(&self, extra: &[String]) {
+        *self
+            .domains
+            .lock()
+            .expect("domains lock is never held across a panic") =
+            payload::normalize_domains(&self.endpoint.host, extra);
     }
 
     /// The ids and private key [`Session::restore`] needs to resume polling.
@@ -631,9 +752,10 @@ impl Session {
             secret_key: state.secret_key,
             key,
             public_key,
-            domains,
+            domains: Mutex::new(domains),
             lengths,
             capabilities: Mutex::new(None),
+            registered_at: Mutex::new(None),
         })
     }
 
@@ -676,5 +798,16 @@ impl Session {
         req: reqwest::RequestBuilder,
     ) -> Result<(StatusCode, Vec<u8>), Error> {
         http_raw(self.token.as_ref(), req).await
+    }
+
+    pub(crate) async fn fetch(&self) -> Result<PollResponse, Error> {
+        fetch_entries(
+            &self.client,
+            &self.endpoint,
+            self.token.as_ref(),
+            &self.correlation_id,
+            &self.secret_key,
+        )
+        .await
     }
 }

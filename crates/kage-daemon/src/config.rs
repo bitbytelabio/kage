@@ -14,8 +14,14 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct OastConfig {
     /// Interactsh server (host or http(s) URL); also `KAGE_OAST_SERVER` / `INTERACTSH_SERVER`.
     pub server: String,
-    /// Allow public Interactsh servers: a public `oast.server`, or, when `oast.server` is empty,
-    /// the built-in pool oast.pro…oast.me (self-host preferred).
+    /// More payload domains of the same server (`-domain a,b,c`).
+    pub domains: Vec<String>,
+    /// Correlation id length of the server (`-cidl`); 0 = measure it with `oast.nonce_length`.
+    pub id_length: usize,
+    /// Nonce length of the server (`-cidn`); 0 = measure it with `oast.id_length`.
+    pub nonce_length: usize,
+    /// Allow public Interactsh servers: a public `oast.server` or domain, or, when
+    /// `oast.server` is empty, the built-in pool oast.pro…oast.me (self-host preferred).
     pub allow_public: bool,
     /// Seconds between polls while probes are live (default 5).
     pub poll_secs: u64,
@@ -404,6 +410,8 @@ pub(crate) struct ConfigFile {
 pub(crate) const KEYS: &[&str] = &[
     "proxy.listen",
     "oast.server",
+    "oast.id_length",
+    "oast.nonce_length",
     "oast.allow_public",
     "oast.poll_secs",
     "oast.token",
@@ -432,6 +440,7 @@ pub(crate) const KEYS: &[&str] = &[
 
 /// Settable keys with a JSON value.
 pub(crate) const LIST_KEYS: &[&str] = &[
+    "oast.domains",
     "net.ca_certs",
     "net.client_certs",
     "net.passthrough",
@@ -578,6 +587,7 @@ fn set_json(
         "net.intercept_only" => c.net.intercept_only = from(key, v)?,
         "net.routes" => c.net.routes = from(key, v)?,
         "net.dns_overrides" => c.net.dns_overrides = dns_overrides(v)?,
+        "oast.domains" => c.oast.domains = domains(v)?,
         "scan.disabled" => c.scan.policy.disabled = from(key, v)?,
         "scan.filters" => c.scan.policy.filters = from(key, v)?,
         "authz.cred_headers" => c.authz.cred_headers = cred_headers(v)?,
@@ -667,6 +677,34 @@ fn dns_overrides(v: &serde_json::Value) -> Result<Vec<DnsOverrideConfig>, CallEr
             Ok(o)
         })
         .collect()
+}
+
+/// `oast.domains`: bare host names of the server's other payload domains.
+fn domains(v: &serde_json::Value) -> Result<Vec<String>, CallError> {
+    let items = v
+        .as_array()
+        .ok_or_else(|| CallError::usage("oast.domains must be a list of domain names"))?;
+    let mut out = Vec::new();
+    for it in items {
+        let raw = it
+            .as_str()
+            .ok_or_else(|| CallError::usage("oast.domains entries must be strings"))?
+            .trim();
+        let d = raw.trim_end_matches('.').to_ascii_lowercase();
+        if d.is_empty()
+            || d.contains(['/', ':', ' ', '*', '@'])
+            || d.starts_with('.')
+            || d.contains("..")
+        {
+            return Err(CallError::usage(format!(
+                "oast.domains entry {raw:?} is not a host name: write bare domains like oast-a.example.com"
+            )));
+        }
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    Ok(out)
 }
 
 fn unknown_key(key: &str) -> CallError {
@@ -889,6 +927,29 @@ impl ConfigFile {
                 c.proxy.listen = v.to_owned();
             }
             "oast.server" => c.oast.server = value.to_owned(),
+            "oast.id_length" | "oast.nonce_length" => {
+                let v: usize = value.trim().parse().map_err(|_| {
+                    CallError::usage(format!(
+                        "{key} must be a whole number from 0 to 60 (0 = measure the server)"
+                    ))
+                })?;
+                if v != 0 && !(3..=60).contains(&v) {
+                    return Err(CallError::usage(format!(
+                        "{key} must be 0 (measure the server) or from 3 to 60"
+                    )));
+                }
+                if key == "oast.id_length" {
+                    c.oast.id_length = v;
+                } else {
+                    c.oast.nonce_length = v;
+                }
+                let (id, nonce) = (c.oast.id_length, c.oast.nonce_length);
+                if id > 0 && nonce > 0 && id + nonce > 63 {
+                    return Err(CallError::usage(format!(
+                        "oast.id_length and oast.nonce_length together must be at most 63, got {id}+{nonce}"
+                    )));
+                }
+            }
             "oast.allow_public" => c.oast.allow_public = b(value)?,
             "oast.poll_secs" => {
                 let v: u64 = value
@@ -1450,6 +1511,43 @@ mod tests {
         let g = Dirs::table(d.global());
         assert_eq!(g["scan"]["strength"].as_str(), Some("high"));
         assert_eq!(g["backup"]["keep"].as_integer(), Some(12));
+    }
+
+    #[test]
+    fn oast_settings_validate_domains_and_lengths() {
+        let d = Dirs::new("oast-config");
+        let c = d.load("", "");
+        c.commit(
+            Layer::Project,
+            "oast.domains",
+            &Edit::Json(json!(["Oast-A.Example.", "oast-b.example", "oast-a.example"])),
+        )
+        .expect("domains");
+        assert_eq!(c.get().oast.domains, ["oast-a.example", "oast-b.example"]);
+        assert!(
+            c.commit(
+                Layer::Project,
+                "oast.domains",
+                &Edit::Json(json!(["http://not-a-domain"]))
+            )
+            .is_err(),
+            "a URL is not a domain"
+        );
+        assert!(c.set("oast.id_length", "2").is_err(), "too small");
+        assert!(c.set("oast.id_length", "61").is_err(), "too large");
+        c.set("oast.id_length", "10").expect("set correlation length");
+        c.set("oast.nonce_length", "8").expect("set nonce length");
+        assert_eq!(c.get().oast.id_length, 10);
+        assert_eq!(c.get().oast.nonce_length, 8);
+        assert!(
+            c.preview(
+                Layer::Project,
+                "oast.nonce_length",
+                &Edit::Set("60".into())
+            )
+            .is_err(),
+            "10 + 60 is more than one DNS label"
+        );
     }
 
     #[test]

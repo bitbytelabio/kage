@@ -24,7 +24,7 @@ async fn register_poll_deregister_roundtrip() {
     let cid = session.correlation_id().to_owned();
     assert_eq!(server.registered(), vec![cid.clone()]);
     assert_eq!(session.lengths(), IdLengths::default());
-    assert_eq!(session.domains(), &["127.0.0.1".to_owned()]);
+    assert_eq!(session.domains(), ["127.0.0.1"]);
     assert_eq!(
         session.capabilities(),
         Some(kage_oast::Capabilities::default())

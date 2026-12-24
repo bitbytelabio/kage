@@ -503,3 +503,22 @@ fn tool_parameter_names_are_keys() {
     assert!(keeps("contains:api/us", &x) && !keeps("contains:nope", &x));
     assert_eq!(q("body_contains:tok").deep()[0].fields, Fields::ALL);
 }
+
+#[test]
+fn a_value_that_a_key_does_not_take_is_named() {
+    let note = |q: &str| Query::parse(q, TextOpts::default()).unwrap().note();
+    assert_eq!(
+        note("host:a.test tls:1.3 len:big").as_deref(),
+        Some(
+            "Searched as text: tls:1.3 (tls takes yes or no); len:big (len takes 1000, >1000, <=1000 or 10-20)."
+        )
+    );
+    for fine in [
+        "tls:yes status:4xx,500",
+        "https://a.test/x foo:bar",
+        "\"tls:1.3\"",
+        "",
+    ] {
+        assert_eq!(note(fine), None, "{fine}");
+    }
+}

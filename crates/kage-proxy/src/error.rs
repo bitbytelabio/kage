@@ -474,6 +474,10 @@ pub enum WireGuardError {
     KeyGen(getrandom::Error),
     #[error("WireGuard netstack: {0}")]
     Netstack(io::Error),
+    #[error("the WireGuard listener is not running")]
+    NotRunning,
+    #[error("WireGuard peer tag {tag:?} must be 1-64 characters of [A-Za-z0-9._-]")]
+    InvalidPeerTag { tag: String },
 }
 
 /// Transparent UDP inbound failure.

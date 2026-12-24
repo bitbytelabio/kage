@@ -11,7 +11,7 @@ use serde_json::json;
 use tokio::task::JoinSet;
 
 use crate::id::{self, IdLengths};
-use crate::{Config, Error, Session, Source, connect_parts, http_raw, status_error};
+use crate::{Config, Error, Session, Source, connect_parts, has_entries, http_raw, status_error};
 
 /// What the server offers, as reported by a server check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -71,7 +71,7 @@ pub async fn detect_lengths(cfg: &Config) -> Result<IdLengths, Error> {
     let mut hi = 63usize;
     if !reflects(&client, &endpoint, token.as_ref(), &domain, 63).await? {
         return Err(Error::Lengths(
-            "the server reflects nothing on /x.json (is it started with -default-http-response?): id lengths cannot be measured; pass --correlation-id-length and --correlation-id-nonce-length".into(),
+            "the server reflects nothing on /x.json (is it started with -default-http-response?): id lengths cannot be measured; set the correlation id and nonce length by hand".into(),
         ));
     }
     while lo < hi {
@@ -89,7 +89,6 @@ pub async fn detect_lengths(cfg: &Config) -> Result<IdLengths, Error> {
     let secret = uuid::Uuid::new_v4().to_string();
     let register_url = endpoint.url("/register");
     let deregister_url = endpoint.url("/deregister");
-    let poll_url = endpoint.url("/poll");
 
     let mut registered = Vec::new();
     let outcome = measure_split(
@@ -97,7 +96,6 @@ pub async fn detect_lengths(cfg: &Config) -> Result<IdLengths, Error> {
         &endpoint,
         token.as_ref(),
         &register_url,
-        &poll_url,
         &domain,
         total,
         &public_key,
@@ -151,7 +149,6 @@ async fn measure_split(
     endpoint: &crate::Endpoint,
     token: Option<&HeaderValue>,
     register_url: &url::Url,
-    poll_url: &url::Url,
     domain: &str,
     total: usize,
     public_key: &str,
@@ -174,7 +171,7 @@ async fn measure_split(
         request_probe(client, endpoint, token, &host).await?;
         if let Some(cid) = poll_prefixes(
             client,
-            poll_url,
+            endpoint,
             token,
             secret,
             registered,
@@ -234,7 +231,7 @@ async fn measure_split(
     request_probe(client, endpoint, token, &host).await?;
     let Some(cid) = poll_prefixes(
         client,
-        poll_url,
+        endpoint,
         token,
         secret,
         registered,
@@ -296,7 +293,7 @@ async fn request_probe(
 
 async fn poll_prefixes(
     client: &reqwest::Client,
-    poll_url: &url::Url,
+    endpoint: &crate::Endpoint,
     token: Option<&HeaderValue>,
     secret: &str,
     registered: &[String],
@@ -308,24 +305,10 @@ async fn poll_prefixes(
     let deadline = Instant::now() + wait;
     loop {
         for cid in registered {
-            let mut url = poll_url.clone();
-            url.query_pairs_mut()
-                .append_pair("id", cid)
-                .append_pair("secret", secret);
-            let req = client.get(url);
-            let (status, body) = http_raw(token, req).await?;
-            if status == StatusCode::UNAUTHORIZED {
-                return Err(Error::Unauthorized);
-            }
-            if !status.is_success() {
-                continue;
-            }
-            let has_data = serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v["data"].as_array().map(|a| !a.is_empty()))
-                .unwrap_or(false);
-            if has_data {
-                return Ok(Some(cid.clone()));
+            match has_entries(client, endpoint, token, cid, secret).await {
+                Ok(true) => return Ok(Some(cid.clone())),
+                Ok(false) | Err(Error::Status { .. }) => {}
+                Err(e) => return Err(e),
             }
         }
         if Instant::now() >= deadline {
@@ -420,7 +403,7 @@ async fn check_registered(
     lengths: IdLengths,
     detect_error: Option<String>,
 ) -> Result<ServerCheck, Error> {
-    let domains = session.domains().to_vec();
+    let domains = session.domains();
     let probes = domains
         .iter()
         .map(|domain| session.next_probe_on(domain))

@@ -36,7 +36,22 @@ refused only when it resolves to a non-public address that is not in scope.
 
 The public ProjectDiscovery pool (`oast.pro`, `oast.live`, `oast.site`, `oast.online`, `oast.fun`,
 `oast.me`) is opt-in via `oast.allow_public=true`. A configured `oast.server` (self-hosted) is used
-exclusively; there is no fallback to the public pool.
+exclusively; there is no fallback to the public pool. A known public server among `oast.domains`
+needs `oast.allow_public` too: the operator of a public domain sees the callbacks on it.
+
+Several payload domains of the same server live in `oast.domains` (the server's own host is always
+one). Id lengths are the server's `-cidl` and `-cidn`: set both `oast.id_length` and
+`oast.nonce_length`, or leave both 0 and kage measures a self-hosted server once before the first
+registration and keeps the result per server. When measuring fails (e.g. the server answers every
+request with a fixed file) kage uses the defaults and emits an event plus the `oast.check` result
+naming the two keys. A saved session whose lengths differ from the server's current lengths is not
+resumed.
+
+Hits are stored with their source: a payload hit goes to its probe by nonce, a wildcard hit to a
+short probe by name. Shared hits that name no probe (an LDAP log or an SMB capture from a stranger,
+FTP) are kept apart, the newest 1000, and shown only when asked for. They prove nothing alone:
+strangers scan these ports all day; only the source address, the time or the user name in a
+captured hash can link them. Wildcard entries of no probe are only counted.
 
 Audits: do not re-raise.
 

@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use super::keys::{StoredPeer, secret_from_b64};
 use super::{PeerStats, PeerStatsMap, WIREGUARD_MTU, WIREGUARD_TUNNEL_ADDR, WireGuardConfig, lock};
 use crate::error::WireGuardError;
+use crate::listener::dns::DNS_TAG;
 use crate::listener::netstack::{self, FlowOwner, StackHost};
 use crate::listener::socks5::{DEFAULT_SOCKS5_MAX_CONCURRENT, wait_stop};
 use crate::net::{DialFn, Udp4ResolverFn};
@@ -41,6 +42,8 @@ pub(super) struct PeerState {
     idx: u32,
     tunn: Mutex<Tunn>,
     endpoint: Mutex<Option<SocketAddr>>,
+    /// Exchange tag of flows that start from now on; the name unless overridden.
+    tag: Mutex<String>,
     /// Set when the peer is removed or the listener stops: its flows end, so a device that
     /// later gets this address never sees them.
     pub(super) stop: watch::Sender<bool>,
@@ -153,6 +156,7 @@ impl WireGuardServer {
                     let idx = self.next_index.fetch_add(1, Ordering::Relaxed) & INDEX_MASK;
                     Arc::new(PeerState {
                         name: p.name.clone(),
+                        tag: Mutex::new(p.name.clone()),
                         ip: p.address,
                         idx,
                         tunn: Mutex::new(Tunn::new(
@@ -177,6 +181,16 @@ impl WireGuardServer {
                 let _ = gone.stop.send(true);
             }
         }
+    }
+
+    /// Sets the exchange tag of the flows peer `name` starts from now on. False: no such peer.
+    pub(super) fn set_peer_tag(&self, name: &str, tag: &str) -> bool {
+        let table = self.peers();
+        let peer = table.by_key.values().find(|p| p.name == name);
+        if let Some(peer) = peer {
+            *lock(&peer.tag) = tag.to_owned();
+        }
+        peer.is_some()
     }
 
     pub(crate) fn peer_stats(&self) -> PeerStatsMap {
@@ -387,11 +401,17 @@ impl StackHost for WireGuardServer {
         self.cfg.dns_upstream
     }
 
+    fn dns_tag(&self, src: SocketAddrV4) -> String {
+        let table = self.peers();
+        let peer = table.by_ip.get(src.ip());
+        peer.map_or_else(|| DNS_TAG.to_owned(), |p| lock(&p.tag).clone())
+    }
+
     /// The peer owning the tunnel address; its flows end when it is removed.
     fn owner(&self, src: SocketAddrV4) -> Option<FlowOwner> {
         let peer = self.peers().by_ip.get(src.ip()).cloned()?;
         Some(FlowOwner {
-            tag: format!("wireguard:{}", peer.name),
+            tag: format!("wireguard:{}", lock(&peer.tag)),
             stop: peer.stop.subscribe(),
         })
     }

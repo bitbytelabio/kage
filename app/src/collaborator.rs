@@ -49,6 +49,9 @@ struct Hit {
     full_id: String,
     /// What the server answered (HTTP/SMTP/…); clipped in `oast.poll`, whole in `oast.get`.
     raw_response: String,
+    /// `session`, `shared` or `wildcard`.
+    #[serde(default)]
+    source: String,
 }
 
 /// An `oast.ls` probe.
@@ -71,6 +74,8 @@ fn is_collaborator_probe(p: &Probe) -> bool {
 #[derive(Deserialize)]
 struct Probes {
     items: Vec<Probe>,
+    #[serde(default)]
+    domains: Vec<String>,
 }
 
 const TIME: &str = "%H:%M:%S %-d %b %Y";
@@ -84,6 +89,8 @@ struct Hits {
 const PAGE: usize = 200;
 const KINDS: [&str; 6] = ["HTTP", "DNS", "SMTP", "LDAP", "SMB", "FTP"];
 const SIDES: [&str; 2] = ["Request", "Response"];
+const FORMS: [&str; 8] = ["Host", "HTTP", "HTTPS", "Mail", "LDAP", "FTP", "SMB", "Short"];
+const UNATTRIBUTED_NOTE: &str = "Unattributed interactions prove nothing alone: strangers scan these ports all day; only the source address, the time or the user name in a captured hash can link them.";
 
 /// The probe labels the Client choice offers, first-seen order, after "All".
 fn client_labels(probes: &[Probe]) -> Vec<String> {
@@ -105,26 +112,32 @@ fn remap_client(old: &[Probe], new: &[Probe], client: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// The filters a hit row passes.
+struct HitFilter<'a> {
+    kinds: &'a [bool; 6],
+    cleared: &'a HashSet<i64>,
+    probe: Option<&'a str>,
+    client: Option<&'a str>,
+    label: &'a str,
+    needle: &'a str,
+    show_unattributed: bool,
+}
+
 /// Whether `h` passes the protocol, cleared-set, probe, client, and search filters.
-fn hit_visible(
-    h: &Hit,
-    kinds: &[bool; 6],
-    cleared: &HashSet<i64>,
-    probe_filter: Option<&str>,
-    client: Option<&str>,
-    label: &str,
-    needle: &str,
-) -> bool {
+fn hit_visible(h: &Hit, f: &HitFilter<'_>) -> bool {
+    if h.source == "shared" && !f.show_unattributed {
+        return false;
+    }
     let kind = KINDS
         .iter()
         .position(|k| h.protocol.to_ascii_uppercase().starts_with(k));
-    kind.is_none_or(|k| kinds[k])
-        && !cleared.contains(&h.id)
-        && probe_filter.is_none_or(|p| h.probe == p)
-        && client.is_none_or(|c| label == c)
-        && (contains_ci(&h.raw, needle)
-            || contains_ci(&h.from, needle)
-            || contains_ci(&h.probe, needle))
+    kind.is_none_or(|k| f.kinds[k])
+        && !f.cleared.contains(&h.id)
+        && f.probe.is_none_or(|p| h.probe == p)
+        && f.client.is_none_or(|c| f.label == c)
+        && (contains_ci(&h.raw, f.needle)
+            || contains_ci(&h.from, f.needle)
+            || contains_ci(&h.probe, f.needle))
 }
 
 /// The domain to copy: whole, or only the subdomain label without the server location.
@@ -142,6 +155,17 @@ pub(super) struct CollaboratorView {
     table: Entity<TableState<Grid>>,
     /// `oast.ls`, newest first, and the payload list (row 0 = All payloads).
     probes: Vec<Probe>,
+    /// Payload domains of the session, and the chosen one.
+    domains: Vec<String>,
+    domain_ix: usize,
+    /// The form copied: index into [`FORMS`].
+    form_ix: usize,
+    /// Show shared hits that belong to no probe.
+    show_unattributed: bool,
+    /// Unattributed hits are loaded once the filter asks for them.
+    shared_loaded: bool,
+    shared_last_id: i64,
+    upload_task: Option<Task<()>>,
     probe_table: Entity<TableState<Grid>>,
     /// The probe the hits are filtered to.
     probe_filter: Option<String>,
@@ -245,6 +269,13 @@ impl CollaboratorView {
                 e
             }),
             probes: Vec::new(),
+            domains: Vec::new(),
+            domain_ix: 0,
+            form_ix: 0,
+            show_unattributed: false,
+            shared_loaded: false,
+            shared_last_id: 0,
+            upload_task: None,
             probe_table,
             probe_filter: None,
             label: field("desktop", window, cx),
@@ -276,6 +307,13 @@ impl CollaboratorView {
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hits.clear();
         self.probes.clear();
+        self.domains.clear();
+        self.domain_ix = 0;
+        self.form_ix = 0;
+        self.show_unattributed = false;
+        self.shared_loaded = false;
+        self.shared_last_id = 0;
+        self.upload_task = None;
         self.probe_filter = None;
         self.cleared.clear();
         self.client = 0;
@@ -370,6 +408,10 @@ impl CollaboratorView {
                 view.probes_task = None;
                 match result {
                     Ok(p) => {
+                        view.domains = p.domains;
+                        if view.domain_ix >= view.domains.len() {
+                            view.domain_ix = 0;
+                        }
                         let next: Vec<Probe> =
                             p.items.into_iter().filter(is_collaborator_probe).collect();
                         view.client = remap_client(&view.probes, &next, view.client);
@@ -488,6 +530,48 @@ impl CollaboratorView {
         ));
     }
 
+    /// Loads the unattributed shared hits (the filter asks for them).
+    fn load_shared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shared_loaded {
+            return;
+        }
+        if self.poll_task.is_some() {
+            return;
+        }
+        self.shared_loaded = true;
+        let after = self.shared_last_id;
+        self.poll_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "oast.poll",
+            json!({"cached": true, "shared": true, "after": after}),
+            |view: &mut Self, result: Result<Hits, String>, _, cx| {
+                view.poll_task = None;
+                match result {
+                    Ok(hits) => {
+                        let now = events::now();
+                        for mut hit in hits.items {
+                            view.shared_last_id = view.shared_last_id.max(hit.id);
+                            if hit.t == 0 {
+                                hit.t = now;
+                            }
+                            if hit.source.is_empty() {
+                                hit.source = "shared".to_owned();
+                            }
+                            view.hits.push(hit);
+                        }
+                        view.update_table(cx);
+                    }
+                    Err(e) => {
+                        view.shared_loaded = false;
+                        view.error = Some(e);
+                    }
+                }
+            },
+        ));
+    }
+
     fn poll_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         self.task = Some(shared::request(
@@ -499,9 +583,72 @@ impl CollaboratorView {
             |view: &mut Self, result: Result<Value, String>, window, cx| {
                 view.task = None;
                 match result {
-                    Ok(_) => view.load(window, cx),
+                    Ok(_) => {
+                        view.load(window, cx);
+                        if view.show_unattributed {
+                            view.shared_loaded = false;
+                            view.load_shared(window, cx);
+                        }
+                    }
                     Err(e) => view.error = Some(e),
                 }
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Picks a file for `oast.upload` and copies its URL on success.
+    fn pick_host_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.upload_task.is_some() {
+            return;
+        }
+        self.error = None;
+        self.upload_task = Some(shared::pick_path(
+            window,
+            cx,
+            "Host",
+            |view: &mut Self, path: Option<std::path::PathBuf>, window, cx| {
+                view.upload_task = None;
+                if let Some(path) = path {
+                    view.upload_path(path, window, cx);
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    fn upload_path(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = match self.label.read(cx).value().trim() {
+            "" => "desktop".to_owned(),
+            l => l.to_owned(),
+        };
+        let mut args = json!({"file": path.display().to_string(), "label": label});
+        if let Some(domain) = self.domains.get(self.domain_ix) {
+            args["domain"] = json!(domain);
+        }
+        self.upload_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "oast.upload",
+            args,
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.upload_task = None;
+                match result {
+                    Ok(v) => {
+                        let url = v["url"].as_str().unwrap_or_default().to_owned();
+                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                        cx.emit(ToolEvent::Info(format!("Copied hosted file URL {url}")));
+                        view.load_probes(window, cx);
+                    }
+                    Err(e) => view.error = Some(e),
+                }
+                cx.notify();
             },
         ));
         cx.notify();
@@ -517,6 +664,9 @@ impl CollaboratorView {
             }
         };
         let with_location = self.with_location;
+        let form = FORMS[self.form_ix];
+        let short = form == "Short";
+        let domain = self.domains.get(self.domain_ix).cloned();
         let label = match self.label.read(cx).value().trim() {
             "" => "desktop".to_owned(),
             l => l.to_owned(),
@@ -526,30 +676,53 @@ impl CollaboratorView {
             window,
             cx,
             move |mut api| async move {
-                let mut domains = Vec::with_capacity(n);
+                let mut payloads = Vec::with_capacity(n);
                 for _ in 0..n {
+                    let mut args = json!({"label": label});
+                    if let Some(d) = &domain {
+                        args["domain"] = json!(d);
+                    }
+                    if short {
+                        args["short"] = json!(true);
+                    }
                     let probe: Value =
-                        super::live::call(&mut api, false, "oast.new", json!({"label": label}))
-                            .await?;
-                    domains.push(probe["domain"].as_str().unwrap_or_default().to_owned());
+                        super::live::call(&mut api, false, "oast.new", args).await?;
+                    let host = probe["domain"].as_str().unwrap_or_default();
+                    let text = if short {
+                        if with_location {
+                            host.to_owned()
+                        } else {
+                            probe["nonce"].as_str().unwrap_or_default().to_owned()
+                        }
+                    } else if form == "Host" {
+                        payload_text(host, with_location).to_owned()
+                    } else {
+                        let key = match form {
+                            "HTTP" => "http",
+                            "HTTPS" => "https",
+                            "Mail" => "mail",
+                            "LDAP" => "ldap",
+                            "FTP" => "ftp",
+                            "SMB" => "smb",
+                            _ => "http",
+                        };
+                        probe["payloads"][key].as_str().unwrap_or_default().to_owned()
+                    };
+                    payloads.push(text);
                 }
-                Ok(domains)
+                Ok(payloads)
             },
             move |view: &mut Self, result: Result<Vec<String>, String>, window, cx| {
                 view.task = None;
                 view.load_probes(window, cx);
                 match result {
-                    Ok(domains) => {
-                        let text = domains
-                            .iter()
-                            .map(|d| payload_text(d, with_location))
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                    Ok(payloads) => {
+                        let text = payloads.join("\n");
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                         cx.emit(ToolEvent::Info(format!(
                             "Copied {} Collaborator payload{} to the clipboard",
-                            domains.len(),
-                            if domains.len() == 1 { "" } else { "s" }
+                            payloads.len(),
+                            if payloads.len() == 1 { "" } else { "s" }
                         )));
                     }
                     Err(e) => view.error = Some(e),
@@ -573,12 +746,15 @@ impl CollaboratorView {
                 let label = self.label_of(&h.probe);
                 hit_visible(
                     h,
-                    &self.kinds,
-                    &self.cleared,
-                    self.probe_filter.as_deref(),
-                    client.as_deref(),
-                    &label,
-                    &needle,
+                    &HitFilter {
+                        kinds: &self.kinds,
+                        cleared: &self.cleared,
+                        probe: self.probe_filter.as_deref(),
+                        client: client.as_deref(),
+                        label: &label,
+                        needle: &needle,
+                        show_unattributed: self.show_unattributed,
+                    },
                 )
             })
             .map(|(i, _)| i)
@@ -670,6 +846,7 @@ impl Render for CollaboratorView {
             .map(|h| {
                 vec![
                     ("Type", h.protocol.to_ascii_uppercase()),
+                    ("Source", h.source.clone()),
                     ("Query type", h.q_type.clone().unwrap_or_default()),
                     ("Full id", h.full_id.clone()),
                     ("From", h.from.clone()),
@@ -807,11 +984,43 @@ impl Render for CollaboratorView {
                         cx,
                     )))
                     .child(div().w(px(120.)).child(widgets::input(&self.label, "Payload label", cx)))
+                    .when(!self.domains.is_empty(), |el| {
+                        el.child(widgets::label("Domain", cx)).child(
+                            widgets::choice_list(
+                                "oast-domain",
+                                self.domains.iter().cloned().map(SharedString::from).collect(),
+                                self.domain_ix.min(self.domains.len().saturating_sub(1)),
+                                cx,
+                                |view: &mut Self, i, _, cx| {
+                                    view.domain_ix = i;
+                                    cx.notify();
+                                },
+                            ),
+                        )
+                    })
+                    .child(widgets::label("Form", cx))
+                    .child(widgets::choice(
+                        "oast-form",
+                        &FORMS,
+                        self.form_ix,
+                        cx,
+                        |view: &mut Self, i, _, cx| {
+                            view.form_ix = i;
+                            cx.notify();
+                        },
+                    ))
                     .child(
                         widgets::button("oast-copy", "Copy to clipboard", cx)
                             .primary()
                             .disabled(busy)
                             .on_click(cx.listener(|view, _, window, cx| view.copy(window, cx))),
+                    )
+                    .child(
+                        widgets::button("oast-upload", "Host file…", cx)
+                            .disabled(self.upload_task.is_some())
+                            .loading(self.upload_task.is_some())
+                            .tooltip("Host a file for the target to fetch and copy its URL")
+                            .on_click(cx.listener(|view, _, window, cx| view.pick_host_file(window, cx))),
                     )
                     .child(
                         Checkbox::new("oast-location")
@@ -873,6 +1082,18 @@ impl Render for CollaboratorView {
                         |view: &mut Self, i, window, cx| view.set_client(i, window, cx),
                     ))
                     .children(pills)
+                    .child(
+                        Checkbox::new("oast-unattributed")
+                            .label("Unattributed")
+                            .checked(self.show_unattributed)
+                            .on_click(cx.listener(|view, on: &bool, window, cx| {
+                                view.show_unattributed = *on;
+                                if *on {
+                                    view.load_shared(window, cx);
+                                }
+                                view.update_table(cx);
+                            })),
+                    )
                     .child(div().flex_1().min_w_0().child(
                         widgets::input(&self.search, "Search interactions", cx).cleanable(true),
                     ))
@@ -881,6 +1102,15 @@ impl Render for CollaboratorView {
                         cx,
                     )),
             )
+            .when(self.show_unattributed, |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_color(t.muted_foreground)
+                        .child(UNATTRIBUTED_NOTE),
+                )
+            })
             .when_some(self.error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
             })
@@ -949,9 +1179,18 @@ mod tests {
         // Suppose user filtered to DNS only (kinds[1] = true) and clicked Clear: only ids 2 and 5 are cleared.
         let cleared: HashSet<i64> = [2, 5].into_iter().collect();
         let all_kinds = [true; 6];
+        let filter = super::HitFilter {
+            kinds: &all_kinds,
+            cleared: &cleared,
+            probe: None,
+            client: None,
+            label: "alpha",
+            needle: "",
+            show_unattributed: false,
+        };
         let remaining: Vec<i64> = hits
             .iter()
-            .filter(|h| hit_visible(h, &all_kinds, &cleared, None, None, "alpha", ""))
+            .filter(|h| hit_visible(h, &filter))
             .map(|h| h.id)
             .collect();
         assert_eq!(remaining, [1, 3]);

@@ -22,6 +22,8 @@ use crate::store::Traffic;
 
 /// How long the upstream resolver gets per query.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Exchange tag of the DNS listener's queries.
+pub(crate) const DNS_TAG: &str = "dns";
 /// Largest DNS message handled.
 const MAX_MESSAGE: usize = 65_535;
 /// UDP queries forwarded at once; more are dropped (the client retries).
@@ -599,7 +601,8 @@ impl Traffic {
                     }
                     // The permit is held until the record is written.
                     let _ = tokio::task::spawn_blocking(move || {
-                        tr.record_dns(client, &query, reply.as_deref(), "udp", note);
+                        let tag = DNS_TAG.to_owned();
+                        tr.record_dns(client, &query, reply.as_deref(), "udp", note, tag);
                         drop(permit);
                     })
                     .await;
@@ -686,6 +689,7 @@ impl Traffic {
         reply: Option<&[u8]>,
         transport: &str,
         note: Option<&'static str>,
+        tag: String,
     ) {
         let Some(q) = summarize(query) else {
             debug!(%client, "[traffic] unparsable DNS query");
@@ -721,7 +725,7 @@ impl Traffic {
                 .collect(),
             response_body: body.into_bytes(),
             origin: crate::origin::DNS.to_owned(),
-            tag: "dns".to_owned(),
+            tag,
             ..RawExchange::default()
         });
         if let Err(err) = res {
@@ -770,7 +774,11 @@ async fn read_framed<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Option<Vec<u
 }
 
 async fn serve_tcp(tr: Arc<Traffic>, client: TcpStream, addr: SocketAddr, upstream: SocketAddr) {
-    relay_tcp_dns(tr, client, addr, upstream).await;
+    let from = DnsClient {
+        addr,
+        tag: Arc::new(|| DNS_TAG.to_owned()),
+    };
+    relay_tcp_dns(tr, client, from, upstream).await;
 }
 
 /// Answers a client's DNS-over-TCP queries through `upstream` (a new upstream connection per
@@ -779,7 +787,7 @@ async fn serve_tcp(tr: Arc<Traffic>, client: TcpStream, addr: SocketAddr, upstre
 pub(crate) async fn relay_tcp_dns<S>(
     tr: Arc<Traffic>,
     mut client: S,
-    addr: SocketAddr,
+    from: DnsClient,
     upstream: SocketAddr,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -789,6 +797,7 @@ pub(crate) async fn relay_tcp_dns<S>(
     while let Ok(Some(query)) =
         tokio::time::timeout(Duration::from_secs(30), read_framed(&mut client)).await
     {
+        let tag = (from.tag)();
         let forward = async {
             let mut up = tokio::time::timeout(
                 UPSTREAM_TIMEOUT,
@@ -830,7 +839,7 @@ pub(crate) async fn relay_tcp_dns<S>(
         let done = reply.is_none();
         let tr2 = Arc::clone(&tr);
         let _ = tokio::task::spawn_blocking(move || {
-            tr2.record_dns(addr, &query, reply.as_deref(), "tcp", note);
+            tr2.record_dns(from.addr, &query, reply.as_deref(), "tcp", note, tag);
         })
         .await;
         if done {
@@ -863,6 +872,13 @@ fn dns_uri_host(name: &str) -> String {
 /// macOS `--tun`).
 pub(crate) type BindUdpFn = Arc<dyn Fn(&UdpSocket) -> io::Result<()> + Send + Sync>;
 
+/// Who sends the queries of a flow.
+pub(crate) struct DnsClient {
+    pub(crate) addr: SocketAddr,
+    /// Exchange tag of the next query, asked for each one: it may change during a flow.
+    pub(crate) tag: Arc<dyn Fn() -> String + Send + Sync>,
+}
+
 /// Answers a netstack client's DNS-over-UDP queries through `upstream` (applying local
 /// overrides, ECH stripping, and recording each query identically to [`relay_tcp_dns`] and
 /// [`Traffic::start_dns`]), until `rx` closes or no activity occurs for `idle`.
@@ -870,7 +886,7 @@ pub(crate) async fn relay_udp_dns(
     tr: Arc<Traffic>,
     mut rx: mpsc::Receiver<Bytes>,
     reply: Arc<dyn Fn(Bytes) + Send + Sync>,
-    addr: SocketAddr,
+    from: DnsClient,
     upstream: SocketAddr,
     idle: Duration,
     bind_upstream: BindUdpFn,
@@ -890,6 +906,7 @@ pub(crate) async fn relay_udp_dns(
                     let tr = Arc::clone(&tr);
                     let reply = Arc::clone(&reply);
                     let bind = Arc::clone(&bind_upstream);
+                    let (addr, tag) = (from.addr, (from.tag)());
                     inflight.spawn(async move {
                         let (ans, note) = answer(
                             &tr,
@@ -901,7 +918,7 @@ pub(crate) async fn relay_udp_dns(
                             reply(Bytes::copy_from_slice(r));
                         }
                         let _ = tokio::task::spawn_blocking(move || {
-                            tr.record_dns(addr, &query, ans.as_deref(), "udp", note);
+                            tr.record_dns(addr, &query, ans.as_deref(), "udp", note, tag);
                         })
                         .await;
                     });
@@ -917,6 +934,13 @@ pub(crate) async fn relay_udp_dns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dns_client(addr: &str) -> DnsClient {
+        DnsClient {
+            addr: addr.parse().expect("addr"),
+            tag: Arc::new(|| DNS_TAG.to_owned()),
+        }
+    }
 
     /// A query for `example.com A` (id 0xbeef) and a reply with a CNAME and an A record using
     /// name compression.
@@ -1321,12 +1345,7 @@ mod tests {
         // The client never reads the reply: the relay gives up instead of hanging.
         tokio::time::timeout(
             UPSTREAM_TIMEOUT + Duration::from_secs(5),
-            relay_tcp_dns(
-                Arc::clone(&tr),
-                server,
-                "127.0.0.1:1".parse().expect("addr"),
-                up_addr,
-            ),
+            relay_tcp_dns(Arc::clone(&tr), server, dns_client("127.0.0.1:1"), up_addr),
         )
         .await
         .expect("relay ended");
@@ -1353,15 +1372,15 @@ mod tests {
         let client: SocketAddr = "10.66.0.2:53000".parse().unwrap();
 
         let dnssd = query("My Printer._ipp._tcp.local", 12);
-        tr.record_dns(client, &dnssd, None, "udp", None);
+        tr.record_dns(client, &dnssd, None, "udp", None, DNS_TAG.to_owned());
 
         let delims = query("a@b/c:80?x#y.test", 1);
-        tr.record_dns(client, &delims, None, "udp", None);
+        tr.record_dns(client, &delims, None, "udp", None, DNS_TAG.to_owned());
 
         // Raw non-UTF8 label bytes (0xff 0xfe).
         let mut bin_q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         bin_q.extend_from_slice(&[2, 0xff, 0xfe, 4, b't', b'e', b's', b't', 0, 0, 1, 0, 1]);
-        tr.record_dns(client, &bin_q, None, "udp", None);
+        tr.record_dns(client, &bin_q, None, "udp", None, DNS_TAG.to_owned());
 
         let page = tr
             .list(&crate::PageQuery::default(), None, 20)
@@ -1425,7 +1444,7 @@ mod tests {
             Arc::clone(&tr),
             rx,
             reply,
-            "10.66.0.2:40000".parse().unwrap(),
+            dns_client("10.66.0.2:40000"),
             "127.0.0.1:1".parse().unwrap(),
             Duration::from_secs(2),
             bind,

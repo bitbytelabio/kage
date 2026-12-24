@@ -71,8 +71,11 @@ Modeled directly on Burp 2026 (`21-settings.png`) with an Islands Dark container
 - **`Resource Pools`**: Master table of all `[pools.*]` (`default` + custom pools) with `Add / Edit / Remove` (`max_concurrent`, `delay_ms`, `jitter_ms`, `backoff`, `backoff_on [429, 503]`, `max_backoff_secs`).
 - **`Collaborator (OAST)` (DR-2 Explicit UX)**:
   - Self-hosted Interactsh Server URL (`oast.server`) + Auth Token status (`secret: oast.token`, one-click `Set in Vault`).
+  - Payload domains (`oast.domains`, one per line: more domains of the same server) and the id lengths (`oast.id_length` = `-cidl`, `oast.nonce_length` = `-cidn`; both set, or both 0 to measure a self-hosted server once and keep the result per server). A known public domain among them needs the opt-in below.
+  - **`Check server`** button: runs `oast.check` end to end and shows the lengths, capabilities, per-domain HTTP/DNS results, listeners and one plain sentence per problem (undelegated domain, unreachable listener, wrong configured length, missing server feature).
   - Explicit opt-in switch: **`Allow public Interactsh pool (oast.pro … oast.me)`** (`oast.allow_public`, default OFF) with clear note: *"When a self-hosted server is configured, Kage never falls back to the public pool."*
   - Poll interval (`oast.poll_secs`, default `5s`).
+  - Mailboxes: `mail.new --domain` picks the payload domain of an OAST mailbox (a self-hosted server takes mail on 25, 465 and 587).
 - **`Vault & Confinement` (DR-3 Explicit UX)**:
   - Vault status (`Unlocked` / `Sealed`), Seal/Unseal actions, Session Reveal Policy (`Ask / Audited per-call` | `Never allow reveals [vault.reveal=never]`).
   - Read-only **Host File Confinement Box (DR-3)** displaying the resolved project root path where all file inputs/exports are confined and noting that internal `kage-data/_*`, `kage.toml`, `scope.toml`, `links.toml`, and user CA files are always off-limits.

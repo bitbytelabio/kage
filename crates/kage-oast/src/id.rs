@@ -84,7 +84,11 @@ fn random_label(alphabet: &[u8], len: usize) -> Result<String, Error> {
 
 /// Lower-case xid alphabet check (what a stored correlation id must be).
 pub(crate) fn is_xid(s: &str) -> bool {
-    s.bytes().all(|b| XID_ALPHABET.contains(&b))
+    s.bytes().all(is_xid_byte)
+}
+
+pub(crate) fn is_xid_byte(b: u8) -> bool {
+    XID_ALPHABET.contains(&b)
 }
 
 /// Server alphabet checks accept either case (`isCorrelationID` in `util.go`).
@@ -101,24 +105,17 @@ pub(crate) fn is_nonce_ci(s: &str) -> bool {
 /// Whether `s` is an id of `lengths` (server alphabets, either case).
 pub(crate) fn is_id_ci(s: &str, lengths: IdLengths) -> bool {
     s.len() == lengths.total()
-        && is_xid_ci(&s[..lengths.correlation])
-        && is_nonce_ci(&s[lengths.correlation..])
+        && s.split_at_checked(lengths.correlation)
+            .is_some_and(|(cid, nonce)| is_xid_ci(cid) && is_nonce_ci(nonce))
 }
 
-/// Finds the first window of `lengths` in `text` that looks like an id, lower case.
+/// The first window of `lengths` in `text` that looks like an id, lower case. Strangers choose
+/// the text: a window that ends inside a character of several bytes is none.
 pub(crate) fn find_id(text: &str, lengths: IdLengths) -> Option<String> {
-    let bytes = text.as_bytes();
-    let total = lengths.total();
-    if bytes.len() < total {
-        return None;
-    }
-    for i in 0..=bytes.len() - total {
-        let window = &text[i..i + total];
-        if is_id_ci(window, lengths) {
-            return Some(window.to_ascii_lowercase());
-        }
-    }
-    None
+    (0..text.len()).find_map(|i| {
+        let window = text.get(i..i + lengths.total())?;
+        is_id_ci(window, lengths).then(|| window.to_ascii_lowercase())
+    })
 }
 
 #[cfg(test)]

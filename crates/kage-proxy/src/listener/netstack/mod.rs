@@ -209,6 +209,10 @@ pub(crate) trait StackHost: Send + Sync + 'static {
     /// TCP :80 serves the CA page.
     fn service_addr(&self) -> Option<Ipv4Addr>;
     fn dns_upstream(&self) -> Option<SocketAddr>;
+    /// Exchange tag of a DNS query from `src` that starts now.
+    fn dns_tag(&self, _src: SocketAddrV4) -> String {
+        crate::listener::dns::DNS_TAG.to_owned()
+    }
     /// Serve QUIC flows through the MITM proxy (default: `mitm()`).
     fn quic_mitm(&self) -> bool {
         self.mitm()

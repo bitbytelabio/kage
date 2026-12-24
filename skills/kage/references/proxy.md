@@ -26,7 +26,7 @@ WireGuard, TUN and transparent mode as root are start flags of kaged, so the run
 kage daemon stop
 kage proxy --wireguard 0.0.0.0:51820 --wireguard-endpoint <LAN-IP>   # foreground: run as a background service, ready at ^KAGED-READY
 ```
-It prints a client config to import on the device. `--tun NAME` and `--transparent ADDR` print the routes or pf rules still to add.
+It prints a client config to import on the device. The device's rows, DNS lookups too, carry its peer name as source tag. `--tun NAME` and `--transparent ADDR` print the routes or pf rules still to add.
 A listener on a non-loopback address is open to that network: ask the user first (`listen add` needs `--public`).
 
 ## 2. CA trust

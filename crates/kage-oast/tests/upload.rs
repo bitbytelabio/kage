@@ -96,6 +96,35 @@ async fn hosted_file_urls_and_fetch_are_attributed_to_the_probe() {
 }
 
 #[tokio::test]
+async fn a_file_of_one_probe_never_replaces_that_of_another() {
+    let server = MockServer::start_with(upload_mock())
+        .await
+        .expect("start mock");
+    let session = Session::register(&cfg(&server)).await.expect("register");
+    let http = reqwest::Client::builder().no_proxy().build().expect("http");
+    let mut hosted = Vec::new();
+    for data in ["first", "second"] {
+        let probe = session.next_probe().expect("probe");
+        let file = UploadFile {
+            name: "evil.dtd",
+            data: data.as_bytes(),
+        };
+        let file = session.host_file(&probe, &file).await.expect("host");
+        assert_eq!(file.http_path, format!("/f/{}-evil.dtd", probe.nonce));
+        hosted.push((probe, file, data));
+    }
+    for (probe, file, data) in hosted {
+        let got = http
+            .get(format!("{}{}", server.url(), file.http_path))
+            .header("Host", &probe.domain)
+            .send()
+            .await
+            .expect("fetch");
+        assert_eq!(got.text().await.expect("body"), data);
+    }
+}
+
+#[tokio::test]
 async fn client_refuses_limits_named_by_capabilities_before_any_request() {
     let server = MockServer::start_with(upload_mock())
         .await

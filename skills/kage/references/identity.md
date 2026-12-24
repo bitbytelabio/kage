@@ -9,7 +9,7 @@ Contents: 1. Commands · 2. Secrets in requests · 3. Recipes
 | personas | `kage persona set bob --headers 'Cookie: sid=…'`, `kage persona login alice --from LOGIN_ID --body @tpl`; multi-step: `kage call persona.set '{"key":"a","steps":[{"from":GET_ID,"capture":[{"name":"csrf","from":{"kind":"body_regex","pattern":"csrf\" value=\"([^\"]+)"}}]},{"from":POST_ID,"body":"csrf={{var:csrf}}&u=a"}],"logged_out":{"body":"Sign in"}}'` (sends as `a` re-login once when a response matches) |
 | secrets | `kage secret set LABEL VALUE`; `{{secret:LABEL}}` and `{{acct:alice.password}}` in sends; `kage vault audit` |
 | browser | `kage browser new alice --account alice`, `open alice URL`, `eval alice JS`, `shot alice`, `cookies alice`, `set cookies alice '[…]'`, `cdp alice Method '{…}'` |
-| mail | `kage mail new [--provider fumi\|oast] [--address ALIAS] [--account A]` (fumi registers the address; an alias off fumi's domains receives forwarded bug-bounty mail), `kage mail wait BOX --subject RE --timeout 50`, `kage mail read MSG`, `kage mail rm BOX` |
+| mail | `kage mail new [--provider fumi\|oast] [--address ALIAS] [--domain D] [--account A]` (fumi registers the address; an alias off fumi's domains receives forwarded bug-bounty mail; oast takes `--domain` among the server's payload domains and a self-hosted Interactsh server takes mail on 25, 465 and 587, so its mailboxes work for sign-ups), `kage mail wait BOX --subject RE --timeout 50`, `kage mail read MSG`, `kage mail rm BOX` |
 | passkeys | `kage passkey new alice --rp t.com`, `passkey sign alice --rp t.com --origin https://t.com --challenge B64` |
 | captcha | `kage captcha detect ID` (or `--profile P`), `kage captcha solve --type turnstile --sitekey K --url U` (or `--profile P --inject`), `kage captcha usage` |
 

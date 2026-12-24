@@ -2,8 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use jiff::{SignedDuration, Timestamp};
+
 use crate::id::{self, is_nonce_ci};
-use crate::{Error, Interaction, PollBatch, PollResponse, Session, Source};
+use crate::{Error, Interaction, PollBatch, Session, Source};
+
+/// Shared entries this much older than the registration still count: a proxy in front of the
+/// server may answer with its own clock.
+const CLOCK_SLACK: SignedDuration = SignedDuration::from_mins(1);
 
 pub(crate) struct PollInner {
     pub batch: PollBatch,
@@ -18,30 +24,37 @@ impl Session {
     }
 
     pub(crate) async fn poll_inner(&self) -> Result<PollInner, Error> {
-        let mut url = self.endpoint().url("/poll");
-        url.query_pairs_mut()
-            .append_pair("id", self.correlation_id())
-            .append_pair("secret", self.secret_key());
-        let body = self.send(self.client().get(url)).await?;
-        let resp: PollResponse = if body.iter().all(u8::is_ascii_whitespace) {
-            PollResponse::default()
-        } else {
-            serde_json::from_slice(&body).map_err(|e| Error::Decode(format!("poll body: {e}")))?
+        let resp = self.fetch().await?;
+        let mut batch = PollBatch {
+            skipped: resp.skipped,
+            ..PollBatch::default()
         };
-        let mut batch = PollBatch::default();
         let lengths = self.lengths();
         let cid = self.correlation_id().to_ascii_lowercase();
+        let registered_at = self.registered_at();
+        let older_than = |it: &Interaction, limit: Option<Timestamp>| match (limit, it.timestamp) {
+            (Some(limit), Some(at)) => at < limit,
+            _ => false,
+        };
+        // What names this session is no backlog, however old: it came before a server restart
+        // made this client register again.
+        let own_nonce = |it: &Interaction| {
+            find_nonce(it, &cid, lengths.nonce)
+                .or_else(|| find_nonce_in_hex_fields(&it.raw_request, &cid, lengths.nonce))
+        };
+        let domains = self.domains();
+        let backlog_end = registered_at.map(|at| at - CLOCK_SLACK);
+        let is_backlog = |it: &Interaction| older_than(it, backlog_end) && own_nonce(it).is_none();
 
         // Rule 1: data entries belong to this session; the nonce follows the correlation id.
         let mut interactions = Vec::new();
-        let data = resp.data.unwrap_or_default();
-        if !data.is_empty() {
+        if !resp.data.is_empty() {
             let key_b64 = resp
                 .aes_key
                 .as_deref()
                 .ok_or_else(|| Error::Decode("poll body missing aes_key".into()))?;
             let aes_key = crate::crypto::decrypt_aes_key(self.key(), key_b64)?;
-            for entry in &data {
+            for entry in &resp.data {
                 match decrypt_interaction(&aes_key, entry) {
                     Ok(mut it) => {
                         it.source = Source::Session;
@@ -53,10 +66,10 @@ impl Session {
             }
         }
 
-        // Rule 2: extra entries of one connection become one shared interaction.
-        let extra_raw = resp.extra.unwrap_or_default();
+        // Rule 2: extra entries of one connection become one shared interaction. Rule 5: what a
+        // shared LDAP connection repeats of the data hits adds nothing.
         let mut extra_entries = Vec::new();
-        for plain in extra_raw {
+        for plain in resp.extra {
             match parse_interaction(plain.as_bytes()) {
                 Ok(it) => extra_entries.push(it),
                 Err(_) => batch.skipped += 1,
@@ -67,23 +80,20 @@ impl Session {
             .filter(|it| it.protocol.eq_ignore_ascii_case("ldap"))
             .map(|it| it.raw_request.clone())
             .collect();
-        for mut shared in group_extra(extra_entries) {
-            shared.source = Source::Shared;
-            // Rule 5: a shared LDAP search that duplicates a data hit adds nothing.
-            if shared.protocol.eq_ignore_ascii_case("ldap")
-                && data_requests.contains(&shared.raw_request)
-            {
+        for mut shared in group_extra(extra_entries, &data_requests) {
+            if is_backlog(&shared) {
+                batch.backlog += 1;
                 continue;
             }
+            shared.source = Source::Shared;
             interactions.push(shared);
         }
 
         // Rule 3: tlddata entries are wildcard hits, except payload hits already seen or
-        // belonging to another client.
-        let tld_raw = resp.tld_data.unwrap_or_default();
-        let wildcard_seen = !tld_raw.is_empty();
-        let mut wildcard_entries = Vec::new();
-        for plain in tld_raw {
+        // belonging to another client. A hit from after a server restart and before this client
+        // registered again is only here.
+        let wildcard_seen = !resp.tld_data.is_empty();
+        for plain in resp.tld_data {
             let mut it = match parse_interaction(plain.as_bytes()) {
                 Ok(it) => it,
                 Err(_) => {
@@ -91,27 +101,33 @@ impl Session {
                     continue;
                 }
             };
+            if is_backlog(&it) {
+                batch.backlog += 1;
+                continue;
+            }
             it.source = Source::Wildcard;
             it.nonce = None;
-            if let Some(found) = id::find_id(&it.full_id, lengths) {
-                if found.starts_with(&cid) {
-                    continue;
-                }
+            let is_own = find_nonce_in_text(&it.full_id, &cid, lengths.nonce).is_some();
+            if is_own && !older_than(&it, registered_at) {
+                continue;
+            }
+            // Payloads have their id left of the domain: an id-shaped label further left is data
+            // that somebody sends out. Below an unknown domain any label may be the id.
+            let label = payload_label(&it.full_id, &domains);
+            let payload = label.as_deref().unwrap_or(&it.full_id);
+            if !is_own && id::find_id(payload, lengths).is_some() {
                 batch.foreign += 1;
                 continue;
             }
-            wildcard_entries.push(it);
+            interactions.push(it);
         }
-        interactions.append(&mut wildcard_entries);
 
         // Rule 4: find the probe nonce in the text, in a hex field, or from a sibling entry
         // of the same connection.
         for it in &mut interactions {
-            if it.nonce.is_some() {
-                continue;
+            if it.nonce.is_none() {
+                it.nonce = own_nonce(it);
             }
-            it.nonce = find_nonce(it, &cid, lengths.nonce)
-                .or_else(|| find_nonce_in_hex_fields(&it.raw_request, &cid, lengths.nonce));
         }
         let by_address: HashMap<String, String> = interactions
             .iter()
@@ -147,10 +163,8 @@ type ConnectionKey = (String, String);
 type ExtraGroup = (Option<ConnectionKey>, Vec<Interaction>);
 
 /// Groups entries of one connection (same protocol and remote address with a port), in order.
-fn group_extra(entries: Vec<Interaction>) -> Vec<Interaction> {
-    if entries.is_empty() {
-        return entries;
-    }
+/// An LDAP connection that only repeats a search of `data_requests` is dropped.
+fn group_extra(entries: Vec<Interaction>, data_requests: &HashSet<String>) -> Vec<Interaction> {
     let mut order: Vec<ExtraGroup> = Vec::new();
     let mut index: HashMap<ConnectionKey, usize> = HashMap::new();
     for entry in entries {
@@ -170,35 +184,39 @@ fn group_extra(entries: Vec<Interaction>) -> Vec<Interaction> {
     }
     order
         .into_iter()
-        .map(|(_, mut group)| {
-            if group.len() == 1 {
-                return group.remove(0);
-            }
-            let selected = if group[0].protocol.eq_ignore_ascii_case("ldap") {
-                let typed: Vec<usize> = group
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, it)| it.raw_request.lines().any(|line| line.starts_with("Type=")))
-                    .map(|(i, _)| i)
-                    .collect();
-                if typed.is_empty() {
-                    (0..group.len()).collect()
-                } else {
-                    typed
+        .filter_map(|(_, mut group)| {
+            if group[0].protocol.eq_ignore_ascii_case("ldap") {
+                if group.iter().any(is_ldap_request) {
+                    group.retain(is_ldap_request);
                 }
-            } else {
-                (0..group.len()).collect()
-            };
-            let mut merged = group[selected[0]].clone();
-            merged.timestamp = group[selected[0]].timestamp;
-            merged.raw_request = selected
-                .iter()
-                .map(|&i| group[i].raw_request.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            merged
+                if group
+                    .iter()
+                    .any(|it| data_requests.contains(&it.raw_request))
+                {
+                    group.retain(|it| {
+                        !data_requests.contains(&it.raw_request)
+                            && !only_carries_a_search(&it.raw_request)
+                    });
+                }
+            }
+            let texts: Vec<&str> = group.iter().map(|it| it.raw_request.as_str()).collect();
+            let raw_request = texts.join("\n");
+            let mut merged = group.into_iter().next()?;
+            merged.raw_request = raw_request;
+            Some(merged)
         })
         .collect()
+}
+
+/// The server logs an LDAP request as `Type=…` lines, next to lines about the connection itself.
+fn is_ldap_request(it: &Interaction) -> bool {
+    it.raw_request.lines().any(|line| line.starts_with("Type="))
+}
+
+/// The anonymous bind before and the unbind after a search: every LDAP client sends them.
+fn only_carries_a_search(raw_request: &str) -> bool {
+    let has = |wanted: &str| raw_request.lines().any(|line| line.trim_end() == wanted);
+    has("Type=UnbindRequest") || (has("Type=Bind") && has("User=") && has("Pass="))
 }
 
 fn find_nonce(it: &Interaction, cid: &str, nonce_len: usize) -> Option<String> {
@@ -233,24 +251,23 @@ fn find_nonce_in_text(text: &str, cid: &str, nonce_len: usize) -> Option<String>
 }
 
 fn find_nonce_in_hex_fields(raw: &str, cid: &str, nonce_len: usize) -> Option<String> {
-    for field in raw.split(':') {
+    hex_texts(raw).find_map(|text| find_nonce_in_text(&text, cid, nonce_len))
+}
+
+/// The hex fields of an NTLM capture as text; their UTF-16 loses its zero bytes.
+fn hex_texts(raw: &str) -> impl Iterator<Item = String> {
+    raw.split(':').filter_map(|field| {
         let field = field.trim();
         if field.len() < 2
             || !field.len().is_multiple_of(2)
             || !field.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            continue;
+            return None;
         }
-        let Some(decoded) = decode_hex(field) else {
-            continue;
-        };
-        let without_nuls: Vec<u8> = decoded.into_iter().filter(|b| *b != 0).collect();
-        let text = String::from_utf8_lossy(&without_nuls);
-        if let Some(nonce) = find_nonce_in_text(&text, cid, nonce_len) {
-            return Some(nonce);
-        }
-    }
-    None
+        let mut bytes = decode_hex(field)?;
+        bytes.retain(|b| *b != 0);
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    })
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
@@ -282,46 +299,88 @@ fn has_port(addr: &str) -> bool {
 }
 
 impl Interaction {
-    /// For [`Source::Wildcard`]: the names a short probe can be hit by, lower case: the label
-    /// left of one of `domains` (`<name>.<domain>`, `x.<name>.<domain>` too) and the first path
+    /// For [`Source::Wildcard`]: the name a short probe can be hit by, lower case: the label
+    /// left of one of `domains` (`<name>.<domain>`, `x.<name>.<domain>` too), or the first path
     /// segment of an HTTP request to the bare domain.
-    pub fn short_names(&self, domains: &[String]) -> Vec<String> {
+    pub fn short_name(&self, domains: &[String]) -> Option<String> {
         if self.source != Source::Wildcard {
-            return Vec::new();
+            return None;
         }
-        let host = self
-            .full_id
-            .trim_start_matches('@')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        let host = strip_port(&host);
-        let mut names = Vec::new();
-        let mut bare = false;
-        for domain in domains {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            if host == domain {
-                bare = true;
-            } else if let Some(prefix) = host.strip_suffix(&format!(".{domain}"))
-                && let Some(label) = prefix.rsplit('.').next()
-                && !label.is_empty()
-            {
-                push_unique(&mut names, label.to_owned());
-            }
-        }
-        if bare
-            && self.protocol.starts_with("http")
-            && let Some(segment) = first_path_segment(&self.raw_request)
-        {
-            push_unique(&mut names, segment);
-        }
-        names
+        payload_label(&self.full_id, domains).or_else(|| {
+            let host = queried_host(&self.full_id);
+            let bare = domains
+                .iter()
+                .any(|domain| host == domain.trim_end_matches('.').to_ascii_lowercase());
+            (bare && self.protocol.starts_with("http"))
+                .then(|| first_path_segment(&self.raw_request))
+                .flatten()
+        })
+    }
+
+    /// Whether the interaction names one of the sessions with these correlation ids (lower
+    /// case), in clear or in a hex field of an NTLM capture.
+    pub fn names_session(&self, ids: &HashSet<String>) -> bool {
+        let mut lengths: Vec<usize> = ids.iter().map(String::len).collect();
+        lengths.sort_unstable();
+        lengths.dedup();
+        let named = |text: &str| names_id(text, ids, &lengths);
+        [&self.full_id, &self.smtp_from, &self.raw_request]
+            .into_iter()
+            .any(|text| named(text))
+            || hex_texts(&self.raw_request).any(|text| named(&text))
     }
 }
 
-fn push_unique(out: &mut Vec<String>, value: String) {
-    if !out.contains(&value) {
-        out.push(value);
-    }
+/// Whether one of `ids`, which have these `lengths`, is in `text`.
+fn names_id(text: &str, ids: &HashSet<String>, lengths: &[usize]) -> bool {
+    let text = text.to_ascii_lowercase();
+    // How many characters up to here could belong to an id.
+    let mut run = 0;
+    text.bytes().enumerate().any(|(i, b)| {
+        run = if id::is_xid_byte(b) { run + 1 } else { 0 };
+        lengths
+            .iter()
+            .take_while(|len| **len <= run)
+            .any(|len| ids.contains(&text[i + 1 - len..=i]))
+    })
+}
+
+/// Keeps the oldest of `waiting` that fit into `max_bytes` of memory, for interactions that a
+/// caller cannot store yet. Returns how many it dropped.
+pub fn keep_within(waiting: &mut Vec<Interaction>, max_bytes: usize) -> usize {
+    let before = waiting.len();
+    let mut room = max_bytes;
+    waiting.retain(|it| {
+        let size = size_of::<Interaction>() + it.raw_request.len() + it.raw_response.len();
+        let left = room.checked_sub(size);
+        room = left.unwrap_or(room);
+        left.is_some()
+    });
+    before - waiting.len()
+}
+
+/// The host of a wildcard entry, lower case: the server records mail as `@<domain>` and adds the
+/// final dot of a DNS name and the port of an HTTP host.
+fn queried_host(full_id: &str) -> String {
+    let host = full_id
+        .trim_start_matches('@')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    strip_port(&host).to_owned()
+}
+
+/// The label directly left of one of `domains`, the longest that matches.
+fn payload_label(full_id: &str, domains: &[String]) -> Option<String> {
+    let host = queried_host(full_id);
+    let prefix = domains
+        .iter()
+        .filter_map(|domain| {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            host.strip_suffix(&domain)?.strip_suffix('.')
+        })
+        .min_by_key(|prefix| prefix.len())?;
+    let label = prefix.rsplit('.').next()?;
+    (!label.is_empty()).then(|| label.to_owned())
 }
 
 fn strip_port(host: &str) -> &str {

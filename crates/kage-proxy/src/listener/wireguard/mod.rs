@@ -4,7 +4,8 @@
 //! boringtun decrypts each peer's datagrams into IP packets and a smoltcp stack turns them into
 //! TCP streams and UDP flows. TCP takes the transparent MITM path, QUIC the HTTP/3 MITM path,
 //! other UDP is relayed, and DNS sent to [`WIREGUARD_TUNNEL_ADDR`] is forwarded to the
-//! upstream resolver. Every flow carries its peer's name as the exchange tag.
+//! upstream resolver. Every flow carries its peer's name as the exchange tag, or the one set with
+//! [`Traffic::set_wireguard_peer_tag`].
 
 mod keys;
 mod tunnel;
@@ -314,6 +315,26 @@ impl Traffic {
             file.peers.remove(i);
             Ok(())
         })
+    }
+
+    /// Flows of the device `name` that start from now on carry `tag` as their exchange tag
+    /// instead of its name; `None` goes back to the name. `tag` takes the characters of a peer
+    /// name. Kept in memory only, until the peer is removed or the listener stops.
+    pub fn set_wireguard_peer_tag(&self, name: &str, tag: Option<&str>) -> Result<()> {
+        if let Some(tag) = tag.filter(|t| !keys::valid_peer_name(t)) {
+            return Err(WireGuardError::InvalidPeerTag {
+                tag: tag.to_owned(),
+            }
+            .into());
+        }
+        let srv = self.wireguard_server().ok_or(WireGuardError::NotRunning)?;
+        if !srv.set_peer_tag(name, tag.unwrap_or(name)) {
+            return Err(WireGuardError::PeerNotFound {
+                name: name.to_owned(),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// The `wg-quick` config of peer `name`, dialing `endpoint` (`host:port`).

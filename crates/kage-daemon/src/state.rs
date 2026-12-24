@@ -17,7 +17,10 @@ CREATE TABLE IF NOT EXISTS oast_probes (
   session   TEXT NOT NULL DEFAULT '',
   purpose   TEXT NOT NULL DEFAULT 'probe',   -- probe | mail
   created   INTEGER NOT NULL,
-  threshold TEXT NOT NULL DEFAULT ''
+  threshold TEXT NOT NULL DEFAULT '',
+  short     INTEGER NOT NULL DEFAULT 0,
+  url       TEXT NOT NULL DEFAULT '',
+  file      TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS oast_hits (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -30,7 +33,8 @@ CREATE TABLE IF NOT EXISTS oast_hits (
   raw_response TEXT NOT NULL DEFAULT '',
   smtp_from   TEXT NOT NULL DEFAULT '',
   ts          INTEGER NOT NULL,
-  exchange    TEXT NOT NULL DEFAULT ''
+  exchange    TEXT NOT NULL DEFAULT '',
+  source      TEXT NOT NULL DEFAULT 'session'
 );
 CREATE INDEX IF NOT EXISTS idx_oast_hits_nonce ON oast_hits(nonce, id);
 CREATE TABLE IF NOT EXISTS mail_boxes (
@@ -261,6 +265,32 @@ impl StateDb {
         if !has_probe_threshold {
             conn.execute_batch(
                 "ALTER TABLE oast_probes ADD COLUMN threshold TEXT NOT NULL DEFAULT ''",
+            )?;
+        }
+        let has_probe_short: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('oast_probes') WHERE name='short'")?
+            .exists([])?;
+        if !has_probe_short {
+            conn.execute_batch("ALTER TABLE oast_probes ADD COLUMN short INTEGER NOT NULL DEFAULT 0")?;
+        }
+        let has_probe_url: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('oast_probes') WHERE name='url'")?
+            .exists([])?;
+        if !has_probe_url {
+            conn.execute_batch("ALTER TABLE oast_probes ADD COLUMN url TEXT NOT NULL DEFAULT ''")?;
+        }
+        let has_probe_file: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('oast_probes') WHERE name='file'")?
+            .exists([])?;
+        if !has_probe_file {
+            conn.execute_batch("ALTER TABLE oast_probes ADD COLUMN file TEXT NOT NULL DEFAULT ''")?;
+        }
+        let has_hit_source: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('oast_hits') WHERE name='source'")?
+            .exists([])?;
+        if !has_hit_source {
+            conn.execute_batch(
+                "ALTER TABLE oast_hits ADD COLUMN source TEXT NOT NULL DEFAULT 'session'",
             )?;
         }
         for (col, ddl) in [

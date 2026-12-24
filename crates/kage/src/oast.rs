@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kage_oast::{
-    Config, Deployment, Endpoint, IdLengths, PUBLIC_POOL, PollBatch, ServerCheck, Session,
+    Config, Deployment, Endpoint, IdLengths, PUBLIC_POOL, PollBatch, ServerCheck, Session, Source,
     UploadFile, check_server, detect_lengths, is_known_public_server,
 };
 
@@ -56,6 +56,10 @@ pub(crate) struct OastArgs {
     /// Check the server end to end, print the result and exit (exit code 1 when it fails).
     #[arg(long)]
     check: bool,
+    /// Also print interactions that name no payload: strangers on the server's shared listeners
+    /// (SMB, LDAP, FTP) and wildcard names. Without it they are only counted.
+    #[arg(long)]
+    all: bool,
 }
 
 fn parse_deployment(s: &str) -> Result<Deployment, String> {
@@ -148,7 +152,7 @@ async fn measure_configs(cfgs: &mut [Config], args: &OastArgs, explicit: bool) {
         match detect_lengths(cfg).await {
             Ok(lengths) => cfg.lengths = lengths,
             Err(e) => eprintln!(
-                "kage: could not measure id lengths on {}: {e}; using defaults {}/{}",
+                "kage: could not measure id lengths on {}: {e}; using defaults {}/{} (--cidl and --cidn set them)",
                 cfg.server, cfg.lengths.correlation, cfg.lengths.nonce
             ),
         }
@@ -182,7 +186,7 @@ pub(crate) async fn run(args: OastArgs) -> CliResult {
     measure_configs(&mut cfgs, &args, explicit.is_some()).await;
     let session = register(&cfgs).await?;
 
-    let domains = session.domains().to_vec();
+    let domains = session.domains();
     let number = args.number as usize;
     let mut probes = Vec::with_capacity(number);
     for i in 0..number {
@@ -264,7 +268,14 @@ pub(crate) async fn run(args: OastArgs) -> CliResult {
             args.poll_interval
         );
     }
-    let watch = watch(&session, args.poll_interval, args.json);
+    let mut printer = Printer {
+        json: args.json,
+        all: args.all,
+        unnamed: 0,
+        foreign: 0,
+        backlog: 0,
+    };
+    let watch = watch(&session, args.poll_interval, &mut printer);
     let res = match args.duration {
         Some(secs) => tokio::select! {
             r = watch => r,
@@ -278,7 +289,10 @@ pub(crate) async fn run(args: OastArgs) -> CliResult {
     };
     // Interactions that arrived after the last tick are still worth printing.
     if let Ok(batch) = session.poll().await {
-        print_all(&batch, args.json)?;
+        printer.print(&batch)?;
+    }
+    if let Some(left_out) = printer.left_out() {
+        eprintln!("kage: {left_out}");
     }
     let dereg = session.deregister().await;
     res?;
@@ -337,13 +351,13 @@ fn print_check(check: &ServerCheck) {
     }
 }
 
-async fn watch(session: &Session, interval: u64, json: bool) -> CliResult {
+async fn watch(session: &Session, interval: u64, printer: &mut Printer) -> CliResult {
     let mut tick = tokio::time::interval(Duration::from_secs(interval));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         match session.poll().await {
-            Ok(batch) => print_all(&batch, json)?,
+            Ok(batch) => printer.print(&batch)?,
             Err(kage_oast::Error::Status { status: 400, .. }) => {
                 eprintln!(
                     "kage: poll failed: the server lost the registration; registering the same ids again"
@@ -361,38 +375,62 @@ async fn watch(session: &Session, interval: u64, json: bool) -> CliResult {
     }
 }
 
-fn print_all(batch: &PollBatch, json: bool) -> CliResult {
-    if batch.skipped > 0 {
-        eprintln!("kage: skipped {} undecodable interaction(s)", batch.skipped);
-    }
-    if batch.foreign > 0 {
-        eprintln!(
-            "kage: foreign {} interaction(s) of other clients ignored",
-            batch.foreign
-        );
-    }
-    for it in &batch.interactions {
-        if json {
-            println!("{}", serde_json::to_string(it)?);
-        } else {
-            let when = it.timestamp.map(|t| t.to_string()).unwrap_or_default();
-            let qtype = if it.q_type.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", it.q_type)
-            };
-            let source = match it.source {
-                kage_oast::Source::Session => "",
-                kage_oast::Source::Shared => " [shared]",
-                kage_oast::Source::Wildcard => " [wildcard]",
-            };
-            println!(
-                "[{when}] {}{qtype} {} from {}{source}",
-                it.protocol.to_uppercase(),
-                it.full_id,
-                it.remote_address
-            );
+/// Prints the interactions of each poll and counts the ones it leaves out.
+struct Printer {
+    json: bool,
+    all: bool,
+    unnamed: usize,
+    foreign: usize,
+    backlog: usize,
+}
+
+impl Printer {
+    fn print(&mut self, batch: &PollBatch) -> CliResult {
+        if batch.skipped > 0 {
+            eprintln!("kage: skipped {} undecodable interaction(s)", batch.skipped);
         }
+        self.foreign += batch.foreign;
+        self.backlog += batch.backlog;
+        for it in &batch.interactions {
+            if !self.all && it.nonce.is_none() && it.source != Source::Session {
+                self.unnamed += 1;
+                continue;
+            }
+            if self.json {
+                println!("{}", serde_json::to_string(it)?);
+            } else {
+                let when = it.timestamp.map(|t| t.to_string()).unwrap_or_default();
+                let qtype = if it.q_type.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", it.q_type)
+                };
+                let source = match it.source {
+                    Source::Session => "",
+                    Source::Shared => " [shared]",
+                    Source::Wildcard => " [wildcard]",
+                };
+                println!(
+                    "[{when}] {}{qtype} {} from {}{source}",
+                    it.protocol.to_uppercase(),
+                    it.full_id,
+                    it.remote_address
+                );
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn left_out(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            (self.unnamed, "naming no payload (--all prints them)"),
+            (self.foreign, "of other clients"),
+            (self.backlog, "from before this session"),
+        ]
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+        (!parts.is_empty()).then(|| format!("interactions left out: {}", parts.join(", ")))
+    }
 }

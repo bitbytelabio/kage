@@ -6,7 +6,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::payload::UploadFile;
-use crate::{Error, HostedFile, Session};
+use crate::{Error, HostedFile, Probe, Session};
 
 /// The way on when uploads are off or the server predates file hosting.
 const UPLOAD_UNSUPPORTED: &str =
@@ -28,13 +28,39 @@ struct UploadFileBody {
 }
 
 #[derive(Deserialize)]
+struct UploadError {
+    error: String,
+}
+
+#[derive(Deserialize)]
 struct UploadResponse {
     #[serde(default)]
     files: Vec<HostedFile>,
 }
 
 impl Session {
-    /// Hosts files for the target to fetch. On 404 registers again and tries once more.
+    /// Hosts one file for `probe` as `<nonce>-<name>`. The files of a session share one
+    /// directory, on every payload host, and the server replaces a file without a word: under its
+    /// own name, a file of another probe would be served to whoever fetches this one.
+    pub async fn host_file(
+        &self,
+        probe: &Probe,
+        file: &UploadFile<'_>,
+    ) -> Result<HostedFile, Error> {
+        let name = format!("{}-{}", probe.nonce, file.name);
+        let files = [UploadFile {
+            name: &name,
+            data: file.data,
+        }];
+        let hosted = self.upload(&files).await?;
+        hosted
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Upload("the server's answer names no hosted file".into()))
+    }
+
+    /// Hosts files for the target to fetch, replacing the session's files of the same names. On
+    /// 404 registers again and tries once more.
     pub async fn upload(&self, files: &[UploadFile<'_>]) -> Result<Vec<HostedFile>, Error> {
         validate_upload(files)?;
         if let Some(caps) = self.capabilities() {
@@ -113,6 +139,11 @@ impl Session {
             };
             if status == StatusCode::NOT_IMPLEMENTED {
                 return Err(Error::Upload(UPLOAD_UNSUPPORTED.into()));
+            }
+            // The same status is for a file that is too big.
+            if status == StatusCode::PAYLOAD_TOO_LARGE && text.contains("already holds") {
+                let error = serde_json::from_str::<UploadError>(&text);
+                return Err(Error::SessionFull(error.map_or(text, |e| e.error)));
             }
             return Err(Error::Upload(format!(
                 "the server refused the upload ({reason}): check the server's -upload limits and session"

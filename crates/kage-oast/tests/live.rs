@@ -1,9 +1,10 @@
 //! Against a real Interactsh server named by environment variables:
 //! KAGE_OAST_LIVE_SERVER, KAGE_OAST_LIVE_TOKEN and optional KAGE_OAST_LIVE_DOMAINS.
 
+use std::assert_matches;
 use std::time::{Duration, Instant};
 
-use kage_oast::{Config, Endpoint, Session, UploadFile, check_server, detect_lengths};
+use kage_oast::{Config, Endpoint, Error, Session, UploadFile, check_server, detect_lengths};
 
 #[tokio::test]
 #[ignore = "needs KAGE_OAST_LIVE_SERVER and KAGE_OAST_LIVE_TOKEN"]
@@ -44,8 +45,8 @@ async fn live_server_measures_checks_and_receives_hits() {
         check.domains
     );
     assert!(
-        check.domains.iter().all(|d| d.dns == Some(false)),
-        "test domains are not delegated: {:?}",
+        check.domains.iter().all(|d| d.dns.is_some()),
+        "DNS not checked: {:?}",
         check.domains
     );
     let caps = check.capabilities.expect("v1.4 advertises capabilities");
@@ -63,7 +64,11 @@ async fn live_server_measures_checks_and_receives_hits() {
     let session = Session::register(&cfg).await.expect("register");
     assert_eq!(session.capabilities(), Some(caps));
     let probe = session.next_probe().expect("probe");
-    let client = reqwest::Client::new();
+    // Over HTTP/2 the server would see its own name instead of the `Host` header.
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .build()
+        .expect("client");
     let target = format!("{}/?status=418", cfg.server.trim_end_matches('/'));
     let resp = client
         .get(target)
@@ -72,10 +77,11 @@ async fn live_server_measures_checks_and_receives_hits() {
         .await
         .expect("HTTP probe");
     let status = resp.status().as_u16();
-    assert_eq!(status, 418, "dynamic response status");
+    let expected_status = if check.dynamic_response { 418 } else { 200 };
+    assert_eq!(status, expected_status, "answer to ?status=418");
 
     let hit = wait_http_hit(&session, &probe.nonce).await;
-    assert_eq!(hit.protocol, "http");
+    assert!(hit.protocol.starts_with("http"), "{}", hit.protocol);
     assert!(
         hit.raw_request.contains("GET /?status=418") || hit.raw_request.contains("GET /"),
         "{:?}",
@@ -83,21 +89,19 @@ async fn live_server_measures_checks_and_receives_hits() {
     );
 
     if caps.upload {
-        let uploaded = session
-            .upload(&[UploadFile {
-                name: "live.txt",
-                data: b"live payload",
-            }])
-            .await
-            .expect("upload");
-        assert_eq!(uploaded[0].size, 12);
-        let url = uploaded[0].url("http", &probe);
+        let file = UploadFile {
+            name: "live.txt",
+            data: b"live payload",
+        };
+        let uploaded = session.host_file(&probe, &file).await.expect("upload");
+        assert_eq!(uploaded.size, 12);
+        let url = uploaded.url("http", &probe);
         assert!(url.starts_with(&format!("http://{}/f/", probe.domain)));
         let fetch = client
             .get(format!(
                 "{}{}",
                 cfg.server.trim_end_matches('/'),
-                uploaded[0].http_path
+                uploaded.http_path
             ))
             .header(reqwest::header::HOST, probe.domain.as_str())
             .send()
@@ -107,10 +111,22 @@ async fn live_server_measures_checks_and_receives_hits() {
         assert_eq!(fetch.bytes().await.expect("body").as_ref(), b"live payload");
         let hit = wait_http_hit(&session, &probe.nonce).await;
         assert!(
-            hit.raw_request.contains("GET /f/live.txt"),
+            hit.raw_request
+                .contains(&format!("GET {}", uploaded.http_path)),
             "{:?}",
             hit.raw_request
         );
+        if (1..=20).contains(&caps.upload_max_files) {
+            for _ in 1..caps.upload_max_files {
+                let probe = session.next_probe().expect("probe");
+                session.host_file(&probe, &file).await.expect("upload");
+            }
+            let probe = session.next_probe().expect("probe");
+            assert_matches!(
+                session.host_file(&probe, &file).await,
+                Err(Error::SessionFull(_))
+            );
+        }
     }
     session.deregister().await.expect("deregister");
 }

@@ -50,7 +50,7 @@ const PAGES: [(Page, &str, &str, &str); 11] = [
         Page::Collaborator,
         "Collaborator (OAST)",
         "Kage",
-        "oast interactsh server api key token oast.token public pool poll",
+        "oast interactsh server api key token oast.token domains domain id_length nonce_length lengths check public pool poll",
     ),
     (
         Page::MailCaptcha,
@@ -117,6 +117,10 @@ pub(super) struct Settings {
     pub(super) net: net_settings::NetForms,
     /// Backups, links, Save temporary project as…, and shortcut recording.
     pub(super) project: project_settings::ProjectForms,
+    /// Result and error of the last `oast.check`.
+    pub(super) oast_check: Option<serde_json::Value>,
+    pub(super) oast_check_error: Option<String>,
+    pub(super) oast_check_task: Option<Task<()>>,
 }
 
 impl Settings {
@@ -190,6 +194,9 @@ impl Settings {
             list_errors: HashMap::new(),
             net: net_settings::NetForms::new(window, cx),
             project: project_settings::ProjectForms::new(window, cx),
+            oast_check: None,
+            oast_check_error: None,
+            oast_check_task: None,
         }
     }
 }
@@ -201,6 +208,8 @@ pub(super) fn page_of(key: &str) -> Page {
         "pools" => Page::Pools,
         "backup.interval_min" | "backup.keep" => Page::Project,
         "scan.disabled" | "scan.filters" => Page::Scanner,
+        "oast.server" | "oast.token" | "oast.domains" | "oast.id_length" | "oast.nonce_length"
+        | "oast.allow_public" | "oast.poll_secs" => Page::Collaborator,
         _ => Page::Proxy,
     }
 }
@@ -732,6 +741,7 @@ mod tests {
     #[test]
     fn list_keys_have_pages() {
         let expected = [
+            ("oast.domains", Page::Collaborator),
             ("net.passthrough", Page::Proxy),
             ("net.intercept_only", Page::Proxy),
             ("net.ca_certs", Page::Connections),

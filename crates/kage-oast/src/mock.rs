@@ -295,9 +295,7 @@ fn route(
         return default_route(st, parts, body);
     }
     let api = matches!(path, "/register" | "/deregister" | "/poll" | "/upload");
-    if api
-        && let Some(expected) = st.cfg.token.as_deref()
-    {
+    if api && let Some(expected) = st.cfg.token.as_deref() {
         let sent = parts.headers.get(AUTHORIZATION).map(|v| v.as_bytes());
         if sent != Some(expected.as_bytes()) {
             return (unauthorized(), None);

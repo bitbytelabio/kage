@@ -535,11 +535,12 @@ fn messages(d: &Daemon, box_id: &str, after: i64, limit: usize) -> Result<Vec<Va
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("mail.new", Effect::Mutates)
-            .doc("A test mailbox: fumi (registered with fumi: `k-<random>` on fumi's default domain, or `address`, e.g. a bug-bounty alias, which then receives the mail forwarded to fumi; needs a fumi token: config fumi.token, secret fumi.token or KAGE_FUMI_TOKEN) or oast (Interactsh SMTP on a probe domain). Linked to an account when given. `{{mail:BOX}}` expands to its address.")
+            .doc("A test mailbox: fumi (registered with fumi: `k-<random>` on fumi's default domain, or `address`, e.g. a bug-bounty alias, which then receives the mail forwarded to fumi; needs a fumi token: config fumi.token, secret fumi.token or KAGE_FUMI_TOKEN) or oast (Interactsh SMTP on a probe domain; a self-hosted Interactsh server takes mail on 25, 465 and 587, so its mailboxes work for sign-ups). `domain` picks one of the server's domains for an oast mailbox. Linked to an account when given. `{{mail:BOX}}` expands to its address.")
             .returns("map")
             .opts(&[
                 ("provider", "string", "fumi or oast (default: fumi when a token is set, else oast)"),
                 ("address", "string", "full address (fumi only), e.g. a bug-bounty alias"),
+                ("domain", "string", "oast only: a configured payload domain (default: the first)"),
                 ("label", "string", "label"),
                 ("account", "string", "account to link"),
             ])
@@ -573,6 +574,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if provider == "oast" && address.is_some() {
                 return Err(CallError::usage("address is for fumi mailboxes; an oast mailbox gets a probe address"));
             }
+            let domain = a.str("domain");
+            if provider != "oast" && domain.is_some() {
+                return Err(CallError::usage("domain is for oast mailboxes; a fumi mailbox uses fumi's domain or address"));
+            }
             // A fumi mailbox registered by this call: deleted again when the call fails.
             let mut registered: Option<Fumi> = None;
             let (address, nonce) = match provider.as_str() {
@@ -593,8 +598,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 "oast" => {
                     super::http::spend_async(&cx, 1).await?;
                     let t = super::expand::token(&cx).await;
-                    let (nonce, domain) = cx.d.oast.probe(&cx, &label, "mail", t).await?;
-                    (format!("k-{}@{domain}", rand_hex(5)), nonce)
+                    let p = cx
+                        .d
+                        .oast
+                        .new_probe(&cx, &label, "mail", t, domain.as_deref(), false)
+                        .await?;
+                    (format!("k-{}@{}", rand_hex(5), p.domain), p.nonce)
                 }
                 _ => unreachable!("provider validated above"),
             };
@@ -1005,10 +1014,11 @@ async fn poll_imported(cx: &Cx, id: &str) -> Result<(), CallError> {
     let d = Arc::clone(&cx.d);
     let id = id.to_owned();
     tokio::task::spawn_blocking(move || {
+        // Without a nonce it is mail to another name below the domain.
         for i in batch
             .interactions
             .iter()
-            .filter(|i| i.protocol.eq_ignore_ascii_case("smtp"))
+            .filter(|i| i.protocol.eq_ignore_ascii_case("smtp") && i.nonce.is_some())
         {
             let m = parse(i.raw_request.as_bytes(), MAX_TEXT);
             let from = if m.from.is_empty() {
