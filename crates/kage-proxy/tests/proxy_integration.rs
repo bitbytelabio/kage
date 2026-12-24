@@ -3953,6 +3953,52 @@ fn sitemap_builds_tree() {
 }
 
 #[test]
+fn tag_prefix_selects_one_source() {
+    let tmp = TempDir::new("sitemap-tag");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    for (url, tag) in [
+        ("https://a/1", "t1-i5"),
+        ("https://b/1", "t1-browser"),
+        ("https://c/1", "t12-i5"),
+        ("https://d/1", ""),
+    ] {
+        tr.record_raw(RawExchange {
+            method: "GET".into(),
+            url: url.into(),
+            tag: tag.into(),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    }
+    let map = tr
+        .sitemap(&SiteMapQuery {
+            tag_prefix: "t1-".into(),
+            ..SiteMapQuery::default()
+        })
+        .expect("sitemap");
+    let hosts: Vec<&str> = map
+        .nodes
+        .iter()
+        .filter(|n| n.kind == "host")
+        .map(|n| n.key.as_str())
+        .collect();
+    assert_eq!(hosts, ["a", "b"], "t12 and untagged rows stay out");
+    assert_eq!(tr.sitemap_hosts("t1-").expect("hosts"), ["a", "b"]);
+    let (_, total) = tr
+        .page(
+            &PageQuery {
+                tag_prefix: "t1-".into(),
+                ..PageQuery::default()
+            },
+            0,
+            50,
+        )
+        .expect("page");
+    assert_eq!(total, 2);
+    tr.close().expect("close");
+}
+
+#[test]
 fn page_filters_select_site_map_nodes() {
     let tmp = TempDir::new("sitemap-page");
     let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");

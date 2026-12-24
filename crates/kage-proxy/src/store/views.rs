@@ -104,6 +104,8 @@ pub struct SiteMapQuery {
     /// Scope view filter (as [`PageQuery::scope`]); ignored while the scope has no include
     /// rules.
     pub scope: ScopeFilter,
+    /// Literal source tag prefix (as [`PageQuery::tag_prefix`]); empty matches every tag.
+    pub tag_prefix: String,
 }
 
 /// One node of the site map tree: a host, a directory (path prefix) or an endpoint
@@ -175,6 +177,8 @@ pub struct PageQuery {
     pub order: String,
     /// Exact source tag; empty matches every tag.
     pub tag: String,
+    /// Literal source tag prefix (no wildcards); empty matches every tag.
+    pub tag_prefix: String,
     /// Only exchanges recorded at or after this unix second; `0` matches all.
     pub since: i64,
     /// Only exchanges recorded at or before this unix second; `0` = no bound.
@@ -240,6 +244,7 @@ impl Default for PageQuery {
             sort: String::new(),
             order: String::new(),
             tag: String::new(),
+            tag_prefix: String::new(),
             since: 0,
             until: 0,
             scope: ScopeFilter::All,

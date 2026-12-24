@@ -326,10 +326,7 @@ impl Traffic {
             );
         }
         if f.exclude_probes {
-            add(
-                "origin NOT IN ('intruder','authz','sequencer','scanner')",
-                Vec::new(),
-            );
+            add(NOT_PROBE_SQL, Vec::new());
         }
         if f.resp_min >= 0 {
             add("resp_len>=?", vec![Box::new(f.resp_min)]);
@@ -339,6 +336,9 @@ impl Traffic {
         }
         if !f.tag.is_empty() {
             add("tag=?", vec![Box::new(f.tag.clone())]);
+        }
+        if !f.tag_prefix.is_empty() {
+            add(TAG_PREFIX_SQL, tag_prefix_args(&f.tag_prefix));
         }
         if f.since > 0 {
             add("ts>=?", vec![Box::new(f.since)]);
@@ -631,6 +631,27 @@ impl Traffic {
             .map_err(Error::from)
     }
 
+    /// The hosts the site map of the exchanges whose source tag starts with `tag_prefix` holds,
+    /// sorted.
+    pub fn sitemap_hosts(&self, tag_prefix: &str) -> Result<Vec<String>> {
+        self.flush();
+        let args = tag_prefix_args(tag_prefix);
+        let refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
+        self.db
+            .with_conn(|c| {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT DISTINCT host FROM exchanges WHERE {TAG_PREFIX_SQL} AND {NOT_PROBE_SQL} ORDER BY host"
+                ))?;
+                let mut rows = stmt.query(refs.as_slice())?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    out.push(row_string(r, 0)?);
+                }
+                Ok(out)
+            })
+            .map_err(Error::from)
+    }
+
     /// Builds the site map of recorded traffic: hosts, path directories and endpoints (URL
     /// templates) with their methods, statuses, query parameter names and counts. Intruder and
     /// authorization-matrix probes are left out.
@@ -641,7 +662,7 @@ impl Traffic {
         }
         // The per-exchange scope index (recorded scheme and port included) decides the view.
         self.scope_sync()?;
-        let mut base = String::from("origin NOT IN ('intruder','authz','sequencer','scanner')");
+        let mut base = String::from(NOT_PROBE_SQL);
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         let h = q.host.trim();
         if !h.is_empty() {
@@ -658,6 +679,11 @@ impl Traffic {
                     .iter()
                     .map(|x| Box::new(x.trim().to_ascii_lowercase()) as Box<dyn ToSql>),
             );
+        }
+        if !q.tag_prefix.is_empty() {
+            base.push_str(" AND ");
+            base.push_str(TAG_PREFIX_SQL);
+            args.extend(tag_prefix_args(&q.tag_prefix));
         }
         let pred = if self.scope_active() {
             match q.scope {
@@ -830,6 +856,20 @@ pub(super) fn clamp_blob_range(offset: i64, length: i64, size: i64) -> (i64, i64
         length
     };
     (off, n, false)
+}
+
+/// Leaves out the probes the site map does not show.
+const NOT_PROBE_SQL: &str = "origin NOT IN ('intruder','authz','sequencer','scanner')";
+
+/// Tags starting with a prefix, as a range so that `idx_ex_tag_ts` serves it.
+const TAG_PREFIX_SQL: &str = "(tag>=? AND tag<?)";
+
+/// The arguments of [`TAG_PREFIX_SQL`].
+fn tag_prefix_args(prefix: &str) -> Vec<Box<dyn ToSql>> {
+    vec![
+        Box::new(prefix.to_owned()),
+        Box::new(format!("{prefix}{}", char::MAX)),
+    ]
 }
 
 pub(crate) fn escape_like(s: &str) -> String {
