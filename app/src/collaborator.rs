@@ -89,7 +89,9 @@ struct Hits {
 const PAGE: usize = 200;
 const KINDS: [&str; 6] = ["HTTP", "DNS", "SMTP", "LDAP", "SMB", "FTP"];
 const SIDES: [&str; 2] = ["Request", "Response"];
-const FORMS: [&str; 8] = ["Host", "HTTP", "HTTPS", "Mail", "LDAP", "FTP", "SMB", "Short"];
+const FORMS: [&str; 8] = [
+    "Host", "HTTP", "HTTPS", "Mail", "LDAP", "FTP", "SMB", "Short",
+];
 const UNATTRIBUTED_NOTE: &str = "Unattributed interactions prove nothing alone: strangers scan these ports all day; only the source address, the time or the user name in a captured hash can link them.";
 
 /// The probe labels the Client choice offers, first-seen order, after "All".
@@ -685,8 +687,7 @@ impl CollaboratorView {
                     if short {
                         args["short"] = json!(true);
                     }
-                    let probe: Value =
-                        super::live::call(&mut api, false, "oast.new", args).await?;
+                    let probe: Value = super::live::call(&mut api, false, "oast.new", args).await?;
                     let host = probe["domain"].as_str().unwrap_or_default();
                     let text = if short {
                         if with_location {
@@ -706,7 +707,10 @@ impl CollaboratorView {
                             "SMB" => "smb",
                             _ => "http",
                         };
-                        probe["payloads"][key].as_str().unwrap_or_default().to_owned()
+                        probe["payloads"][key]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned()
                     };
                     payloads.push(text);
                 }

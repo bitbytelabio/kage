@@ -1520,7 +1520,11 @@ mod tests {
         c.commit(
             Layer::Project,
             "oast.domains",
-            &Edit::Json(json!(["Oast-A.Example.", "oast-b.example", "oast-a.example"])),
+            &Edit::Json(json!([
+                "Oast-A.Example.",
+                "oast-b.example",
+                "oast-a.example"
+            ])),
         )
         .expect("domains");
         assert_eq!(c.get().oast.domains, ["oast-a.example", "oast-b.example"]);
@@ -1535,17 +1539,14 @@ mod tests {
         );
         assert!(c.set("oast.id_length", "2").is_err(), "too small");
         assert!(c.set("oast.id_length", "61").is_err(), "too large");
-        c.set("oast.id_length", "10").expect("set correlation length");
+        c.set("oast.id_length", "10")
+            .expect("set correlation length");
         c.set("oast.nonce_length", "8").expect("set nonce length");
         assert_eq!(c.get().oast.id_length, 10);
         assert_eq!(c.get().oast.nonce_length, 8);
         assert!(
-            c.preview(
-                Layer::Project,
-                "oast.nonce_length",
-                &Edit::Set("60".into())
-            )
-            .is_err(),
+            c.preview(Layer::Project, "oast.nonce_length", &Edit::Set("60".into()))
+                .is_err(),
             "10 + 60 is more than one DNS label"
         );
     }

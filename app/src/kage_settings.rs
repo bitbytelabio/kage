@@ -438,7 +438,12 @@ mod view {
             let t = cx.theme();
             let s = &self.settings;
             if s.oast_check_task.is_some() {
-                return Some(div().px_3().py_2().child(widgets::label("Checking server…", cx)));
+                return Some(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .child(widgets::label("Checking server…", cx)),
+                );
             }
             if let Some(e) = &s.oast_check_error {
                 return Some(
@@ -458,7 +463,8 @@ mod view {
                 .collect();
             let mut panel = v_flex().flex_none().gap_1().px_3().py_2();
             if problems.is_empty() {
-                panel = panel.child(widgets::banner("Server check passed.".to_owned(), t.success).mx_0());
+                panel = panel
+                    .child(widgets::banner("Server check passed.".to_owned(), t.success).mx_0());
             } else {
                 for p in problems {
                     panel = panel.child(widgets::banner(p, t.warning).mx_0());
@@ -473,7 +479,13 @@ mod view {
                     cx,
                 ));
             }
-            let yes_no = |b: &Value| if b.as_bool() == Some(true) { "yes" } else { "no" };
+            let yes_no = |b: &Value| {
+                if b.as_bool() == Some(true) {
+                    "yes"
+                } else {
+                    "no"
+                }
+            };
             panel = panel.child(widgets::label(
                 format!(
                     "Dynamic answers: {} · wildcard: {}",
@@ -486,10 +498,22 @@ mod view {
                 panel = panel.child(widgets::label(
                     format!(
                         "File hosting: {} (max {} bytes, {} files) · FTP: {}",
-                        if caps.get("upload").and_then(Value::as_bool) == Some(true) { "yes" } else { "no" },
-                        caps.get("upload-max-file-size").and_then(Value::as_u64).unwrap_or(0),
-                        caps.get("upload-max-files").and_then(Value::as_u64).unwrap_or(0),
-                        if caps.get("ftp").and_then(Value::as_bool) == Some(true) { "yes" } else { "no" },
+                        if caps.get("upload").and_then(Value::as_bool) == Some(true) {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                        caps.get("upload-max-file-size")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        caps.get("upload-max-files")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        if caps.get("ftp").and_then(Value::as_bool) == Some(true) {
+                            "yes"
+                        } else {
+                            "no"
+                        },
                     ),
                     cx,
                 ));
@@ -514,12 +538,19 @@ mod view {
                         Some(format!(
                             "{} {}:{}",
                             l["name"].as_str()?,
-                            if l["reachable"].as_bool() == Some(true) { "ok" } else { "unreachable" },
+                            if l["reachable"].as_bool() == Some(true) {
+                                "ok"
+                            } else {
+                                "unreachable"
+                            },
                             l["port"].as_u64()?
                         ))
                     })
                     .collect();
-                panel = panel.child(widgets::label(format!("Listeners: {}", list.join(" · ")), cx));
+                panel = panel.child(widgets::label(
+                    format!("Listeners: {}", list.join(" · ")),
+                    cx,
+                ));
             }
             Some(panel)
         }

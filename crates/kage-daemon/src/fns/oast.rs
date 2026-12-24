@@ -220,9 +220,9 @@ fn parse_answer(a: &Args<'_>) -> Result<Answer, CallError> {
     };
     let mut headers = Vec::new();
     for raw in a.strings("header") {
-        let (name, value) = raw.split_once(':').ok_or_else(|| {
-            CallError::usage(format!("header must be Name:value, got {raw:?}"))
-        })?;
+        let (name, value) = raw
+            .split_once(':')
+            .ok_or_else(|| CallError::usage(format!("header must be Name:value, got {raw:?}")))?;
         let (name, value) = (name.trim(), value.trim());
         if name.is_empty() {
             return Err(CallError::usage(format!(
@@ -267,21 +267,17 @@ fn upload_source(cx: &Cx, a: &Args<'_>) -> Result<(String, Vec<u8>), CallError> 
                 "oast.upload: give file, or name with text or base64, not both",
             ));
         }
-        let (p, bytes) = crate::confine::read_confined(
-            &cx.d,
-            &path,
-            MAX_HOSTED_FILE,
-            "hosted file",
-        )?;
+        let (p, bytes) =
+            crate::confine::read_confined(&cx.d, &path, MAX_HOSTED_FILE, "hosted file")?;
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         return Ok((name, bytes));
     }
-    let name = a.str("name").ok_or_else(|| {
-        CallError::usage("oast.upload: give file, or name with text or base64")
-    })?;
+    let name = a
+        .str("name")
+        .ok_or_else(|| CallError::usage("oast.upload: give file, or name with text or base64"))?;
     match (a.text("text"), a.str("base64")) {
         (Some(_), Some(_)) => Err(CallError::usage(
             "oast.upload: give text or base64, not both",
@@ -291,9 +287,7 @@ fn upload_source(cx: &Cx, a: &Args<'_>) -> Result<(String, Vec<u8>), CallError> 
             .decode(b64.trim())
             .map(|bytes| (name, bytes))
             .map_err(|e| CallError::usage(format!("oast.upload: base64 is not valid base64: {e}"))),
-        (None, None) => Err(CallError::usage(
-            "oast.upload: name needs text or base64",
-        )),
+        (None, None) => Err(CallError::usage("oast.upload: name needs text or base64")),
     }
 }
 
@@ -730,7 +724,12 @@ mod tests {
                 domain.split('.').next().expect("id label")
             ))
         );
-        assert!(p["payloads"]["smb"].as_str().expect("smb").starts_with("\\\\"));
+        assert!(
+            p["payloads"]["smb"]
+                .as_str()
+                .expect("smb")
+                .starts_with("\\\\")
+        );
         let nonce = p["nonce"].as_str().expect("nonce");
         assert_eq!(nonce.len(), 8);
 
@@ -743,7 +742,12 @@ mod tests {
             .await
             .expect("short probe");
         assert_eq!(s["nonce"].as_str().expect("nonce").len(), 4);
-        assert!(s["domain"].as_str().expect("domain").ends_with(".oast-b.test"));
+        assert!(
+            s["domain"]
+                .as_str()
+                .expect("domain")
+                .ends_with(".oast-b.test")
+        );
 
         let err = reg
             .call(td.cx.clone(), "oast.new", json!({"domain": "oast-c.test"}))
@@ -946,7 +950,11 @@ mod tests {
         assert_eq!(polled["items"].as_array().expect("items").len(), 0);
         assert_eq!(polled["unattributed"], json!(1));
         let shared = reg
-            .call(td.cx.clone(), "oast.poll", json!({"cached": true, "shared": true}))
+            .call(
+                td.cx.clone(),
+                "oast.poll",
+                json!({"cached": true, "shared": true}),
+            )
             .await
             .expect("shared poll");
         let items = shared["items"].as_array().expect("items");
@@ -985,8 +993,11 @@ mod tests {
         .expect("mock");
         let td = super::super::jobs::tests::TestDaemon::new("oast-upload");
         td.d.config.set("oast.server", &mock.url()).expect("server");
-        std::fs::write(td.dir.join("payload.dtd"), b"<!ENTITY x SYSTEM \"http://t/\">")
-            .expect("write payload");
+        std::fs::write(
+            td.dir.join("payload.dtd"),
+            b"<!ENTITY x SYSTEM \"http://t/\">",
+        )
+        .expect("write payload");
         let reg = registry();
         let up = reg
             .call(
@@ -1091,8 +1102,10 @@ mod tests {
         assert!(mock.push_interaction(id, "dns", "first"));
         assert!(mock.push_interaction(id, "http", "second"));
         let sql = |sql: &str| td.d.state.conn().execute_batch(sql).expect("sql");
-        sql("CREATE TRIGGER refuse BEFORE INSERT ON oast_hits WHEN NEW.protocol='dns' \
-             BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+        sql(
+            "CREATE TRIGGER refuse BEFORE INSERT ON oast_hits WHEN NEW.protocol='dns' \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        );
         let poll = async || {
             let polled = td.d.oast.poll(None, |_| String::new()).await.expect("poll");
             let hits = polled.hits.into_iter();

@@ -289,15 +289,11 @@ impl MailPanel {
             window,
             cx,
             |mut api| async move {
-                let domains = live::call::<OastDomains>(
-                    &mut api,
-                    true,
-                    "oast.ls",
-                    json!({"limit": 1}),
-                )
-                .await
-                .map(|d| d.domains)
-                .unwrap_or_default();
+                let domains =
+                    live::call::<OastDomains>(&mut api, true, "oast.ls", json!({"limit": 1}))
+                        .await
+                        .map(|d| d.domains)
+                        .unwrap_or_default();
                 Ok(Lists {
                     boxes: live::call::<Items<Mailbox>>(&mut api, true, "mail.ls", json!({}))
                         .await?
@@ -754,20 +750,26 @@ impl MailPanel {
                     cx.notify();
                 },
             ))
-            .when(PROVIDERS[self.provider] != "fumi" && !self.domains.is_empty(), |el| {
-                el.child(widgets::label("Domain", cx)).child(
-                    widgets::choice_list(
-                        "mail-domain",
-                        self.domains.iter().cloned().map(SharedString::from).collect(),
-                        self.domain_ix.min(self.domains.len().saturating_sub(1)),
-                        cx,
-                        |view: &mut Self, i, _, cx| {
-                            view.domain_ix = i;
-                            cx.notify();
-                        },
-                    ),
-                )
-            })
+            .when(
+                PROVIDERS[self.provider] != "fumi" && !self.domains.is_empty(),
+                |el| {
+                    el.child(widgets::label("Domain", cx))
+                        .child(widgets::choice_list(
+                            "mail-domain",
+                            self.domains
+                                .iter()
+                                .cloned()
+                                .map(SharedString::from)
+                                .collect(),
+                            self.domain_ix.min(self.domains.len().saturating_sub(1)),
+                            cx,
+                            |view: &mut Self, i, _, cx| {
+                                view.domain_ix = i;
+                                cx.notify();
+                            },
+                        ))
+                },
+            )
             .child(
                 div()
                     .w(px(160.))

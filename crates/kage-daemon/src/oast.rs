@@ -350,7 +350,10 @@ impl Oast {
     }
 
     /// The configured lengths, when both keys are set; validates hand-edited files too.
-    fn explicit_lengths(&self, c: &crate::config::OastConfig) -> Result<Option<IdLengths>, CallError> {
+    fn explicit_lengths(
+        &self,
+        c: &crate::config::OastConfig,
+    ) -> Result<Option<IdLengths>, CallError> {
         if (c.id_length == 0) != (c.nonce_length == 0) {
             return Err(CallError::usage(
                 "set both oast.id_length and oast.nonce_length, or neither (0 and 0) to measure the server",
@@ -369,20 +372,33 @@ impl Oast {
     fn cached_lengths(&self, server: &str) -> Option<IdLengths> {
         let raw = self.state.kv_get(&format!("oast.lengths:{server}"))?;
         let v: Value = serde_json::from_str(&raw).ok()?;
-        let lengths = IdLengths::new(v["correlation"].as_u64()? as usize, v["nonce"].as_u64()? as usize).ok()?;
+        let lengths = IdLengths::new(
+            v["correlation"].as_u64()? as usize,
+            v["nonce"].as_u64()? as usize,
+        )
+        .ok()?;
         Some(lengths)
     }
 
     fn save_cached_lengths(&self, server: &str, lengths: IdLengths) {
         let raw = json!({"correlation": lengths.correlation, "nonce": lengths.nonce}).to_string();
         if let Err(e) = self.state.kv_set(&format!("oast.lengths:{server}"), &raw) {
-            tracing::warn!("oast: could not keep the measured id lengths: {}", e.message);
+            tracing::warn!(
+                "oast: could not keep the measured id lengths: {}",
+                e.message
+            );
         }
     }
 
     /// Lengths known without a request: the configured keys, else the per-server cache.
-    fn known_lengths(&self, c: &crate::config::OastConfig, server: &str) -> Result<Option<IdLengths>, CallError> {
-        Ok(self.explicit_lengths(c)?.or_else(|| self.cached_lengths(server)))
+    fn known_lengths(
+        &self,
+        c: &crate::config::OastConfig,
+        server: &str,
+    ) -> Result<Option<IdLengths>, CallError> {
+        Ok(self
+            .explicit_lengths(c)?
+            .or_else(|| self.cached_lengths(server)))
     }
 
     /// Lengths for a new registration: configured, cached, measured once, else the defaults
@@ -1628,7 +1644,9 @@ mod tests {
         let o = f.oast();
         // Explicit lengths skip the pre-registration length measurement.
         f.config.set("oast.id_length", "20").expect("id length");
-        f.config.set("oast.nonce_length", "13").expect("nonce length");
+        f.config
+            .set("oast.nonce_length", "13")
+            .expect("nonce length");
         assert!(o.resume(None, None).await.is_err());
         assert!(!o.active().await, "unreachable server must not be cached");
         assert!(o.session(None, None).await.is_err());
@@ -1658,18 +1676,37 @@ mod tests {
         let o = f.oast();
         let mut cfg = o.candidates(None).expect("cfg").remove(0);
         let before = mock.request_count();
-        assert!(o.resolve_lengths(&mut cfg).await.expect("resolve").is_none());
-        assert!(mock.request_count() > before, "the first resolution measures");
+        assert!(
+            o.resolve_lengths(&mut cfg)
+                .await
+                .expect("resolve")
+                .is_none()
+        );
+        assert!(
+            mock.request_count() > before,
+            "the first resolution measures"
+        );
         assert_eq!(cfg.lengths, IdLengths::new(10, 8).expect("lengths"));
         let mut cfg2 = o.candidates(None).expect("cfg").remove(0);
         let measured = mock.request_count();
-        assert!(o.resolve_lengths(&mut cfg2).await.expect("resolve").is_none());
-        assert_eq!(mock.request_count(), measured, "the kept lengths are reused");
+        assert!(
+            o.resolve_lengths(&mut cfg2)
+                .await
+                .expect("resolve")
+                .is_none()
+        );
+        assert_eq!(
+            mock.request_count(),
+            measured,
+            "the kept lengths are reused"
+        );
         assert_eq!(cfg2.lengths, IdLengths::new(10, 8).expect("lengths"));
 
         let s = o.session(None, None).await.expect("register");
         assert_eq!(s.lengths(), IdLengths::new(10, 8).expect("lengths"));
-        let p = s.next_probe_on("oast-b.test").expect("probe on second domain");
+        let p = s
+            .next_probe_on("oast-b.test")
+            .expect("probe on second domain");
         assert!(p.domain.ends_with(".oast-b.test"), "{}", p.domain);
         assert!(
             s.next_probe_on("oast-c.test").is_err(),
@@ -1707,7 +1744,10 @@ mod tests {
         f.config.set("oast.id_length", "20").expect("id");
         f.config.set("oast.nonce_length", "13").expect("nonce");
         let o = f.oast();
-        assert!(!o.resume(None, None).await.expect("resume"), "lengths differ");
+        assert!(
+            !o.resume(None, None).await.expect("resume"),
+            "lengths differ"
+        );
         assert!(!o.active().await);
     }
 

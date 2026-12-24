@@ -271,7 +271,9 @@ impl StateDb {
             .prepare("SELECT 1 FROM pragma_table_info('oast_probes') WHERE name='short'")?
             .exists([])?;
         if !has_probe_short {
-            conn.execute_batch("ALTER TABLE oast_probes ADD COLUMN short INTEGER NOT NULL DEFAULT 0")?;
+            conn.execute_batch(
+                "ALTER TABLE oast_probes ADD COLUMN short INTEGER NOT NULL DEFAULT 0",
+            )?;
         }
         let has_probe_url: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('oast_probes') WHERE name='url'")?
