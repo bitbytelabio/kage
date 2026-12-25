@@ -78,7 +78,7 @@ netstack-smoltcp = "0.2.5"
 # Client-side TCP/IP stack of the WireGuard upstreams (kage-proxy); the version netstack-smoltcp uses,
 # so `socket-tcp-cubic` also becomes the congestion control of the device listeners.
 smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-udp", "socket-dns", "async", "dns-max-server-count-4", "dns-max-result-count-8", "assembler-max-segment-count-32"] }
-pem = "3"
+pem = "4"
 # QUIC transport for HTTP/3 (kage-quic). Crypto is pluggable: rustls for raw sends, BoringSSL
 # (btls) for browser-fingerprinted upstreams.
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
