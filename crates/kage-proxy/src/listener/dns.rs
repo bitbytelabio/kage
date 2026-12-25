@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use kage_engine::UdpAssociation;
+use kage_scope::DialPolicy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
@@ -594,7 +596,11 @@ impl Traffic {
                     let (reply, note) = tokio::select! {
                         biased;
                         () = stop.cancelled() => return,
-                        r = answer(&tr, &query, forward_udp(&bind, &query, upstream)) => r,
+                        r = answer(
+                            &tr,
+                            &query,
+                            forward_udp(&bind, &query, upstream, dns_route(&tr, upstream)),
+                        ) => r,
                     };
                     if let Some(r) = &reply {
                         let _ = sock.send_to(r, client).await;
@@ -734,13 +740,42 @@ impl Traffic {
     }
 }
 
+/// The tunnel queries to the resolver `upstream` go through (`None`: direct). One that is not
+/// public (a router, systemd-resolved) is reachable only directly.
+fn dns_route(tr: &Traffic, upstream: SocketAddr) -> Option<url::Url> {
+    if kage_scope::is_dial_blocked(upstream.ip(), DialPolicy::default()) {
+        return None;
+    }
+    tr.udp_upstream(&[upstream.to_string().as_str()])
+}
+
+/// Whether `msg` is a response (QR set) with `query`'s id.
+fn answers_query(query: &[u8], msg: &[u8]) -> bool {
+    msg.len() >= 12 && query.len() >= 2 && msg[..2] == query[..2] && msg[2] & 0x80 != 0
+}
+
+/// One query over UDP to `upstream`, through the tunnel `via` only when there is one.
 async fn forward_udp(
     bind_upstream: &(dyn Fn(&UdpSocket) -> std::io::Result<()> + Send + Sync),
     query: &[u8],
     upstream: SocketAddr,
+    via: Option<url::Url>,
 ) -> Option<Vec<u8>> {
     // One deadline for the whole query: stray datagrams do not extend it.
     let deadline = tokio::time::Instant::now() + UPSTREAM_TIMEOUT;
+    if let Some(url) = via {
+        let ask = async {
+            let assoc = UdpAssociation::open(&url).await.ok()?;
+            assoc.send_to(query, upstream).await.ok()?;
+            loop {
+                let (msg, from) = assoc.recv_from().await.ok()?;
+                if from == upstream && answers_query(query, &msg) {
+                    return Some(msg.into());
+                }
+            }
+        };
+        return tokio::time::timeout_at(deadline, ask).await.ok()?;
+    }
     let bind: SocketAddr = if upstream.is_ipv4() {
         ([0, 0, 0, 0], 0).into()
     } else {
@@ -758,8 +793,7 @@ async fn forward_udp(
             .await
             .ok()?
             .ok()?;
-        // Only a response (QR set) with this query's id is ours.
-        if n >= 12 && query.len() >= 2 && buf[..2] == query[..2] && buf[2] & 0x80 != 0 {
+        if answers_query(query, &buf[..n]) {
             buf.truncate(n);
             return Some(buf);
         }
@@ -792,8 +826,13 @@ pub(crate) async fn relay_tcp_dns<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    // Dials go through the listener dialer (interface-bound under a macOS `--tun`).
-    let dial = tr.direct_dialer();
+    // Dials go through the resolver's tunnel, else the listener dialer (interface-bound under a
+    // macOS `--tun`).
+    let route: crate::net::RouteFn = {
+        let tr = Arc::clone(&tr);
+        Arc::new(move |_: &str| (dns_route(&tr, upstream), tr.upstream_tls()))
+    };
+    let dial = crate::net::routed_dialer(route, tr.direct_dialer());
     while let Ok(Some(query)) =
         tokio::time::timeout(Duration::from_secs(30), read_framed(&mut client)).await
     {
@@ -911,7 +950,12 @@ pub(crate) async fn relay_udp_dns(
                         let (ans, note) = answer(
                             &tr,
                             &query,
-                            forward_udp(bind.as_ref(), &query, upstream),
+                            forward_udp(
+                                bind.as_ref(),
+                                &query,
+                                upstream,
+                                dns_route(&tr, upstream),
+                            ),
                         )
                         .await;
                         if let Some(r) = &ans {
@@ -934,6 +978,7 @@ pub(crate) async fn relay_udp_dns(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::listener::quic_reverse::testing::{FAR, dead_tunnel, fake_tunnel};
 
     fn dns_client(addr: &str) -> DnsClient {
         DnsClient {
@@ -1173,8 +1218,8 @@ mod tests {
         });
         let start = std::time::Instant::now();
         let (a, b) = tokio::join!(
-            forward_udp(&|_| Ok(()), &q, echo_addr),
-            forward_udp(&|_| Ok(()), &q, other_addr)
+            forward_udp(&|_| Ok(()), &q, echo_addr, None),
+            forward_udp(&|_| Ok(()), &q, other_addr, None)
         );
         assert_eq!((a, b), (None, None));
         assert!(start.elapsed() < Duration::from_secs(6));
@@ -1192,8 +1237,54 @@ mod tests {
                 let _ = up.send_to(&reply, from).await;
             }
         });
-        let got = forward_udp(&|_| Err(std::io::Error::other("bound")), &q, up_addr).await;
+        let got = forward_udp(&|_| Err(std::io::Error::other("bound")), &q, up_addr, None).await;
         assert_eq!(got, Some(r));
+    }
+
+    #[tokio::test]
+    async fn only_public_resolvers_follow_a_tunnel() {
+        let dir = std::env::temp_dir().join(format!("kage-dns-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let route = |ip: &str| dns_route(&tr, SocketAddr::new(ip.parse().expect("ip"), 53));
+        assert_eq!(route("1.1.1.1"), None);
+        *tr.upstream.write().expect("upstream") = Some(dead_tunnel());
+        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(route(ip).is_some(), "{ip} follows the tunnel");
+        }
+        for ip in [
+            "192.168.1.1",
+            "10.0.0.1",
+            "127.0.0.53",
+            "169.254.1.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert_eq!(route(ip), None, "{ip} stays direct");
+        }
+        tr.set_upstream_proxy("socks5h://127.0.0.1:1080")
+            .expect("upstream");
+        assert_eq!(route("1.1.1.1"), None, "an ordinary proxy carries no UDP");
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn forward_udp_asks_through_the_tunnel_only() {
+        let (q, r) = messages();
+        let resolver: SocketAddr = FAR.parse().expect("addr");
+        let reply = r.clone();
+        let tunnel = fake_tunnel(move |_| reply.clone()).await;
+        let bind = |_: &UdpSocket| Err(io::Error::other("no direct socket"));
+        let got = forward_udp(&bind, &q, resolver, Some(tunnel.url)).await;
+        assert_eq!(got, Some(r));
+
+        let direct = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let addr = direct.local_addr().expect("addr");
+        let got = forward_udp(&|_| Ok(()), &q, addr, Some(dead_tunnel())).await;
+        assert_eq!(got, None);
+        assert!(direct.try_recv(&mut [0u8; 512]).is_err(), "not asked");
     }
 
     #[tokio::test]

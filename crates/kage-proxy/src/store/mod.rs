@@ -134,6 +134,8 @@ pub struct Traffic {
     pub(crate) dns_rules: arc_swap::ArcSwap<crate::listener::dns::DnsRules>,
     /// Serialises read-modify-write of the WireGuard key file.
     pub(crate) wireguard_keys: Mutex<()>,
+    /// Tunnels `wireguard://` upstreams go through ([`Traffic::set_wireguard_upstreams`]).
+    pub(crate) wg_upstreams: crate::wg_upstream::WgUpstreams,
     pub(crate) pacer: Arc<dyn Pacer>,
     pub(crate) intercept: Arc<Intercept>,
     pub(crate) events: tokio::sync::broadcast::Sender<ExchangeEvent>,
@@ -327,6 +329,7 @@ impl Traffic {
             dns: Mutex::new(None),
             dns_rules: arc_swap::ArcSwap::from_pointee(crate::listener::dns::DnsRules::default()),
             wireguard_keys: Mutex::new(()),
+            wg_upstreams: crate::wg_upstream::WgUpstreams::default(),
             pacer: Arc::clone(&pacer),
             intercept: Arc::clone(&intercept),
             events,
@@ -351,8 +354,9 @@ impl Traffic {
         // Wire upstream selector, passthrough fail-open rule, and recording addon.
         let t_up = Arc::downgrade(&traffic);
         proxy.set_upstream_proxy(Arc::new(move |info| {
+            // Without its settings the route is unknown: fail rather than leak the real IP.
             let Some(t) = t_up.upgrade() else {
-                return Ok(None);
+                return Err(ProxyError::UpstreamDial("the proxy is closed".to_owned()));
             };
             if info.url.scheme().is_some() {
                 let target = info.url.to_string();
@@ -368,6 +372,10 @@ impl Traffic {
                 .filter(|a| !a.eq_ignore_ascii_case(&info.host));
             let targets: Vec<&str> = std::iter::once(info.host.as_str()).chain(dialed).collect();
             Ok(t.upstream_for_any(&targets))
+        }));
+        let t_routes = Arc::downgrade(&traffic);
+        proxy.set_host_routes(Arc::new(move || {
+            t_routes.upgrade().is_some_and(|t| t.has_tunnel_routes())
         }));
 
         let t_int = Arc::downgrade(&traffic);
@@ -480,7 +488,7 @@ impl Traffic {
             *self.upstream.write().unwrap_or_else(|e| e.into_inner()) = None;
             return Ok(());
         }
-        let u = validate_proxy_url(raw)?;
+        let u = validate_upstream_url(raw)?;
         *self.upstream.write().unwrap_or_else(|e| e.into_inner()) = Some(u);
         Ok(())
     }
@@ -594,6 +602,7 @@ impl Traffic {
             // Aborted tasks release the socket on their own; nothing to wait for here.
             drop(w.close());
         }
+        self.wg_upstreams.close();
         let handles: Vec<JoinHandle<()>> =
             std::mem::take(&mut *self.reaping.lock().unwrap_or_else(|e| e.into_inner()));
         for h in handles {
@@ -789,6 +798,21 @@ pub fn validate_proxy_url(raw: &str) -> Result<url::Url> {
         }
         .into());
     }
+    Ok(u)
+}
+
+/// Validates an upstream of the proxy: a [`validate_proxy_url`] URL or
+/// `wireguard://NAME[,NAME…][?mode=failover|rotate]`. A fragment is dropped: only the bridge of
+/// the tunnels may carry the `#udp` marker.
+pub fn validate_upstream_url(raw: &str) -> Result<url::Url> {
+    if let Some(tunnels) = url::Url::parse(raw.trim())
+        .ok()
+        .and_then(crate::wg_upstream::validate_url)
+    {
+        return Ok(tunnels?);
+    }
+    let mut u = validate_proxy_url(raw)?;
+    u.set_fragment(None);
     Ok(u)
 }
 

@@ -18,7 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::listener::socks5::wait_stop;
-use crate::net::{DialFn, Udp4ResolverFn};
+use crate::net::{DialFn, HintDialFn, Udp4ResolverFn};
 use crate::pace::Pacer;
 use crate::store::Traffic;
 
@@ -201,9 +201,13 @@ pub(crate) trait StackHost: Send + Sync + 'static {
     fn dial_context(&self) -> Option<DialFn>;
     fn dial_context_udp(&self) -> Option<Udp4ResolverFn>;
     /// `dial_context` goes through kage's routes, so a tunnel's TLS name may pick another
-    /// route (`RouteHint`); a caller's own dialer keeps its routing (default: kage's).
+    /// route (`RouteHint`); a caller's own dialer asks [`Self::dial_hinted`] (default: kage's).
+    /// UDP follows a tunnel upstream either way.
     fn own_routes(&self) -> bool {
         true
+    }
+    fn dial_hinted(&self) -> Option<HintDialFn> {
+        None
     }
     /// The host's own address in the network: UDP :53 to it goes to [`Self::dns_upstream`],
     /// TCP :80 serves the CA page.
@@ -212,10 +216,6 @@ pub(crate) trait StackHost: Send + Sync + 'static {
     /// Exchange tag of a DNS query from `src` that starts now.
     fn dns_tag(&self, _src: SocketAddrV4) -> String {
         crate::listener::dns::DNS_TAG.to_owned()
-    }
-    /// Serve QUIC flows through the MITM proxy (default: `mitm()`).
-    fn quic_mitm(&self) -> bool {
-        self.mitm()
     }
     /// Prepares a relay's upstream UDP socket (default: as every listener's, bound to a
     /// macOS `--tun` device's interface while one runs).

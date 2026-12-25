@@ -178,8 +178,9 @@ pub type MacroGate = Arc<
 
 /// What a [`MacroGate`] grants one macro step.
 pub struct MacroAdmit {
-    /// The resolver the step is dialed with.
-    pub resolve: kage_wire::Resolve,
+    /// The scope gate the step is dialed with; without one the upstream resolves the target's
+    /// name, or the system resolver when there is no upstream.
+    pub resolve: Option<kage_wire::Resolve>,
     /// Vets the step's final HTTP/1 bytes (an enforced scope).
     pub wire_check: Option<WireCheck>,
     /// Held until the step's response is read (a pool slot, say).
@@ -754,7 +755,7 @@ impl Traffic {
             Some(gate) => Some(gate(&url, &view.method).await?),
             None => None,
         };
-        let resolve = admit.as_ref().map(|a| Arc::clone(&a.resolve));
+        let resolve = admit.as_ref().and_then(|a| a.resolve.clone());
         let wire_check = admit.as_ref().and_then(|a| a.wire_check.clone());
         let mut headers: Vec<(String, String)> = view
             .req_head
@@ -1531,11 +1532,8 @@ impl Traffic {
             }
             let (outcome, ja4) = match &fp {
                 Some(fp) => {
-                    if upstream.is_some() {
-                        return Err(wire_fail(kage_wire::WireError::Dial(
-                            "HTTP/3 cannot go through an upstream proxy".into(),
-                        )));
-                    }
+                    let socket = kage_engine::h3_socket(upstream.as_ref())
+                        .map_err(|e| wire_fail(kage_wire::WireError::Dial(e.to_string())))?;
                     let addrs = tokio::time::timeout(
                         remaining(),
                         kage_wire::resolve_addrs(&ep, req.resolve.as_ref()),
@@ -1556,6 +1554,7 @@ impl Traffic {
                         &policy,
                         remaining(),
                         limits.response,
+                        socket,
                     )
                     .await
                     .map_err(|e| fail(ReplayFailure::Wire(e)))?;
@@ -2033,6 +2032,7 @@ async fn fp_h3_send(
     policy: &kage_engine::UpstreamTlsPolicy,
     timeout: Duration,
     max_response: usize,
+    socket: Option<kage_engine::SocketFactory>,
 ) -> Result<(H2Outcome, String), String> {
     let req = fields_request(fields, body)?;
     let (parts, data, truncated, ja4) = kage_engine::fingerprinted_h3_send(
@@ -2044,6 +2044,7 @@ async fn fp_h3_send(
         max_response,
         policy,
         timeout,
+        socket,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -2062,6 +2063,7 @@ async fn fp_h3_send(
     _policy: &kage_engine::UpstreamTlsPolicy,
     _timeout: Duration,
     _max_response: usize,
+    _socket: Option<kage_engine::SocketFactory>,
 ) -> Result<(H2Outcome, String), String> {
     match *fp {}
 }

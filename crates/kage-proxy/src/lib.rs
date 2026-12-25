@@ -22,6 +22,7 @@ mod query;
 mod repeater;
 mod rewrite;
 mod store;
+mod wg_upstream;
 mod ws_client;
 mod ws_live;
 mod ws_replay;
@@ -93,7 +94,7 @@ pub use listener::wireguard::{
     WireGuardPeerStatus, WireGuardStatus, system_dns_upstream,
 };
 pub use net::{
-    AsyncConn, BoxConn, CancellationToken, DialError, DialFn, RouteFn, Udp4ResolverFn,
+    AsyncConn, BoxConn, CancellationToken, DialError, DialFn, HintDialFn, RouteFn, Udp4ResolverFn,
     direct_dialer, gated_dialer, gated_udp4_resolver, routed_dialer, system_udp4_resolver,
 };
 pub use net_rules::{CompiledNet, UpstreamRoute};
@@ -124,9 +125,12 @@ pub use store::{
     HostCount, IssueQuery, IssueRow, ListPage, Narrowing, NewHost, NewIssue, PageQuery,
     REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL, REWRITE_FILTER_REWRITTEN, ScopeAuditRow,
     ScopeFilter, SearchView, SiteMap, SiteMapNode, SiteMapQuery, StoredEvent, Traffic,
-    TrafficOptions, Version, severity_rank, validate_proxy_url,
+    TrafficOptions, Version, severity_rank, validate_proxy_url, validate_upstream_url,
 };
 pub use store::{MAX_BLOB_READ, MAX_DECODED_TOTAL, clamp_range, clip_bytes, truncate_utf8};
+pub use wg_upstream::{
+    WireGuardClientConfig, WireGuardUpstreamStatus, valid_wireguard_upstream_name,
+};
 pub use ws_client::{WsOpenRequest, WsOpened};
 pub use ws_live::{LiveWebSocket, WsRow, WsSendError};
 pub use ws_replay::{

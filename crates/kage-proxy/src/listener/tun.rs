@@ -158,12 +158,6 @@ impl StackHost for TunServer {
         })
     }
 
-    /// The MITM's upstream QUIC endpoint is not interface-bound: QUIC is relayed as is.
-    #[cfg(target_os = "macos")]
-    fn quic_mitm(&self) -> bool {
-        false
-    }
-
     #[cfg(target_os = "macos")]
     fn bind_udp(&self, s: &tokio::net::UdpSocket) -> io::Result<()> {
         use std::os::fd::AsFd as _;
@@ -465,6 +459,7 @@ impl Traffic {
                         Ok(Box::new(s) as kage_engine::BoxUpstreamIo)
                     })
                 })));
+            // The MITM's upstream QUIC endpoint is not interface-bound: QUIC is relayed as is.
             self.proxy.set_allow_tunnel_h3(false);
         }
         let mut tasks = stack.tasks;

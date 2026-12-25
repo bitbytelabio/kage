@@ -149,6 +149,10 @@ pub type DialFn = Arc<
         + Sync,
 >;
 
+/// The dialer for the upstream route a tunnel's TLS name has (`None`: direct). A front end with
+/// its own [`DialFn`] asks it when that route is not the one of the address it was given.
+pub type HintDialFn = Arc<dyn Fn(Option<url::Url>) -> DialFn + Send + Sync>;
+
 /// Per-datagram IPv4 resolver callback: `(cancel, "host:port")`.
 pub type Udp4ResolverFn = Arc<
     dyn Fn(CancellationToken, String) -> BoxFuture<'static, Result<SocketAddrV4, DialError>>

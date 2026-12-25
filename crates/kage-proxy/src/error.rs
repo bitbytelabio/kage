@@ -201,6 +201,8 @@ pub enum ProxyUrlError {
     UnsupportedScheme { scheme: String },
     #[error("proxy {raw:?} is missing a host")]
     MissingHost { raw: String },
+    #[error("wireguard upstream: {reason}")]
+    WireGuard { reason: String },
 }
 
 /// The recording step that failed while writing an exchange.
@@ -478,6 +480,17 @@ pub enum WireGuardError {
     NotRunning,
     #[error("WireGuard peer tag {tag:?} must be 1-64 characters of [A-Za-z0-9._-]")]
     InvalidPeerTag { tag: String },
+    /// A wg-quick config of an upstream tunnel was rejected. Never quotes a key's value.
+    #[error("WireGuard config: {reason}")]
+    ClientConfig { reason: String },
+    #[error(
+        "WireGuard tunnel name {name:?} must be 1-64 characters of [a-z0-9._-] and start with a letter or digit"
+    )]
+    InvalidUpstreamName { name: String },
+    #[error("no WireGuard tunnel {name:?} is configured")]
+    UnknownUpstream { name: String },
+    #[error("WireGuard upstream bridge: {0}")]
+    Bridge(io::Error),
 }
 
 /// Transparent UDP inbound failure.

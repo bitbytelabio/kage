@@ -13,7 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use kage_engine::{Headers, QuicClientIo, QuicOutcome};
+use kage_engine::{Headers, QuicClientIo, QuicOutcome, RouteHint};
 use netstack_smoltcp::TcpStream;
 use netstack_smoltcp::udp::{ReadHalf, UdpMsg};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -22,14 +22,14 @@ use tracing::error;
 
 use super::{StackHost, onboard};
 use crate::listener::dns::DnsClient;
-use crate::listener::quic_reverse::{flow_resolver, relay_opaque};
+use crate::listener::quic_reverse::{flow_resolver, flow_upstream, relay_opaque};
 use crate::listener::raw_tcp::RawTcpCapture;
 use crate::listener::socks5::{
     DEFAULT_SOCKS5_DIAL_TIMEOUT, DEFAULT_SOCKS5_IDLE_TIMEOUT, DEFAULT_SOCKS5_MAX_BYTES_PER_DIR,
     DEFAULT_SOCKS5_PACE_TIMEOUT, DEFAULT_SOCKS5_PREVIEW_BYTES, Relay, Tunnel, mitm_proxy,
     tunnel_or_relay, wait_stop,
 };
-use crate::listener::transparent::dial_governed;
+use crate::listener::transparent::{dial_governed, hinted_dialer};
 use crate::net::{BoxConn, ConnIo, direct_dialer};
 
 const MAX_FLOWS: usize = 1024;
@@ -76,13 +76,25 @@ pub(super) fn host_local_dst(dst: SocketAddrV4) -> bool {
         || ip.is_multicast()
 }
 
-/// Dials `authority` for a flow; `stop` (its owner's) ends a pending dial.
+/// Dials `authority` for a flow, by the route of its TLS name with a `hint`; `stop` (its
+/// owner's) ends a pending dial.
 async fn dial(
     host: &dyn StackHost,
     authority: &str,
     stop: watch::Receiver<bool>,
+    hint: Option<RouteHint>,
 ) -> Option<BoxConn> {
-    let dial_fn = host.dial_context().unwrap_or_else(direct_dialer);
+    let mut dial_fn = host.dial_context().unwrap_or_else(direct_dialer);
+    if let Some(hint) = hint {
+        let hinted = host.dial_hinted();
+        dial_fn = hinted_dialer(
+            host.traffic(),
+            host.own_routes(),
+            hinted.as_ref(),
+            dial_fn,
+            hint,
+        )?;
+    }
     dial_governed(
         host.pacer().as_ref(),
         &dial_fn,
@@ -229,11 +241,11 @@ pub(super) async fn handle_tcp(
     let upstream: BoxConn = if lazy {
         let (h, target, stop) = (Arc::clone(&host), authority.clone(), owner.stop.clone());
         Box::new(crate::net::LazyConn::new(
-            Box::pin(async move { dial(h.as_ref(), &target, stop).await }),
+            Box::pin(async move { dial(h.as_ref(), &target, stop, None).await }),
             crate::net::LAZY_DIAL_GRACE,
         ))
     } else {
-        let Some(u) = dial(host.as_ref(), &authority, owner.stop.clone()).await else {
+        let Some(u) = dial(host.as_ref(), &authority, owner.stop.clone(), None).await else {
             return;
         };
         u
@@ -249,30 +261,19 @@ pub(super) async fn handle_tcp(
         let host = Arc::clone(&host);
         let stop = owner.stop.clone();
         let authority = authority.clone();
-        Arc::new(move |hint: Option<kage_engine::RouteHint>| {
+        Arc::new(move |hint: Option<RouteHint>| {
             let host = Arc::clone(&host);
             let stop = stop.clone();
             let target = authority.clone();
             Box::pin(async move {
-                match hint {
-                    Some(h) if host.own_routes() => {
-                        crate::listener::transparent::dial_hinted(
-                            host.traffic(),
-                            host.pacer().as_ref(),
-                            stop,
-                            &target,
-                            h,
-                        )
-                        .await
-                    }
-                    _ => dial(host.as_ref(), &target, stop).await,
-                }
-                .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
-                .ok_or_else(|| {
-                    kage_engine::ProxyError::UpstreamDial(format!(
-                        "tunnel re-dial to {target} failed"
-                    ))
-                })
+                dial(host.as_ref(), &target, stop, hint)
+                    .await
+                    .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
+                    .ok_or_else(|| {
+                        kage_engine::ProxyError::UpstreamDial(format!(
+                            "tunnel re-dial to {target} failed"
+                        ))
+                    })
             })
         })
     };
@@ -407,7 +408,7 @@ pub(super) async fn serve_udp(
         next_id += 1;
         let id = next_id;
         let idle = if dns { DNS_IDLE } else { UDP_IDLE };
-        let quic = !dns && host.quic_mitm() && d.len() >= 1200 && d[0] & 0x80 != 0;
+        let quic = !dns && host.mitm() && d.len() >= 1200 && d[0] & 0x80 != 0;
         let (tx, rx) = mpsc::channel(FLOW_QUEUE_CAP);
         let _ = tx.try_send(d);
         map.insert(
@@ -469,12 +470,23 @@ pub(super) async fn serve_udp(
                     None => QuicOutcome::Opaque {
                         buffered: Vec::new(),
                         rx,
+                        sni: None,
                     },
                 };
-                if let QuicOutcome::Opaque { buffered, rx } = outcome
+                if let QuicOutcome::Opaque { buffered, rx, sni } = outcome
                     && let Ok(addrs) = resolve().await
                 {
-                    relay_opaque(&addrs, buffered, rx, reply, idle, bind_arc.as_ref()).await;
+                    let via = flow_upstream(&t, sni.as_deref(), &dst.to_string());
+                    relay_opaque(
+                        &addrs,
+                        buffered,
+                        rx,
+                        reply,
+                        idle,
+                        bind_arc.as_ref(),
+                        via.as_ref(),
+                    )
+                    .await;
                 }
             }
         };

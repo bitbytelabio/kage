@@ -160,7 +160,7 @@ mod imp {
     use std::io::{self, IoSliceMut};
     use std::net::Ipv4Addr;
     use std::os::fd::AsRawFd;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, Weak};
     use std::time::Instant;
 
     use bytes::Bytes;
@@ -174,7 +174,7 @@ mod imp {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::listener::quic_reverse::{flow_resolver, relay_opaque};
+    use crate::listener::quic_reverse::{flow_resolver, flow_upstream, relay_opaque};
 
     /// A UDP socket with `IP_TRANSPARENT` bound to `local`, optionally connected to `peer`.
     fn transparent_socket(
@@ -265,7 +265,10 @@ mod imp {
         };
         let proxy = cfg.mitm.then(|| Arc::clone(&t.proxy));
         let fallback = Arc::clone(&t.proxy);
-        tasks.push(tokio::spawn(serve(sock, bound, cfg, proxy, fallback, stop)));
+        let t = Arc::downgrade(t);
+        tasks.push(tokio::spawn(serve(
+            sock, bound, cfg, proxy, fallback, t, stop,
+        )));
         Ok(bound)
     }
 
@@ -275,6 +278,7 @@ mod imp {
         cfg: TransparentUdpConfig,
         proxy: Option<Arc<kage_engine::Proxy>>,
         resolver_proxy: Arc<kage_engine::Proxy>,
+        t: Weak<Traffic>,
         stop: CancellationToken,
     ) {
         let flows: Flows = Arc::new(Mutex::new(HashMap::new()));
@@ -394,6 +398,7 @@ mod imp {
             let flows = Arc::clone(&flows);
             let idle = cfg.idle_timeout;
             let flow_stop = stop.clone();
+            let t = t.clone();
             tokio::spawn(async move {
                 let outcome = match proxy {
                     Some(proxy) => {
@@ -416,19 +421,31 @@ mod imp {
                     None => Some(QuicOutcome::Opaque {
                         buffered: Vec::new(),
                         rx,
+                        sni: None,
                     }),
                 };
-                if let Some(QuicOutcome::Opaque { buffered, rx }) = outcome {
+                if let Some(QuicOutcome::Opaque { buffered, rx, sni }) = outcome {
                     let resolved = tokio::select! {
                         biased;
                         () = flow_stop.cancelled() => None,
                         r = resolve() => r.ok(),
                     };
-                    if let Some(addrs) = resolved {
+                    let via = t
+                        .upgrade()
+                        .map(|t| flow_upstream(&t, sni.as_deref(), &dst.to_string()));
+                    if let (Some(addrs), Some(via)) = (resolved, via) {
                         tokio::select! {
                             biased;
                             () = flow_stop.cancelled() => {}
-                            () = relay_opaque(&addrs, buffered, rx, reply, idle, &|_| Ok(())) => {}
+                            () = relay_opaque(
+                                &addrs,
+                                buffered,
+                                rx,
+                                reply,
+                                idle,
+                                &|_| Ok(()),
+                                via.as_ref(),
+                            ) => {}
                         }
                     }
                 }

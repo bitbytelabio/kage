@@ -11,7 +11,7 @@ use std::sync::Arc;
 use kage_scope::{ScopeFile, ScopeRules};
 
 use crate::error::{Error, Result};
-use crate::store::{Traffic, validate_proxy_url};
+use crate::store::{Traffic, validate_upstream_url};
 
 /// A compiled host list.
 #[derive(Debug, Clone)]
@@ -68,6 +68,8 @@ pub(crate) struct NetRules {
     pub(crate) intercept_only: Option<HostList>,
     /// First match wins; no match uses the global upstream.
     pub(crate) routes: Vec<Route>,
+    /// Neither `routes` nor the global upstream apply: every connection fails.
+    pub(crate) blocked: bool,
 }
 
 impl NetRules {
@@ -104,8 +106,8 @@ impl NetRules {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamRoute {
     pub hosts: String,
-    /// `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, `socks4a://`, or
-    /// `direct`.
+    /// `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, `socks4a://`,
+    /// `wireguard://NAME[,NAME…][?mode=rotate]`, or `direct`.
     pub proxy: String,
 }
 
@@ -136,7 +138,7 @@ impl CompiledNet {
         let upstream = if upstream.trim().is_empty() {
             None
         } else {
-            Some(validate_proxy_url(upstream)?)
+            Some(validate_upstream_url(upstream)?)
         };
         validate_dns_overrides(dns_overrides)?;
         let routes = parse_routes(routes)?;
@@ -150,6 +152,7 @@ impl CompiledNet {
                 passthrough,
                 intercept_only,
                 routes,
+                blocked: false,
             },
             upstream_tls,
             invisible,
@@ -165,7 +168,7 @@ fn parse_routes(routes: &[UpstreamRoute]) -> Result<Vec<Route>> {
         let proxy = if r.proxy.trim().eq_ignore_ascii_case("direct") {
             None
         } else {
-            Some(validate_proxy_url(&r.proxy)?)
+            Some(validate_upstream_url(&r.proxy)?)
         };
         out.push(Route { hosts, proxy });
     }
@@ -248,14 +251,36 @@ impl Traffic {
     /// upstream).
     pub fn set_upstream_routes(&self, routes: &[UpstreamRoute]) -> Result<()> {
         let out = parse_routes(routes)?;
-        self.net.write().unwrap_or_else(|e| e.into_inner()).routes = out;
+        let mut g = self.net.write().unwrap_or_else(|e| e.into_inner());
+        g.routes = out;
+        g.blocked = false;
         Ok(())
     }
 
+    /// Makes every new upstream connection and datagram fail, for a caller that cannot tell which
+    /// routes apply. Ends when [`Self::set_upstream_routes`] succeeds or at
+    /// [`Self::apply_compiled_net`]; setting the global upstream does not end it.
+    pub fn block_upstreams(&self) {
+        self.net.write().unwrap_or_else(|e| e.into_inner()).blocked = true;
+    }
+
     /// The upstream proxy for a direct send to `target` (`host:port` or a URL): the first
-    /// matching route (`direct`: none), else the global upstream.
+    /// matching route (`direct`: none), else the global upstream. A `wireguard://` one is
+    /// returned as the SOCKS5 proxy that leads into its tunnels.
     pub fn upstream_for(&self, target: &str) -> Option<url::Url> {
         self.upstream_for_any(&[target])
+    }
+
+    /// Whether a host name has a route into a WireGuard tunnel. A connection to an IP must then
+    /// not go out before its TLS name is known, or the target sees the real address.
+    pub(crate) fn has_tunnel_routes(&self) -> bool {
+        self.net
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .routes
+            .iter()
+            .filter_map(|route| route.proxy.as_ref())
+            .any(|proxy| proxy.scheme() == crate::wg_upstream::SCHEME)
     }
 
     /// Whether any per-host upstream route is set (a tunnel to an IP may then need its TLS
@@ -272,18 +297,32 @@ impl Traffic {
     /// Like [`Self::upstream_for`], checking explicit routes against each name in `targets` in
     /// order (e.g. TLS SNI first, then dialed IP) before falling back to the global upstream.
     pub(crate) fn upstream_for_any(&self, targets: &[&str]) -> Option<url::Url> {
-        {
+        let route = {
             let net = self.net.read().unwrap_or_else(|e| e.into_inner());
-            for target in targets {
-                if let Some(route) = net.route(target) {
-                    return route;
-                }
+            if net.blocked {
+                return Some(crate::wg_upstream::no_route());
             }
-        }
-        self.upstream
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            targets.iter().find_map(|target| net.route(target))
+        };
+        let upstream = route.unwrap_or_else(|| {
+            self.upstream
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })?;
+        Some(
+            self.wg_upstreams
+                .dialable(upstream, targets.first().copied()),
+        )
+    }
+
+    /// The upstream that relays UDP for `targets` (names first, as in
+    /// [`Self::upstream_for_any`]): a WireGuard tunnel. `None`: send it directly, as for an
+    /// ordinary proxy, which carries no UDP. A dead tunnel is still `Some`: opening it fails and
+    /// the traffic is dropped, never sent directly.
+    pub(crate) fn udp_upstream(&self, targets: &[&str]) -> Option<url::Url> {
+        self.upstream_for_any(targets)
+            .filter(kage_engine::relays_udp)
     }
 
     /// Replaces the upstream TLS policy (verification, extra CAs, client certificates).
@@ -369,7 +408,11 @@ impl Traffic {
         crate::net::routed_dialer(
             Arc::new(move |addr: &str| match t.upgrade() {
                 Some(t) => (t.upstream_for(addr), t.upstream_tls()),
-                None => (None, Arc::new(kage_engine::UpstreamTlsPolicy::insecure())),
+                // Without its settings the route is unknown: fail rather than leak the real IP.
+                None => (
+                    Some(crate::wg_upstream::no_route()),
+                    Arc::new(kage_engine::UpstreamTlsPolicy::insecure()),
+                ),
             }),
             direct,
         )
@@ -538,6 +581,133 @@ mod tests {
             tr.replay_recorded("http", "pass.test:80"),
             "plain http is always seen"
         );
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tunnel_routes_and_the_global_tunnel_map_to_the_bridge() {
+        let dir = std::env::temp_dir().join(format!("kage-netrules-wg-{}", uuid::Uuid::new_v4()));
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let route = |hosts: &str, proxy: &str| UpstreamRoute {
+            hosts: hosts.into(),
+            proxy: proxy.into(),
+        };
+        tr.set_upstream_routes(&[
+            route("*.jp.test", "wireguard://jp,us?mode=rotate"),
+            route("*.corp", "socks5h://127.0.0.1:1080#udp"),
+            route("*.internal", "direct"),
+        ])
+        .expect("routes");
+        tr.set_upstream_proxy("wireguard://us").expect("global");
+
+        // Without a bridge the traffic must fail, not go direct or see a raw URL.
+        for target in ["a.jp.test:443", "example.com:443"] {
+            let up = tr.upstream_for(target).expect("never direct");
+            assert_eq!(up.as_str(), "socks5h://127.0.0.1:0#udp");
+            assert!(tr.udp_upstream(&[target]).is_some());
+        }
+
+        tr.set_wireguard_upstreams(Vec::new()).expect("bridge");
+        let global = tr.upstream_for("https://example.com/a").expect("global");
+        assert_eq!(global.username(), "failover~~us");
+        assert_eq!(global.fragment(), Some("udp"));
+        let by_name = tr
+            .upstream_for_any(&["a.jp.test:443", "192.0.2.1:443"])
+            .expect("route");
+        assert!(by_name.username().starts_with("rotate~"));
+        assert!(by_name.username().ends_with("~jp,us"));
+        assert_eq!(tr.upstream_for("a.jp.test:80"), Some(by_name.clone()));
+        assert_eq!(
+            tr.udp_upstream(&["a.jp.test:443", "192.0.2.1:443"]),
+            Some(by_name)
+        );
+
+        // An ordinary proxy stays as it is, and cannot claim to relay UDP.
+        assert_eq!(
+            tr.upstream_for("a.corp:443").as_ref().map(url::Url::as_str),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert_eq!(tr.udp_upstream(&["a.corp:443"]), None);
+        assert_eq!(tr.upstream_for("a.internal:443"), None);
+        assert_eq!(tr.udp_upstream(&["a.internal:443"]), None);
+
+        assert!(tr.set_upstream_proxy("wireguard://us?mode=x").is_err());
+        assert!(
+            tr.set_upstream_routes(&[route("*.jp.test", "wireguard://US")])
+                .is_err()
+        );
+        assert_eq!(tr.upstream_for("example.com:443"), Some(global));
+
+        // Only a route into a tunnel delays the dial to an IP: a client keeps its dial errors.
+        for (proxy, delays) in [
+            ("direct", false),
+            ("http://127.0.0.1:8080", false),
+            ("wireguard://us", true),
+        ] {
+            tr.set_upstream_routes(&[route("*.corp", proxy)])
+                .expect("route");
+            assert_eq!(tr.has_tunnel_routes(), delays, "{proxy}");
+        }
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocked_upstreams_refuse_everything_until_routes_are_set() {
+        let dir =
+            std::env::temp_dir().join(format!("kage-netrules-block-{}", uuid::Uuid::new_v4()));
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let direct = |hosts: &str| UpstreamRoute {
+            hosts: hosts.into(),
+            proxy: "direct".into(),
+        };
+        tr.set_tls_passthrough(&["pass.test".to_owned()], &[])
+            .expect("passthrough");
+        tr.set_upstream_routes(&[direct("*.internal")])
+            .expect("routes");
+        let refused = || {
+            for target in ["example.com:443", "a.internal:443", "192.0.2.1:53"] {
+                let up = tr.upstream_for(target).expect("never direct");
+                assert_eq!(up.as_str(), "socks5h://127.0.0.1:0#udp", "{target}");
+                assert!(tr.udp_upstream(&[target]).is_some(), "{target}: UDP too");
+            }
+        };
+
+        tr.block_upstreams();
+        refused();
+        tr.set_upstream_proxy("http://127.0.0.1:8080")
+            .expect("global");
+        assert!(tr.set_upstream_routes(&[direct("10.0.0.0/99")]).is_err());
+        refused();
+        assert!(tr.has_routes(), "the routes are kept, only not used");
+        assert!(!tr.replay_recorded("https", "pass.test:443"));
+        assert!(tr.replay_recorded("https", "example.com:443"));
+
+        tr.set_upstream_routes(&[]).expect("no routes");
+        assert_eq!(
+            tr.upstream_for("a.internal:443")
+                .as_ref()
+                .map(url::Url::as_str),
+            Some("http://127.0.0.1:8080/")
+        );
+
+        tr.block_upstreams();
+        let compiled = tr
+            .prepare_net(
+                "",
+                &[],
+                false,
+                &[],
+                &[],
+                &[],
+                kage_engine::UpstreamTlsPolicy::insecure(),
+                false,
+            )
+            .expect("valid settings");
+        refused();
+        tr.apply_compiled_net(compiled);
+        assert_eq!(tr.upstream_for("example.com:443"), None);
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }

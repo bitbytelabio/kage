@@ -21,7 +21,7 @@ use crate::error::WireGuardError;
 use crate::listener::dns::DNS_TAG;
 use crate::listener::netstack::{self, FlowOwner, StackHost};
 use crate::listener::socks5::{DEFAULT_SOCKS5_MAX_CONCURRENT, wait_stop};
-use crate::net::{DialFn, Udp4ResolverFn};
+use crate::net::{DialFn, HintDialFn, Udp4ResolverFn};
 use crate::pace::Pacer;
 use crate::store::Traffic;
 
@@ -387,6 +387,10 @@ impl StackHost for WireGuardServer {
 
     fn own_routes(&self) -> bool {
         self.own_routes
+    }
+
+    fn dial_hinted(&self) -> Option<HintDialFn> {
+        self.cfg.dial_hinted.clone()
     }
 
     fn dial_context_udp(&self) -> Option<Udp4ResolverFn> {

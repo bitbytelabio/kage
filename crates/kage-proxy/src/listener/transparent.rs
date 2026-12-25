@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
-use crate::net::{BoxConn, CancellationToken, ConnIo, DialFn, direct_dialer};
+use crate::net::{BoxConn, CancellationToken, ConnIo, DialFn, HintDialFn, direct_dialer};
 use crate::pace::{Pacer, addr_host_key, governed_dial};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::sync::{Semaphore, watch};
@@ -21,7 +21,7 @@ use crate::listener::socks5::{
     wait_stop,
 };
 use crate::store::{Traffic, split_host_port_strict};
-use kage_engine::Headers;
+use kage_engine::{Headers, RouteHint};
 use kage_scope::join_host_port;
 
 pub const DEFAULT_TRANSPARENT_TCP_ADDR: &str = "127.0.0.1:1081";
@@ -48,6 +48,10 @@ pub struct TransparentTcpConfig {
     pub dial_timeout: Duration,
     pub pace_timeout: Duration,
     pub dial_context: Option<DialFn>,
+    /// Dials a tunnel to an address whose TLS name has an upstream route of its own, when
+    /// `dial_context` is set. `None`: such a tunnel fails if the route is a WireGuard one, else
+    /// it is dialed by its address.
+    pub dial_hinted: Option<HintDialFn>,
     pub orig_dst: Option<OrigDstFn>,
     /// Serves redirected connections through the MITM proxy: TLS and HTTP/1 are recorded as
     /// exchanges, anything else as a raw stream. Default `true`.
@@ -66,6 +70,7 @@ impl Default for TransparentTcpConfig {
             dial_timeout: Duration::ZERO,
             pace_timeout: Duration::ZERO,
             dial_context: None,
+            dial_hinted: None,
             orig_dst: None,
             mitm: true,
         }
@@ -228,9 +233,14 @@ impl TransparentServer {
         self.stopped.load(Ordering::Acquire)
     }
 
-    /// Dials the original destination through the egress governor.
-    async fn dial(&self, target_addr: &str) -> Option<BoxConn> {
-        let dial_fn = self.cfg.dial_context.clone().unwrap_or_else(direct_dialer);
+    /// Dials the original destination through the egress governor, by the route of its TLS name
+    /// with a `hint`.
+    async fn dial(&self, target_addr: &str, hint: Option<RouteHint>) -> Option<BoxConn> {
+        let mut dial_fn = self.cfg.dial_context.clone().unwrap_or_else(direct_dialer);
+        if let Some(hint) = hint {
+            let hinted = self.cfg.dial_hinted.as_ref();
+            dial_fn = hinted_dialer(&self.t, self.own_routes, hinted, dial_fn, hint)?;
+        }
         dial_governed(
             self.pacer.as_ref(),
             &dial_fn,
@@ -422,15 +432,15 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     let target_addr = join_host_port(&host, &orig_port.to_string());
     // With per-host routes the MITM learns the TLS name first: the dial waits for it, so a
     // name routed through a proxy is never dialed directly by its IP.
-    let lazy = srv.cfg.mitm && srv.t.upgrade().is_some_and(|t| t.has_routes());
+    let lazy = srv.cfg.mitm && awaits_name(&srv.t, &host);
     let upstream: BoxConn = if lazy {
         let (s2, target) = (Arc::clone(&srv), target_addr.clone());
         Box::new(crate::net::LazyConn::new(
-            Box::pin(async move { s2.dial(&target).await }),
+            Box::pin(async move { s2.dial(&target, None).await }),
             crate::net::LAZY_DIAL_GRACE,
         ))
     } else {
-        let Some(u) = srv.dial(&target_addr).await else {
+        let Some(u) = srv.dial(&target_addr, None).await else {
             return;
         };
         u
@@ -449,23 +459,18 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     let redial: kage_engine::TunnelDialFn = {
         let srv = Arc::clone(&srv);
         let target_addr = target_addr.clone();
-        Arc::new(move |hint: Option<kage_engine::RouteHint>| {
+        Arc::new(move |hint: Option<RouteHint>| {
             let srv = Arc::clone(&srv);
             let target = target_addr.clone();
             Box::pin(async move {
-                match hint {
-                    Some(h) if srv.own_routes => {
-                        dial_hinted(&srv.t, srv.pacer.as_ref(), srv.subscribe_stop(), &target, h)
-                            .await
-                    }
-                    _ => srv.dial(&target).await,
-                }
-                .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
-                .ok_or_else(|| {
-                    kage_engine::ProxyError::UpstreamDial(format!(
-                        "tunnel re-dial to {target} failed"
-                    ))
-                })
+                srv.dial(&target, hint)
+                    .await
+                    .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
+                    .ok_or_else(|| {
+                        kage_engine::ProxyError::UpstreamDial(format!(
+                            "tunnel re-dial to {target} failed"
+                        ))
+                    })
             })
         })
     };
@@ -505,31 +510,42 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
     }
 }
 
-/// A front end's re-dial of `target_addr` the way its TLS name routes (`hint`), not its
-/// address: through the hint's upstream proxy or direct, paced like the front end's own dials.
-pub(crate) async fn dial_hinted(
+/// A front end's dialer for a target whose TLS name has the route `hint`, not the one of its
+/// address: kage's own with `own_routes`, else the caller's `dial_hinted`. A caller without one
+/// gets its `dial` back, unless the route is a tunnel: `dial` would go around it, so `None`.
+pub(crate) fn hinted_dialer(
     t: &Weak<Traffic>,
-    pacer: &dyn Pacer,
-    stop_rx: watch::Receiver<bool>,
-    target_addr: &str,
-    hint: kage_engine::RouteHint,
-) -> Option<BoxConn> {
-    let t = t.upgrade()?;
-    let tls = t.upstream_tls();
+    own_routes: bool,
+    dial_hinted: Option<&HintDialFn>,
+    dial: DialFn,
+    hint: RouteHint,
+) -> Option<DialFn> {
     let proxy = hint.0;
-    let dial_fn = crate::net::routed_dialer(
-        Arc::new(move |_: &str| (proxy.clone(), Arc::clone(&tls))),
-        t.direct_dialer(),
-    );
-    dial_governed(
-        pacer,
-        &dial_fn,
-        DEFAULT_SOCKS5_PACE_TIMEOUT,
-        DEFAULT_SOCKS5_DIAL_TIMEOUT,
-        stop_rx,
-        target_addr,
-    )
-    .await
+    if own_routes {
+        let t = t.upgrade()?;
+        let tls = t.upstream_tls();
+        return Some(crate::net::routed_dialer(
+            Arc::new(move |_: &str| (proxy.clone(), Arc::clone(&tls))),
+            t.direct_dialer(),
+        ));
+    }
+    match dial_hinted {
+        Some(f) => Some(f(proxy)),
+        None if proxy.as_ref().is_some_and(kage_engine::relays_udp) => None,
+        None => Some(dial),
+    }
+}
+
+/// Whether the dial to `host` waits for the tunnel's TLS name: with per-host routes the name
+/// behind an address may have another route, which dialing by the address would go around.
+pub(crate) fn awaits_name(t: &Weak<Traffic>, host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok() && t.upgrade().is_some_and(|t| t.has_routes())
+}
+
+/// Like [`awaits_name`], but only for routes into a tunnel: a front end that tells its client
+/// whether the dial worked gives that up only when an early dial could show the real address.
+pub(crate) fn awaits_tunnel_name(t: &Weak<Traffic>, host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok() && t.upgrade().is_some_and(|t| t.has_tunnel_routes())
 }
 
 /// Dials `target_addr` through the egress governor; `None` when the dial failed or `stop_rx`
@@ -563,5 +579,331 @@ pub(crate) async fn dial_governed(
             None
         }
         r = fut => r.ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+    use crate::listener::socks5::{SOCKS5_REP_CONNECTION_REFUSED, SOCKS5_REP_SUCCESS};
+    use crate::{
+        Socks5Config, TcpReverseConfig, TrafficOptions, UpstreamRoute, WireGuardClientConfig,
+        WireGuardConfig,
+    };
+
+    const WAIT: Duration = Duration::from_secs(10);
+    /// A connection that did not come this long after it could have was not made.
+    const QUIET: Duration = Duration::from_millis(300);
+
+    /// A front end that hands a connection to an address to the MITM proxy.
+    #[derive(Debug, Clone, Copy)]
+    enum Front {
+        Socks5,
+        TcpReverse,
+        Transparent,
+        /// A device on the WireGuard listener.
+        Device,
+    }
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        tr: Arc<Traffic>,
+        /// The device: another proxy whose upstream is the WireGuard listener of `tr`.
+        phone: Option<Arc<Traffic>>,
+    }
+
+    impl Fixture {
+        /// A `Traffic` whose `named.test` goes to `proxy`; everything else is direct.
+        fn new(proxy: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("kage-late-dial-{}", uuid::Uuid::new_v4()));
+            let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+            tr.set_upstream_routes(&[UpstreamRoute {
+                hosts: "named.test".to_owned(),
+                proxy: proxy.to_owned(),
+            }])
+            .expect("routes");
+            Self {
+                dir,
+                tr,
+                phone: None,
+            }
+        }
+
+        /// A client connection to `target` through a new `front`.
+        async fn connect(
+            &mut self,
+            front: Front,
+            target: SocketAddr,
+            dial_context: Option<DialFn>,
+            dial_hinted: Option<HintDialFn>,
+        ) -> TcpStream {
+            let addr = "127.0.0.1:0".to_owned();
+            let SocketAddr::V4(v4) = target else {
+                panic!("{target} is not IPv4");
+            };
+            let bound = match front {
+                Front::Socks5 => {
+                    let cfg = Socks5Config {
+                        addr,
+                        dial_context,
+                        dial_hinted,
+                        ..Socks5Config::default()
+                    };
+                    self.tr.start_socks5(cfg).await
+                }
+                Front::TcpReverse => {
+                    let cfg = TcpReverseConfig {
+                        listen: addr,
+                        target: target.to_string(),
+                        dial_context,
+                        dial_hinted,
+                    };
+                    self.tr.start_tcp_reverse(cfg).await
+                }
+                Front::Transparent => {
+                    let cfg = TransparentTcpConfig {
+                        addr,
+                        dial_context,
+                        dial_hinted,
+                        orig_dst: Some(Arc::new(move |_| Ok((*v4.ip(), i32::from(v4.port()))))),
+                        ..TransparentTcpConfig::default()
+                    };
+                    self.tr.start_transparent_tcp(cfg).await
+                }
+                Front::Device => {
+                    let cfg = WireGuardConfig {
+                        addr,
+                        dial_context,
+                        dial_hinted,
+                        ..WireGuardConfig::default()
+                    };
+                    let endpoint = self.tr.start_wireguard(cfg).await.expect("start");
+                    self.tr.add_wireguard_peer("phone").expect("peer");
+                    let conf = self.tr.wireguard_client_config("phone", &endpoint);
+                    let conf = WireGuardClientConfig::parse(&conf.expect("config"));
+                    let phone = Traffic::open(self.dir.join("phone"), TrafficOptions::new(""));
+                    let phone = self.phone.insert(phone.expect("open"));
+                    phone
+                        .set_wireguard_upstreams(vec![("kage".to_owned(), conf.expect("parses"))])
+                        .expect("tunnel");
+                    phone
+                        .set_upstream_proxy("wireguard://kage")
+                        .expect("upstream");
+                    let cfg = Socks5Config {
+                        addr: "127.0.0.1:0".to_owned(),
+                        mitm: false,
+                        ..Socks5Config::default()
+                    };
+                    phone.start_socks5(cfg).await
+                }
+            };
+            let mut conn = TcpStream::connect(bound.expect("start"))
+                .await
+                .expect("connect");
+            if let Front::Socks5 | Front::Device = front {
+                assert_eq!(socks_connect(&mut conn, v4).await, SOCKS5_REP_SUCCESS);
+            }
+            conn
+        }
+
+        fn close(self) {
+            for tr in self.phone.iter().chain([&self.tr]) {
+                tr.close().expect("close");
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// CONNECTs to `target` and returns the reply code.
+    async fn socks_connect(conn: &mut TcpStream, target: std::net::SocketAddrV4) -> u8 {
+        let mut request = vec![5, 1, 0, 5, 1, 0, 1];
+        request.extend_from_slice(&target.ip().octets());
+        request.extend_from_slice(&target.port().to_be_bytes());
+        conn.write_all(&request).await.expect("request");
+        let mut answer = [0u8; 12];
+        conn.read_exact(&mut answer).await.expect("answer");
+        answer[3]
+    }
+
+    /// The first flight of a TLS client that asks for `named.test`.
+    fn hello() -> Vec<u8> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let name = "named.test".try_into().expect("name");
+        let mut tls = rustls::ClientConnection::new(Arc::new(cfg), name).expect("client");
+        let mut out = Vec::new();
+        tls.write_tls(&mut out).expect("hello");
+        out
+    }
+
+    async fn ends(mut conn: TcpStream) {
+        let mut rest = Vec::new();
+        // A reset ends it too.
+        let _ = tokio::time::timeout(WAIT, conn.read_to_end(&mut rest))
+            .await
+            .expect("the connection ends");
+    }
+
+    async fn listener() -> (TcpListener, SocketAddr) {
+        let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = ln.local_addr().expect("addr");
+        (ln, addr)
+    }
+
+    #[tokio::test]
+    async fn a_routed_name_is_never_dialed_by_its_address() {
+        // A device may not reach this machine's loopback, so it has no target to watch here.
+        for front in [Front::Socks5, Front::TcpReverse, Front::Transparent] {
+            let (target, target_addr) = listener().await;
+            // Without a config for it, nothing reaches this tunnel.
+            let mut f = Fixture::new("wireguard://us");
+            let mut conn = f.connect(front, target_addr, None, None).await;
+            conn.write_all(&hello()).await.expect("hello");
+            ends(conn).await;
+            let direct = tokio::time::timeout(QUIET, target.accept()).await;
+            assert!(direct.is_err(), "{front:?} dialed the address directly");
+            f.close();
+        }
+        // A redirected connection has no dial error to report, so it waits for any route.
+        let (target, target_addr) = listener().await;
+        let (proxy, proxy_addr) = listener().await;
+        let mut f = Fixture::new(&format!("socks5h://{proxy_addr}"));
+        let mut conn = f.connect(Front::Transparent, target_addr, None, None).await;
+        conn.write_all(&hello()).await.expect("hello");
+        tokio::time::timeout(WAIT, proxy.accept())
+            .await
+            .expect("the route's proxy is not dialed")
+            .expect("accept");
+        let direct = tokio::time::timeout(QUIET, target.accept()).await;
+        assert!(direct.is_err(), "the address was dialed directly");
+        f.close();
+    }
+
+    /// A documentation address (RFC 5737): the caller's dialers never connect to it.
+    const FAR: &str = "198.51.100.8:443";
+
+    /// The dials of a caller's own dialers. Their connections stay open and silent.
+    #[derive(Default)]
+    struct Dials {
+        made: Mutex<Vec<(&'static str, tokio::io::DuplexStream)>>,
+    }
+
+    impl Dials {
+        fn dialer(self: &Arc<Self>, label: &'static str) -> DialFn {
+            let dials = Arc::clone(self);
+            Arc::new(move |_, _, _| {
+                let (conn, peer) = tokio::io::duplex(4096);
+                dials.made.lock().expect("dials").push((label, peer));
+                Box::pin(async { Ok(Box::new(conn) as BoxConn) })
+            })
+        }
+
+        fn labels(&self) -> Vec<&'static str> {
+            let made = self.made.lock().expect("dials");
+            made.iter().map(|(label, _)| *label).collect()
+        }
+
+        /// Waits for `n` dials.
+        async fn reach(&self, n: usize) {
+            let made = tokio::time::timeout(WAIT, async {
+                while self.labels().len() < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            assert!(made.await.is_ok(), "{n} dials, not {:?}", self.labels());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_callers_front_end_dials_a_routed_name_by_its_hinted_dialer() {
+        let addr = FAR.parse().expect("addr");
+        for front in [
+            Front::Socks5,
+            Front::TcpReverse,
+            Front::Transparent,
+            Front::Device,
+        ] {
+            let mut f = Fixture::new("wireguard://us");
+            let dials = Arc::new(Dials::default());
+            let by_name = dials.dialer("by name");
+            let hinted: HintDialFn = Arc::new(move |route: Option<url::Url>| {
+                assert!(route.as_ref().is_some_and(kage_engine::relays_udp));
+                Arc::clone(&by_name)
+            });
+            let own = dials.dialer("by address");
+            let mut conn = f.connect(front, addr, Some(own), Some(hinted)).await;
+            conn.write_all(&hello()).await.expect("hello");
+            dials.reach(1).await;
+            assert_eq!(dials.labels(), ["by name"], "{front:?}");
+            f.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_hinted_dialer_only_a_tunnel_route_fails() {
+        let addr = FAR.parse().expect("addr");
+        // How many dials each makes before it knows the name.
+        for (front, first) in [
+            (Front::Socks5, 1),
+            (Front::TcpReverse, 1),
+            (Front::Transparent, 0),
+            (Front::Device, 0),
+        ] {
+            for (route, fails) in [("wireguard://us", true), ("socks5h://127.0.0.1:1", false)] {
+                let mut f = Fixture::new(route);
+                let dials = Arc::new(Dials::default());
+                let own = dials.dialer("by address");
+                let mut conn = f.connect(front, addr, Some(own), None).await;
+                dials.reach(first).await;
+                conn.write_all(&hello()).await.expect("hello");
+                if fails {
+                    // The netstack may drop a device's connection without telling the device.
+                    if let Front::Device = front {
+                        tokio::time::sleep(QUIET).await;
+                    } else {
+                        ends(conn).await;
+                    }
+                    assert_eq!(
+                        dials.labels().len(),
+                        first,
+                        "{front:?} dialed past the tunnel"
+                    );
+                } else {
+                    dials.reach(first + 1).await;
+                }
+                f.close();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusing_target_is_a_socks5_error_unless_names_go_into_a_tunnel() {
+        let (gone, addr) = listener().await;
+        drop(gone);
+        let SocketAddr::V4(v4) = addr else {
+            panic!("{addr} is not IPv4");
+        };
+        let mut f = Fixture::new("wireguard://us");
+        // Nobody waits for the name of a closed port for long.
+        ends(f.connect(Front::Socks5, addr, None, None).await).await;
+
+        f.tr.set_upstream_routes(&[UpstreamRoute {
+            hosts: "named.test".to_owned(),
+            proxy: "http://127.0.0.1:1".to_owned(),
+        }])
+        .expect("an ordinary route");
+        let socks = f.tr.socks5_addr();
+        let mut conn = TcpStream::connect(socks).await.expect("connect");
+        let code = socks_connect(&mut conn, v4).await;
+        assert_eq!(code, SOCKS5_REP_CONNECTION_REFUSED);
+        f.close();
     }
 }

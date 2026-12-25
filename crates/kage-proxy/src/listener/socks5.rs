@@ -14,14 +14,15 @@ use tracing::{debug, error};
 
 use crate::error::{Error, Result};
 use base64::Engine as _;
-use kage_engine::{Headers, TunnelOutcome};
+use kage_engine::{Headers, RouteHint, TunnelOutcome};
 
 use crate::listener::raw_tcp::RawTcpCapture;
 use crate::listener::raw_udp::RawUdpCapture;
 use crate::listener::socks5_udp::handle_udp_associate;
+use crate::listener::transparent::{awaits_tunnel_name, hinted_dialer};
 use crate::net::{
-    BoxConn, CancellationToken, ConnIo, DialError, DialFn, IdleIo, Udp4ResolverFn, direct_dialer,
-    system_udp4_resolver,
+    BoxConn, CancellationToken, ConnIo, DialError, DialFn, HintDialFn, IdleIo, LAZY_DIAL_GRACE,
+    LazyConn, Udp4ResolverFn, direct_dialer, system_udp4_resolver,
 };
 use crate::pace::{GovernedDialError, PACE_WAIT_MAX, Pacer, addr_host_key, governed_dial};
 use crate::store::{BLOB_PREVIEW, Traffic, is_loopback_addr};
@@ -75,6 +76,10 @@ pub struct Socks5Config {
     pub dial_timeout: Duration,
     pub pace_timeout: Duration,
     pub dial_context: Option<DialFn>,
+    /// Dials a tunnel to an address whose TLS name has an upstream route of its own, when
+    /// `dial_context` is set. `None`: such a tunnel fails if the route is a WireGuard one, else
+    /// it is dialed by its address.
+    pub dial_hinted: Option<HintDialFn>,
     pub on_record: Option<OnRecordTcpFn>,
     pub enable_udp: bool,
     pub udp_max_datagrams: usize,
@@ -103,6 +108,7 @@ impl Default for Socks5Config {
             dial_timeout: Duration::ZERO,
             pace_timeout: Duration::ZERO,
             dial_context: None,
+            dial_hinted: None,
             on_record: None,
             enable_udp: false,
             udp_max_datagrams: 0,
@@ -196,7 +202,7 @@ pub(crate) struct Socks5Server {
     pub(crate) stop_tx: watch::Sender<bool>,
     pub(crate) stopped: AtomicBool,
     /// Dials go through kage's routes (no `dial_context` was given): a tunnel's TLS name may
-    /// pick another route (`RouteHint`). A caller's own dialer keeps its routing.
+    /// pick another route (`RouteHint`). A caller's own dialer asks `cfg.dial_hinted`.
     pub(crate) own_routes: bool,
     pub(crate) tasks: super::Tasks,
 }
@@ -425,11 +431,22 @@ async fn handle_socks5_conn(
         return;
     };
 
-    let upstream = match dial_socks5_target(&srv, &target_addr).await {
-        Ok(c) => c,
-        Err(rep) => {
-            let _ = write_socks5_reply(&mut client, rep, None).await;
-            return;
+    // The client sends its TLS hello only after the success reply, so a target dialed by its
+    // name's route that then refuses shows as a closed connection, not as a SOCKS5 error.
+    let by_name = srv.own_routes || srv.cfg.dial_hinted.is_some();
+    let upstream: BoxConn = if srv.cfg.mitm && by_name && awaits_tunnel_name(&srv.t, &host) {
+        let (s2, target) = (Arc::clone(&srv), target_addr.clone());
+        Box::new(LazyConn::new(
+            Box::pin(async move { dial_socks5_target(&s2, &target, None).await.ok() }),
+            LAZY_DIAL_GRACE,
+        ))
+    } else {
+        match dial_socks5_target(&srv, &target_addr, None).await {
+            Ok(c) => c,
+            Err(rep) => {
+                let _ = write_socks5_reply(&mut client, rep, None).await;
+                return;
+            }
         }
     };
 
@@ -450,23 +467,13 @@ async fn handle_socks5_conn(
     let redial: kage_engine::TunnelDialFn = {
         let srv = Arc::clone(&srv);
         let target_addr = target_addr.clone();
-        Arc::new(move |hint: Option<kage_engine::RouteHint>| {
+        Arc::new(move |hint: Option<RouteHint>| {
             let srv = Arc::clone(&srv);
             let target = target_addr.clone();
             Box::pin(async move {
-                let conn = match hint {
-                    Some(h) if srv.own_routes => crate::listener::transparent::dial_hinted(
-                        &srv.t,
-                        srv.pacer.as_ref(),
-                        srv.subscribe_stop(),
-                        &target,
-                        h,
-                    )
+                dial_socks5_target(&srv, &target, hint)
                     .await
-                    .ok_or(SOCKS5_REP_GENERAL_FAILURE),
-                    _ => dial_socks5_target(&srv, &target).await,
-                };
-                conn.map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
+                    .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
                     .map_err(|rep| {
                         kage_engine::ProxyError::UpstreamDial(format!(
                             "tunnel re-dial to {target} failed (SOCKS5 reply {rep:#04x})"
@@ -589,7 +596,10 @@ where
     })
 }
 
-async fn read_socks5_request(conn: &mut TcpStream, enable_udp: bool) -> (u8, u8, String, i32, u8) {
+pub(crate) async fn read_socks5_request(
+    conn: &mut TcpStream,
+    enable_udp: bool,
+) -> (u8, u8, String, i32, u8) {
     let mut hdr = [0u8; 4];
     if conn.read_exact(&mut hdr).await.is_err() {
         return (0, 0, String::new(), 0, SOCKS5_REP_GENERAL_FAILURE);
@@ -694,14 +704,25 @@ pub(crate) async fn write_socks5_reply(
     conn.write_all(&out).await
 }
 
-async fn dial_socks5_target(srv: &Socks5Server, target_addr: &str) -> Result<BoxConn, u8> {
+/// Dials a CONNECT target, by the route of its TLS name with a `hint`; the error is the SOCKS5
+/// reply.
+async fn dial_socks5_target(
+    srv: &Socks5Server,
+    target_addr: &str,
+    hint: Option<RouteHint>,
+) -> Result<BoxConn, u8> {
     let mut stop_rx = srv.subscribe_stop();
     if *stop_rx.borrow() {
         return Err(SOCKS5_REP_GENERAL_FAILURE);
     }
     let cancel = CancellationToken::new();
     let pace_key = addr_host_key(srv.pacer.as_ref(), "tcp", target_addr);
-    let dial_fn = srv.cfg.dial_context.clone().unwrap_or_else(direct_dialer);
+    let mut dial_fn = srv.cfg.dial_context.clone().unwrap_or_else(direct_dialer);
+    if let Some(hint) = hint {
+        let hinted = srv.cfg.dial_hinted.as_ref();
+        dial_fn = hinted_dialer(&srv.t, srv.own_routes, hinted, dial_fn, hint)
+            .ok_or(SOCKS5_REP_GENERAL_FAILURE)?;
+    }
     let fut = governed_dial(
         srv.pacer.as_ref(),
         &cancel,

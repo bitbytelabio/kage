@@ -21,7 +21,7 @@ use tokio::net::{UdpSocket, lookup_host};
 
 use crate::error::{Result, WireGuardError};
 use crate::listener::socks5::normalize_bind_addr;
-use crate::net::{DialFn, Udp4ResolverFn, direct_dialer};
+use crate::net::{DialFn, HintDialFn, Udp4ResolverFn, direct_dialer};
 use crate::store::Traffic;
 use keys::{KeyFile, StoredPeer};
 pub(crate) use tunnel::WireGuardServer;
@@ -43,6 +43,10 @@ pub struct WireGuardConfig {
     pub mitm: bool,
     /// Dials (and gates) TCP destinations; `None` dials directly.
     pub dial_context: Option<DialFn>,
+    /// Dials a tunnel to an address whose TLS name has an upstream route of its own, when
+    /// `dial_context` is set. `None`: such a tunnel fails if the route is a WireGuard one, else
+    /// it is dialed by its address.
+    pub dial_hinted: Option<HintDialFn>,
     /// Resolves (and gates) UDP destinations; `None` uses the proxy's UDP resolver.
     pub dial_context_udp: Option<Udp4ResolverFn>,
     /// Where DNS queries to the tunnel address go; `None` = [`system_dns_upstream`].
@@ -55,6 +59,7 @@ impl Default for WireGuardConfig {
             addr: String::new(),
             mitm: true,
             dial_context: None,
+            dial_hinted: None,
             dial_context_udp: None,
             dns_upstream: None,
         }

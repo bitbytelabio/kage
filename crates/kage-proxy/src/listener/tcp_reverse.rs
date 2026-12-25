@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use kage_engine::Headers;
+use kage_engine::{Headers, RouteHint};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tracing::error;
@@ -19,17 +19,23 @@ use crate::listener::socks5::{
     DEFAULT_SOCKS5_MAX_CONCURRENT, DEFAULT_SOCKS5_PACE_TIMEOUT, DEFAULT_SOCKS5_PREVIEW_BYTES,
     Relay, Tunnel, mitm_proxy, normalize_bind_addr, tunnel_or_relay, wait_stop,
 };
-use crate::listener::transparent::dial_governed;
-use crate::net::ConnIo;
+use crate::listener::transparent::{awaits_tunnel_name, dial_governed, hinted_dialer};
+use crate::net::{BoxConn, ConnIo, DialFn, HintDialFn, LAZY_DIAL_GRACE, LazyConn};
 use crate::pace::Pacer;
 use crate::store::{Traffic, split_host_port_strict};
 
 /// Where a TCP reverse listener listens and the one target it forwards to.
-#[derive(Debug, Clone)]
+#[derive(Clone, Default)]
 pub struct TcpReverseConfig {
     pub listen: String,
     /// `host:port`.
     pub target: String,
+    /// Dials the target; `None` goes through `--upstream`/`net.routes`.
+    pub dial_context: Option<DialFn>,
+    /// Dials a tunnel to an address whose TLS name has an upstream route of its own, when
+    /// `dial_context` is set. `None`: such a tunnel fails if the route is a WireGuard one, else
+    /// it is dialed by its address.
+    pub dial_hinted: Option<HintDialFn>,
 }
 
 pub(crate) struct TcpReverseServer {
@@ -38,8 +44,9 @@ pub(crate) struct TcpReverseServer {
     cfg: TcpReverseConfig,
     sem: Arc<Semaphore>,
     stop_tx: watch::Sender<bool>,
-    /// Dials the target through `--upstream`/`net.routes`.
-    dial: crate::net::DialFn,
+    dial: DialFn,
+    /// `dial` goes through kage's routes (no `dial_context` was given): see `Socks5Server`.
+    own_routes: bool,
     pub(crate) bound_addr: String,
     tasks: super::Tasks,
 }
@@ -49,10 +56,16 @@ impl TcpReverseServer {
         self.stop_tx.send_replace(true);
     }
 
-    async fn dial(&self) -> Option<crate::net::BoxConn> {
+    /// Dials the target, by the route of its TLS name with a `hint`.
+    async fn dial(&self, hint: Option<RouteHint>) -> Option<BoxConn> {
+        let mut dial_fn = Arc::clone(&self.dial);
+        if let Some(hint) = hint {
+            let hinted = self.cfg.dial_hinted.as_ref();
+            dial_fn = hinted_dialer(&self.t, self.own_routes, hinted, dial_fn, hint)?;
+        }
         dial_governed(
             self.pacer.as_ref(),
-            &self.dial,
+            &dial_fn,
             DEFAULT_SOCKS5_PACE_TIMEOUT,
             DEFAULT_SOCKS5_DIAL_TIMEOUT,
             self.stop_tx.subscribe(),
@@ -91,13 +104,19 @@ impl Traffic {
             })?;
         let bound_addr = listener.local_addr()?;
         let (stop_tx, _) = watch::channel(false);
+        let own_routes = cfg.dial_context.is_none();
+        let dial = cfg
+            .dial_context
+            .clone()
+            .unwrap_or_else(|| self.routed_dialer(self.direct_dialer()));
         let srv = Arc::new(TcpReverseServer {
             t: Arc::downgrade(self),
             pacer: Arc::clone(&self.pacer),
             cfg,
             sem: Arc::new(Semaphore::new(DEFAULT_SOCKS5_MAX_CONCURRENT)),
             stop_tx,
-            dial: self.routed_dialer(self.direct_dialer()),
+            dial,
+            own_routes,
             bound_addr: bound_addr.to_string(),
             tasks: super::Tasks::default(),
         });
@@ -156,11 +175,25 @@ async fn handle(srv: Arc<TcpReverseServer>, client: TcpStream) {
     let Ok(remote) = client.peer_addr() else {
         return;
     };
-    let Some(upstream) = srv.dial().await else {
+    let target = srv.cfg.target.clone();
+    let Some((host, port)) = split_host_port_strict(&target) else {
         return;
     };
+    let host = host.trim_matches(['[', ']']).to_owned();
+    let by_name = srv.own_routes || srv.cfg.dial_hinted.is_some();
+    let upstream: BoxConn = if by_name && awaits_tunnel_name(&srv.t, &host) {
+        let s2 = Arc::clone(&srv);
+        Box::new(LazyConn::new(
+            Box::pin(async move { s2.dial(None).await }),
+            LAZY_DIAL_GRACE,
+        ))
+    } else {
+        let Some(u) = srv.dial(None).await else {
+            return;
+        };
+        u
+    };
     let started_at = SystemTime::now();
-    let target = srv.cfg.target.clone();
     let relay = Relay {
         max_bytes: DEFAULT_SOCKS5_MAX_BYTES_PER_DIR,
         idle: DEFAULT_SOCKS5_IDLE_TIMEOUT,
@@ -168,29 +201,18 @@ async fn handle(srv: Arc<TcpReverseServer>, client: TcpStream) {
     };
     let redial: kage_engine::TunnelDialFn = {
         let srv = Arc::clone(&srv);
-        Arc::new(move |hint: Option<kage_engine::RouteHint>| {
+        Arc::new(move |hint: Option<RouteHint>| {
             let srv = Arc::clone(&srv);
             Box::pin(async move {
-                let target = srv.cfg.target.clone();
-                match hint {
-                    Some(h) => {
-                        crate::listener::transparent::dial_hinted(
-                            &srv.t,
-                            srv.pacer.as_ref(),
-                            srv.stop_tx.subscribe(),
-                            &target,
-                            h,
-                        )
-                        .await
-                    }
-                    None => srv.dial().await,
-                }
-                .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
-                .ok_or_else(|| {
-                    kage_engine::ProxyError::UpstreamDial(format!(
-                        "tunnel re-dial to {target} failed"
-                    ))
-                })
+                srv.dial(hint)
+                    .await
+                    .map(|c| Box::new(ConnIo(c)) as kage_engine::BoxUpstreamIo)
+                    .ok_or_else(|| {
+                        kage_engine::ProxyError::UpstreamDial(format!(
+                            "tunnel re-dial to {} failed",
+                            srv.cfg.target
+                        ))
+                    })
             })
         })
     };
@@ -212,14 +234,11 @@ async fn handle(srv: Arc<TcpReverseServer>, client: TcpStream) {
     let Some((c2s, s2c)) = tunnel_or_relay(mitm_proxy(&srv.t, true), tunnel, relay).await else {
         return;
     };
-    let Some((host, port)) = split_host_port_strict(&target) else {
-        return;
-    };
     let Some(t) = srv.t.upgrade() else {
         return;
     };
     let cap = RawTcpCapture {
-        host: host.trim_matches(|c| c == '[' || c == ']').to_owned(),
+        host,
         port: port.parse().unwrap_or(0),
         started_at: Some(started_at),
         ended_at: Some(SystemTime::now()),
@@ -251,6 +270,7 @@ mod tests {
         let cfg = |listen: &str| TcpReverseConfig {
             listen: listen.to_owned(),
             target: "127.0.0.1:9".to_owned(),
+            ..TcpReverseConfig::default()
         };
         let bound = tr
             .start_tcp_reverse(cfg("127.0.0.1:0"))

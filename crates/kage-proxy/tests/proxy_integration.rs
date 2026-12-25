@@ -4334,7 +4334,7 @@ async fn a_persona_rests_after_a_sign_in_and_a_slow_one_costs_no_answer() {
         let resolve = Arc::clone(&resolve);
         Box::pin(async move {
             Ok(kage_proxy::MacroAdmit {
-                resolve,
+                resolve: Some(resolve),
                 wire_check: None,
                 permit: None,
             })
@@ -4450,7 +4450,7 @@ async fn replay_persona_refresh_retries_once() {
         let resolve = Arc::clone(&resolve);
         Box::pin(async move {
             Ok(kage_proxy::MacroAdmit {
-                resolve,
+                resolve: Some(resolve),
                 wire_check: None,
                 permit: None,
             })
@@ -6012,7 +6012,7 @@ async fn persona_macros_learn_cookies_expand_and_decode() {
         let resolve = Arc::clone(&resolve);
         Box::pin(async move {
             Ok(kage_proxy::MacroAdmit {
-                resolve,
+                resolve: Some(resolve),
                 wire_check: None,
                 permit: None,
             })
@@ -6478,6 +6478,7 @@ async fn tcp_reverse_relays_raw_and_records_http() {
         tr.start_tcp_reverse(TcpReverseConfig {
             listen: "127.0.0.1:0".to_owned(),
             target: "no-port".to_owned(),
+            ..TcpReverseConfig::default()
         })
         .await
         .is_err(),
@@ -6503,6 +6504,7 @@ async fn tcp_reverse_relays_raw_and_records_http() {
         .start_tcp_reverse(TcpReverseConfig {
             listen: "127.0.0.1:0".to_owned(),
             target: echo_addr.to_string(),
+            ..TcpReverseConfig::default()
         })
         .await
         .expect("start raw tcp reverse");
@@ -6536,6 +6538,7 @@ async fn tcp_reverse_relays_raw_and_records_http() {
         .start_tcp_reverse(TcpReverseConfig {
             listen: "127.0.0.1:0".to_owned(),
             target: http_addr.to_string(),
+            ..TcpReverseConfig::default()
         })
         .await
         .expect("start http tcp reverse");

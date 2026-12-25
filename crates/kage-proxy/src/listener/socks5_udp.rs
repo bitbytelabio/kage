@@ -16,12 +16,13 @@ use crate::pace::addr_host_key;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::watch;
-use tracing::error;
+use tracing::{debug, error};
 
 use bytes::Bytes;
-use kage_engine::{Headers, QuicClientIo, QuicOutcome, QuicResolveFn};
+use kage_engine::{Headers, QuicClientIo, QuicOutcome, QuicResolveFn, UdpAssociation};
 use tokio::sync::mpsc;
 
+use crate::listener::quic_reverse::{TUNNEL_RETRY_DELAY, flow_upstream};
 use crate::listener::raw_udp::RawUdpCapture;
 use crate::listener::socks5::{
     DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE, SOCKS5_ATYP_DOMAIN, SOCKS5_ATYP_IPV4,
@@ -37,6 +38,12 @@ const QUIC_FLOW_IDLE: Duration = Duration::from_secs(60);
 const MAX_PENDING_UDP_SENDS: usize = 32;
 /// QUIC flows one association may hold; datagrams opening more are dropped.
 const MAX_QUIC_FLOWS_PER_ASSOC: usize = 64;
+/// Tunnel routes one association may use at once; datagrams needing more are dropped.
+const MAX_TUNNELS_PER_ASSOC: usize = 64;
+/// Datagrams waiting for one tunnel (it may still be opening); more are dropped.
+const MAX_QUEUED_TUNNEL_SENDS: usize = 256;
+/// Tunnel replies waiting for the client side; more are dropped.
+const MAX_QUEUED_TUNNEL_REPLIES: usize = 1024;
 
 /// A malformed RFC 1928 §7 UDP request header.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -187,7 +194,7 @@ pub(crate) async fn handle_udp_associate(
         let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
         return;
     };
-    let mut upstream_lo: Option<Arc<UdpSocket>> = None;
+    let mut upstream_lo: Option<UdpSocket> = None;
     if let Some(t) = srv.t.upgrade()
         && t.tun_active()
     {
@@ -201,7 +208,7 @@ pub(crate) async fn handle_udp_associate(
             let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
             return;
         };
-        upstream_lo = Some(Arc::new(lo_sock));
+        upstream_lo = Some(lo_sock);
     }
     let Ok(relay_addr) = relay_sock.local_addr() else {
         let _ = write_socks5_reply(&mut client, SOCKS5_REP_GENERAL_FAILURE, None).await;
@@ -234,14 +241,22 @@ pub(crate) async fn handle_udp_associate(
         };
     }
 
-    let assoc_id = new_udp_assoc_id(&srv);
     let relay = Arc::new(relay_sock);
-    let upstream = Arc::new(upstream_sock);
     // P0-1: level-triggered watch channel + cancellation token so close/idle/budget
     // notifications can NEVER be missed while a task awaits DNS, egress, send_to, or recording.
     let (close_tx, close_rx) = watch::channel(false);
     let assoc_ctx = CancellationToken::new();
     let assoc_cancel = assoc_ctx.clone();
+    let (replies, mut tunnel_replies) = mpsc::channel(MAX_QUEUED_TUNNEL_REPLIES);
+    let upstream = Arc::new(AssocUpstream {
+        assoc_id: new_udp_assoc_id(&srv),
+        srv: Arc::clone(&srv),
+        assoc_ctx: assoc_ctx.clone(),
+        direct: upstream_sock,
+        loopback: upstream_lo,
+        tunnels: Mutex::new(HashMap::new()),
+        replies,
+    });
     let state = Arc::new(Mutex::new(AssocState {
         client_udp_addr: None,
         allowed_peers: HashMap::new(),
@@ -323,13 +338,11 @@ pub(crate) async fn handle_udp_associate(
     let srv_c2s = Arc::clone(&srv);
     let relay_c2s = Arc::clone(&relay);
     let up_c2s = Arc::clone(&upstream);
-    let up_lo_c2s = upstream_lo.clone();
     let st_c2s = Arc::clone(&state);
     let tx_c2s = close_tx.clone();
     let mut rx_c2s = close_rx.clone();
     let cancel_c2s = assoc_cancel.clone();
-    let ctx_c2s = assoc_ctx.clone();
-    let aid_c2s = assoc_id.clone();
+    let ctx_c2s = assoc_ctx;
     let quic_proxy = crate::listener::socks5::mitm_proxy(&srv.t, srv.cfg.mitm);
     let quic_flows: QuicFlows = Arc::new(Mutex::new(HashMap::new()));
     let next_flow_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -404,9 +417,7 @@ pub(crate) async fn handle_udp_associate(
                             state: Arc::clone(&st_c2s),
                             relay: Arc::clone(&relay_c2s),
                             upstream: Arc::clone(&up_c2s),
-                            upstream_lo: up_lo_c2s.clone(),
                             assoc_ctx: ctx_c2s.clone(),
-                            assoc_id: aid_c2s.clone(),
                             host: dst_host,
                             port: dst_port,
                             target_addr,
@@ -428,10 +439,8 @@ pub(crate) async fn handle_udp_associate(
                 assoc_ctx: ctx_c2s.clone(),
                 state: Arc::clone(&st_c2s),
                 upstream: Arc::clone(&up_c2s),
-                upstream_lo: up_lo_c2s.clone(),
                 close_tx: tx_c2s.clone(),
                 close_rx: rx_c2s.clone(),
-                assoc_id: aid_c2s.clone(),
                 host: dst_host,
                 port: dst_port,
                 target_addr,
@@ -443,16 +452,14 @@ pub(crate) async fn handle_udp_associate(
     // Task 4: s2c relay
     let srv_s2c = Arc::clone(&srv);
     let relay_s2c = Arc::clone(&relay);
-    let up_s2c = Arc::clone(&upstream);
-    let up_lo_s2c = upstream_lo;
+    let up_s2c = upstream;
     let st_s2c = Arc::clone(&state);
     let tx_s2c = close_tx;
     let mut rx_s2c = close_rx;
     let cancel_s2c = assoc_cancel;
-    let aid_s2c = assoc_id;
     let s2c_fut = async move {
         let mut buf = vec![0u8; DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE];
-        let mut buf_lo = if up_lo_s2c.is_some() {
+        let mut buf_lo = if up_s2c.loopback.is_some() {
             vec![0u8; DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE]
         } else {
             Vec::new()
@@ -461,16 +468,21 @@ pub(crate) async fn handle_udp_associate(
             if *rx_s2c.borrow() {
                 return;
             }
-            let (n, from, from_lo) = tokio::select! {
+            let tunneled: Bytes;
+            let (payload, from): (&[u8], SocketAddr) = tokio::select! {
                 _ = wait_stop(&mut rx_s2c) => return,
-                r = up_s2c.recv_from(&mut buf) => match r {
-                    Ok((n, from)) => (n, from, false),
+                r = up_s2c.direct.recv_from(&mut buf) => match r {
+                    Ok((n, from)) => (&buf[..n], from),
                     Err(_) => return,
                 },
-                r = recv_from_opt(up_lo_s2c.as_deref(), &mut buf_lo) => match r {
-                    Ok((n, from)) => (n, from, true),
+                r = recv_from_opt(up_s2c.loopback.as_ref(), &mut buf_lo) => match r {
+                    Ok((n, from)) => (&buf_lo[..n], from),
                     Err(_) => return,
                 },
+                Some((d, from)) = tunnel_replies.recv() => {
+                    tunneled = d;
+                    (&tunneled[..], from)
+                }
             };
             let SocketAddr::V4(from_v4) = from else {
                 continue;
@@ -485,15 +497,10 @@ pub(crate) async fn handle_udp_associate(
                 };
                 (h, c)
             };
-            let payload_copy = if from_lo {
-                buf_lo[..n].to_vec()
-            } else {
-                buf[..n].to_vec()
-            };
             let within_budget = {
                 let mut g = st_s2c.lock().unwrap_or_else(|e| e.into_inner());
                 g.consume_budget(
-                    payload_copy.len(),
+                    payload.len(),
                     srv_s2c.cfg.udp_max_datagrams,
                     srv_s2c.cfg.udp_max_bytes,
                 )
@@ -502,7 +509,7 @@ pub(crate) async fn handle_udp_associate(
                 trigger_close(&tx_s2c, &cancel_s2c);
                 return;
             }
-            let Ok(wrapped) = build_socks5_udp_packet(*from_v4.ip(), from_v4.port(), &payload_copy)
+            let Ok(wrapped) = build_socks5_udp_packet(*from_v4.ip(), from_v4.port(), payload)
             else {
                 continue;
             };
@@ -517,12 +524,12 @@ pub(crate) async fn handle_udp_associate(
             record_udp_capture(
                 &srv_s2c,
                 RawUdpCapture {
-                    association_id: aid_s2c.clone(),
+                    association_id: up_s2c.assoc_id.clone(),
                     host: orig_host,
                     port: i32::from(from_v4.port()),
                     direction: "s2c".to_owned(),
                     timestamp: Some(SystemTime::now()),
-                    payload: payload_copy,
+                    payload: payload.to_vec(),
                 },
             );
         }
@@ -555,16 +562,127 @@ async fn recv_from_opt(
     }
 }
 
+/// A client datagram ready to be sent.
+struct Outgoing {
+    dst: SocketAddrV4,
+    /// The host the client named.
+    host: String,
+    port: i32,
+    payload: Vec<u8>,
+}
+
+/// The upstream side of one client association: its own sockets, and for each tunnel route in
+/// use a task holding the UDP association with that tunnel.
+struct AssocUpstream {
+    assoc_id: String,
+    srv: Arc<Socks5Server>,
+    /// Ends the tunnel tasks.
+    assoc_ctx: CancellationToken,
+    direct: UdpSocket,
+    /// For loopback destinations while `direct` is bound to the external interface.
+    loopback: Option<UdpSocket>,
+    /// The tunnel tasks' queues; a task removes its own entry before it stops reading.
+    tunnels: Mutex<HashMap<url::Url, mpsc::Sender<Outgoing>>>,
+    /// Datagrams from the tunnels, for the s2c relay.
+    replies: mpsc::Sender<(Bytes, SocketAddr)>,
+}
+
+impl AssocUpstream {
+    /// Sends and records `d`: directly, or through the tunnel `via`. The tunnel path only
+    /// queues, so a tunnel that takes long to open holds up nothing else; what a tunnel cannot
+    /// carry is dropped.
+    async fn send(self: &Arc<Self>, via: Option<&url::Url>, d: Outgoing) {
+        let Some(url) = via else {
+            let dst = SocketAddr::V4(d.dst);
+            let sock = pick_upstream(dst, &self.direct, self.loopback.as_ref());
+            if sock.send_to(&d.payload, dst).await.is_ok() {
+                self.record_sent(d);
+            }
+            return;
+        };
+        let mut tunnels = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = tunnels.get(url) {
+            let _ = queue.try_send(d);
+            return;
+        }
+        if tunnels.len() >= MAX_TUNNELS_PER_ASSOC {
+            return;
+        }
+        let (queue, rx) = mpsc::channel(MAX_QUEUED_TUNNEL_SENDS);
+        let _ = queue.try_send(d);
+        tunnels.insert(url.clone(), queue);
+        tokio::spawn(Arc::clone(self).run_tunnel(url.clone(), rx));
+    }
+
+    /// One tunnel task: serves its queue until the tunnel fails, sits idle, or the client's
+    /// association ends. A later datagram starts a new one.
+    async fn run_tunnel(self: Arc<Self>, url: url::Url, mut rx: mpsc::Receiver<Outgoing>) {
+        tokio::select! {
+            biased;
+            () = self.assoc_ctx.cancelled() => {}
+            () = self.relay_tunnel(&url, &mut rx) => {}
+        }
+        self.tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&url);
+    }
+
+    async fn relay_tunnel(&self, url: &url::Url, rx: &mut mpsc::Receiver<Outgoing>) {
+        let assoc = match UdpAssociation::open(url).await {
+            Ok(a) => a,
+            Err(err) => {
+                debug!(
+                    assoc = %self.assoc_id,
+                    err = %err,
+                    "[traffic/socks5-udp] tunnel did not open; datagrams dropped"
+                );
+                tokio::time::sleep(TUNNEL_RETRY_DELAY).await;
+                return;
+            }
+        };
+        loop {
+            tokio::select! {
+                d = rx.recv() => {
+                    let Some(d) = d else { return };
+                    if assoc.send_to(&d.payload, SocketAddr::V4(d.dst)).await.is_ok() {
+                        self.record_sent(d);
+                    }
+                }
+                r = assoc.recv_from() => match r {
+                    Ok(reply) => {
+                        let _ = self.replies.try_send(reply);
+                    }
+                    Err(_) => return,
+                },
+                () = tokio::time::sleep(self.srv.cfg.udp_idle_timeout) => return,
+            }
+        }
+    }
+
+    fn record_sent(&self, d: Outgoing) {
+        record_udp_capture(
+            &self.srv,
+            RawUdpCapture {
+                association_id: self.assoc_id.clone(),
+                host: d.host,
+                port: d.port,
+                direction: "c2s".to_owned(),
+                timestamp: Some(SystemTime::now()),
+                payload: d.payload,
+            },
+        );
+    }
+}
+
 /// One client datagram on its way upstream.
 struct C2sDatagram {
     srv: Arc<Socks5Server>,
     assoc_ctx: CancellationToken,
     state: Arc<Mutex<AssocState>>,
-    upstream: Arc<UdpSocket>,
-    upstream_lo: Option<Arc<UdpSocket>>,
+    upstream: Arc<AssocUpstream>,
     close_tx: watch::Sender<bool>,
     close_rx: watch::Receiver<bool>,
-    assoc_id: String,
     host: String,
     port: i32,
     target_addr: String,
@@ -603,27 +721,22 @@ async fn send_c2s_datagram(d: C2sDatagram) {
         d.assoc_ctx.cancel();
         return;
     }
-    let dst = SocketAddr::V4(dst_v4);
-    let sock = pick_upstream(dst, &d.upstream, d.upstream_lo.as_ref());
-    let send_res = tokio::select! {
-        biased;
-        _ = wait_stop(&mut rx) => return,
-        r = sock.send_to(&d.payload, dst) => r,
-    };
-    if send_res.is_err() {
+    let Some(t) = d.srv.t.upgrade() else {
         return;
+    };
+    let via = flow_upstream(&t, None, &d.target_addr);
+    drop(t);
+    let out = Outgoing {
+        dst: dst_v4,
+        host: d.host,
+        port: d.port,
+        payload: d.payload,
+    };
+    tokio::select! {
+        biased;
+        _ = wait_stop(&mut rx) => {}
+        () = d.upstream.send(via.as_ref(), out) => {}
     }
-    record_udp_capture(
-        &d.srv,
-        RawUdpCapture {
-            association_id: d.assoc_id,
-            host: d.host,
-            port: d.port,
-            direction: "c2s".to_owned(),
-            timestamp: Some(SystemTime::now()),
-            payload: d.payload,
-        },
-    );
 }
 
 struct QuicFlowEntry {
@@ -665,10 +778,8 @@ struct QuicFlowCtx {
     flow_id: u64,
     state: Arc<Mutex<AssocState>>,
     relay: Arc<UdpSocket>,
-    upstream: Arc<UdpSocket>,
-    upstream_lo: Option<Arc<UdpSocket>>,
+    upstream: Arc<AssocUpstream>,
     assoc_ctx: CancellationToken,
-    assoc_id: String,
     host: String,
     port: i32,
     target_addr: String,
@@ -687,9 +798,7 @@ async fn quic_flow(cx: QuicFlowCtx) {
         state,
         relay,
         upstream,
-        upstream_lo,
         assoc_ctx,
-        assoc_id,
         host,
         port,
         target_addr,
@@ -741,45 +850,39 @@ async fn quic_flow(cx: QuicFlowCtx) {
             QuicClientIo { rx, tx: reply },
         ) => o,
     };
-    let QuicOutcome::Opaque { buffered, mut rx } = outcome else {
+    let QuicOutcome::Opaque {
+        buffered,
+        mut rx,
+        sni,
+    } = outcome
+    else {
         return;
     };
     if assoc_ctx.is_cancelled() {
         return;
     }
+    let Some(t) = srv.t.upgrade() else {
+        return;
+    };
+    let via = flow_upstream(&t, sni.as_deref(), &target_addr);
+    drop(t);
     // Plain relay from here: the s2c task forwards replies once the peer is allowed.
     state
         .lock()
         .expect("UDP association lock holders never panic")
         .allowed_peers
         .insert(dst_v4, host.clone());
-    let dst = SocketAddr::V4(dst_v4);
-    let send_sock = Arc::clone(pick_upstream(dst, &upstream, upstream_lo.as_ref()));
-    let send = |payload: Bytes| {
-        let upstream = Arc::clone(&send_sock);
-        let srv = Arc::clone(&srv);
-        let (assoc_id, host) = (assoc_id.clone(), host.clone());
-        async move {
-            if upstream.send_to(&payload, dst).await.is_ok() {
-                record_udp_capture(
-                    &srv,
-                    RawUdpCapture {
-                        association_id: assoc_id,
-                        host,
-                        port,
-                        direction: "c2s".to_owned(),
-                        timestamp: Some(SystemTime::now()),
-                        payload: payload.to_vec(),
-                    },
-                );
-            }
-        }
+    let outgoing = |d: Bytes| Outgoing {
+        dst: dst_v4,
+        host: host.clone(),
+        port,
+        payload: d.into(),
     };
     for d in buffered {
         if assoc_ctx.is_cancelled() {
             return;
         }
-        send(d).await;
+        upstream.send(via.as_ref(), outgoing(d)).await;
     }
     loop {
         let d = tokio::select! {
@@ -790,7 +893,7 @@ async fn quic_flow(cx: QuicFlowCtx) {
                 _ => return,
             },
         };
-        send(d).await;
+        upstream.send(via.as_ref(), outgoing(d)).await;
     }
 }
 
@@ -886,8 +989,162 @@ fn record_udp_capture(srv: &Socks5Server, rec: RawUdpCapture) {
 
 #[cfg(test)]
 mod tests {
-    use super::pick_upstream;
-    use std::net::SocketAddr;
+    use super::*;
+    use crate::Socks5Config;
+    use crate::listener::quic_reverse::testing::{FAR, fake_tunnel};
+    use crate::store::{Traffic, TrafficOptions};
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::TcpListener;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// A `Traffic` with `upstream` and a SOCKS5 listener, one client association on it (its
+    /// control connection, its socket connected to the relay) and the datagrams it recorded.
+    struct Fixture {
+        dir: std::path::PathBuf,
+        tr: Arc<Traffic>,
+        _ctl: TcpStream,
+        client: UdpSocket,
+        recorded: mpsc::UnboundedReceiver<RawUdpCapture>,
+    }
+
+    impl Fixture {
+        async fn new(name: &str, upstream: url::Url) -> Self {
+            let dir = std::env::temp_dir().join(format!("kage-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+            *tr.upstream.write().expect("upstream") = Some(upstream);
+            let (record, recorded) = mpsc::unbounded_channel();
+            let socks = tr
+                .start_socks5(Socks5Config {
+                    addr: "127.0.0.1:0".to_owned(),
+                    enable_udp: true,
+                    on_record_udp: Some(Arc::new(move |rec| {
+                        let _ = record.send(rec);
+                    })),
+                    ..Socks5Config::default()
+                })
+                .await
+                .expect("start socks5");
+            let mut ctl = TcpStream::connect(&socks).await.expect("connect");
+            ctl.write_all(&[5, 1, 0]).await.expect("greeting");
+            ctl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .expect("associate");
+            let mut rep = [0u8; 12];
+            ctl.read_exact(&mut rep).await.expect("replies");
+            assert_eq!(rep[3], SOCKS5_REP_SUCCESS);
+            let client = UdpSocket::bind("127.0.0.1:0").await.expect("client");
+            let relay = (Ipv4Addr::LOCALHOST, u16::from_be_bytes([rep[10], rep[11]]));
+            client.connect(relay).await.expect("relay");
+            Self {
+                dir,
+                tr,
+                _ctl: ctl,
+                client,
+                recorded,
+            }
+        }
+
+        async fn send(&self, dst: SocketAddrV4, payload: &[u8]) {
+            let pkt = build_socks5_udp_packet(*dst.ip(), dst.port(), payload).expect("packet");
+            self.client.send(&pkt).await.expect("send");
+        }
+
+        /// The next reply within `wait`: `host:port` and payload.
+        async fn recv(&self, wait: Duration) -> Option<(String, Vec<u8>)> {
+            let mut buf = [0u8; 2048];
+            let n = tokio::time::timeout(wait, self.client.recv(&mut buf))
+                .await
+                .ok()?
+                .expect("recv");
+            let (_, host, port, payload) = parse_socks5_udp_header(&buf[..n]).expect("header");
+            Some((format!("{host}:{port}"), payload.to_vec()))
+        }
+
+        fn close(self) {
+            self.tr.close().expect("close");
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn tunneled_datagrams_are_relayed_and_recorded() {
+        let tunnel = fake_tunnel(<[u8]>::to_vec).await;
+        let mut f = Fixture::new("socks5-udp-tunnel", tunnel.url.clone()).await;
+        let far: SocketAddrV4 = FAR.parse().expect("addr");
+        let hi = Some((FAR.to_owned(), b"hi".to_vec()));
+        f.send(far, b"hi").await;
+        // The stray came first: only peers the client talked to are heard.
+        assert_eq!(f.recv(WAIT).await, hi);
+        for direction in ["c2s", "s2c"] {
+            let rec = f.recorded.recv().await.expect("recorded");
+            assert_eq!(
+                (rec.direction.as_str(), rec.host.as_str(), rec.port),
+                (direction, "198.51.100.7", 9)
+            );
+            assert_eq!(rec.payload, b"hi");
+        }
+
+        // Its association ended: later datagrams open another one.
+        tunnel.end.notify_waiters();
+        let mut again = None;
+        for _ in 0..50 {
+            f.send(far, b"hi").await;
+            again = f.recv(Duration::from_millis(100)).await;
+            if again.is_some() {
+                break;
+            }
+        }
+        assert_eq!(again, hi);
+        assert_eq!(tunnel.opened.load(Ordering::SeqCst), 2);
+        f.close();
+    }
+
+    #[tokio::test]
+    async fn an_opening_tunnel_holds_up_only_its_own_datagrams() {
+        // Connects and then never answers the SOCKS5 greeting.
+        let silent = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = silent.local_addr().expect("addr");
+        let url = url::Url::parse(&format!("socks5h://{addr}#udp")).expect("url");
+        let mut f = Fixture::new("socks5-udp-opening", url).await;
+        f.tr.set_upstream_routes(&[crate::UpstreamRoute {
+            hosts: "127.0.0.1".to_owned(),
+            proxy: "direct".to_owned(),
+        }])
+        .expect("routes");
+        let echo = UdpSocket::bind("127.0.0.1:0").await.expect("echo");
+        let SocketAddr::V4(near) = echo.local_addr().expect("addr") else {
+            panic!("IPv4");
+        };
+        for _ in 0..2 * MAX_PENDING_UDP_SENDS {
+            f.send(FAR.parse().expect("addr"), b"far").await;
+            // The relay takes each one before the next: a burst would be dropped at its cap.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        f.send(near, b"near").await;
+        let mut buf = [0u8; 16];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), echo.recv_from(&mut buf))
+            .await
+            .expect("not held up")
+            .expect("recv");
+        assert_eq!(&buf[..n], b"near");
+        echo.send_to(b"back", from).await.expect("send");
+        assert_eq!(
+            f.recv(WAIT).await,
+            Some((near.to_string(), b"back".to_vec()))
+        );
+        // What waits for the tunnel was not sent, so it is not recorded.
+        for direction in ["c2s", "s2c"] {
+            let rec = f.recorded.recv().await.expect("recorded");
+            assert_eq!(
+                (rec.direction.as_str(), rec.port),
+                (direction, i32::from(near.port()))
+            );
+        }
+        assert!(f.recorded.try_recv().is_err());
+        f.close();
+    }
 
     #[test]
     fn pick_upstream_routes_loopback_to_unbound_socket_when_tun_active() {
