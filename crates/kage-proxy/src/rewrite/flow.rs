@@ -1217,6 +1217,8 @@ impl Addon for Sink {
             t.record(rq, rs, changes, meta, None, None);
             return;
         }
+        let tag = self.conn_tag(flow);
+        t.failed(&tag, flow, err);
         self.forget_flow(&fk);
         self.take_req_spool(&fk);
         let (rewritten, ids) = edits.map_or_else(Default::default, |e| applied_rules(&e.lines));

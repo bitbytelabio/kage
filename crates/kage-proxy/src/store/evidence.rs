@@ -1,6 +1,7 @@
 //! Evidence reads: `exchange_exists`, `read_evidence`, `latest_probe_response`,
 //! `probe_responses_since`.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::{Component, Path};
@@ -44,6 +45,9 @@ pub struct ScanView {
     pub status: i32,
     pub content_type: String,
     pub url_template: String,
+    /// Time from sending the request upstream to receiving the response body, in whole
+    /// milliseconds; 0 when either timing is unknown.
+    pub duration_ms: i64,
     pub req_head: String,
     pub req_body: Vec<u8>,
     pub resp_head: String,
@@ -66,9 +70,11 @@ impl Traffic {
     pub fn scan_view(&self, id: &str, max_body: usize) -> Result<Option<ScanView>> {
         self.flush();
         let row = self.db.query_row(
-            "SELECT e.url,e.method,e.status,e.content_type,e.url_template,b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob\nFROM exchanges e JOIN exchange_bodies b ON b.id=e.id WHERE e.id=?",
+            "SELECT e.url,e.method,e.status,e.content_type,e.url_template,b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.wait_us,e.receive_us\nFROM exchanges e JOIN exchange_bodies b ON b.id=e.id WHERE e.id=?",
             params![id],
             |r| {
+                let wait_us = r.get::<_, i64>(11)?;
+                let receive_us = r.get::<_, i64>(12)?;
                 Ok((
                     ScanView {
                         url: row_string(r, 0)?,
@@ -76,6 +82,11 @@ impl Traffic {
                         status: r.get::<_, Option<i32>>(2)?.unwrap_or(0),
                         content_type: row_string(r, 3)?,
                         url_template: row_string(r, 4)?,
+                        duration_ms: if wait_us < 0 || receive_us < 0 {
+                            0
+                        } else {
+                            (wait_us + receive_us) / 1000
+                        },
                         req_head: row_string(r, 5)?,
                         req_body: row_bytes(r, 6)?,
                         resp_head: row_string(r, 8)?,
@@ -120,6 +131,33 @@ impl Traffic {
             view.resp_body = decoded;
         }
         Ok(Some(view))
+    }
+
+    /// The wait times of the exchanges `ids`, in whole milliseconds; exchanges without a
+    /// known wait (`wait_us` < 0) and unknown ids are left out.
+    pub fn waits_ms(&self, ids: &[String]) -> Result<HashMap<String, i64>> {
+        self.flush();
+        let mut seen = HashSet::with_capacity(ids.len());
+        let unique: Vec<&String> = ids.iter().filter(|id| seen.insert(id.as_str())).collect();
+        let mut waits = HashMap::new();
+        for chunk in unique.chunks(500) {
+            let clause = format!("id IN ({})", vec!["?"; chunk.len()].join(","));
+            let args: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| *id as &dyn rusqlite::ToSql).collect();
+            self.db.with_conn(|c| {
+                let mut stmt =
+                    c.prepare(&format!("SELECT id, wait_us FROM exchanges WHERE {clause}"))?;
+                let mut rows = stmt.query(args.as_slice())?;
+                while let Some(r) = rows.next()? {
+                    let wait_us = r.get::<_, i64>(1)?;
+                    if wait_us >= 0 {
+                        waits.insert(row_string(r, 0)?, wait_us / 1000);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(waits)
     }
 
     /// Reports whether `id` exists in `exchanges`.

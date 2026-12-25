@@ -314,6 +314,61 @@ impl Traffic {
         Ok(deleted)
     }
 
+    /// Deletes recorded exchanges older than `cutoff` (Unix seconds), except those whose id is
+    /// in `keep` and those whose tag starts with a prefix in `keep_tag_prefixes`; batches of
+    /// 500 each run under their own write lock. Returns how many went.
+    pub fn delete_older_than(
+        &self,
+        cutoff: i64,
+        keep: &[String],
+        keep_tag_prefixes: &[String],
+    ) -> Result<i64> {
+        self.flush();
+        let keep_list = serde_json::Value::from(keep).to_string();
+        let prefix_list = serde_json::Value::from(keep_tag_prefixes).to_string();
+        let mut deleted = 0i64;
+        loop {
+            let _w = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<String> = self.db.with_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT id FROM exchanges WHERE ts < ?1 \
+                     AND id NOT IN (SELECT value FROM json_each(?2)) \
+                     AND NOT EXISTS (SELECT 1 FROM json_each(?3) p \
+                     WHERE substr(exchanges.tag, 1, length(p.value)) = p.value) \
+                     ORDER BY ts ASC, id ASC LIMIT 500",
+                )?;
+                let mut rows = stmt.query(params![cutoff, keep_list, prefix_list])?;
+                let mut ids = Vec::new();
+                while let Some(r) = rows.next()? {
+                    ids.push(row_string(r, 0)?);
+                }
+                Ok(ids)
+            })?;
+            if ids.is_empty() {
+                break;
+            }
+            let batch = serde_json::Value::from(ids.as_slice()).to_string();
+            let mut tx = self.db.begin()?;
+            let n = self.delete_where(
+                &mut tx,
+                "id IN (SELECT value FROM json_each(?))",
+                &[&batch as &dyn ToSql],
+            )?;
+            tx.commit()
+                .map_err(|source| CleanupError::CommitIndexDeletion { source })?;
+            deleted += n;
+            if n == 0 {
+                break;
+            }
+        }
+        if deleted > 0 {
+            self.scope_rows_deleted();
+            self.reclaim();
+            self.gc_blobs()?;
+        }
+        Ok(deleted)
+    }
+
     /// Prepares a reversible exact-host deletion stage.
     pub fn stage_delete_hosts_exact<'a>(&'a self, hosts: &[String]) -> Result<HostDeleteStage<'a>> {
         self.flush();
@@ -1498,6 +1553,54 @@ mod tests {
             .expect("list");
         assert_eq!(page.total, kept.len() as i64);
 
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_older_than_keeps_ids_tags_and_newer_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-del-older-{}-{}",
+            std::process::id(),
+            crate::store::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        let record_tagged = |url: &str, tag: &str| {
+            tr.record_raw(RawExchange {
+                method: "GET".into(),
+                url: url.into(),
+                status: 200,
+                tag: tag.into(),
+                ..RawExchange::default()
+            })
+            .expect("record")
+        };
+        let old = record_tagged("https://a.test/old", "");
+        let kept_id = record_tagged("https://a.test/kept", "");
+        let kept_tag = record_tagged("https://a.test/tagged", "t7-i1");
+        let fresh = record_tagged("https://a.test/fresh", "");
+        for (id, ts) in [
+            (&old, 100),
+            (&kept_id, 100),
+            (&kept_tag, 100),
+            (&fresh, 1000),
+        ] {
+            tr.db
+                .exec(
+                    "UPDATE exchanges SET ts=? WHERE id=?",
+                    rusqlite::params![ts, id],
+                )
+                .expect("set ts");
+        }
+        let deleted = tr
+            .delete_older_than(500, std::slice::from_ref(&kept_id), &["t7-".into()])
+            .expect("delete_older_than");
+        assert_eq!(deleted, 1);
+        for id in [&kept_id, &kept_tag, &fresh] {
+            assert!(tr.exchange_exists(id).expect("exists"), "{id}");
+        }
+        assert!(!tr.exchange_exists(&old).expect("exists"));
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }

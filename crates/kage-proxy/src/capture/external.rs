@@ -67,6 +67,9 @@ pub struct RawExchange {
     /// HTTP version of the request (`HTTP/1.1`, `HTTP/2`, `HTTP/3`); empty derives from the
     /// request head's start line.
     pub proto: String,
+    /// Time from sending the request to the response head, in microseconds; `None` records
+    /// it as unknown.
+    pub wait_us: Option<i64>,
     /// The request [`MaskedRequest::fill`] put values of sensitive rules into: they are not
     /// stored.
     pub written: Option<Arc<MaskedRequest>>,
@@ -225,7 +228,10 @@ impl Traffic {
             annotation: Default::default(),
             proto: proto.clone(),
             ip: String::new(),
-            timing: RecordTiming::default(),
+            timing: RecordTiming {
+                wait_us: e.wait_us.unwrap_or(-1),
+                ..RecordTiming::default()
+            },
         };
 
         let req_body = self.adopt_body(req_body);

@@ -10,6 +10,7 @@ mod capture;
 mod encoding;
 mod error;
 mod export;
+mod failure;
 mod guard;
 mod intercept;
 mod internal_page;
@@ -51,6 +52,7 @@ pub use export::spec::{
     DEFAULT_SPEC_MAX_OPERATIONS, MAX_SPEC_BYTES, SpecImportError, SpecImportOptions,
     SpecImportResult, spec_targets,
 };
+pub use failure::{FailedRequest, FailureHook};
 pub use guard::{GuardedRequest, RequestGuard};
 pub use intercept::{
     AnnotateError, Annotation, HOLD_FILTER_BUDGET, Hold, HoldCtx, HoldFilter, HoldHook, Intercept,

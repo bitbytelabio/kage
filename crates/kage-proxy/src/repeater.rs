@@ -1718,7 +1718,15 @@ impl Traffic {
     ) -> ReplayResult {
         let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         let exchange_id = self
-            .record_direct(req, wire, target, &outcome, sent_fp, written)
+            .record_direct(
+                req,
+                wire,
+                target,
+                &outcome,
+                sent_fp,
+                written,
+                duration_ms.saturating_mul(1000),
+            )
             .await;
         ReplayResult {
             status: i32::from(outcome.status),
@@ -1748,6 +1756,7 @@ impl Traffic {
 
     /// Records a direct replay on the blocking pool; returns its id, or `""` when recording
     /// failed (logged).
+    #[allow(clippy::too_many_arguments)]
     async fn record_direct(
         self: &Arc<Self>,
         req: &ReplayRequest,
@@ -1756,6 +1765,7 @@ impl Traffic {
         outcome: &DirectOutcome,
         sent_fp: Option<StoredFp>,
         written: Option<Arc<MaskedRequest>>,
+        wait_us: i64,
     ) -> String {
         let (status, resp_headers, resp_body) = (outcome.status, &outcome.headers, &outcome.body);
         let head = &wire.bytes[..wire.head_end];
@@ -1812,6 +1822,7 @@ impl Traffic {
             parent_id: req.parent_id.clone(),
             request_head_raw: Some(head_text),
             proto: proto.to_owned(),
+            wait_us: Some(wait_us),
             written,
             known: req.known.clone(),
         };
@@ -2332,7 +2343,7 @@ mod tests {
             false,
         );
         let id_h2 = tr
-            .record_direct(&req, &wire_h2, &target, &out_h2, None, None)
+            .record_direct(&req, &wire_h2, &target, &out_h2, None, None, 0)
             .await;
         assert!(!id_h2.is_empty());
         let parts_h2 = tr.exchange_parts(&id_h2).expect("parts h2");
@@ -2362,7 +2373,7 @@ mod tests {
             false,
         );
         let id_h3 = tr
-            .record_direct(&req, &wire_h3, &target, &out_h3, None, None)
+            .record_direct(&req, &wire_h3, &target, &out_h3, None, None, 0)
             .await;
         let parts_h3 = tr.exchange_parts(&id_h3).expect("parts h3");
         assert_eq!(parts_h3.meta.proto, "HTTP/3");

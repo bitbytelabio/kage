@@ -223,6 +223,66 @@ async fn answer(target: &str, head: &str, body: &str, cache: &Cache) -> (u16, St
                 .clone();
             return (200, String::new(), page);
         }
+        "/contract" => {
+            let json: serde_json::Value = match serde_json::from_str(body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return (
+                        400,
+                        "Content-Type: text/plain\r\n".to_owned(),
+                        "bad json".to_owned(),
+                    );
+                }
+            };
+            let obj = json.as_object();
+            match obj.and_then(|o| o.get("email")) {
+                None => {
+                    return (
+                        422,
+                        "Content-Type: application/json\r\n".to_owned(),
+                        r#"{"error":"email is required"}"#.to_owned(),
+                    );
+                }
+                Some(serde_json::Value::String(email)) => {
+                    let mut out = serde_json::Map::new();
+                    out.insert("email".into(), serde_json::Value::String(email.clone()));
+                    if let Some(role) = obj.and_then(|o| o.get("role")) {
+                        out.insert("role".into(), role.clone());
+                    }
+                    return (
+                        200,
+                        "Content-Type: application/json\r\n".to_owned(),
+                        serde_json::Value::Object(out).to_string(),
+                    );
+                }
+                Some(_) => {
+                    return (
+                        400,
+                        "Content-Type: application/json\r\n".to_owned(),
+                        r#"{"error":"email must be a string"}"#.to_owned(),
+                    );
+                }
+            }
+        }
+        "/time" => {
+            let ms: u64 = param("ms").parse().unwrap_or(0);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            return (200, String::new(), "ok".to_owned());
+        }
+        "/always300" => {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            return (200, String::new(), "ok".to_owned());
+        }
+        "/notime" => {
+            return (200, String::new(), "ok".to_owned());
+        }
+        "/waf" if head.starts_with("POST ") => {
+            return if body.contains("union") {
+                (403, String::new(), "request blocked".to_owned())
+            } else {
+                (200, String::new(), "ok".to_owned())
+            };
+        }
         _ => {}
     }
     match target {
@@ -271,14 +331,40 @@ async fn serve() -> String {
                         .find_map(|l| l.strip_prefix("Content-Length: "))
                         .and_then(|v| v.trim().parse().ok())
                         .unwrap_or(0);
+                    let chunked = head.split("\r\n").skip(1).any(|l| {
+                        let l = l.to_ascii_lowercase();
+                        l.starts_with("transfer-encoding:") && l.contains("chunked")
+                    });
                     let start = end + 4;
-                    while buf.len() < start + len {
-                        if !fill(&mut tcp, &mut buf).await {
-                            return;
+                    let body = if chunked {
+                        loop {
+                            match parse_chunked(&buf[start..]) {
+                                Chunked::Done(n) => {
+                                    let payload = chunked_payload(&buf[start..start + n]);
+                                    buf.drain(..start + n);
+                                    break String::from_utf8_lossy(&payload).into_owned();
+                                }
+                                Chunked::Short => {
+                                    if !fill(&mut tcp, &mut buf).await {
+                                        return;
+                                    }
+                                }
+                                Chunked::Bad => {
+                                    buf.drain(..start);
+                                    break String::new();
+                                }
+                            }
                         }
-                    }
-                    let body = String::from_utf8_lossy(&buf[start..start + len]).into_owned();
-                    buf.drain(..start + len);
+                    } else {
+                        while buf.len() < start + len {
+                            if !fill(&mut tcp, &mut buf).await {
+                                return;
+                            }
+                        }
+                        let body = String::from_utf8_lossy(&buf[start..start + len]).into_owned();
+                        buf.drain(..start + len);
+                        body
+                    };
                     let target = head.split(' ').nth(1).unwrap_or("/");
                     let (status, headers, body) = answer(target, &head, &body, &cache).await;
                     let reason = match status {
@@ -331,6 +417,7 @@ fn parse_chunked(data: &[u8]) -> Chunked {
         let line = &data[at..at + eol];
         let size = std::str::from_utf8(line)
             .ok()
+            .and_then(|s| s.split(';').next())
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|s| usize::from_str_radix(s, 16).ok());
         let Some(size) = size else {
@@ -351,6 +438,31 @@ fn parse_chunked(data: &[u8]) -> Chunked {
             Some(_) => return Chunked::Bad,
         }
     }
+}
+
+/// The decoded payload of a chunked body.
+fn chunked_payload(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(eol) = find(&data[at..], b"\r\n") {
+        let line = &data[at..at + eol];
+        let size_part = line.split(|&b| b == b';').next().unwrap_or(line);
+        let Some(size) = std::str::from_utf8(size_part)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|s| usize::from_str_radix(&s, 16).ok())
+        else {
+            break;
+        };
+        at += eol + 2;
+        if size == 0 || at + size > data.len() {
+            break;
+        }
+        out.extend_from_slice(&data[at..at + size]);
+        at += size + 2;
+    }
+    out
 }
 
 /// Whether the head has the exact line `Transfer-Encoding: chunked`, and its Content-Length.
@@ -872,6 +984,132 @@ async fn smuggle_pause() {
         labels(&out.rows),
         ["Pause-based desync - expected-response"]
     );
+}
+
+fn verdict(lines: &[String]) -> serde_json::Value {
+    let last = lines
+        .iter()
+        .rev()
+        .find(|l| l.starts_with('{'))
+        .expect("a verdict line");
+    serde_json::from_str(last).unwrap_or_else(|e| panic!("verdict {last:?}: {e}"))
+}
+
+fn names(value: &serde_json::Value) -> Vec<&str> {
+    value
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|v| v.as_str().expect("string"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn body_contract() {
+    let body = r#"{"email":"a@example.com"}"#;
+    let req = format!(
+        "POST /contract HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (out, lines) = run_example("body-contract", &req, "candidates=role,zzz").await;
+    let v = verdict(&lines);
+    assert_eq!(names(&v["required"]), ["email"], "{v}");
+    assert_eq!(names(&v["typed"]), ["email"], "{v}");
+    assert_eq!(names(&v["recognized"]), ["role"], "{v}");
+    assert_eq!(names(&v["ignored"]), ["zzz"], "{v}");
+    assert_eq!(v["baseline_changed"], false, "{v}");
+    assert!(!out.rows.is_empty());
+}
+
+async fn run_example_requests_at(
+    endpoint: String,
+    name: &str,
+    request: &str,
+    requests: &[&str],
+    base_input: &str,
+) -> (RunOutcome, Vec<String>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let l = Arc::clone(&lines);
+    let log: LogSink = Arc::new(move |s| l.lock().expect("log lock").push(s.to_owned()));
+    let cfg = RunConfig {
+        script: example(name).expect("bundled example").to_owned(),
+        request: request.as_bytes().to_vec(),
+        requests: requests.iter().map(|r| r.as_bytes().to_vec()).collect(),
+        endpoint,
+        base_input: base_input.to_owned(),
+        log: Some(log),
+        ..RunConfig::default()
+    };
+    let rt = tokio::runtime::Handle::current();
+    let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+        .await
+        .expect("script thread")
+        .expect("run");
+    let lines = lines.lock().expect("log lock").clone();
+    (out, lines)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waf_diff_json_escape_passes() {
+    let blocked_body = r#"{"q":"union select"}"#;
+    let blocked = format!(
+        "POST /waf HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{blocked_body}",
+        blocked_body.len()
+    );
+    let benign_body = r#"{"q":"hello"}"#;
+    let benign = format!(
+        "POST /waf HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{benign_body}",
+        benign_body.len()
+    );
+    let (out, lines) =
+        run_example_requests_at(serve().await, "waf-diff", &blocked, &[&benign], "").await;
+    assert_eq!(out.script_error, None, "log: {lines:#?}");
+    assert_eq!(out.callback_errors, 0, "log: {lines:#?}");
+    let v = verdict(&lines);
+    assert!(names(&v["passed"]).contains(&"json_unicode_escape"), "{v}");
+    assert_eq!(v["drift"], false, "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waf_diff_unblocked_probe_is_an_error() {
+    let body = r#"{"q":"hello"}"#;
+    let req = format!(
+        "POST /waf HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (out, _) = run_example_requests_at(serve().await, "waf-diff", &req, &[&req], "").await;
+    let err = out.script_error.unwrap_or_default();
+    assert!(err.contains("not blocked"), "{err}");
+    assert_eq!(out.callback_errors, 0);
+}
+
+const TIMING_INPUT: &str = "{delay_ms}\npoint=query:ms\ndelay_ms=200";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_timing_confirms_delay() {
+    let req = "GET /time?ms=0 HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (out, lines) = run_example("verify-timing", req, TIMING_INPUT).await;
+    let v = verdict(&lines);
+    assert_eq!(v["verdict"], "confirmed", "{v}");
+    let sent = v["sent"].as_i64().expect("sent");
+    assert!((4..=18).contains(&sent), "{v}");
+    assert!(!out.rows.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_timing_ignored_delay() {
+    let req = "GET /notime?ms=0 HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("verify-timing", req, TIMING_INPUT).await;
+    let v = verdict(&lines);
+    assert_eq!(v["verdict"], "not_delayed", "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_timing_constant_slow() {
+    let req = "GET /always300?ms=0 HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("verify-timing", req, TIMING_INPUT).await;
+    let v = verdict(&lines);
+    assert_eq!(v["verdict"], "not_delayed", "{v}");
 }
 
 const FUZZ_REQ: &str = "POST /fuzz HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"q\":\"a\",\"n\":1}";

@@ -149,6 +149,8 @@ pub struct Traffic {
     pub(crate) net: RwLock<crate::net_rules::NetRules>,
     /// Vetoes requests of tagged clients.
     pub(crate) guard: RwLock<Option<crate::guard::RequestGuard>>,
+    /// Notified of failed requests of tagged clients.
+    pub(crate) failure_hook: RwLock<Option<crate::failure::FailureHook>>,
     /// Proxied traffic is recorded ([`Traffic::set_capture`]); tool traffic always is.
     capture: std::sync::atomic::AtomicBool,
     /// [`crate::repeater::ReplayLimits::body`] ([`Traffic::set_replay_limits`]).
@@ -335,6 +337,7 @@ impl Traffic {
             ws_stop: tokio_util::sync::CancellationToken::new(),
             net: RwLock::new(crate::net_rules::NetRules::default()),
             guard: RwLock::new(None),
+            failure_hook: RwLock::new(None),
             capture: std::sync::atomic::AtomicBool::new(true),
             replay_body: std::sync::atomic::AtomicUsize::new(
                 crate::repeater::DEFAULT_MAX_REPLAY_BODY,
