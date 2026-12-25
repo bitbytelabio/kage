@@ -63,6 +63,9 @@ pub(crate) struct ProxyCore {
     pub should_intercept: std::sync::RwLock<Option<crate::entry::ShouldInterceptFn>>,
     pub breakpoint: std::sync::RwLock<Option<Arc<dyn Breakpoint>>>,
     pub upstream_proxy: std::sync::RwLock<Option<crate::upstream::UpstreamProxyFn>>,
+    /// Whether some host name may belong into a tunnel that its IP does not go to
+    /// ([`crate::Proxy::set_host_routes`]).
+    pub host_routes: std::sync::RwLock<Option<crate::entry::HostRoutesFn>>,
     pub static_upstream: Option<url::Url>,
     pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
     pub upstream_h3: std::sync::RwLock<crate::UpstreamH3>,
@@ -212,11 +215,22 @@ pub(crate) enum UpstreamTransport {
     /// MITM TLS HTTP/2 through the `http2` client that mirrors the client's HTTP/2 preface.
     #[cfg(feature = "browser-fingerprint")]
     MitmH2Mirror(Arc<H2Upstream<MirrorH2Sender>>),
-    /// HTTP/3 over QUIC, redialed once when the connection closed.
+    /// HTTP/3 over QUIC, redialed once when the connection closed; over TCP from then on when
+    /// the route in force carries no QUIC.
     H3(Arc<H3Upstream>),
 }
 
 impl UpstreamTransport {
+    /// The transport the next request takes. Asked before the request is built for its version.
+    async fn current(self) -> Result<Self, ProxyError> {
+        if let Self::H3(up) = &self
+            && let Some(tcp) = up.tcp().await?
+        {
+            return Ok(tcp);
+        }
+        Ok(self)
+    }
+
     /// The upstream version requests on this transport are built for.
     fn version(&self) -> Version {
         match self {
@@ -234,18 +248,47 @@ pub(crate) type H3DialFn = Arc<
     dyn Fn() -> BoxFuture<'static, Result<kage_quic::h3::SendRequest, ProxyError>> + Send + Sync,
 >;
 
-/// An HTTP/3 upstream: the live sender plus how to dial another one.
+/// Dials the TCP transport that replaces an HTTP/3 one; `None` while the route in force carries
+/// QUIC.
+pub(crate) type H3TcpDialFn = Arc<
+    dyn Fn() -> BoxFuture<'static, Result<Option<UpstreamTransport>, ProxyError>> + Send + Sync,
+>;
+
+/// An HTTP/3 upstream: the live sender plus how to dial another one, or its TCP replacement.
 pub(crate) struct H3Upstream {
     pub(crate) sender: AsyncMutex<Option<kage_quic::h3::SendRequest>>,
     pub(crate) dial: H3DialFn,
+    tcp: AsyncMutex<Option<UpstreamTransport>>,
+    tcp_dial: H3TcpDialFn,
 }
 
 impl H3Upstream {
-    pub(crate) fn new(sender: kage_quic::h3::SendRequest, dial: H3DialFn) -> Self {
+    pub(crate) fn new(
+        sender: kage_quic::h3::SendRequest,
+        dial: H3DialFn,
+        tcp_dial: H3TcpDialFn,
+    ) -> Self {
         Self {
             sender: AsyncMutex::new(Some(sender)),
             dial,
+            tcp: AsyncMutex::new(None),
+            tcp_dial,
         }
+    }
+
+    /// The TCP transport requests take once the QUIC connection closed and the route in force
+    /// cannot carry another; `None`: HTTP/3.
+    async fn tcp(&self) -> Result<Option<UpstreamTransport>, ProxyError> {
+        let open = |s: &kage_quic::h3::SendRequest| !s.is_closed();
+        if self.sender.lock().await.as_ref().is_some_and(open) {
+            return Ok(None);
+        }
+        // Held across the dial: concurrent requests wait for this one connection.
+        let mut tcp = self.tcp.lock().await;
+        if tcp.is_none() {
+            *tcp = (self.tcp_dial)().await?;
+        }
+        Ok(tcp.clone())
     }
 
     /// The live sender, redialed once when the connection closed.
@@ -381,9 +424,22 @@ impl H1Pool {
 /// ready pooled connection or dials another, so a long response never blocks another stream.
 pub(crate) struct PooledH1 {
     pub(crate) idle: H1Pool,
-    pub(crate) key: H1Key,
-    pub(crate) dial: H1DialFn,
+    /// The key under the upstream route in force: a connection of an older route is not reused.
+    pub(crate) key: H1KeyFn,
+    pub(crate) dial: PooledH1DialFn,
 }
+
+/// Names the connection a request needs now.
+pub(crate) type H1KeyFn = Arc<dyn Fn() -> Result<H1Key, ProxyError> + Send + Sync>;
+
+/// Dials a fresh HTTP/1.1 upstream connection and names it by the route it took.
+pub(crate) type PooledH1DialFn = Arc<
+    dyn Fn() -> BoxFuture<
+            'static,
+            Result<(H1Key, hyper::client::conn::http1::SendRequest<HttpBody>), ProxyError>,
+        > + Send
+        + Sync,
+>;
 
 impl PooledH1 {
     pub(crate) async fn send(
@@ -391,11 +447,12 @@ impl PooledH1 {
         req: Request<HttpBody>,
         is_head: bool,
     ) -> Result<Response<hyper::body::Incoming>, ProxyError> {
-        let mut sender = loop {
-            match self.idle.take(&self.key) {
+        let wanted = (self.key)()?;
+        let (key, mut sender) = loop {
+            match self.idle.take(&wanted) {
                 Some((mut s, _)) => {
                     if s.ready().await.is_ok() {
-                        break s;
+                        break (wanted, s);
                     }
                 }
                 None => break (self.dial)().await?,
@@ -410,7 +467,7 @@ impl PooledH1 {
             .await
             .map_err(|e| crate::detect::map_hyper_error(&e, is_head))?;
         if !is_upstream_close(&resp) {
-            self.idle.put(self.key.clone(), (sender, None));
+            self.idle.put(key, (sender, None));
         }
         Ok(resp)
     }
@@ -421,6 +478,20 @@ impl PooledH1 {
 async fn dropped(addons: &[Arc<dyn Addon>], flow: &Flow) -> Response<HttpBody> {
     let err = ProxyError::Other("dropped by breakpoint".to_owned());
     run_request_error(addons, flow, &err).await;
+    empty_response(StatusCode::BAD_GATEWAY)
+}
+
+/// Ends a flow whose upstream failed: addons see the error, the client a `502` (`407` when the
+/// upstream proxy wants credentials).
+async fn upstream_failed(
+    addons: &[Arc<dyn Addon>],
+    flow: &Flow,
+    err: &ProxyError,
+) -> Response<HttpBody> {
+    run_request_error(addons, flow, err).await;
+    if err.kind() == ProxyErrorKind::ProxyAuthRequired {
+        return proxy_auth_required_response();
+    }
     empty_response(StatusCode::BAD_GATEWAY)
 }
 
@@ -572,10 +643,17 @@ pub(crate) async fn forward_flow(
         || flow.request.url.scheme() != orig_scheme.as_ref();
 
     let is_head = flow.request.method.eq_ignore_ascii_case("HEAD");
-    let version = if use_separate {
-        Version::HTTP_11
+    flow.timings.upstream_start = Some(std::time::Instant::now());
+    let (transport, version) = if use_separate {
+        (transport, Version::HTTP_11)
     } else {
-        transport.version()
+        match transport.current().await {
+            Ok(t) => {
+                let version = t.version();
+                (t, version)
+            }
+            Err(err) => return upstream_failed(&addons, &flow, &err).await,
+        }
     };
     let use_h2 = version != Version::HTTP_11;
 
@@ -595,7 +673,6 @@ pub(crate) async fn forward_flow(
     if !addons.is_empty() {
         flow.upstream = Some(upstream_head(&outgoing_req));
     }
-    flow.timings.upstream_start = Some(std::time::Instant::now());
     // 5. Send upstream.
     let upstream_res = if use_separate {
         send_separate_upstream(&core, &conn_ctx, &flow.request, outgoing_req).await
@@ -614,13 +691,7 @@ pub(crate) async fn forward_flow(
 
     let (proxy_res, peer) = match upstream_res {
         Ok(r) => r,
-        Err(err) => {
-            run_request_error(&addons, &flow, &err).await;
-            if err.kind() == ProxyErrorKind::ProxyAuthRequired {
-                return proxy_auth_required_response();
-            }
-            return empty_response(StatusCode::BAD_GATEWAY);
-        }
+        Err(err) => return upstream_failed(&addons, &flow, &err).await,
     };
     flow.timings.response_headers = Some(std::time::Instant::now());
 
@@ -778,6 +849,7 @@ mod pooled_h1_tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
+    use http_body_util::BodyExt as _;
     use hyper_util::rt::TokioIo;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
@@ -821,7 +893,17 @@ mod pooled_h1_tests {
                 });
             }
         });
-        let dial: H1DialFn = Arc::new(move || {
+        let route = Arc::new(std::sync::Mutex::new(None));
+        let key: H1KeyFn = {
+            let route = Arc::clone(&route);
+            Arc::new(move || {
+                let proxy_url: Option<String> = route.lock().expect("route").clone();
+                Ok(("https".to_owned(), addr.to_string(), proxy_url))
+            })
+        };
+        let named = Arc::clone(&key);
+        let dial: PooledH1DialFn = Arc::new(move || {
+            let key = named();
             Box::pin(async move {
                 let s = TcpStream::connect(addr)
                     .await
@@ -830,12 +912,12 @@ mod pooled_h1_tests {
                     .await
                     .map_err(|e| ProxyError::UpstreamDial(e.to_string()))?;
                 tokio::spawn(conn);
-                Ok(sender)
+                Ok((key?, sender))
             })
         });
         let pooled = PooledH1 {
             idle: H1Pool::default(),
-            key: ("https".to_owned(), addr.to_string(), None),
+            key,
             dial,
         };
         let get = |path: &str| {
@@ -852,6 +934,20 @@ mod pooled_h1_tests {
             .expect("fast");
         assert_eq!(fast.status(), StatusCode::OK);
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        fast.collect().await.expect("read to its end");
+
+        // The idle connection serves its own route only.
+        let dials = [
+            (Some("socks5h://127.0.0.1:1".to_owned()), 3),
+            (Some("socks5h://127.0.0.1:1".to_owned()), 3),
+            (None, 3),
+        ];
+        for (proxy_url, want) in dials {
+            *route.lock().expect("route") = proxy_url.clone();
+            let resp = pooled.send(get("/fast"), false).await.expect("fast");
+            resp.collect().await.expect("read to its end");
+            assert_eq!(accepts.load(Ordering::SeqCst), want, "{proxy_url:?}");
+        }
         drop(slow);
     }
 }

@@ -301,7 +301,9 @@ pub(crate) fn scan_client_hello(records: &[u8]) -> HelloScan {
         let Some(&kind) = records.get(off) else {
             return HelloScan::Incomplete;
         };
-        if kind != 0x16 {
+        // Every TLS version writes major version 3: `16 0a` starts some other binary protocol.
+        let other_version = off == 0 && records.get(1).is_some_and(|&major| major != 0x03);
+        if kind != 0x16 || other_version {
             return HelloScan::NotTls;
         }
         let Some(head) = records.get(off..off + 5) else {
@@ -429,6 +431,9 @@ mod tests {
             HelloScan::Incomplete
         );
         assert_eq!(scan_client_hello(&[0x17, 3, 3, 0, 1, 0]), HelloScan::NotTls);
+        assert_eq!(scan_client_hello(&[0x16]), HelloScan::Incomplete);
+        assert_eq!(scan_client_hello(&[0x16, 3]), HelloScan::Incomplete);
+        assert_eq!(scan_client_hello(&[0x16, 0x0a]), HelloScan::NotTls);
     }
 
     #[test]

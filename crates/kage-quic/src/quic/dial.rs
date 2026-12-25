@@ -1,7 +1,9 @@
 //! Outgoing QUIC connections: one endpoint (UDP socket) per connection, like Chrome, so
 //! zero-length source connection ids stay unambiguous.
 
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,9 +14,20 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::time::Instant;
 
+/// Opens a new socket to reach the given address, instead of a local UDP socket (a dial through
+/// a proxy that relays UDP).
+pub type SocketFactory = Arc<
+    dyn Fn(
+            SocketAddr,
+        )
+            -> Pin<Box<dyn Future<Output = io::Result<Arc<dyn quinn::AsyncUdpSocket>>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Inputs of [`dial`].
 pub struct DialOptions {
-    /// Candidate addresses, tried in order.
+    /// Candidate addresses, tried in order (IPv4 first with a `socket`).
     pub addrs: Vec<SocketAddr>,
     /// SNI / certificate name.
     pub server_name: String,
@@ -27,6 +40,8 @@ pub struct DialOptions {
     pub version: u32,
     /// Budget for the whole dial, across all addresses.
     pub timeout: Duration,
+    /// Where each address gets its socket; `None` binds a local UDP socket.
+    pub socket: Option<SocketFactory>,
 }
 
 impl DialOptions {
@@ -46,6 +61,7 @@ impl DialOptions {
             dcid_len: None,
             version: 1,
             timeout,
+            socket: None,
         }
     }
 }
@@ -66,9 +82,14 @@ pub enum DialError {
 
 /// Dials the first reachable address within `opts.timeout`, splitting the budget evenly
 /// across the addresses still to try.
-pub async fn dial(opts: DialOptions) -> Result<quinn::Connection, DialError> {
+pub async fn dial(mut opts: DialOptions) -> Result<quinn::Connection, DialError> {
     if opts.addrs.is_empty() {
         return Err(DialError::NoAddrs);
+    }
+    if opts.socket.is_some() {
+        // A tunnel without IPv6 drops those datagrams silently, which costs a whole share of
+        // the budget.
+        opts.addrs.sort_by_key(SocketAddr::is_ipv6);
     }
     let deadline = Instant::now() + opts.timeout;
     let mut client = quinn::ClientConfig::new(opts.crypto.clone());
@@ -92,22 +113,38 @@ pub async fn dial(opts: DialOptions) -> Result<quinn::Connection, DialError> {
             break;
         }
         let attempt_deadline = Instant::now() + left / u32::try_from(n - i).unwrap_or(u32::MAX);
-        let bind: SocketAddr = if addr.is_ipv4() {
-            (Ipv4Addr::UNSPECIFIED, 0).into()
-        } else {
-            (Ipv6Addr::UNSPECIFIED, 0).into()
-        };
-        let sock = match std::net::UdpSocket::bind(bind) {
-            Ok(s) => s,
-            Err(e) => {
-                // Skip unavailable address family (e.g. IPv6 on an IPv4-only host).
-                last = DialError::Bind(e);
-                continue;
+        let ep = match &opts.socket {
+            // A socket per address: the endpoint of a failed attempt still drains and would
+            // take datagrams from a shared one.
+            Some(open) => match tokio::time::timeout_at(attempt_deadline, open(*addr)).await {
+                Ok(sock) => sock.and_then(|sock| {
+                    Endpoint::new_with_abstract_socket(
+                        opts.endpoint.clone(),
+                        None,
+                        sock,
+                        Arc::new(TokioRuntime),
+                    )
+                }),
+                Err(_) => {
+                    last = DialError::Timeout;
+                    continue;
+                }
+            },
+            None => {
+                let bind: SocketAddr = if addr.is_ipv4() {
+                    (Ipv4Addr::UNSPECIFIED, 0).into()
+                } else {
+                    (Ipv6Addr::UNSPECIFIED, 0).into()
+                };
+                std::net::UdpSocket::bind(bind).and_then(|sock| {
+                    Endpoint::new(opts.endpoint.clone(), None, sock, Arc::new(TokioRuntime))
+                })
             }
         };
-        let ep = match Endpoint::new(opts.endpoint.clone(), None, sock, Arc::new(TokioRuntime)) {
+        let ep = match ep {
             Ok(ep) => ep,
             Err(e) => {
+                // Skip unavailable address family (e.g. IPv6 on an IPv4-only host).
                 last = DialError::Bind(e);
                 continue;
             }
@@ -200,5 +237,39 @@ impl ServerCertVerifier for NoVerify {
         rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_socket_factory_replaces_the_local_socket_for_every_address() {
+        let v4: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+        let v6: SocketAddr = "[::1]:9".parse().expect("addr");
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut opts = DialOptions::new(
+            vec![v6, v4],
+            "localhost",
+            rustls_client_crypto(true, vec![b"h3".to_vec()]),
+            Duration::from_millis(400),
+        );
+        let log = Arc::clone(&asked);
+        opts.socket = Some(Arc::new(move |addr| {
+            log.lock().expect("log").push(addr);
+            Box::pin(async move {
+                if addr.is_ipv4() {
+                    // One that never opens may only use its own share of the budget.
+                    std::future::pending::<()>().await;
+                }
+                Err(io::Error::other("no tunnel"))
+            })
+        }));
+        let err = dial(opts).await.expect_err("no socket was opened");
+        assert_eq!(*asked.lock().expect("log"), [v4, v6]);
+        assert_eq!(err.to_string(), "bind udp socket: no tunnel");
     }
 }

@@ -1,6 +1,7 @@
 //! Client-side QUIC MITM: decrypts the client's first flight to read its ClientHello, then
 //! terminates QUIC + HTTP/3 with a leaf from the kage CA and forwards every request through
-//! the normal flow pipeline over an HTTP/3 upstream (or TCP when QUIC is unavailable).
+//! the normal flow pipeline over an HTTP/3 upstream (or TCP when QUIC is unavailable), both
+//! through the target's upstream proxy when it has one.
 //!
 //! Front ends (reverse listener, SOCKS5 UDP, transparent UDP) hand [`Proxy::serve_quic`] the
 //! client's datagrams through a [`QuicClientIo`]; datagrams that are not an interceptable QUIC
@@ -25,14 +26,17 @@ use crate::ca::SelfSignCa;
 use crate::connection::{ClientConn, ConnContext, ServerConn};
 use crate::detect::split_host_port;
 use crate::entry::{
-    ClientDisconnectGuard, InterceptRequestInfo, Proxy, authority_uri, run_connect_hooks,
+    ClientDisconnectGuard, InterceptRequestInfo, Proxy, RoutedConn, authority_uri,
+    run_connect_hooks, tunnel_route,
 };
 use crate::error::ProxyError;
 use crate::flow::Headers;
 use crate::forward::{
-    H1DialFn, H1Key, H1Pool, H2DialFn, H2Upstream, H3DialFn, H3Upstream, HyperH2Sender, PooledH1,
-    ProxyCore, RecvBody, UpstreamTransport, forward_flow, hyper_h2, spawn_upstream_conn,
+    H1Key, H1KeyFn, H1Pool, H2DialFn, H2Upstream, H3DialFn, H3TcpDialFn, H3Upstream, HyperH2Sender,
+    PooledH1, PooledH1DialFn, ProxyCore, RecvBody, UpstreamTransport, forward_flow, hyper_h2,
+    spawn_upstream_conn,
 };
+use crate::udp::{h3_socket, relays_udp};
 use crate::upstream::{UpstreamRequestInfo, server_name_for_upstream};
 
 /// Resolves where a QUIC connection's target may be reached (scope-gated for UDP).
@@ -53,6 +57,8 @@ pub enum QuicOutcome {
     Opaque {
         buffered: Vec<Bytes>,
         rx: mpsc::Receiver<Bytes>,
+        /// The name in the ClientHello, when it could be read.
+        sni: Option<String>,
     },
 }
 
@@ -145,25 +151,35 @@ impl Proxy {
         let deadline = tokio::time::Instant::now() + QUIC_HELLO_TIMEOUT;
         let initial = loop {
             let Ok(Some(d)) = tokio::time::timeout_at(deadline, rx.recv()).await else {
-                return QuicOutcome::Opaque { buffered, rx };
+                return QuicOutcome::Opaque {
+                    buffered,
+                    rx,
+                    sni: None,
+                };
             };
             let status = parser.feed(&d);
             buffered.push(d);
             match status {
                 InitialStatus::NeedMore => {}
                 InitialStatus::Complete(ci) => break ci,
-                InitialStatus::NotQuic => return QuicOutcome::Opaque { buffered, rx },
+                InitialStatus::NotQuic => {
+                    return QuicOutcome::Opaque {
+                        buffered,
+                        rx,
+                        sni: None,
+                    };
+                }
             }
         };
+
+        // 2. Its SNI and ALPN.
+        let (sni, alpn) = crate::detect::sni_alpn(&initial.client_hello);
 
         // An embedder that cannot dial QUIC upstream safely (a macOS TUN device would carry
         // the dial back into itself) gets the flow back to relay on its own bound socket.
         if !core.allow_tunnel_h3() {
-            return QuicOutcome::Opaque { buffered, rx };
+            return QuicOutcome::Opaque { buffered, rx, sni };
         }
-
-        // 2. Its SNI and ALPN.
-        let (sni, alpn) = crate::detect::sni_alpn(&initial.client_hello);
 
         // 3. Intercept, or relay: rules match the hello's name for a flow to an IP.
         let connect_url = authority_uri(&authority);
@@ -176,7 +192,7 @@ impl Proxy {
             url: connect_url.clone(),
         });
         if !intercept || !alpn.iter().any(|p| p == b"h3") {
-            return QuicOutcome::Opaque { buffered, rx };
+            return QuicOutcome::Opaque { buffered, rx, sni };
         }
 
         // 4. Connection context.
@@ -203,12 +219,8 @@ impl Proxy {
         let host = sni.clone().unwrap_or_else(|| host_of(&authority));
 
         // 7 (started early). Upstream QUIC dial while the client handshakes.
-        let info = UpstreamRequestInfo {
-            method: "CONNECT".to_owned(),
-            host: match_target.clone(),
-            url: authority_uri(&authority),
-        };
-        let proxy_url = match core.resolve_upstream_proxy(&info) {
+        let route = tunnel_route(&authority, sni.as_deref());
+        let proxy_url = match core.resolve_upstream_proxy(&route) {
             Ok(p) => p,
             Err(err) => {
                 debug!("quic upstream proxy for {authority}: {err}");
@@ -224,12 +236,15 @@ impl Proxy {
                 }
             }
         }
-        let mut quic_dial = AbortHandle(if proxy_url.is_none() {
-            let dialer = UpstreamQuic::new(&core, &conn_ctx, &host, &cert_tgt, &resolve);
-            Some(tokio::spawn(async move { dialer.connect().await }))
-        } else {
-            None
+        // An upstream proxy that relays no UDP leaves only TCP.
+        let dialer = proxy_url.as_ref().is_none_or(relays_udp).then(|| {
+            UpstreamQuic::new(&core, &conn_ctx, &host, &cert_tgt, &resolve, route.clone())
         });
+        let mut quic_dial = AbortHandle(
+            dialer
+                .clone()
+                .map(|dialer| tokio::spawn(async move { dialer.connect().await })),
+        );
 
         // 5. Accept the client connection on a virtual socket.
         let ca = Arc::clone(&core.ca);
@@ -299,8 +314,8 @@ impl Proxy {
         let mut capture = server.capture();
 
         // 7. The upstream transport.
-        let transport = match quic_dial.0.take() {
-            Some(mut dial) => {
+        let transport = match dialer.zip(quic_dial.0.take()) {
+            Some((dialer, mut dial)) => {
                 let conn = match tokio::time::timeout(QUIC_UPSTREAM_TIMEOUT, &mut dial).await {
                     Ok(Ok(Ok(conn))) => Some(conn),
                     Ok(Ok(Err(err))) => {
@@ -325,9 +340,15 @@ impl Proxy {
                         )
                         .await;
                         let spec = upstream_spec(&conn_ctx, capture.borrow().as_ref());
-                        let dialer =
-                            UpstreamQuic::new(&core, &conn_ctx, &host, &cert_tgt, &resolve);
-                        match h3_upstream(&core, &conn_ctx, &authority, conn, spec, dialer).await {
+                        let tcp = TcpTarget {
+                            authority: authority.clone(),
+                            cert_target: cert_tgt.clone(),
+                            sni: host.clone(),
+                            route: route.clone(),
+                        };
+                        match h3_upstream(&core, &conn_ctx, &authority, conn, spec, dialer, tcp)
+                            .await
+                        {
                             Ok(t) => t,
                             Err(err) => {
                                 debug!("upstream h3 {authority}: {err}");
@@ -336,7 +357,7 @@ impl Proxy {
                         }
                     }
                     None => {
-                        match tcp_upstream(&core, &conn_ctx, &authority, &cert_tgt, &host, None)
+                        match tcp_upstream(&core, &conn_ctx, &authority, &cert_tgt, &host, &route)
                             .await
                         {
                             Ok(t) => t,
@@ -349,16 +370,7 @@ impl Proxy {
                 }
             }
             None => {
-                match tcp_upstream(
-                    &core,
-                    &conn_ctx,
-                    &authority,
-                    &cert_tgt,
-                    &host,
-                    proxy_url.as_ref(),
-                )
-                .await
-                {
+                match tcp_upstream(&core, &conn_ctx, &authority, &cert_tgt, &host, &route).await {
                     Ok(t) => t,
                     Err(err) => {
                         debug!("upstream tcp {authority}: {err}");
@@ -476,6 +488,9 @@ pub(crate) fn upstream_spec(
 /// Everything needed to dial the upstream QUIC connection again.
 #[derive(Clone)]
 pub(crate) struct UpstreamQuic {
+    core: Arc<ProxyCore>,
+    /// [`tunnel_route`].
+    route: UpstreamRequestInfo,
     resolve: QuicResolveFn,
     server_name: String,
     crypto: Arc<dyn quinn::crypto::ClientConfig>,
@@ -487,20 +502,24 @@ pub(crate) struct UpstreamQuic {
 impl UpstreamQuic {
     /// Mirrors the client's QUIC fingerprint when it was captured, else plain rustls.
     /// `server_name` is the SNI; `target` (`host:port`) picks the TLS policy's client
-    /// certificate (and so whether mirroring, which presents none, is allowed).
+    /// certificate (and so whether mirroring, which presents none, is allowed); `route` picks
+    /// the upstream proxy at each dial.
     pub(crate) fn new(
-        core: &ProxyCore,
+        core: &Arc<ProxyCore>,
         #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))]
         conn_ctx: &ConnContext,
         server_name: &str,
         target: &str,
         resolve: &QuicResolveFn,
+        route: UpstreamRequestInfo,
     ) -> Self {
         #[cfg(feature = "browser-fingerprint")]
         if core.mirror_ok(target)
             && let Some(m) = crate::fingerprint::quic::mirror_for(conn_ctx, core.tls_policy())
         {
             return Self {
+                core: Arc::clone(core),
+                route,
                 resolve: Arc::clone(resolve),
                 server_name: server_name.to_owned(),
                 crypto: m.crypto,
@@ -510,6 +529,8 @@ impl UpstreamQuic {
             };
         }
         Self {
+            core: Arc::clone(core),
+            route,
             resolve: Arc::clone(resolve),
             server_name: server_name.to_owned(),
             crypto: upstream_quic_crypto(core, target),
@@ -521,6 +542,7 @@ impl UpstreamQuic {
 
     pub(crate) async fn connect(&self) -> Result<quinn::Connection, ProxyError> {
         let addrs = (self.resolve)().await?;
+        let proxy_url = self.core.resolve_upstream_proxy(&self.route)?;
         let mut opts = quic::DialOptions::new(
             addrs,
             self.server_name.clone(),
@@ -530,6 +552,7 @@ impl UpstreamQuic {
         opts.transport = Arc::clone(&self.transport);
         opts.endpoint = self.endpoint.clone();
         opts.dcid_len = self.dcid_len;
+        opts.socket = h3_socket(proxy_url.as_ref())?;
         quic::dial(opts).await.map_err(|e| match e {
             quic::DialError::Connection(c) => ProxyError::Tls(format!("upstream quic: {c}")),
             other => ProxyError::UpstreamDial(format!("upstream quic: {other}")),
@@ -537,7 +560,18 @@ impl UpstreamQuic {
     }
 }
 
+/// What [`tcp_upstream`] needs to reach the target of an HTTP/3 upstream over TCP.
+pub(crate) struct TcpTarget {
+    /// `host:port`.
+    pub(crate) authority: String,
+    pub(crate) cert_target: String,
+    pub(crate) sni: String,
+    /// [`tunnel_route`] of the TCP port, which `Alt-Svc` may have changed for QUIC.
+    pub(crate) route: UpstreamRequestInfo,
+}
+
 /// Wraps a dialed upstream QUIC connection as an HTTP/3 transport (fires the server hooks).
+/// `tcp` is where requests go once it closed on a route that carries no QUIC.
 pub(crate) async fn h3_upstream(
     core: &Arc<ProxyCore>,
     conn_ctx: &Arc<ConnContext>,
@@ -545,8 +579,36 @@ pub(crate) async fn h3_upstream(
     conn: quinn::Connection,
     spec: h3::ClientSpec,
     dialer: UpstreamQuic,
+    tcp: TcpTarget,
 ) -> Result<UpstreamTransport, ProxyError> {
     let sender = h3_handshake(core, conn_ctx, authority, conn, &spec).await?;
+    let tcp_dial: H3TcpDialFn = {
+        let (core, ctx) = (Arc::clone(core), Arc::clone(conn_ctx));
+        let (quic_route, tcp) = (dialer.route.clone(), Arc::new(tcp));
+        Arc::new(move || {
+            let (core, ctx) = (Arc::clone(&core), Arc::clone(&ctx));
+            let (quic_route, tcp) = (quic_route.clone(), Arc::clone(&tcp));
+            Box::pin(async move {
+                // QUIC to another port may only go where the target itself goes.
+                let proxy_url = core.resolve_upstream_proxy(&tcp.route)?;
+                if proxy_url.as_ref().is_none_or(relays_udp)
+                    && core.resolve_upstream_proxy(&quic_route)? == proxy_url
+                {
+                    return Ok(None);
+                }
+                tcp_upstream(
+                    &core,
+                    &ctx,
+                    &tcp.authority,
+                    &tcp.cert_target,
+                    &tcp.sni,
+                    &tcp.route,
+                )
+                .await
+                .map(Some)
+            })
+        })
+    };
     let (core_d, ctx_d, authority_d) =
         (Arc::clone(core), Arc::clone(conn_ctx), authority.to_owned());
     let dial: H3DialFn = Arc::new(move || {
@@ -563,7 +625,7 @@ pub(crate) async fn h3_upstream(
         })
     });
     Ok(UpstreamTransport::H3(Arc::new(H3Upstream::new(
-        sender, dial,
+        sender, dial, tcp_dial,
     ))))
 }
 
@@ -600,52 +662,46 @@ async fn h3_handshake(
     Ok(sender)
 }
 
-/// TCP + TLS (ALPN `h2`, `http/1.1`) to `authority`, as HTTP/2 or HTTP/1.1.
+/// TCP + TLS (ALPN `h2`, `http/1.1`) to `authority`, as HTTP/2 or HTTP/1.1. Every dial, the
+/// later ones too, goes through the upstream `route` picks then.
 pub(crate) async fn tcp_upstream(
     core: &Arc<ProxyCore>,
     conn_ctx: &Arc<ConnContext>,
     authority: &str,
     cert_target: &str,
     sni: &str,
-    proxy_url: Option<&url::Url>,
+    route: &UpstreamRequestInfo,
 ) -> Result<UpstreamTransport, ProxyError> {
-    let (io, negotiated) =
-        tcp_upstream_tls(core, conn_ctx, authority, cert_target, sni, proxy_url).await?;
+    let (RoutedConn { io, proxy_url }, negotiated) =
+        tcp_upstream_tls(core, conn_ctx, authority, cert_target, sni, route).await?;
     if negotiated.as_deref() == Some(b"h2") {
         let sender = hyper_h2(core, conn_ctx, io).await?;
-        let (core_d, ctx_d, authority_d, cert_d, sni_d, proxy_url_d) = (
+        let (core_d, ctx_d, authority_d, cert_d, sni_d, route_d) = (
             Arc::clone(core),
             Arc::clone(conn_ctx),
             authority.to_owned(),
             cert_target.to_owned(),
             sni.to_owned(),
-            proxy_url.cloned(),
+            route.clone(),
         );
         let dial: H2DialFn<HyperH2Sender> = Arc::new(move || {
-            let (core, ctx, authority, cert_target, sni, proxy_url) = (
+            let (core, ctx, authority, cert_target, sni, route) = (
                 Arc::clone(&core_d),
                 Arc::clone(&ctx_d),
                 authority_d.clone(),
                 cert_d.clone(),
                 sni_d.clone(),
-                proxy_url_d.clone(),
+                route_d.clone(),
             );
             Box::pin(async move {
-                let (io, negotiated) = tcp_upstream_tls(
-                    &core,
-                    &ctx,
-                    &authority,
-                    &cert_target,
-                    &sni,
-                    proxy_url.as_ref(),
-                )
-                .await?;
+                let (conn, negotiated) =
+                    tcp_upstream_tls(&core, &ctx, &authority, &cert_target, &sni, &route).await?;
                 if negotiated.as_deref() != Some(b"h2") {
                     return Err(ProxyError::UpstreamDial(format!(
                         "redialed upstream {authority} did not negotiate h2"
                     )));
                 }
-                hyper_h2(&core, &ctx, io).await
+                hyper_h2(&core, &ctx, conn.io).await
             })
         });
         return Ok(UpstreamTransport::MitmH2(Arc::new(H2Upstream::new(
@@ -659,33 +715,37 @@ pub(crate) async fn tcp_upstream(
         .await
         .map_err(|e| ProxyError::UpstreamDial(format!("upstream h1 handshake: {e}")))?;
     spawn_upstream_conn(core, conn_ctx, conn);
-    let (core_r, ctx_r, auth_r, cert_r, sni_r, proxy_r) = (
+    // The H3 client multiplexes streams over this transport: pooled HTTP/1.1 connections, so
+    // a long (or streaming) response never holds the others.
+    let idle = H1Pool::default();
+    idle.put(h1_key(authority, proxy_url.as_ref()), (sender, None));
+    let key: H1KeyFn = {
+        let (core, authority, route) = (Arc::clone(core), authority.to_owned(), route.clone());
+        Arc::new(move || {
+            let proxy_url = core.resolve_upstream_proxy(&route)?;
+            Ok(h1_key(&authority, proxy_url.as_ref()))
+        })
+    };
+    let (core_r, ctx_r, auth_r, cert_r, sni_r, route_r) = (
         Arc::clone(core),
         Arc::clone(conn_ctx),
         authority.to_owned(),
         cert_target.to_owned(),
         sni.to_owned(),
-        proxy_url.cloned(),
+        route.clone(),
     );
-    let dial: H1DialFn = Arc::new(move || {
-        let (core, ctx, authority, cert_target, sni, proxy_url) = (
+    let dial: PooledH1DialFn = Arc::new(move || {
+        let (core, ctx, authority, cert_target, sni, route) = (
             Arc::clone(&core_r),
             Arc::clone(&ctx_r),
             auth_r.clone(),
             cert_r.clone(),
             sni_r.clone(),
-            proxy_r.clone(),
+            route_r.clone(),
         );
         Box::pin(async move {
-            let (io, negotiated) = tcp_upstream_tls(
-                &core,
-                &ctx,
-                &authority,
-                &cert_target,
-                &sni,
-                proxy_url.as_ref(),
-            )
-            .await?;
+            let (RoutedConn { io, proxy_url }, negotiated) =
+                tcp_upstream_tls(&core, &ctx, &authority, &cert_target, &sni, &route).await?;
             if negotiated.as_deref() == Some(b"h2") {
                 return Err(ProxyError::UpstreamDial(format!(
                     "redialed upstream {authority} negotiated h2"
@@ -698,40 +758,54 @@ pub(crate) async fn tcp_upstream(
                 .await
                 .map_err(|e| ProxyError::UpstreamDial(format!("upstream h1 handshake: {e}")))?;
             spawn_upstream_conn(&core, &ctx, conn);
-            Ok(sender)
+            Ok((h1_key(&authority, proxy_url.as_ref()), sender))
         })
     });
-    // The H3 client multiplexes streams over this transport: pooled HTTP/1.1 connections, so
-    // a long (or streaming) response never holds the others.
-    let key: H1Key = (
+    Ok(UpstreamTransport::PooledH1(Arc::new(PooledH1 {
+        idle,
+        key,
+        dial,
+    })))
+}
+
+/// [`ProxyCore::dial_for`] through the upstream `route` picks now.
+async fn dial_tcp(
+    core: &ProxyCore,
+    conn_ctx: &ConnContext,
+    authority: &str,
+    route: &UpstreamRequestInfo,
+) -> Result<RoutedConn, ProxyError> {
+    let proxy_url = core.resolve_upstream_proxy(route)?;
+    let io = core
+        .dial_for(conn_ctx, proxy_url.as_ref(), authority)
+        .await?;
+    Ok(RoutedConn { io, proxy_url })
+}
+
+/// The pool key of an HTTPS connection to `authority` through `proxy_url`.
+fn h1_key(authority: &str, proxy_url: Option<&url::Url>) -> H1Key {
+    (
         "https".to_owned(),
         authority.to_owned(),
         proxy_url.map(ToString::to_string),
-    );
-    let pooled = PooledH1 {
-        idle: H1Pool::default(),
-        key,
-        dial,
-    };
-    pooled.idle.put(pooled.key.clone(), (sender, None));
-    Ok(UpstreamTransport::PooledH1(Arc::new(pooled)))
+    )
 }
 
-/// TCP + TLS (ALPN `h2`, `http/1.1`) to `authority` with the server hooks; returns the stream
-/// and the negotiated ALPN protocol.
+/// TCP + TLS (ALPN `h2`, `http/1.1`) to `authority` with the server hooks, through the upstream
+/// `route` picks now; returns the TLS stream and the negotiated ALPN protocol.
 async fn tcp_upstream_tls(
     core: &Arc<ProxyCore>,
     conn_ctx: &Arc<ConnContext>,
     authority: &str,
     cert_target: &str,
     sni: &str,
-    proxy_url: Option<&url::Url>,
-) -> Result<(crate::upstream::BoxUpstreamIo, Option<Vec<u8>>), ProxyError> {
-    let tcp = core.dial(proxy_url, authority).await?;
+    route: &UpstreamRequestInfo,
+) -> Result<(RoutedConn, Option<Vec<u8>>), ProxyError> {
+    let tcp = dial_tcp(core, conn_ctx, authority, route).await?;
     let server_conn = Arc::new(ServerConn::new(
         authority.to_owned(),
-        tcp.local_addr_opt(),
-        tcp.peer_addr_opt(),
+        tcp.io.local_addr_opt(),
+        tcp.io.peer_addr_opt(),
     ));
     conn_ctx.set_server_conn(server_conn);
     let addons = core.addons_snapshot();
@@ -749,7 +823,7 @@ async fn tcp_upstream_tls(
         Some(spec) if core.mirror_ok(cert_target) => {
             match tokio::time::timeout(
                 crate::upstream::HANDSHAKE_TIMEOUT,
-                crate::fingerprint::tls::connect(tcp, &spec, &host, &alpn, &core.tls_policy()),
+                crate::fingerprint::tls::connect(tcp.io, &spec, &host, &alpn, &core.tls_policy()),
             )
             .await
             .unwrap_or_else(|_| {
@@ -759,38 +833,46 @@ async fn tcp_upstream_tls(
             }) {
                 Ok(tls) => {
                     let negotiated = tls.ssl().selected_alpn_protocol().map(<[u8]>::to_vec);
-                    Ok((Box::new(tls) as crate::upstream::BoxUpstreamIo, negotiated))
+                    let conn = RoutedConn {
+                        io: Box::new(tls),
+                        proxy_url: tcp.proxy_url,
+                    };
+                    Ok((conn, negotiated))
                 }
                 Err(err) => {
                     debug!("mirrored upstream TLS failed, retrying with rustls: {err}");
-                    Err(core.dial(proxy_url, authority).await?)
+                    Err(dial_tcp(core, conn_ctx, authority, route).await?)
                 }
             }
         }
         _ => Err(tcp),
     };
     #[cfg(not(feature = "browser-fingerprint"))]
-    let mirrored: Result<_, crate::upstream::BoxUpstreamIo> = Err(tcp);
-    let (io, negotiated): (crate::upstream::BoxUpstreamIo, Option<Vec<u8>>) = match mirrored {
+    let mirrored: Result<_, RoutedConn> = Err(tcp);
+    let (conn, negotiated): (RoutedConn, Option<Vec<u8>>) = match mirrored {
         Ok(pair) => pair,
         Err(tcp) => {
             let cfg = core.upstream_tls_config(cert_target, alpn)?;
             let name = server_name_for_upstream(sni, &host)?;
             let tls = tokio::time::timeout(
                 crate::upstream::HANDSHAKE_TIMEOUT,
-                TlsConnector::from(Arc::new(cfg)).connect(name, tcp),
+                TlsConnector::from(Arc::new(cfg)).connect(name, tcp.io),
             )
             .await
             .map_err(|_| ProxyError::Tls("upstream tls handshake: timed out".to_owned()))?
             .map_err(|e| ProxyError::Tls(format!("upstream tls handshake: {e}")))?;
             let negotiated = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-            (Box::new(tls), negotiated)
+            let conn = RoutedConn {
+                io: Box::new(tls),
+                proxy_url: tcp.proxy_url,
+            };
+            (conn, negotiated)
         }
     };
     for addon in &addons {
         addon.tls_established_server(conn_ctx);
     }
-    Ok((io, negotiated))
+    Ok((conn, negotiated))
 }
 
 /// QUIC client crypto for an upstream H3 connection to `target` (`host:port`): the upstream

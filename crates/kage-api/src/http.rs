@@ -44,7 +44,7 @@ pub struct ClientConfig {
     /// forces verification on. `None`: system roots, no client certificate.
     pub tls_policy: Option<Arc<kage_engine::UpstreamTlsPolicy>>,
     /// Upstream proxy the connection goes through (`--upstream`/`net.routes`); `None`: direct.
-    /// HTTP/3 cannot use one.
+    /// HTTP/3 needs one that relays UDP.
     pub upstream: Option<url::Url>,
 }
 
@@ -130,9 +130,12 @@ impl Connection {
         if version == Version::Http3 && u.scheme() != "https" {
             return Err("HTTP/3 needs https".to_owned());
         }
-        if version == Version::Http3 && cfg.upstream.is_some() {
-            return Err("HTTP/3 cannot go through an upstream proxy".to_owned());
-        }
+        let h3_socket = match version {
+            Version::Http3 => {
+                kage_engine::h3_socket(cfg.upstream.as_ref()).map_err(|e| e.to_string())?
+            }
+            Version::Http1 | Version::Http2 => None,
+        };
         let host = u.host_str().unwrap_or_default();
         let bare = host.trim_matches(|c| c == '[' || c == ']').to_owned();
         let port = u.port_or_known_default().unwrap_or(80);
@@ -150,8 +153,9 @@ impl Connection {
         };
         let connect = async {
             // Without a gate the proxy resolves the name (socks5h, CONNECT by name): no local
-            // lookup leaks around it.
-            let by_name = cfg.resolve.is_none() && cfg.upstream.is_some();
+            // lookup leaks around it. QUIC has to dial an address, through a relay too.
+            let by_name =
+                version != Version::Http3 && cfg.resolve.is_none() && cfg.upstream.is_some();
             let addrs: Vec<SocketAddr> = match &cfg.resolve {
                 Some(resolve) => resolve(bare.clone(), port).await?,
                 None if by_name => Vec::new(),
@@ -164,7 +168,7 @@ impl Connection {
                 return Err(format!("no addresses for {bare}"));
             }
             if version == Version::Http3 {
-                return h3_connect(addrs, &bare, &target, &policy, cfg.timeout).await;
+                return h3_connect(addrs, &bare, &target, &policy, cfg.timeout, h3_socket).await;
             }
             let tcp: kage_engine::BoxUpstreamIo = match &cfg.upstream {
                 // Each allowed address through the proxy, else the name (the whole connect has
@@ -183,7 +187,11 @@ impl Connection {
                                 io = Some(c);
                                 break;
                             }
-                            Err(e) => last = format!("connect {bare}:{port} via {proxy}: {e}"),
+                            Err(e) => {
+                                let mut shown = proxy.clone();
+                                let _ = shown.set_password(None);
+                                last = format!("connect {bare}:{port} via {shown}: {e}");
+                            }
                         }
                     }
                     io.ok_or(last)?
@@ -394,21 +402,23 @@ where
     })
 }
 
-/// Dials QUIC to `addrs` and runs the HTTP/3 handshake (no browser shaping).
+/// Dials QUIC to `addrs` (on the sockets `socket` opens, when given) and runs the HTTP/3
+/// handshake (no browser shaping).
 async fn h3_connect(
     addrs: Vec<SocketAddr>,
     host: &str,
     target: &str,
     policy: &kage_engine::UpstreamTlsPolicy,
     timeout: Duration,
+    socket: Option<kage_quic::quic::SocketFactory>,
 ) -> Result<Sender, String> {
     let crypto =
         kage_engine::quic_crypto(policy, target).map_err(|e| format!("QUIC TLS config: {e}"))?;
-    let conn = kage_quic::quic::dial(kage_quic::quic::DialOptions::new(
-        addrs, host, crypto, timeout,
-    ))
-    .await
-    .map_err(|e| format!("connect {host}: {e}"))?;
+    let mut opts = kage_quic::quic::DialOptions::new(addrs, host, crypto, timeout);
+    opts.socket = socket;
+    let conn = kage_quic::quic::dial(opts)
+        .await
+        .map_err(|e| format!("connect {host}: {e}"))?;
     let (sender, driver) = kage_quic::h3::handshake(conn, &kage_quic::h3::ClientSpec::raw())
         .await
         .map_err(|e| format!("HTTP/3 handshake: {e}"))?;
@@ -712,6 +722,27 @@ mod tests {
         .await
         .err();
         assert_eq!(err.as_deref(), Some("HTTP/3 needs https"));
+    }
+
+    #[tokio::test]
+    async fn a_dead_relay_fails_every_version_without_its_password() {
+        let origin = kage_quic::testing::spawn_origin(|_| http::Response::default());
+        let cfg = ClientConfig {
+            upstream: Some(Url::parse("socks5h://us:token@127.0.0.1:1#udp").expect("url")),
+            ..ClientConfig::default()
+        };
+        // The origin answers a direct HTTP/3 dial.
+        for version in [Version::Http1, Version::Http2, Version::Http3] {
+            let err = Connection::open(&cfg, &format!("https://{origin}/"), version)
+                .await
+                .map(drop)
+                .expect_err("the relay is dead");
+            assert!(
+                err.contains("socks5 dial 127.0.0.1:1"),
+                "{version:?}: {err}"
+            );
+            assert!(!err.contains("token"), "{version:?}: {err}");
+        }
     }
 
     #[tokio::test]

@@ -34,7 +34,9 @@ use crate::error::ProxyError;
 use crate::flow::{Flow, FlowResponse, Headers};
 #[cfg(feature = "browser-fingerprint")]
 use crate::upstream::PrefixedStream;
-use crate::upstream::{BoxUpstreamIo, HANDSHAKE_TIMEOUT, server_name_for_upstream};
+use crate::upstream::{
+    BoxUpstreamIo, HANDSHAKE_TIMEOUT, UpstreamRequestInfo, server_name_for_upstream,
+};
 use crate::websocket::{dial_upstream_wss, is_ws_upgrade, run_upgraded_wss, wss_upstream_info};
 
 /// Resolver returning a single pre-generated leaf [`CertifiedKey`] regardless of SNI.
@@ -47,11 +49,24 @@ impl ResolvesServerCert for SingleCertResolver {
     }
 }
 
-/// How the CONNECT target was dialed, so a failed mirrored handshake or a closed HTTP/2
-/// upstream can re-dial.
+/// The CONNECT target, so a failed mirrored handshake or a closed upstream can re-dial.
 pub(crate) struct UpstreamTarget {
-    pub(crate) proxy_url: Option<url::Url>,
+    /// [`crate::entry::tunnel_route`].
+    pub(crate) route: UpstreamRequestInfo,
     pub(crate) addr: String,
+}
+
+impl UpstreamTarget {
+    /// Dials the target again, on the route in force now.
+    async fn dial(
+        &self,
+        core: &ProxyCore,
+        conn_ctx: &ConnContext,
+    ) -> Result<BoxUpstreamIo, ProxyError> {
+        let proxy_url = core.resolve_upstream_proxy(&self.route)?;
+        core.dial_for(conn_ctx, proxy_url.as_ref(), &self.addr)
+            .await
+    }
 }
 
 /// Raw client-bytes capture for this tunnel (`KAGE_FP_DUMP_DIR`).
@@ -149,7 +164,7 @@ async fn mitm_tunnel<C>(
     connect_authority: String,
     client_io: C,
     upstream_tcp: BoxUpstreamIo,
-    target: UpstreamTarget,
+    mut target: UpstreamTarget,
     #[cfg_attr(not(feature = "browser-fingerprint"), allow(unused_variables))] dump: DumpSlot,
     disconnect_guard: Arc<ClientDisconnectGuard>,
 ) where
@@ -172,6 +187,8 @@ async fn mitm_tunnel<C>(
     let sni = ch.server_name().unwrap_or("").to_owned();
     if !sni.is_empty() {
         let _ = conn_ctx.client_sni.set(sni.clone());
+        // A tunnel to an IP is dialed again by the name's route.
+        target.route.host = crate::entry::rule_target(&target.route.host, Some(&sni));
     }
     let client_alpn: Vec<Vec<u8>> = ch
         .alpn()
@@ -468,25 +485,31 @@ async fn mitm_tunnel<C>(
 }
 
 /// Resolves the `Alt-Svc` cache key (by `server_name`: SNI falling back to `host`), effective
-/// TLS SNI, and UDP dial target (`host:h3_port`) for an upstream HTTP/3 upgrade.
+/// TLS SNI, and UDP dial target (`host:h3_port`) for an upstream HTTP/3 upgrade. `proxy` is the
+/// upstream proxy of the tunnel.
 fn resolve_h3_target<'a>(
     core: &ProxyCore,
     authority: &'a str,
     sni: &'a str,
     policy: crate::UpstreamH3,
+    proxy: Option<&url::Url>,
 ) -> Option<(String, &'a str, String, u16)> {
     let (host, port) = split_host_port(authority);
     let port: u16 = port.and_then(|p| p.parse().ok()).unwrap_or(443);
+    let same_upstream = |target: String, dialed: &str| {
+        let info = UpstreamRequestInfo {
+            method: "CONNECT".to_owned(),
+            host: target,
+            url: crate::entry::authority_uri(dialed),
+        };
+        core.resolve_upstream_proxy(&info)
+            .is_ok_and(|p| p.as_ref() == proxy)
+    };
     // A tunnel to an IP: the hello's name may have a route (an upstream proxy) the IP did
     // not; QUIC would dial around it, so the TCP path (which routes by SNI) is taken.
     if !sni.is_empty() && sni != host {
         let named = crate::altsvc::key(sni, port);
-        let info = crate::upstream::UpstreamRequestInfo {
-            method: "CONNECT".to_owned(),
-            host: named.clone(),
-            url: crate::entry::authority_uri(&named),
-        };
-        if !matches!(core.resolve_upstream_proxy(&info), Ok(None)) {
+        if !same_upstream(named.clone(), &named) {
             return None;
         }
     }
@@ -516,11 +539,16 @@ fn resolve_h3_target<'a>(
         crate::UpstreamH3::Off => return None,
     };
     let h3_authority = crate::altsvc::key(host, h3_port);
+    // The advertised port may have a route of its own, which QUIC would dial around too.
+    if h3_port != port && !same_upstream(crate::altsvc::key(server_name, h3_port), &h3_authority) {
+        return None;
+    }
     Some((cache_key, server_name, h3_authority, h3_port))
 }
 
 /// The HTTP/3 upstream for a TCP client per the upstream-h3 policy, or `None` (policy off, an
-/// upstream proxy, no fresh `Alt-Svc` entry, recent QUIC failure, or the QUIC dial failed).
+/// upstream proxy that relays no UDP, no fresh `Alt-Svc` entry, recent QUIC failure, or the QUIC
+/// dial failed).
 async fn upstream_h3(
     core: &Arc<ProxyCore>,
     conn_ctx: &Arc<ConnContext>,
@@ -529,16 +557,30 @@ async fn upstream_h3(
     target: &UpstreamTarget,
 ) -> Option<UpstreamTransport> {
     let policy = core.upstream_h3();
-    if policy == crate::UpstreamH3::Off || target.proxy_url.is_some() || !core.allow_tunnel_h3() {
+    if policy == crate::UpstreamH3::Off || !core.allow_tunnel_h3() {
+        return None;
+    }
+    let proxy = core.resolve_upstream_proxy(&target.route).ok()?;
+    if !proxy.as_ref().is_none_or(crate::udp::relays_udp) {
         return None;
     }
     let (key, server_name, h3_authority, h3_port) =
-        resolve_h3_target(core, authority, sni, policy)?;
+        resolve_h3_target(core, authority, sni, policy, proxy.as_ref())?;
     let resolve = core.udp_resolver(h3_authority.clone());
     let (cert_host, _) = split_host_port(&target.addr);
     let h3_cert_target = crate::altsvc::key(cert_host, h3_port);
-    let dialer =
-        crate::quic::UpstreamQuic::new(core, conn_ctx, server_name, &h3_cert_target, &resolve);
+    let dialer = crate::quic::UpstreamQuic::new(
+        core,
+        conn_ctx,
+        server_name,
+        &h3_cert_target,
+        &resolve,
+        UpstreamRequestInfo {
+            method: "CONNECT".to_owned(),
+            host: crate::altsvc::key(server_name, h3_port),
+            url: crate::entry::authority_uri(&h3_authority),
+        },
+    );
     let conn = match tokio::time::timeout(QUIC_UPGRADE_TIMEOUT, dialer.connect()).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(err)) => {
@@ -553,7 +595,14 @@ async fn upstream_h3(
         }
     };
     let spec = crate::quic::upstream_spec(conn_ctx, None);
-    match crate::quic::h3_upstream(core, conn_ctx, authority, conn, spec, dialer).await {
+    let (host, port) = split_host_port(authority);
+    let tcp = crate::quic::TcpTarget {
+        authority: kage_scope::join_host_port(host, port.unwrap_or("443")),
+        cert_target: target.addr.clone(),
+        sni: sni.to_owned(),
+        route: target.route.clone(),
+    };
+    match crate::quic::h3_upstream(core, conn_ctx, authority, conn, spec, dialer, tcp).await {
         Ok(t) => Some(t),
         Err(err) => {
             debug!("upstream http/3 to {authority} failed, using TCP: {err}");
@@ -678,8 +727,7 @@ async fn upstream_tls(
                 }
                 Err(err) => {
                     debug!("mirrored upstream TLS failed, retrying with rustls: {err}");
-                    core.dial_for(conn_ctx, target.proxy_url.as_ref(), &target.addr)
-                        .await?
+                    target.dial(core, conn_ctx).await?
                 }
             }
         }
@@ -715,14 +763,7 @@ impl H2Redial {
     /// A fresh TCP + TLS upstream that negotiated `h2`, with the same server hooks as the
     /// first dial.
     async fn tls(&self) -> Result<BoxUpstreamIo, ProxyError> {
-        let tcp = self
-            .core
-            .dial_for(
-                &self.conn_ctx,
-                self.target.proxy_url.as_ref(),
-                &self.target.addr,
-            )
-            .await?;
+        let tcp = self.target.dial(&self.core, &self.conn_ctx).await?;
         self.conn_ctx.set_server_conn(Arc::new(ServerConn::new(
             self.authority.clone(),
             tcp.local_addr_opt(),
@@ -756,14 +797,7 @@ impl H2Redial {
 
     /// A fresh TCP + TLS upstream for HTTP/1.1 keep-alive redial.
     async fn tls_h1(&self) -> Result<BoxUpstreamIo, ProxyError> {
-        let tcp = self
-            .core
-            .dial_for(
-                &self.conn_ctx,
-                self.target.proxy_url.as_ref(),
-                &self.target.addr,
-            )
-            .await?;
+        let tcp = self.target.dial(&self.core, &self.conn_ctx).await?;
         self.conn_ctx.set_server_conn(Arc::new(ServerConn::new(
             self.authority.clone(),
             tcp.local_addr_opt(),
@@ -970,8 +1004,21 @@ pub(crate) async fn upgrade_websocket(
         s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("wss")
     });
 
+    // The dial goes to the tunnel's address whatever the `Host` says, so its route does too.
+    let (host, port) = split_host_port(authority);
+    let default_port = if tls { "443" } else { "80" };
+    let tunnel_addr = kage_scope::join_host_port(host, port.unwrap_or(default_port));
+    let route = if retargeted
+        || authority.is_empty()
+        || crate::detect::uri_addr(&base_req.url).eq_ignore_ascii_case(&tunnel_addr)
+    {
+        wss_upstream_info(&base_req)
+    } else {
+        crate::entry::tunnel_route(&tunnel_addr, conn_ctx.client_sni.get().map(String::as_str))
+    };
+
     // Dial the upstream before upgrading the client.
-    let dialed = match core.resolve_upstream_proxy(&wss_upstream_info(&base_req)) {
+    let dialed = match core.resolve_upstream_proxy(&route) {
         Ok(proxy_url) => {
             dial_upstream_wss(
                 &base_req,
@@ -1065,8 +1112,12 @@ pub(crate) async fn upgrade_websocket(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::resolve_h3_target;
     use crate::{Proxy, ProxyOptions, UpstreamH3};
+
+    const IP: &str = "93.184.216.34:443";
 
     #[test]
     fn upstream_h3_keys_alt_svc_and_backoff_by_sni_while_dialing_tunnel_host() {
@@ -1077,8 +1128,7 @@ mod tests {
 
         // IP tunnel (`93.184.216.34:443`) with SNI `example.com` finds the hostname entry and
         // targets UDP on the tunnel IP with the advertised H3 port.
-        let resolved =
-            resolve_h3_target(core, "93.184.216.34:443", "example.com", UpstreamH3::AltSvc);
+        let resolved = resolve_h3_target(core, IP, "example.com", UpstreamH3::AltSvc, None);
         assert_eq!(
             resolved,
             Some((
@@ -1092,21 +1142,15 @@ mod tests {
         // Backoff on the raw IP key does not mask the SNI entry; backoff on the SNI key does.
         core.alt_svc
             .mark_failed(&crate::altsvc::key("93.184.216.34", 443));
-        assert!(
-            resolve_h3_target(core, "93.184.216.34:443", "example.com", UpstreamH3::AltSvc)
-                .is_some()
-        );
+        assert!(resolve_h3_target(core, IP, "example.com", UpstreamH3::AltSvc, None).is_some());
         core.alt_svc.mark_failed(&sni_key);
-        assert!(
-            resolve_h3_target(core, "93.184.216.34:443", "example.com", UpstreamH3::AltSvc)
-                .is_none()
-        );
+        assert!(resolve_h3_target(core, IP, "example.com", UpstreamH3::AltSvc, None).is_none());
 
         // Empty SNI falls back to the tunnel host.
         let ip_key = crate::altsvc::key("10.0.0.1", 443);
         core.alt_svc.learn(&ip_key, r#"h3=":443"; ma=60"#);
         assert_eq!(
-            resolve_h3_target(core, "10.0.0.1:443", "", UpstreamH3::AltSvc),
+            resolve_h3_target(core, "10.0.0.1:443", "", UpstreamH3::AltSvc, None),
             Some((
                 "10.0.0.1:443".to_owned(),
                 "10.0.0.1",
@@ -1114,5 +1158,36 @@ mod tests {
                 443,
             ))
         );
+    }
+
+    #[test]
+    fn upstream_h3_needs_the_tunnels_own_upstream_for_the_name_and_the_port() {
+        let url = |s: &str| url::Url::parse(s).expect("url");
+        let us = url("socks5h://us:t@127.0.0.1:1#udp");
+        let jp = url("socks5h://jp:t@127.0.0.1:1#udp");
+        let proxy = Proxy::new(ProxyOptions::default()).expect("proxy");
+        let (name, port) = (us.clone(), jp.clone());
+        proxy.set_upstream_proxy(Arc::new(move |info| match info.host.as_str() {
+            "broken.test:443" => Err(crate::ProxyError::Other("no route".to_owned())),
+            "direct.test:443" => Ok(None),
+            // An own route for the advertised port.
+            "us.test:8443" => Ok(Some(port.clone())),
+            _ => Ok(Some(name.clone())),
+        }));
+        let core = &proxy.core;
+        let force = |sni, proxy| resolve_h3_target(core, IP, sni, UpstreamH3::Force, proxy);
+        assert!(force("us.test", Some(&us)).is_some());
+        assert!(force("us.test", Some(&jp)).is_none(), "another tunnel");
+        assert!(force("us.test", None).is_none(), "the name has a tunnel");
+        assert!(force("direct.test", None).is_some());
+        assert!(force("direct.test", Some(&us)).is_none());
+        assert!(force("broken.test", None).is_none());
+
+        let alt = || resolve_h3_target(core, IP, "us.test", UpstreamH3::AltSvc, Some(&us));
+        let key = crate::altsvc::key("us.test", 443);
+        core.alt_svc.learn(&key, r#"h3=":443""#);
+        assert!(alt().is_some());
+        core.alt_svc.learn(&key, r#"h3=":8443""#);
+        assert!(alt().is_none(), "port 8443 goes through the other tunnel");
     }
 }

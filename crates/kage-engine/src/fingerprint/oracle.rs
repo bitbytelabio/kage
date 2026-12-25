@@ -738,6 +738,7 @@ mod tests {
                 1 << 20,
                 &crate::UpstreamTlsPolicy::insecure(),
                 Duration::from_secs(10),
+                None,
             )
             .await
             .unwrap_or_else(|e| panic!("{} h3 send: {e}", p.id));

@@ -184,6 +184,7 @@ async fn send(profile: &str, http: &str, insecure: bool, url: &str) -> CliResult
             MAX_BODY,
             &policy,
             remaining(),
+            None,
         )
         .await?;
         eprintln!("quic ja4: {ja4}");

@@ -910,9 +910,7 @@ impl EngineCore {
     }
 
     pub(crate) async fn connect_quic(&self) -> Result<kage_quic::quinn::Connection, String> {
-        if self.proxy().is_some() {
-            return Err("HTTP/3 cannot go through an upstream proxy".to_owned());
-        }
+        let socket = kage_engine::h3_socket(self.proxy().as_ref()).map_err(|e| e.to_string())?;
         let ep = &self.cfg.endpoint;
         let addrs = match &self.resolve {
             Some(resolve) => self.allowed_addrs(resolve).await?,
@@ -930,14 +928,9 @@ impl EngineCore {
             .clone()
             .ok_or("request_engine: QUIC needs the http3 engine")?;
         let host = ep.host.trim_matches(|c| c == '[' || c == ']');
-        kage_quic::quic::dial(kage_quic::quic::DialOptions::new(
-            addrs,
-            host,
-            crypto,
-            self.cfg.timeout,
-        ))
-        .await
-        .map_err(|e| e.to_string())
+        let mut opts = kage_quic::quic::DialOptions::new(addrs, host, crypto, self.cfg.timeout);
+        opts.socket = socket;
+        kage_quic::quic::dial(opts).await.map_err(|e| e.to_string())
     }
 
     /// Opens a TCP connection to the endpoint, plus TLS for https. Returns the negotiated ALPN.
@@ -1082,4 +1075,43 @@ fn unreach_gate(job: &mut Job) {
         gate.rewait();
     }
     job.gate_reached = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quic_never_goes_around_the_upstream() {
+        let origin = kage_quic::testing::spawn_origin(|_| http::Response::default());
+        let mut opts = Map::new();
+        opts.insert("endpoint".into(), format!("https://{origin}").into());
+        opts.insert("engine".into(), "http3".into());
+        for (proxy, want) in [
+            (
+                "http://127.0.0.1:1",
+                "HTTP/3 cannot go through an upstream proxy",
+            ),
+            (
+                "socks5h://us:token@127.0.0.1:1#udp",
+                "socks5 dial 127.0.0.1:1",
+            ),
+        ] {
+            let proxy = url::Url::parse(proxy).expect("url");
+            let hooks = RunHooks {
+                upstream: Some(Arc::new(move |_: &str| Some(proxy.clone()))),
+                ..RunHooks::default()
+            };
+            let cfg = EngineConfig::from_map(&opts, 0).expect("config");
+            let (events, _rx) = mpsc::channel();
+            let core =
+                EngineCore::new(cfg, events, Handle::current(), Log(None), None, None, hooks)
+                    .expect("engine");
+            let err = core
+                .connect_quic()
+                .await
+                .expect_err("the origin answers a direct dial");
+            assert!(err.contains(want), "{err}");
+        }
+    }
 }

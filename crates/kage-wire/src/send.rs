@@ -150,9 +150,9 @@ pub async fn resolve_addrs(
     Ok(addrs)
 }
 
-/// Opens a QUIC connection to `ep` offering ALPN `h3`. HTTP/3 cannot be tunnelled through an
-/// upstream proxy, so `upstream_proxy` is refused. `policy` decides verification, extra CAs
-/// and the client certificate.
+/// Opens a QUIC connection to `ep` offering ALPN `h3`. HTTP/3 only goes through an
+/// `upstream_proxy` that relays UDP; any other is refused. `policy` decides verification, extra
+/// CAs and the client certificate.
 pub async fn dial_quic(
     ep: &Endpoint,
     resolve: Option<&Resolve>,
@@ -160,11 +160,8 @@ pub async fn dial_quic(
     policy: &kage_engine::UpstreamTlsPolicy,
     timeout: Duration,
 ) -> Result<kage_quic::quinn::Connection, WireError> {
-    if upstream_proxy.is_some() {
-        return Err(WireError::Dial(
-            "HTTP/3 cannot go through an upstream proxy".into(),
-        ));
-    }
+    let socket =
+        kage_engine::h3_socket(upstream_proxy).map_err(|e| WireError::Dial(e.to_string()))?;
     let crypto = kage_engine::quic_crypto(policy, &ep.target())
         .map_err(|e| WireError::Tls(e.to_string()))?;
     // A caller's resolver may wait on approval; the system resolver may not hang.
@@ -175,7 +172,8 @@ pub async fn dial_quic(
             .map_err(|_| WireError::Timeout)??,
     };
     let host = ep.host.trim_matches(|c| c == '[' || c == ']');
-    let opts = kage_quic::quic::DialOptions::new(addrs, host, crypto, timeout);
+    let mut opts = kage_quic::quic::DialOptions::new(addrs, host, crypto, timeout);
+    opts.socket = socket;
     kage_quic::quic::dial(opts).await.map_err(|e| match e {
         kage_quic::quic::DialError::Timeout => WireError::Timeout,
         kage_quic::quic::DialError::Connection(c) => WireError::Tls(c.to_string()),
@@ -871,6 +869,20 @@ mod tests {
             crate::http1::decode_body_capped(head, raw, 1 << 20),
             (b"hello zstd".to_vec(), false)
         );
+    }
+
+    #[tokio::test]
+    async fn quic_never_goes_around_a_dead_relay() {
+        let origin = kage_quic::testing::spawn_origin(|_| http::Response::default());
+        let ep = Endpoint::parse(&format!("https://{origin}")).unwrap();
+        let policy = kage_engine::UpstreamTlsPolicy::insecure();
+        let relay = url::Url::parse("socks5h://us:token@127.0.0.1:1#udp").unwrap();
+        let timeout = Duration::from_secs(5);
+        let err = dial_quic(&ep, None, Some(&relay), &policy, timeout)
+            .await
+            .expect_err("the origin answers a direct dial");
+        assert!(matches!(&err, WireError::Dial(_)), "{err}");
+        assert!(!err.to_string().contains("token"), "{err}");
     }
 
     #[tokio::test]

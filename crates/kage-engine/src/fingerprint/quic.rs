@@ -624,10 +624,14 @@ pub(crate) fn mirror_for(
     Some(QuicMirror::new(hello, quic, policy))
 }
 
-/// The TCP hello a QUIC-only client's TCP fallback presents (its matching profile).
+/// The TCP hello the TCP fallback of an HTTP/3 upstream presents: the client's own, or for a
+/// QUIC-only client that of its matching profile.
 pub(crate) fn tcp_mirror_spec(conn_ctx: &ConnContext) -> Option<HelloSpec> {
     if !super::enabled() {
         return None;
+    }
+    if let Some(hello) = conn_ctx.client_hello() {
+        return Some(hello.clone());
     }
     let q = conn_ctx.client_quic.get()?;
     super::profiles::tcp_for_quic(&q.hello).map(|(hello, _)| hello)

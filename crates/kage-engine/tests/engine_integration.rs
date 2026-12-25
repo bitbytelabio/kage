@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use kage_engine::{
 use kage_scope::{BoxFuture, GateError, Route, ScopeGate};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Notify;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -2406,27 +2407,37 @@ async fn quic_mitm_forwards_http3_and_relays_other_alpn() {
         .expect("serve_quic decides on the first flight")
         .unwrap();
     match outcome {
-        kage_engine::QuicOutcome::Opaque { buffered, .. } => assert!(!buffered.is_empty()),
+        kage_engine::QuicOutcome::Opaque { buffered, sni, .. } => {
+            assert!(!buffered.is_empty());
+            assert_eq!(sni.as_deref(), Some("localhost"));
+        }
         kage_engine::QuicOutcome::Handled => panic!("non-h3 QUIC must be relayed"),
     }
+}
+
+type H1Client = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+/// HTTP/1.1 over TLS (SNI `localhost`) inside `tunnel`.
+async fn h1_over_tls(tunnel: TcpStream, ca_pem: &[u8]) -> std::io::Result<H1Client> {
+    let mut cfg = (*tls_client_config_for_ca_pem(ca_pem)).clone();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tls = TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tunnel)
+        .await?;
+    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    Ok(sender)
 }
 
 /// One HTTPS GET through the proxy's CONNECT tunnel (HTTP/1.1 inside); returns the body.
 async fn tunneled_get(proxy_addr: SocketAddr, target: &str, ca_pem: &[u8], path: &str) -> String {
     let (tunnel, head) = connect_tunnel(proxy_addr, target).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    let mut cfg = (*tls_client_config_for_ca_pem(ca_pem)).clone();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let tls = TlsConnector::from(Arc::new(cfg))
-        .connect(ServerName::try_from("localhost").unwrap(), tunnel)
-        .await
-        .unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let mut sender = h1_over_tls(tunnel, ca_pem).await.unwrap();
     let resp = sender
         .send_request(
             Request::get(path)
@@ -2512,6 +2523,943 @@ async fn upstream_h3_policy_upgrades_tcp_clients() {
         let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
         let ca = proxy.ca().root_cert_pem().into_bytes();
         assert_eq!(tunneled_get(proxy_addr, &target, &ca, "/c").await, want);
+        task.abort();
+    }
+}
+
+/// A SOCKS5 proxy like the WireGuard upstream bridge: it wants a login, and relays UDP unless
+/// its tunnel is down.
+struct UdpRelay {
+    url: url::Url,
+    /// The addresses it reached targets from.
+    udp_out: Arc<Mutex<HashSet<SocketAddr>>>,
+    tcp_out: Arc<Mutex<HashSet<SocketAddr>>>,
+    open: Arc<AtomicUsize>,
+    /// Ends every association.
+    hang_up: tokio::sync::watch::Sender<bool>,
+}
+
+async fn udp_relay(tunnel_up: bool) -> UdpRelay {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay = UdpRelay {
+        url: url::Url::parse(&format!("socks5h://us:token@{addr}#udp")).unwrap(),
+        udp_out: Arc::default(),
+        tcp_out: Arc::default(),
+        open: Arc::default(),
+        hang_up: tokio::sync::watch::channel(false).0,
+    };
+    let (udp_out, tcp_out, open, hang_up) = (
+        Arc::clone(&relay.udp_out),
+        Arc::clone(&relay.tcp_out),
+        Arc::clone(&relay.open),
+        relay.hang_up.clone(),
+    );
+    tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            let (udp_out, tcp_out, open, hang_up) = (
+                Arc::clone(&udp_out),
+                Arc::clone(&tcp_out),
+                Arc::clone(&open),
+                hang_up.subscribe(),
+            );
+            tokio::spawn(async move {
+                let (mut s, cmd, addr) = accept_socks5(s).await;
+                match cmd {
+                    0x01 => {
+                        let mut target = TcpStream::connect(addr).await.unwrap();
+                        tcp_out.lock().unwrap().insert(target.local_addr().unwrap());
+                        s.write_all(&socks5_reply(0x00, addr)).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut s, &mut target).await;
+                    }
+                    0x03 if tunnel_up => {
+                        open.fetch_add(1, Ordering::SeqCst);
+                        relay_datagrams(s, addr, &udp_out, hang_up).await;
+                        open.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    _ => s.write_all(&socks5_reply(0x04, addr)).await.unwrap(),
+                }
+            });
+        }
+    });
+    relay
+}
+
+fn socks5_reply(code: u8, bound: SocketAddr) -> Vec<u8> {
+    // The UDP header has the layout of a reply: RSV, RSV, FRAG for VER, REP, RSV.
+    let mut reply = kage_engine::encode_udp(bound, b"");
+    reply[..2].copy_from_slice(&[0x05, code]);
+    reply
+}
+
+/// Logs a client in and reads its request: the command and the (IPv4) address.
+async fn accept_socks5(mut s: TcpStream) -> (TcpStream, u8, SocketAddr) {
+    let mut hello = [0u8; 4];
+    s.read_exact(&mut hello).await.unwrap();
+    assert_eq!(hello, [0x05, 0x02, 0x00, 0x02]);
+    s.write_all(&[0x05, 0x02]).await.unwrap();
+    let mut login = [0u8; 10];
+    s.read_exact(&mut login).await.unwrap();
+    assert_eq!(&login, b"\x01\x02us\x05token");
+    s.write_all(&[0x01, 0x00]).await.unwrap();
+    let mut req = [0u8; 10];
+    s.read_exact(&mut req).await.unwrap();
+    let [0x05, cmd, 0x00, 0x01, a, b, c, d, hi, lo] = req else {
+        panic!("not an IPv4 request: {req:?}");
+    };
+    let addr = SocketAddr::from(([a, b, c, d], u16::from_be_bytes([hi, lo])));
+    (s, cmd, addr)
+}
+
+/// One UDP association for the client socket at `client`, until either side ends it.
+async fn relay_datagrams(
+    mut control: TcpStream,
+    client: SocketAddr,
+    out: &Mutex<HashSet<SocketAddr>>,
+    mut hang_up: tokio::sync::watch::Receiver<bool>,
+) {
+    let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    front.connect(client).await.unwrap();
+    let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    out.lock().unwrap().insert(back.local_addr().unwrap());
+    let reply = socks5_reply(0x00, front.local_addr().unwrap());
+    control.write_all(&reply).await.unwrap();
+    let (mut up, mut down, mut eof) = ([0u8; 2048], [0u8; 2048], [0u8; 1]);
+    loop {
+        tokio::select! {
+            got = front.recv(&mut up) => {
+                let Ok(n) = got else { return };
+                let (dst, payload) = kage_engine::decode_udp(&up[..n]).expect("a SOCKS5 datagram");
+                back.send_to(payload, dst).await.unwrap();
+            }
+            got = back.recv_from(&mut down) => {
+                let (n, src) = got.unwrap();
+                let _ = front.send(&kage_engine::encode_udp(src, &down[..n])).await;
+            }
+            _ = control.read(&mut eof) => return,
+            () = async { drop(hang_up.wait_for(|over| *over).await) } => return,
+        }
+    }
+}
+
+/// Who reached a [`recording_origin`].
+#[derive(Default)]
+struct Seen {
+    udp: HashSet<SocketAddr>,
+    tcp: HashSet<SocketAddr>,
+}
+
+/// An origin on one port, HTTP/3 on UDP (`h3 PATH`) and HTTPS on TCP (`tcp PATH`), that records
+/// the address of every client.
+async fn recording_origin() -> (SocketAddr, Arc<Mutex<Seen>>) {
+    recording_front(kage_quic::testing::spawn_origin(|req| {
+        Response::new(Bytes::from(format!("h3 {}", req.uri.path())))
+    }))
+    .await
+}
+
+/// A [`recording_origin`] whose HTTP/3 is served at `h3`; its HTTPS answers advertise that port.
+async fn recording_front(h3: SocketAddr) -> (SocketAddr, Arc<Mutex<Seen>>) {
+    let (tcp, udp) = loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Another test may hold the UDP port of that number.
+        if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            break (tcp, Arc::new(udp));
+        }
+    };
+    let addr = tcp.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let mut hops: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+        let mut buf = [0u8; 2048];
+        // A client that closed its port makes the next receive fail on some systems.
+        loop {
+            let Ok((n, client)) = udp.recv_from(&mut buf).await else {
+                continue;
+            };
+            log.lock().unwrap().udp.insert(client);
+            let hop = match hops.get(&client) {
+                Some(hop) => Arc::clone(hop),
+                None => {
+                    let hop = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    hop.connect(h3).await.unwrap();
+                    hops.insert(client, Arc::clone(&hop));
+                    let (udp, back) = (Arc::clone(&udp), Arc::clone(&hop));
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = back.recv(&mut buf).await {
+                            let _ = udp.send_to(&buf[..n], client).await;
+                        }
+                    });
+                    hop
+                }
+            };
+            let _ = hop.send(&buf[..n]).await;
+        }
+    });
+
+    let acceptor = TlsAcceptor::from(make_self_signed_origin_tls("localhost", &[b"http/1.1"]).0);
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((s, client)) = tcp.accept().await {
+            log.lock().unwrap().tcp.insert(client);
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(s).await else {
+                    return;
+                };
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let body = Bytes::from(format!("tcp {}", req.uri().path()));
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .header("alt-svc", format!("h3=\":{}\"; ma=600", h3.port()))
+                            .body(Full::new(body))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+#[tokio::test]
+async fn udp_association_relays_until_the_proxy_ends_it() {
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let mut clients = HashSet::new();
+        for _ in 0..3 {
+            let (n, client) = echo.recv_from(&mut buf).await.unwrap();
+            clients.insert(client);
+            echo.send_to(&buf[..n], client).await.unwrap();
+        }
+        clients
+    });
+    let relay = udp_relay(true).await;
+    let assoc = Arc::new(kage_engine::UdpAssociation::open(&relay.url).await.unwrap());
+    // Dropping a pending receive loses nothing.
+    for _ in 0..3 {
+        let idle = tokio::time::timeout(Duration::from_millis(10), assoc.recv_from()).await;
+        assert!(idle.is_err(), "nothing was sent yet");
+    }
+    let receiver = {
+        let assoc = Arc::clone(&assoc);
+        tokio::spawn(async move {
+            let mut got = Vec::new();
+            loop {
+                match assoc.recv_from().await {
+                    Ok(datagram) => got.push(datagram),
+                    Err(err) => return (got, err),
+                }
+            }
+        })
+    };
+    for payload in [&b"one"[..], b"two", b"three"] {
+        assoc.send_to(payload, echo_addr).await.unwrap();
+    }
+    let clients = tokio::time::timeout(Duration::from_secs(5), echo_task)
+        .await
+        .expect("three datagrams arrive")
+        .unwrap();
+    assert_eq!(clients, *relay.udp_out.lock().unwrap());
+    // The relay forwards the last echo before it hangs up.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    relay.hang_up.send_replace(true);
+    let (got, err) = tokio::time::timeout(Duration::from_secs(5), receiver)
+        .await
+        .expect("the receiver ends with the association")
+        .unwrap();
+    let want = [&b"one"[..], b"two", b"three"].map(|p| (Bytes::from_static(p), echo_addr));
+    assert_eq!(got, want);
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+    let err = assoc.send_to(b"four", echo_addr).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+}
+
+#[tokio::test]
+async fn http3_dials_only_through_the_relay_and_releases_it() {
+    let (origin, seen) = recording_origin().await;
+    let relay = udp_relay(true).await;
+    let dial = async || {
+        let mut opts = kage_quic::quic::DialOptions::new(
+            vec![origin],
+            "localhost",
+            kage_quic::quic::rustls_client_crypto(true, vec![b"h3".to_vec()]),
+            Duration::from_secs(5),
+        );
+        opts.socket = kage_engine::h3_socket(Some(&relay.url)).unwrap();
+        kage_quic::quic::dial(opts).await.expect("QUIC handshake")
+    };
+    let conn = dial().await;
+    let url = format!("https://{origin}/x");
+    let (status, body) = kage_quic::testing::h3_get(conn.clone(), &url).await;
+    assert_eq!((status, &body[..]), (200, &b"h3 /x"[..]));
+    assert_eq!(seen.lock().unwrap().udp, *relay.udp_out.lock().unwrap());
+
+    // The association goes with the connection.
+    assert_eq!(relay.open.load(Ordering::SeqCst), 1);
+    conn.close(0u32.into(), b"done");
+    drop(conn);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while relay.open.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the association closes after the connection");
+
+    // And the connection with the association, long before its 30 s idle timeout.
+    let conn = dial().await;
+    relay.hang_up.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("the connection fails once the relay hung up");
+}
+
+#[tokio::test]
+async fn quic_mitm_reaches_the_origin_only_through_its_upstream() {
+    // With the tunnel up HTTP/3 goes through it; with it down the TCP fallback still asks the
+    // upstream; an ordinary proxy carries TCP only.
+    for (tunnel_up, marked, want) in [
+        (true, true, "h3 /x"),
+        (false, true, "tcp /x"),
+        (true, false, "tcp /x"),
+    ] {
+        let (origin, seen) = recording_origin().await;
+        let relay = udp_relay(tunnel_up).await;
+        let mut upstream = relay.url.clone();
+        if !marked {
+            upstream.set_fragment(None);
+        }
+        let proxy = Proxy::new(ProxyOptions {
+            addr: "127.0.0.1:0".into(),
+            upstream: Some(upstream.into()),
+            ..ProxyOptions::default()
+        })
+        .unwrap();
+        let (ep, proxy_local, _task) = quic_pair(&proxy, &origin.to_string());
+        let conn = kage_quic::testing::connect(&ep, proxy_local, "localhost", &[b"h3"])
+            .await
+            .expect("client handshake through the proxy");
+        let (status, body) =
+            kage_quic::testing::h3_get(conn, &format!("https://localhost:{}/x", origin.port()))
+                .await;
+        assert_eq!((status, &body[..]), (200, want.as_bytes()));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.udp, *relay.udp_out.lock().unwrap(), "{want}");
+        assert_eq!(seen.tcp, *relay.tcp_out.lock().unwrap(), "{want}");
+        assert_eq!(seen.udp.is_empty(), want.starts_with("tcp"), "{want}");
+    }
+}
+
+#[tokio::test]
+async fn upstream_h3_for_tcp_clients_follows_the_upstream() {
+    for (marked, want) in [(true, "h3 /c"), (false, "tcp /c")] {
+        let (origin, seen) = recording_origin().await;
+        let relay = udp_relay(true).await;
+        let mut upstream = relay.url.clone();
+        if !marked {
+            upstream.set_fragment(None);
+        }
+        let proxy = Proxy::new(ProxyOptions {
+            addr: "127.0.0.1:0".into(),
+            upstream: Some(upstream.into()),
+            upstream_h3: kage_engine::UpstreamH3::Force,
+            ..ProxyOptions::default()
+        })
+        .unwrap();
+        let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
+        let ca = proxy.ca().root_cert_pem().into_bytes();
+        let body = tunneled_get(proxy_addr, &origin.to_string(), &ca, "/c").await;
+        assert_eq!(body, want);
+        task.abort();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.udp, *relay.udp_out.lock().unwrap(), "{want}");
+        assert_eq!(seen.tcp, *relay.tcp_out.lock().unwrap(), "{want}");
+        assert_eq!(seen.udp.is_empty(), !marked, "{want}");
+    }
+}
+
+/// The upstream that `localhost`, the name in the clients' hellos, has now; `Err` is a selector
+/// that fails. Any other host, an IP too, goes direct.
+type NamedRoute = Arc<Mutex<Result<Option<url::Url>, ()>>>;
+
+fn route_localhost(proxy: &Proxy, first: Option<&url::Url>) -> NamedRoute {
+    let route: NamedRoute = Arc::new(Mutex::new(Ok(first.cloned())));
+    let now = Arc::clone(&route);
+    proxy.set_upstream_proxy(Arc::new(move |info| {
+        if !info.host.starts_with("localhost:") {
+            return Ok(None);
+        }
+        now.lock()
+            .unwrap()
+            .clone()
+            .map_err(|()| ProxyError::Other("no route".to_owned()))
+    }));
+    route
+}
+
+fn dead_upstream() -> url::Url {
+    url::Url::parse("socks5h://us:token@127.0.0.1:1#udp").unwrap()
+}
+
+/// Who reached a [`one_shot_origin`], and whose request it answered, in order.
+#[derive(Default)]
+struct Visits {
+    accepted: Vec<SocketAddr>,
+    served: Vec<SocketAddr>,
+}
+
+/// An HTTPS origin that closes every connection after one answer, without announcing it; its
+/// certificate as PEM.
+async fn one_shot_origin() -> (SocketAddr, Vec<u8>, Arc<Mutex<Visits>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tls, cert_pem) = make_self_signed_origin_tls("localhost", &[b"http/1.1"]);
+    let acceptor = TlsAcceptor::from(tls);
+    let visits = Arc::new(Mutex::new(Visits::default()));
+    let log = Arc::clone(&visits);
+    tokio::spawn(async move {
+        while let Ok((s, client)) = listener.accept().await {
+            log.lock().unwrap().accepted.push(client);
+            let (acceptor, log) = (acceptor.clone(), Arc::clone(&log));
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(s).await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    match tls.read_u8().await {
+                        Ok(b) => head.push(b),
+                        Err(_) => return,
+                    }
+                }
+                log.lock().unwrap().served.push(client);
+                let _ = tls
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    (addr, cert_pem, visits)
+}
+
+/// The status of a GET on `client`, whose last upstream connection may just have closed.
+async fn status_after_close(client: &mut H1Client) -> StatusCode {
+    // The proxy has to see the origin's close first.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let req = Request::get("/")
+        .header("host", "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.send_request(req).await.unwrap();
+    let status = resp.status();
+    resp.into_body().collect().await.unwrap();
+    status
+}
+
+/// Changes the name's route under a client connection opened while everything went direct:
+/// every new upstream connection follows it.
+async fn assert_redials_follow(mut client: H1Client, route: &NamedRoute, visits: &Mutex<Visits>) {
+    assert_eq!(status_after_close(&mut client).await, StatusCode::OK);
+    let relay = udp_relay(true).await;
+    *route.lock().unwrap() = Ok(Some(relay.url.clone()));
+    assert_eq!(status_after_close(&mut client).await, StatusCode::OK);
+    for broken in [Err(()), Ok(Some(dead_upstream()))] {
+        *route.lock().unwrap() = broken;
+        assert_eq!(
+            status_after_close(&mut client).await,
+            StatusCode::BAD_GATEWAY
+        );
+    }
+    let visits = visits.lock().unwrap();
+    let through: Vec<bool> = visits
+        .accepted
+        .iter()
+        .map(|from| relay.tcp_out.lock().unwrap().contains(from))
+        .collect();
+    assert_eq!(through, [false, true], "direct, then through the upstream");
+}
+
+#[tokio::test]
+async fn connect_redials_on_the_route_in_force() {
+    let (origin, _, visits) = one_shot_origin().await;
+    let proxy = Proxy::new(ProxyOptions::default()).unwrap();
+    let route = route_localhost(&proxy, None);
+    let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
+    let (tunnel, head) = connect_tunnel(proxy_addr, &origin.to_string()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let ca = proxy.ca().root_cert_pem().into_bytes();
+    let client = h1_over_tls(tunnel, &ca).await.unwrap();
+    assert_redials_follow(client, &route, &visits).await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_front_ends_tunnel_redials_on_the_route_in_force() {
+    let (origin, _, visits) = one_shot_origin().await;
+    let proxy = Proxy::new(ProxyOptions::default()).unwrap();
+    let route = route_localhost(&proxy, None);
+    let ca = proxy.ca().root_cert_pem().into_bytes();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (served, remote) = listener.accept().await.unwrap();
+    // It routes by the address (direct) unless it is told otherwise.
+    let dial: kage_engine::TunnelDialFn = Arc::new(move |hint| {
+        Box::pin(async move {
+            let upstream = hint.and_then(|h| h.0);
+            let tls = kage_engine::UpstreamTlsPolicy::insecure();
+            kage_engine::dial_upstream(upstream.as_ref(), &origin.to_string(), &tls).await
+        })
+    });
+    let upstream = dial(None).await.unwrap();
+    let task = tokio::spawn(async move {
+        proxy
+            .serve_tunnel(
+                served,
+                Some(remote),
+                origin.to_string(),
+                kage_engine::Headers::new(),
+                upstream,
+                dial,
+            )
+            .await
+    });
+    let client = h1_over_tls(client, &ca).await.unwrap();
+    assert_redials_follow(client, &route, &visits).await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_websocket_in_a_tunnel_goes_the_tunnels_way_not_its_hosts() {
+    let (origin, _, visits) = one_shot_origin().await;
+    let relay = udp_relay(true).await;
+    let proxy = Proxy::new(ProxyOptions::default()).unwrap();
+    route_localhost(&proxy, Some(&relay.url));
+    let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
+    let (tunnel, _) = connect_tunnel(proxy_addr, &origin.to_string()).await;
+    let ca = proxy.ca().root_cert_pem().into_bytes();
+    let mut client = h1_over_tls(tunnel, &ca).await.unwrap();
+    let upgrade = Request::get("/ws")
+        .header("host", "unrouted.test")
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    // The origin speaks no WebSocket; how it was reached is what counts.
+    let resp = client.send_request(upgrade).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let visits = visits.lock().unwrap();
+    assert_eq!(visits.served.len(), 1);
+    assert!(relay.tcp_out.lock().unwrap().contains(&visits.served[0]));
+    task.abort();
+}
+
+/// An HTTP/3 client of [`quic_pair`]'s proxy.
+struct H3Client {
+    sender: kage_quic::h3::SendRequest,
+    _endpoint: quinn::Endpoint,
+}
+
+impl H3Client {
+    async fn connect(proxy: &Arc<Proxy>, origin: SocketAddr) -> Self {
+        let (endpoint, proxy_local, _task) = quic_pair(proxy, &origin.to_string());
+        let conn = kage_quic::testing::connect(&endpoint, proxy_local, "localhost", &[b"h3"])
+            .await
+            .expect("client handshake through the proxy");
+        let (sender, driver) = kage_quic::h3::handshake(conn, &kage_quic::h3::ClientSpec::raw())
+            .await
+            .expect("h3 handshake");
+        tokio::spawn(driver);
+        Self {
+            sender,
+            _endpoint: endpoint,
+        }
+    }
+
+    async fn get(&self) -> (u16, Bytes) {
+        let req = Request::get("https://localhost/x")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let resp = self.sender.send(req).await.expect("h3 response");
+        let status = resp.status().as_u16();
+        (status, resp.into_body().collect().await.unwrap().to_bytes())
+    }
+}
+
+#[tokio::test]
+async fn http3_redials_on_the_route_in_force() {
+    let (origin, seen) = recording_origin().await;
+    let (us, jp) = (udp_relay(true).await, udp_relay(true).await);
+    let proxy = Proxy::new(ProxyOptions::default()).unwrap();
+    let route = route_localhost(&proxy, Some(&us.url));
+    let client = H3Client::connect(&proxy, origin).await;
+    assert_eq!(client.get().await, (200, Bytes::from_static(b"h3 /x")));
+
+    // Ending the association closes the upstream connection.
+    *route.lock().unwrap() = Ok(Some(jp.url.clone()));
+    us.hang_up.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(client.get().await, (200, Bytes::from_static(b"h3 /x")));
+    assert!(!jp.udp_out.lock().unwrap().is_empty(), "the new route");
+
+    // HTTP/3 cannot follow a route to an ordinary proxy, so TCP does.
+    let mut ordinary = jp.url.clone();
+    ordinary.set_fragment(None);
+    *route.lock().unwrap() = Ok(Some(ordinary));
+    jp.hang_up.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(client.get().await, (200, Bytes::from_static(b"tcp /x")));
+    assert_eq!(seen.lock().unwrap().tcp, *jp.tcp_out.lock().unwrap());
+
+    let mut relays = us.udp_out.lock().unwrap().clone();
+    relays.extend(jp.udp_out.lock().unwrap().iter());
+    assert_eq!(seen.lock().unwrap().udp, relays, "never directly");
+}
+
+/// An HTTP/3 origin (`h3 PATH`) that closes its connections when the test closes the endpoint.
+fn closable_h3_origin() -> quinn::Endpoint {
+    let config = kage_quic::testing::server_config(&["localhost"]);
+    let origin = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let serving = origin.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = serving.accept().await {
+            tokio::spawn(async move {
+                let settings = kage_quic::h3::default_server_settings();
+                let conn = incoming.await.unwrap();
+                let mut server = kage_quic::h3::accept(conn, settings).await.unwrap();
+                while let Some(Ok((req, respond))) = server.next_request().await {
+                    let body = Bytes::from(format!("h3 {}", req.uri().path()));
+                    let _ = respond.send(Response::new(Full::new(body))).await;
+                }
+            });
+        }
+    });
+    origin
+}
+
+/// An ordinary HTTP proxy: its URL, and the request line of every connection it was asked for.
+async fn connect_proxy() -> (url::Url, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(s.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                let line = head.lines().next().unwrap().to_owned();
+                let target = line.split(' ').nth(1).unwrap().to_owned();
+                log.lock().unwrap().push(line);
+                let mut origin = TcpStream::connect(target).await.unwrap();
+                s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut s, &mut origin).await;
+            });
+        }
+    });
+    (url::Url::parse(&url).unwrap(), asked)
+}
+
+/// A client whose requests the proxy sends upstream over HTTP/3.
+enum H3Upgraded {
+    H3(H3Client),
+    H1(H1Client),
+}
+
+impl H3Upgraded {
+    async fn get(&mut self) -> (u16, Bytes) {
+        let client = match self {
+            Self::H3(client) => return client.get().await,
+            Self::H1(client) => client,
+        };
+        let req = Request::get("/x")
+            .header("host", "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = client.send_request(req).await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.into_body().collect().await.unwrap().to_bytes())
+    }
+}
+
+/// Counts the requests that failed upstream.
+#[derive(Default)]
+struct RequestErrors(AtomicUsize);
+
+impl Addon for RequestErrors {
+    fn request_error(&self, _flow: &Flow, _err: &ProxyError) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn a_closed_http3_upstream_goes_on_over_tcp_through_an_ordinary_proxy() {
+    for h3_client in [true, false] {
+        let h3 = closable_h3_origin();
+        let (origin, seen) = recording_front(h3.local_addr().unwrap()).await;
+        let proxy = Proxy::new(ProxyOptions {
+            upstream_h3: kage_engine::UpstreamH3::Force,
+            ..ProxyOptions::default()
+        })
+        .unwrap();
+        let errors = Arc::new(RequestErrors::default());
+        proxy.add_addon(errors.clone());
+        let route = route_localhost(&proxy, None);
+        let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
+        let mut client = if h3_client {
+            H3Upgraded::H3(H3Client::connect(&proxy, origin).await)
+        } else {
+            let (tunnel, _) = connect_tunnel(proxy_addr, &origin.to_string()).await;
+            let ca = proxy.ca().root_cert_pem().into_bytes();
+            H3Upgraded::H1(h1_over_tls(tunnel, &ca).await.unwrap())
+        };
+        let over_h3 = (200, Bytes::from_static(b"h3 /x"));
+        assert_eq!(client.get().await, over_h3);
+
+        // An open connection stays in use.
+        let (ordinary, asked) = connect_proxy().await;
+        *route.lock().unwrap() = Ok(Some(ordinary.clone()));
+        assert_eq!(client.get().await, over_h3);
+        assert!(asked.lock().unwrap().is_empty());
+        let direct = seen.lock().unwrap().tcp.len();
+
+        h3.close(0u32.into(), b"");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        *route.lock().unwrap() = Ok(Some(url::Url::parse("http://127.0.0.1:1").unwrap()));
+        assert_eq!(client.get().await.0, 502);
+        assert_eq!(errors.0.load(Ordering::SeqCst), 1);
+
+        *route.lock().unwrap() = Ok(Some(ordinary));
+        for _ in 0..2 {
+            assert_eq!(client.get().await, (200, Bytes::from_static(b"tcp /x")));
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [format!("CONNECT {origin} HTTP/1.1")],
+            "one connection serves both"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.tcp.len(), direct + 1);
+        assert_eq!(seen.udp.len(), 1, "no other QUIC dial");
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn http3_on_another_port_does_not_outlive_the_targets_route() {
+    let h3 = closable_h3_origin();
+    let (origin, _) = recording_front(h3.local_addr().unwrap()).await;
+    let proxy = Proxy::new(ProxyOptions {
+        upstream_h3: kage_engine::UpstreamH3::AltSvc,
+        ..ProxyOptions::default()
+    })
+    .unwrap();
+    // A route for the HTTPS port only: the advertised one stays direct.
+    let tunnel: Arc<Mutex<Option<url::Url>>> = Arc::default();
+    let now = Arc::clone(&tunnel);
+    let https = format!("localhost:{}", origin.port());
+    proxy.set_upstream_proxy(Arc::new(move |info| {
+        let routed = info.host == https;
+        Ok(now.lock().unwrap().clone().filter(|_| routed))
+    }));
+    let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
+    let ca = proxy.ca().root_cert_pem().into_bytes();
+    let target = origin.to_string();
+    // The first answer advertises HTTP/3.
+    assert_eq!(tunneled_get(proxy_addr, &target, &ca, "/x").await, "tcp /x");
+    let (io, _) = connect_tunnel(proxy_addr, &target).await;
+    let mut client = H3Upgraded::H1(h1_over_tls(io, &ca).await.unwrap());
+    assert_eq!(client.get().await, (200, Bytes::from_static(b"h3 /x")));
+
+    let relay = udp_relay(true).await;
+    *tunnel.lock().unwrap() = Some(relay.url.clone());
+    h3.close(0u32.into(), b"");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(client.get().await, (200, Bytes::from_static(b"tcp /x")));
+    assert_eq!(relay.tcp_out.lock().unwrap().len(), 1, "through the tunnel");
+    task.abort();
+}
+
+#[tokio::test]
+async fn pooled_connections_serve_only_their_own_route() {
+    let (origin, seen) = recording_origin().await;
+    let (us, jp) = (udp_relay(true).await, udp_relay(true).await);
+    let ordinary = [&us, &jp].map(|relay| {
+        let mut url = relay.url.clone();
+        url.set_fragment(None);
+        url
+    });
+    let proxy = Proxy::new(ProxyOptions::default()).unwrap();
+    let route = route_localhost(&proxy, Some(&ordinary[0]));
+    let client = H3Client::connect(&proxy, origin).await;
+    let ok = (200, Bytes::from_static(b"tcp /x"));
+    assert_eq!(client.get().await, ok);
+    // The origin keeps its connections open, so this one is idle in the pool.
+    *route.lock().unwrap() = Ok(Some(ordinary[1].clone()));
+    assert_eq!(client.get().await, ok);
+    assert_eq!(
+        jp.tcp_out.lock().unwrap().len(),
+        1,
+        "dialed on the new route"
+    );
+    *route.lock().unwrap() = Err(());
+    assert_eq!(client.get().await.0, 502);
+    *route.lock().unwrap() = Ok(Some(ordinary[0].clone()));
+    assert_eq!(client.get().await, ok);
+    assert_eq!(us.tcp_out.lock().unwrap().len(), 1, "its own again");
+    assert_eq!(seen.lock().unwrap().tcp.len(), 2);
+}
+
+#[tokio::test]
+async fn connect_to_an_ip_waits_for_the_name_when_hosts_have_routes() {
+    for intercept in [true, false] {
+        let (origin, origin_cert, visits) = one_shot_origin().await;
+        let relay = udp_relay(true).await;
+        let proxy = Proxy::new(ProxyOptions::default()).unwrap();
+        let route = route_localhost(&proxy, Some(&relay.url));
+        proxy.set_host_routes(Arc::new(|| true));
+        proxy.set_should_intercept_rule(Arc::new(move |_| intercept));
+        let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
+        let ca = if intercept {
+            proxy.ca().root_cert_pem().into_bytes()
+        } else {
+            origin_cert
+        };
+        let target = origin.to_string();
+        assert_eq!(tunneled_get(proxy_addr, &target, &ca, "/").await, "ok");
+        assert_eq!(visits.lock().unwrap().accepted.len(), 1);
+
+        // A late hello: the address was dialed meanwhile, but carries nothing.
+        let (tunnel, _) = connect_tunnel(proxy_addr, &target).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let mut client = h1_over_tls(tunnel, &ca).await.unwrap();
+        assert_eq!(status_after_close(&mut client).await, StatusCode::OK);
+        {
+            let (visits, relayed) = (visits.lock().unwrap(), relay.tcp_out.lock().unwrap());
+            assert_eq!(visits.accepted.len(), 3);
+            assert_eq!(visits.served.len(), 2);
+            assert!(visits.served.iter().all(|from| relayed.contains(from)));
+        }
+
+        // Late or not, a name whose upstream is dead gets no way around it.
+        *route.lock().unwrap() = Ok(Some(dead_upstream()));
+        for wait in [Duration::ZERO, Duration::from_millis(800)] {
+            let (tunnel, _) = connect_tunnel(proxy_addr, &target).await;
+            tokio::time::sleep(wait).await;
+            assert!(h1_over_tls(tunnel, &ca).await.is_err(), "{wait:?}");
+        }
+        assert_eq!(visits.lock().unwrap().served.len(), 2);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn server_first_protocols_work_when_hosts_have_routes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            s.write_all(b"220 ready\r\n").await.unwrap();
+            let mut line = [0u8; 6];
+            s.read_exact(&mut line).await.unwrap();
+            s.write_all(&line).await.unwrap();
+        }
+    });
+    for intercept in [true, false] {
+        let proxy = Proxy::new(ProxyOptions::default()).unwrap();
+        route_localhost(&proxy, Some(&dead_upstream()));
+        proxy.set_host_routes(Arc::new(|| true));
+        proxy.set_should_intercept_rule(Arc::new(move |_| intercept));
+        let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
+        let (mut tunnel, _) = connect_tunnel(proxy_addr, &origin.to_string()).await;
+        let mut banner = [0u8; 11];
+        tokio::time::timeout(Duration::from_secs(5), tunnel.read_exact(&mut banner))
+            .await
+            .expect("the address is dialed for a silent client")
+            .unwrap();
+        assert_eq!(&banner, b"220 ready\r\n");
+        tunnel.write_all(b"HELO\r\n").await.unwrap();
+        let mut echo = [0u8; 6];
+        tunnel.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"HELO\r\n");
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_connect_to_an_ip_relays_other_protocols_when_hosts_have_routes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut read, mut write) = s.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    for intercept in [true, false] {
+        let proxy = Proxy::new(ProxyOptions::default()).unwrap();
+        proxy.set_host_routes(Arc::new(|| true));
+        proxy.set_should_intercept_rule(Arc::new(move |_| intercept));
+        let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
+        let (mut tunnel, _) = connect_tunnel(proxy_addr, &origin.to_string()).await;
+        let binary = b"\x16\x0a\x00\x05hello";
+        tunnel.write_all(binary).await.unwrap();
+        let mut echo = [0u8; 9];
+        tokio::time::timeout(Duration::from_secs(3), tunnel.read_exact(&mut echo))
+            .await
+            .expect("not held back as an incomplete hello")
+            .expect("not closed");
+        assert_eq!(&echo, binary);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_gave_up_gets_no_late_hello_by_the_address() {
+    for intercept in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = listener.local_addr().unwrap();
+        let heard = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.shutdown().await.unwrap();
+            let mut heard = Vec::new();
+            let _ = s.read_to_end(&mut heard).await;
+            heard
+        });
+        let proxy = Proxy::new(ProxyOptions::default()).unwrap();
+        route_localhost(&proxy, Some(&dead_upstream()));
+        proxy.set_host_routes(Arc::new(|| true));
+        proxy.set_should_intercept_rule(Arc::new(move |_| intercept));
+        let (proxy_addr, task) = start_proxy(Arc::clone(&proxy)).await;
+        let (tunnel, _) = connect_tunnel(proxy_addr, &origin.to_string()).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let ca = proxy.ca().root_cert_pem().into_bytes();
+        assert!(h1_over_tls(tunnel, &ca).await.is_err());
+        let heard = tokio::time::timeout(Duration::from_secs(5), heard)
+            .await
+            .expect("the proxy closes the connection")
+            .unwrap();
+        assert_eq!(heard, b"", "sent by the address's route");
         task.abort();
     }
 }

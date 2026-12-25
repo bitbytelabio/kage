@@ -149,7 +149,7 @@ pub struct RunConfig {
     /// `None` sends without a shared cap.
     pub slots: Option<Arc<dyn SendSlots>>,
     /// Upstream proxy for an engine's `host:port` (`--upstream`/`net.routes`); `None` or a
-    /// `None` answer dials directly; HTTP/3 engines refuse a proxy.
+    /// `None` answer dials directly; HTTP/3 engines refuse a proxy that relays no UDP.
     pub upstream: Option<UpstreamFor>,
     /// TLS policy for an `https://` upstream proxy; `None`: insecure.
     pub upstream_tls: Option<Arc<kage_engine::UpstreamTlsPolicy>>,

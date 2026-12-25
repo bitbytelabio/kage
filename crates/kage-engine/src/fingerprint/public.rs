@@ -212,7 +212,8 @@ pub async fn fingerprinted_h2_send(
 /// own QUIC capture, else the QUIC side of the profile matching its TCP hello, else a plain
 /// (rustls) client, which is also what a `target` (`host:port`) needing a client certificate
 /// gets. Reads at most `max_response` body bytes. Returns the response head, the body, whether
-/// it was cut, and the QUIC JA4 presented (empty for the plain client).
+/// it was cut, and the QUIC JA4 presented (empty for the plain client). `socket` is what
+/// [`crate::h3_socket`] gives for the target's upstream proxy.
 #[allow(clippy::too_many_arguments)]
 pub async fn fingerprinted_h3_send(
     fp: &ClientFingerprint,
@@ -223,6 +224,7 @@ pub async fn fingerprinted_h3_send(
     max_response: usize,
     policy: &crate::UpstreamTlsPolicy,
     timeout: Duration,
+    socket: Option<kage_quic::quic::SocketFactory>,
 ) -> Result<(http::response::Parts, Vec<u8>, bool, String), crate::ProxyError> {
     use http_body_util::BodyExt as _;
     use kage_quic::h3::ClientSpec;
@@ -254,7 +256,7 @@ pub async fn fingerprinted_h3_send(
         }),
     };
     let host_name = host.trim_matches(|c| c == '[' || c == ']');
-    let (opts, h3_spec, ja4) = match mirror {
+    let (mut opts, h3_spec, ja4) = match mirror {
         Some((hello, spec, h3)) => {
             let ja4 = hello.ja4_quic();
             let m = super::quic::QuicMirror::new(hello, spec, std::sync::Arc::new(policy.clone()));
@@ -275,6 +277,7 @@ pub async fn fingerprinted_h3_send(
             String::new(),
         ),
     };
+    opts.socket = socket;
     let exchange = async {
         let conn = quic::dial(opts)
             .await

@@ -650,6 +650,55 @@ async fn dial_socks5_upstream_inner(
         .await
         .map_err(|e| ProxyError::UpstreamDial(format!("socks5 dial {proxy_addr}: {e}")))?;
 
+    socks5_auth(&mut conn, proxy_url).await?;
+    socks5_request(&mut conn, Socks5Cmd::Connect, target_addr).await?;
+    Ok(conn)
+}
+
+/// A SOCKS5 request command (RFC 1928 §4).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Socks5Cmd {
+    Connect,
+    UdpAssociate,
+}
+
+impl Socks5Cmd {
+    fn code(self) -> u8 {
+        match self {
+            Self::Connect => 0x01,
+            Self::UdpAssociate => 0x03,
+        }
+    }
+
+    /// Its name in error texts.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::UdpAssociate => "udp associate",
+        }
+    }
+}
+
+/// Appends the SOCKS5 address type and address of `ip` (RFC 1928 §5).
+pub(crate) fn push_socks5_ip(out: &mut Vec<u8>, ip: IpAddr) {
+    match ip {
+        IpAddr::V4(v4) => {
+            out.push(0x01);
+            out.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            out.push(0x04);
+            out.extend_from_slice(&v6.octets());
+        }
+    }
+}
+
+/// The SOCKS5 greeting on `conn`, and the login with the URL's credentials when the server
+/// asks for one.
+pub(crate) async fn socks5_auth<S>(conn: &mut S, proxy_url: &url::Url) -> Result<(), ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // Always offer {0x00 (no-auth), 0x02 (user/pass)} .
     conn.write_all(&[0x05, 0x02, 0x00, 0x02])
         .await
@@ -710,25 +759,29 @@ async fn dial_socks5_upstream_inner(
             )));
         }
     }
+    Ok(())
+}
 
+/// Sends `cmd` for `target_addr` (`host:port`) on an authenticated `conn`; returns the address
+/// the server's reply names, `None` when that is a domain name.
+pub(crate) async fn socks5_request<S>(
+    conn: &mut S,
+    cmd: Socks5Cmd,
+    target_addr: &str,
+) -> Result<Option<SocketAddr>, ProxyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let what = cmd.name();
     let (host, port_opt) = split_host_port(target_addr);
     let port: u16 = port_opt
         .and_then(|p| p.parse().ok())
         .ok_or_else(|| ProxyError::UpstreamDial(format!("invalid target port in {target_addr}")))?;
 
     let mut req = Vec::with_capacity(7 + host.len());
-    req.extend_from_slice(&[0x05, 0x01, 0x00]); // VER=5, CMD=CONNECT, RSV=0
+    req.extend_from_slice(&[0x05, cmd.code(), 0x00]); // VER=5, CMD, RSV=0
     if let Ok(ip) = host.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(v4) => {
-                req.push(0x01);
-                req.extend_from_slice(&v4.octets());
-            }
-            IpAddr::V6(v6) => {
-                req.push(0x04);
-                req.extend_from_slice(&v6.octets());
-            }
-        }
+        push_socks5_ip(&mut req, ip);
     } else {
         let host_bytes = host.as_bytes();
         if host_bytes.is_empty() || host_bytes.len() > 255 {
@@ -744,12 +797,12 @@ async fn dial_socks5_upstream_inner(
 
     conn.write_all(&req)
         .await
-        .map_err(|e| ProxyError::UpstreamDial(format!("socks5 connect write: {e}")))?;
+        .map_err(|e| ProxyError::UpstreamDial(format!("socks5 {what} write: {e}")))?;
 
     let mut hdr = [0u8; 4];
     conn.read_exact(&mut hdr)
         .await
-        .map_err(|e| ProxyError::UpstreamDial(format!("socks5 connect reply read: {e}")))?;
+        .map_err(|e| ProxyError::UpstreamDial(format!("socks5 {what} reply read: {e}")))?;
     if hdr[0] != 0x05 {
         return Err(ProxyError::UpstreamDial(format!(
             "socks5 unexpected reply version {}",
@@ -758,17 +811,22 @@ async fn dial_socks5_upstream_inner(
     }
     if hdr[1] != 0x00 {
         return Err(ProxyError::UpstreamDial(format!(
-            "socks5 connect failed with reply code {:#x}",
+            "socks5 {what} failed with reply code {:#x}",
             hdr[1]
         )));
     }
 
-    match hdr[3] {
+    Ok(match hdr[3] {
         0x01 => {
-            let mut skip = [0u8; 6];
-            conn.read_exact(&mut skip)
+            let mut addr = [0u8; 6];
+            conn.read_exact(&mut addr)
                 .await
                 .map_err(|e| ProxyError::UpstreamDial(format!("socks5 reply addr read: {e}")))?;
+            let [a, b, c, d, hi, lo] = addr;
+            Some(SocketAddr::from((
+                [a, b, c, d],
+                u16::from_be_bytes([hi, lo]),
+            )))
         }
         0x03 => {
             let mut len = [0u8; 1];
@@ -779,21 +837,26 @@ async fn dial_socks5_upstream_inner(
             conn.read_exact(&mut skip)
                 .await
                 .map_err(|e| ProxyError::UpstreamDial(format!("socks5 reply domain read: {e}")))?;
+            None
         }
         0x04 => {
-            let mut skip = [0u8; 18];
-            conn.read_exact(&mut skip)
+            let mut addr = [0u8; 18];
+            conn.read_exact(&mut addr)
                 .await
                 .map_err(|e| ProxyError::UpstreamDial(format!("socks5 reply ipv6 read: {e}")))?;
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&addr[..16]);
+            Some(SocketAddr::from((
+                ip,
+                u16::from_be_bytes([addr[16], addr[17]]),
+            )))
         }
         atyp => {
             return Err(ProxyError::UpstreamDial(format!(
                 "socks5 reply unknown address type {atyp:#x}"
             )));
         }
-    }
-
-    Ok(conn)
+    })
 }
 
 /// HTTP/HTTPS `CONNECT` upstream client.

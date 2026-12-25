@@ -23,6 +23,7 @@ mod pkcs11;
 mod quic;
 mod reverse;
 mod sse;
+mod udp;
 mod upstream;
 mod websocket;
 
@@ -36,8 +37,8 @@ pub use detect::{
     proto_string, uri_addr, uri_host_port, uri_hostname, url_addr, url_hostname,
 };
 pub use entry::{
-    InterceptRequestInfo, Proxy, ProxyOptions, RouteHint, ShouldInterceptFn, TUNNEL_PEEK_TIMEOUT,
-    TunnelDialFn, TunnelDialFuture, TunnelOutcome,
+    HostRoutesFn, InterceptRequestInfo, Proxy, ProxyOptions, RouteHint, ShouldInterceptFn,
+    TUNNEL_PEEK_TIMEOUT, TunnelDialFn, TunnelDialFuture, TunnelOutcome,
 };
 pub use error::{CaError, ProxyError, ProxyErrorKind};
 #[cfg(feature = "browser-fingerprint")]
@@ -56,10 +57,12 @@ pub use flow::{
     ReceivedHead, SseData, SseEvent, UpstreamHead, WebSocketData, WebSocketMessage, WsInject,
 };
 pub use forward::client_response_headers;
+pub use kage_quic::quic::SocketFactory;
 pub use pkcs11::{Pkcs11Spec, load_pkcs11_key};
 pub use quic::{QUIC_HELLO_TIMEOUT, QuicClientIo, QuicOutcome, QuicResolveFn};
 pub use reverse::ReverseTarget;
 pub use sse::{MAX_SSE_BUFFER, SseParser, parse_sse_event};
+pub use udp::{UdpAssociation, decode_udp, encode_udp, h3_socket, relays_udp};
 pub use upstream::{
     BoxUpstreamIo, ClientCertRule, DirectTcpDialFn, PrefixedStream, UpstreamIo, UpstreamProxyFn,
     UpstreamRequestInfo, UpstreamTlsPolicy, build_upstream_tls_config, dial_http_connect_upstream,
