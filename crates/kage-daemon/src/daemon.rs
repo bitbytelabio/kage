@@ -812,6 +812,7 @@ pub(crate) async fn start_one(
             .start_tcp_reverse(kage_proxy::TcpReverseConfig {
                 listen: c.listen.clone(),
                 target: c.target.clone(),
+                ..kage_proxy::TcpReverseConfig::default()
             })
             .await
             .map_err(|e| err("tcp reverse", e))?,
@@ -905,10 +906,6 @@ async fn start_listeners(
     tr: &Arc<Traffic>,
     l: &ListenerOptions,
 ) -> Result<Vec<crate::fns::listen::Listener>, RpcError> {
-    if let Some(up) = &l.upstream {
-        tr.set_upstream_proxy(up)
-            .map_err(|e| start_err("upstream", e))?;
-    }
     let mut started = Vec::new();
     for (i, c) in cli_listeners(l)?.into_iter().enumerate() {
         let s = start_one(tr, &c)
@@ -1070,7 +1067,11 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
     let ca = crate::ca::ensure().map_err(|e| start_err("CA", e))?;
     topts.ca_dir = Some(ca.dir);
     let traffic = Traffic::open(&data, topts).map_err(|e| start_err("open store", e))?;
-    let cli_started = start_listeners(&traffic, &opts.listeners).await?;
+    if let Some(up) = &opts.listeners.upstream {
+        traffic
+            .set_upstream_proxy(up)
+            .map_err(|e| start_err("upstream", e))?;
+    }
 
     let scope = ScopeMgr::load(data.join("scope.toml"), Arc::clone(&traffic));
     let events = EventBus::new(Arc::clone(&traffic));
@@ -1144,7 +1145,7 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         idem_inflight: std::sync::Mutex::default(),
         pkcs11_modules,
         cli_upstream: opts.listeners.upstream.clone(),
-        listeners: tokio::sync::Mutex::new(cli_started),
+        listeners: tokio::sync::Mutex::new(Vec::new()),
         next_listener: std::sync::atomic::AtomicU64::new(1),
         net_lock: std::sync::Mutex::new(()),
         scan_lock: std::sync::Mutex::new(()),
@@ -1162,6 +1163,9 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         warn!("[kaged] passive scan: {w}");
     }
     d.pools.sync(&d.config.get().pools);
+    // The tunnels and upstreams first: a listener must not send anything around them.
+    crate::fns::net::apply_at_start(&d);
+    *d.listeners.lock().await = start_listeners(&traffic, &opts.listeners).await?;
     crate::fns::listen::start_configured(&d).await;
     crate::fns::persona::restore(&d);
     crate::fns::icpt::install_hooks(&d);
@@ -1169,12 +1173,6 @@ pub async fn run(opts: DaemonOptions) -> Result<(), RpcError> {
         .set_capture(d.config.get().proxy.capture.unwrap_or(true));
     d.traffic
         .set_replay_limits(crate::config::replay_limits(&d.config.get()));
-    if let Err(e) = crate::fns::net::apply(&d) {
-        warn!(
-            "[kaged] network settings in kage.toml not applied: {}",
-            e.message
-        );
-    }
     // Sessions restored from disk may predate their budget rows (an older kaged): record them
     // now, while their ancestors are still live, so their sends are not refused later.
     for s in d.sessions.live() {

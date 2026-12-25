@@ -52,8 +52,13 @@ A listener on a non-loopback address is open to that network: ask the user first
 ## 4. Listeners and network
 | Task | Command |
 |---|---|
-| network | `kage net show`, `net verify true`, `net ca add ca.pem`, `net cert add '*.api.t' c.pem --key k.pem`, `net pass add '*.apple.com' [--only]`, `net route add '*.corp' socks5h://h:1080\|direct`, `net invisible true`; `kaged --reverse 127.0.0.1:9443=https://t.com`, `kaged --dns 127.0.0.1:5353` (DNS queries recorded as `QUERY dns://name/?type=A`); at runtime without a kaged restart: `kage listen add reverse\|tcp_reverse\|quic_reverse\|transparent\|transparent_udp\|dns\|socks5 IP:PORT [--target U] [--public] [--persist false]`, `kage listen ls`, `kage listen rm ID` |
+| network | `kage net show`, `net verify true`, `net ca add ca.pem`, `net cert add '*.api.t' c.pem --key k.pem`, `net pass add '*.apple.com' [--only]`, `net route add '*.corp' socks5h://h:1080\|wireguard://us\|direct`, `net invisible true`; `kaged --reverse 127.0.0.1:9443=https://t.com`, `kaged --dns 127.0.0.1:5353` (DNS queries recorded as `QUERY dns://name/?type=A`); at runtime without a kaged restart: `kage listen add reverse\|tcp_reverse\|quic_reverse\|transparent\|transparent_udp\|dns\|socks5 IP:PORT [--target U] [--public] [--persist false]`, `kage listen ls`, `kage listen rm ID` |
+| exit through a VPN | `kage net wg add us @wg0.conf` (wg-quick file, shared by every project), then `kage config set net.upstream wireguard://us` or `net route add HOST wireguard://us`; `wireguard://us,jp` takes the next tunnel while one is down, `wireguard://us,jp?mode=rotate` spreads hosts over them; `net wg ls` (state, error), `net wg rm us` |
 
+- **WireGuard upstreams** carry TCP, UDP and HTTP/3. Requests answer 502 while no named tunnel works: read `error` in
+  `net wg ls`; nothing goes out directly. Each program connected at the same time needs its own config.
+  While a `net route` leads into a tunnel, a CONNECT to an IP (SOCKS5, TCP reverse, HTTP) is answered before the
+  target is dialed: a port scan through kage by IP then sees every port open.
 - **mTLS / pinned / thick clients**: `net cert add`, `net pass add` for pinned hosts,
   `net invisible true` for non-proxy-aware clients, `kaged --reverse LISTEN=URL` for a fixed backend.
 

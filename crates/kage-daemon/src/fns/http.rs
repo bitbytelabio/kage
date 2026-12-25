@@ -2708,6 +2708,24 @@ pub(crate) mod test_support {
 
     impl TestDaemon {
         pub(crate) fn new(name: &str) -> Self {
+            Self::build(name, false, "")
+        }
+
+        /// With a per-user settings directory, [`Self::settings`].
+        pub(crate) fn with_settings(name: &str) -> Self {
+            Self::build(name, true, "")
+        }
+
+        /// [`Self::with_settings`], started on this `kage.toml`.
+        pub(crate) fn with_kage_toml(name: &str, text: &str) -> Self {
+            Self::build(name, true, text)
+        }
+
+        pub(crate) fn settings(&self) -> PathBuf {
+            self.root.join("settings")
+        }
+
+        fn build(name: &str, settings: bool, kage_toml: &str) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "kage-fn-{}-{name}-{}",
                 std::process::id(),
@@ -2719,9 +2737,12 @@ pub(crate) mod test_support {
             let data = root.join("kage-data");
             let paths = DaemonPaths::new(&data);
             paths.ensure_dirs().expect("dirs");
+            if !kage_toml.is_empty() {
+                std::fs::write(data.join("kage.toml"), kage_toml).expect("kage.toml");
+            }
             let config = Arc::new(crate::config::ConfigFile::load(
                 data.join("kage.toml"),
-                None,
+                settings.then(|| root.join("settings/config.toml")),
             ));
             let traffic =
                 Traffic::open(&data, TrafficOptions::new("127.0.0.1:0")).expect("traffic");

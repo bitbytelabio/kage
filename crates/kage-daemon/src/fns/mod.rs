@@ -39,6 +39,7 @@ mod session;
 mod snippet;
 pub(crate) mod tap;
 pub(crate) mod vault;
+mod wireguard;
 pub(crate) mod ws;
 
 use kage_rpc::exit;
@@ -158,6 +159,7 @@ pub(crate) fn build() -> Registry<Cx> {
     ws::register(&mut r);
     tap::register(&mut r);
     net::register(&mut r);
+    wireguard::register(&mut r);
     pool::register(&mut r);
     organizer::register(&mut r);
     snippet::register(&mut r);

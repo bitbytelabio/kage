@@ -80,7 +80,8 @@ struct ListenerArgs {
     /// every later start; default `127.0.0.1:8080`, else a free port.
     #[arg(long)]
     listen: Option<String>,
-    /// Upstream proxy URL the recorded traffic is forwarded through.
+    /// Upstream the recorded traffic is forwarded through: a proxy URL, or
+    /// `wireguard://NAME[,NAME…][?mode=rotate]` for tunnels stored with `kage net wg add`.
     #[arg(long)]
     upstream: Option<String>,
     /// Also listen for SOCKS5 CONNECT on this address.

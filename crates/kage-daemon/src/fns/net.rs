@@ -1,7 +1,8 @@
 //! `net.*`: the capture proxy's network settings, kept in `[net]` of `<data>/kage.toml` and
 //! applied live: upstream certificate verification and extra CAs, client certificates per
 //! host (mTLS), hosts never MITMed (passthrough) or the only ones MITMed, per-host upstream
-//! proxies, and invisible proxying. Reverse listeners start with `kaged --reverse`.
+//! proxies, and invisible proxying. Reverse listeners start with `kaged --reverse`; the
+//! WireGuard tunnels upstreams can name are in [`super::wireguard`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -313,20 +314,70 @@ fn routes(n: &NetConfig) -> Vec<UpstreamRoute> {
         .collect()
 }
 
-/// Purely validates and compiles `n` without mutating live proxy state or emitting warnings
-/// (see [`tls_policy`] for `prev`). Call [`commit_net`] after persisting config.
+/// The upstream of hosts without a route (`""`: none) and the setting it comes from.
+pub(super) fn upstream<'a>(d: &'a Daemon, n: &'a NetConfig) -> (&'static str, &'a str) {
+    if n.upstream.is_empty() {
+        (
+            "kaged's --upstream",
+            d.cli_upstream.as_deref().unwrap_or(""),
+        )
+    } else {
+        ("net.upstream", &n.upstream)
+    }
+}
+
+/// Checks that the WireGuard tunnels the upstreams of `n` name are stored (their URLs are valid
+/// already). One this edit adds fails it (`prev` as in [`tls_policy`]); any other stays in
+/// force with a warning, and its traffic fails instead of going out directly.
+fn check_tunnels(
+    d: &Daemon,
+    n: &NetConfig,
+    prev: Option<&NetConfig>,
+    warnings: &mut Vec<NetWarning>,
+) -> Result<(), CallError> {
+    let (setting, up) = upstream(d, n);
+    let new = prev.is_some_and(|p| !n.upstream.is_empty() && p.upstream != n.upstream);
+    let global = (!up.trim().is_empty()).then_some((setting, up, new));
+    let routes = n
+        .routes
+        .iter()
+        .filter(|r| !r.proxy.trim().eq_ignore_ascii_case("direct"))
+        .map(|r| {
+            let new = prev.is_some_and(|p| !p.routes.contains(r));
+            ("net.routes", r.proxy.as_str(), new)
+        });
+    for (setting, proxy, new) in global.into_iter().chain(routes) {
+        let Err(e) = d.traffic.check_upstream(proxy) else {
+            continue;
+        };
+        if new {
+            return Err(CallError::usage(format!("{setting}: {e}"))
+                .with_hint("add the tunnel first: kage net wg add NAME @wg0.conf"));
+        }
+        warnings.push(NetWarning {
+            text: format!("{setting}: {e}; traffic that needs it fails"),
+            data: json!({"key": setting, "error": e.to_string()}),
+        });
+    }
+    Ok(())
+}
+
+/// Validates and compiles `n` without changing the settings in force or emitting warnings (see
+/// [`tls_policy`] for `prev`). Only the WireGuard tunnels are loaded again, so one added from
+/// another project is seen. Call [`commit_net`] after persisting config.
 pub(crate) fn prepare_net(
     d: &Daemon,
     n: &NetConfig,
     prev: Option<&NetConfig>,
 ) -> Result<PreparedNet, CallError> {
-    let (policy, warnings) = tls_policy(d, n, prev)?;
+    let tunnels = super::wireguard::load(&d.traffic, super::wireguard::dir(&d.config).as_deref());
+    let (policy, mut warnings) = tls_policy(d, n, prev)?;
+    warnings.extend(tunnels.into_iter().map(|text| NetWarning {
+        text,
+        data: json!({"key": "net.wg"}),
+    }));
     let usage = |e: kage_proxy::Error| CallError::usage(e.to_string());
-    let up = if n.upstream.is_empty() {
-        d.cli_upstream.as_deref().unwrap_or("")
-    } else {
-        &n.upstream
-    };
+    let (_, up) = upstream(d, n);
     let overrides: Vec<(String, String)> = n
         .dns_overrides
         .iter()
@@ -345,6 +396,7 @@ pub(crate) fn prepare_net(
             n.invisible,
         )
         .map_err(usage)?;
+    check_tunnels(d, n, prev, &mut warnings)?;
     Ok(PreparedNet { compiled, warnings })
 }
 
@@ -353,17 +405,50 @@ pub(crate) fn prepare_net(
 pub(crate) fn commit_net(d: &Daemon, prepared: PreparedNet) {
     d.traffic.apply_compiled_net(prepared.compiled);
     for w in prepared.warnings {
+        tracing::warn!("[kaged] {}", w.text);
         d.events.emit("net-warning", "", &w.text, w.data);
     }
 }
 
 /// Applies the project's `[net]` settings (at start and after `vault.unseal`); an entry that
-/// cannot load is skipped with a warning.
+/// cannot load is skipped with a warning. On an error the settings in force stay, the block of
+/// [`apply_at_start`] included.
 pub(crate) fn apply(d: &Daemon) -> Result<(), CallError> {
     let _g = d.net_lock.lock().unwrap_or_else(|e| e.into_inner());
+    d.config.check_complete()?;
     let prepared = prepare_net(d, &d.config.raw().net, None)?;
     commit_net(d, prepared);
     Ok(())
+}
+
+/// [`apply`] before any listener runs. Settings that cannot be applied leave the proxy without
+/// their upstreams; when they may name a WireGuard tunnel, all traffic then fails, since some of
+/// it must not go out directly. A settings file that could not be read or parsed keeps the block
+/// until kaged restarts ([`crate::config::ConfigFile::check_complete`]); a wrong value in a valid
+/// file, until an edit corrects it.
+pub(crate) fn apply_at_start(d: &Daemon) {
+    let Err(e) = apply(d) else {
+        return;
+    };
+    let mut text = format!("network settings not applied: {}", e.message);
+    if d.config.may_name_tunnel() {
+        // An unknown tunnel: neither TCP nor UDP gets out.
+        d.traffic
+            .set_upstream_proxy("wireguard://settings-not-applied")
+            .expect("a valid upstream URL");
+        d.traffic
+            .set_upstream_routes(&[])
+            .expect("no route to refuse");
+        text.push_str("; ");
+        text.push_str(if e.hint.is_empty() {
+            "they name a WireGuard tunnel, so all traffic fails until they are fixed"
+        } else {
+            &e.hint
+        });
+    }
+    tracing::warn!("[kaged] {text}");
+    d.events
+        .emit("net-warning", "", &text, json!({"key": "net"}));
 }
 
 /// Validates and saves an edit of `[net]`, then installs it live; edits run one at a time.
@@ -706,7 +791,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("net.show", Effect::Reads)
-            .doc("The capture proxy's network settings: upstream verification and extra CAs, client certificates (mTLS) per host, passthrough and intercept-only host lists, per-host upstream proxies, the default upstream proxy (net.upstream; upstream_cli is kaged's --upstream, used while it is empty), DNS-mode overrides and ECH stripping, invisible mode; read-only: the --pkcs11-module allowlist (DR-6) and the --hook-rpc bridge (local_rpc, DR-5).")
+            .doc("The capture proxy's network settings: upstream verification and extra CAs, client certificates (mTLS) per host, passthrough and intercept-only host lists, per-host upstream proxies, the default upstream proxy (net.upstream; upstream_cli is kaged's --upstream, used while it is empty), each a proxy URL or wireguard://NAME[,NAME…][?mode=rotate] (tunnels: net.wg_ls), DNS-mode overrides and ECH stripping, invisible mode; read-only: the --pkcs11-module allowlist (DR-6) and the --hook-rpc bridge (local_rpc, DR-5).")
             .returns("map"),
         |cx: Cx, _v| async move { Ok(show(&cx.d, &cx.d.config.raw().net)) },
     );
@@ -921,9 +1006,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("net.route_add", Effect::Mutates)
             .idempotent()
-            .doc("Sends hosts matching a rule through an upstream proxy (http, https, socks5, socks5h, socks4, socks4a URL with optional user:pass) or `direct`, overriding the global --upstream. Rules are tried in order; a rule for the same host is replaced.")
+            .doc("Sends hosts matching a rule through an upstream proxy (http, https, socks5, socks5h, socks4, socks4a URL with optional user:pass), WireGuard tunnels (wireguard://NAME[,NAME…][?mode=rotate], stored with net.wg_add) or `direct`, overriding the global --upstream. Of several tunnels the next is used while one is down; mode=rotate spreads the hosts over them. UDP and HTTP/3 use the tunnel too, and traffic fails when no tunnel works: it never goes out directly. Rules are tried in order; a rule for the same host is replaced.")
             .arg("host", "string", "host rule")
-            .arg("proxy", "string", "proxy URL or direct")
+            .arg("proxy", "string", "proxy URL, wireguard://NAME or direct")
             .returns("map")
             .opts(&[("first", "bool", "insert before the other rules")]),
         |cx: Cx, v| async move {

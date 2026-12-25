@@ -403,6 +403,9 @@ struct Layers {
 pub(crate) struct ConfigFile {
     project_path: PathBuf,
     global_path: Option<PathBuf>,
+    /// The file that could not be used at start when the files may name a WireGuard tunnel: which
+    /// traffic belongs in it is then unknown ([`Self::check_complete`]).
+    lost: Option<PathBuf>,
     state: Mutex<Layers>,
 }
 
@@ -719,22 +722,32 @@ impl ConfigFile {
     pub(crate) fn load(project_path: PathBuf, global_path: Option<PathBuf>) -> Self {
         let global = global_path
             .as_deref()
-            .and_then(read_table)
-            .unwrap_or_default();
-        let project = read_table(&project_path).unwrap_or_default();
+            .map_or_else(|| Some(toml::Table::new()), read_table);
+        let project = read_table(&project_path);
+        let mut global_ok = global.is_some();
+        let mut project_ok = project.is_some();
+        let (global, project) = (global.unwrap_or_default(), project.unwrap_or_default());
         let merged = merged(&global, &project).unwrap_or_else(|e| {
             tracing::warn!("kage.toml: {e}; using the defaults");
+            global_ok &= to_config(&global).is_ok();
+            project_ok &= !global_ok;
             Config::default()
         });
-        Self {
+        let mut file = Self {
             project_path,
             global_path,
+            lost: None,
             state: Mutex::new(Layers {
                 global,
                 project,
                 merged,
             }),
+        };
+        if !(global_ok && project_ok) && file.may_name_tunnel() {
+            let bad = file.global_path.as_ref().filter(|_| !global_ok);
+            file.lost = Some(bad.unwrap_or(&file.project_path).clone());
         }
+        file
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Layers> {
@@ -788,6 +801,36 @@ impl ConfigFile {
         (self.global_path.as_deref(), &self.project_path)
     }
 
+    /// Fails when a file could not be used at start and the files may name a WireGuard tunnel:
+    /// the settings known here may send its traffic out directly, and saving them would overwrite
+    /// the file. Only a restart of kaged reads the file again.
+    pub(crate) fn check_complete(&self) -> Result<(), CallError> {
+        let Some(path) = &self.lost else {
+            return Ok(());
+        };
+        Err(CallError::usage(format!(
+            "{} could not be read when kaged started, and the settings may name a WireGuard tunnel",
+            path.display()
+        ))
+        .with_hint(
+            "all traffic fails and no setting can be changed until you fix the file and restart kaged",
+        ))
+    }
+
+    /// Whether a settings file, valid or not, names a `wireguard:` URL, or exists but cannot be
+    /// read and so might.
+    pub(crate) fn may_name_tunnel(&self) -> bool {
+        self.global_path
+            .iter()
+            .chain([&self.project_path])
+            .any(|p| match std::fs::read(p) {
+                Ok(raw) => String::from_utf8_lossy(&raw)
+                    .to_ascii_lowercase()
+                    .contains("wireguard:"),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            })
+    }
+
     /// The layer's new table and the new merge, after `edit`.
     fn plan(
         &self,
@@ -796,6 +839,7 @@ impl ConfigFile {
         key: &str,
         edit: &Edit,
     ) -> Result<(toml::Table, Config), CallError> {
+        self.check_complete()?;
         let known = match edit {
             Edit::Set(_) => KEYS.contains(&key),
             Edit::Json(_) => LIST_KEYS.contains(&key),
@@ -1073,6 +1117,7 @@ impl ConfigFile {
         &self,
         f: impl FnOnce(&mut Config) -> Result<(), CallError>,
     ) -> Result<Config, CallError> {
+        self.check_complete()?;
         let mut l = self.lock_fresh();
         let base = l.merged.clone();
         let mut next = base.clone();
@@ -1369,6 +1414,48 @@ mod tests {
         .unwrap();
         let again = ConfigFile::load(d.project(), Some(d.global()));
         assert_eq!(again.get().proxy.listeners, [l]);
+    }
+
+    #[test]
+    fn a_broken_file_naming_a_tunnel_refuses_every_edit() {
+        let d = Dirs::new("broken");
+        let up = "[net]\nupstream = \"WireGuard://us\"\n";
+        let unclosed = "[net]\npassthrough = [\n";
+        let mistyped = "[net]\ninvisible = 1\n";
+        for (global, project, bad) in [
+            ("", &*format!("{up}passthrough = [\n"), d.project()),
+            (&*format!("{up}passthrough = [\n"), "", d.global()),
+            ("", &*format!("{up}invisible = 1\n"), d.project()),
+            (mistyped, up, d.global()),
+            (up, unclosed, d.project()),
+        ] {
+            let c = d.load(global, project);
+            let refused = |r: Result<Config, CallError>| {
+                let e = r.map(drop).expect_err("the file would be overwritten");
+                assert!(e.message.contains(&*bad.to_string_lossy()), "{}", e.message);
+                assert!(e.hint.contains("restart kaged"), "{}", e.hint);
+            };
+            let edit = Edit::Set("5".into());
+            refused(c.update(|_| Ok(())));
+            refused(c.commit(Layer::Project, "pacer.rps", &edit));
+            refused(c.commit(Layer::Global, "pacer.rps", &edit));
+            refused(c.preview(Layer::Project, "pacer.rps", &edit));
+            assert_eq!(std::fs::read_to_string(d.global()).unwrap(), global);
+            assert_eq!(std::fs::read_to_string(d.project()).unwrap(), project);
+        }
+        // One that cannot be read may name a tunnel (a directory: unreadable for root too).
+        let c = d.load("", "");
+        assert!(!c.may_name_tunnel());
+        std::fs::remove_file(d.project()).unwrap();
+        assert!(!c.may_name_tunnel(), "a missing file names nothing");
+        std::fs::create_dir(d.project()).unwrap();
+        let c = ConfigFile::load(d.project(), Some(d.global()));
+        assert!(c.check_complete().is_err());
+        std::fs::remove_dir(d.project()).unwrap();
+        // Without a tunnel, or without a mistake, edits work as ever.
+        for project in [unclosed, up] {
+            d.load("", project).set("pacer.rps", "5").unwrap();
+        }
     }
 
     #[test]

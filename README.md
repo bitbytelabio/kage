@@ -16,7 +16,7 @@ Kage (影, "shadow") brings a recording MITM proxy, traffic history, HAR tools, 
 
 | Tool | Purpose |
 | --- | --- |
-| **Capture proxy** | Record HTTP(S), h2c and HTTP/3 traffic, with upstream proxies (HTTP, SOCKS5/5h, SOCKS4/4a; per-host routes), SOCKS5 and SOCKS5 UDP listeners, reverse HTTP(S) and QUIC listeners, a recording DNS forwarder (DNS mode), and invisible proxying. Upstream TLS verification, extra CAs and client certificates (mTLS) per host; passthrough and intercept-only host lists. Linux also supports transparent TCP and UDP listeners. |
+| **Capture proxy** | Record HTTP(S), h2c and HTTP/3 traffic, with upstream proxies (HTTP, SOCKS5/5h, SOCKS4/4a, WireGuard tunnels; per-host routes), SOCKS5 and SOCKS5 UDP listeners, reverse HTTP(S) and QUIC listeners, a recording DNS forwarder (DNS mode), and invisible proxying. Upstream TLS verification, extra CAs and client certificates (mTLS) per host; passthrough and intercept-only host lists. Linux also supports transparent TCP and UDP listeners. |
 | **Live traffic control** | Intercept requests, responses and WebSocket messages, narrowed by host, method, URL and Rhai filters; match/replace rules and Rhai tamper hooks on live traffic with a per-exchange trace; live Rhai taps; WebSocket message injection. |
 | **Sequencer** | Token randomness analysis: per-position entropy, per-bit effective entropy and FIPS 140-2 tests over tokens collected by a replay job or from history. |
 | **History & import/export** | Query recorded exchanges; import or export HAR 1.2; import OpenAPI 3, Swagger 2, Postman v2.1, GraphQL (SDL or introspection) and WSDL as request-only exchanges; export requests as curl, Python or raw HTTP. |
@@ -154,6 +154,11 @@ kage listen rm ID
 kage net cert add '*.mtls.example.com' client.pem --key client.key
 kage net pass add '*.apple.com'             # never MITMed
 kage net route add '*.corp' socks5h://127.0.0.1:1080
+kage net wg add us @wg0.conf                # a WireGuard tunnel, shared by every project (~/.kage/wireguard)
+kage config set net.upstream wireguard://us # TCP, UDP and HTTP/3; fails, never goes direct, when the tunnel is down
+kage net route add '*.jp' 'wireguard://jp,us'                # the next tunnel while one is down
+kage net route add '*.example.com' 'wireguard://us,jp?mode=rotate'   # hosts spread over the tunnels
+kage net wg ls
 kage net invisible true                     # clients redirected by DNS or a hosts file
 
 # Rewrite live traffic, hold only what a Rhai filter selects, analyse session tokens.

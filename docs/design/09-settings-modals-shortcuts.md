@@ -91,7 +91,7 @@ Modeled directly on Burp 2026 (`21-settings.png`) with an Islands Dark container
   - Live **Approval Queue** for `kage mcp --approve`: shows pending agent send/mutation requests with exact HTTP request preview, **`Approve Once`**, **`Approve for Host`**, and **`Deny`** buttons (also triggers a non-blocking notification & top-bar badge so operators can approve immediately from any tab!).
 
 ### 2.3 `Network`
-- **`Listeners & Upstream`**: Proxy Listeners table (HTTP/S, SOCKS5, SOCKS5 UDP, Reverse HTTP/S, Reverse QUIC, DNS Forwarder, WireGuard, Transparent TCP/UDP on Linux) + Per-Host Upstream Routes (`net.route_*`: host pattern → `http://…` / `socks5h://…` / `direct`).
+- **`Listeners & Upstream`**: Proxy Listeners table (HTTP/S, SOCKS5, SOCKS5 UDP, Reverse HTTP/S, Reverse QUIC, DNS Forwarder, WireGuard, Transparent TCP/UDP on Linux) + Per-Host Upstream Routes (`net.route_*`: host pattern → `http://…` / `socks5h://…` / `wireguard://NAME` / `direct`; tunnels: `net.wg_*`).
 - **`TLS, CAs & mTLS` (DR-6 Explicit UX)**:
   - `Verify upstream TLS certificates` (`net.verify`), Extra trusted CA bundles (`net.ca_*`).
   - **Per-Host Client Certificates (mTLS)** (`net.cert_*`): Table (`Host Rule | Type [PEM / PKCS#12 / PKCS#11] | Cert / Token | Status`).

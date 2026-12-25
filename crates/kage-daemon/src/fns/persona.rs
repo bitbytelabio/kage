@@ -2,11 +2,10 @@
 //! authorization matrix act as; persisted in the state DB; account-backed logins.
 
 use std::collections::BTreeMap;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kage_proxy::{MacroAdmit, MacroExpand, MacroGate, ReplayMode, Resolve};
+use kage_proxy::{MacroAdmit, MacroExpand, MacroGate, ReplayMode};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
 use kage_session::{
     BrowserLogin, Extraction, Indicator, MacroStep, Persona, PersonaState, RefreshMacro,
@@ -18,24 +17,6 @@ use serde_json::{Value, json};
 
 use super::http::{Draft, SendOpts, send_draft};
 use crate::daemon::{Cx, Daemon};
-
-/// Dials macro targets through the system resolver (the scope view never blocks).
-fn open_resolve() -> Resolve {
-    Arc::new(|host: String, port: u16| {
-        Box::pin(async move {
-            tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map(|i| i.collect())
-                .map_err(|e| e.to_string())
-        })
-            as Pin<
-                Box<
-                    dyn std::future::Future<Output = Result<Vec<std::net::SocketAddr>, String>>
-                        + Send,
-                >,
-            >
-    })
-}
 
 /// Captures the first typed [`CallError`] returned by a refresh macro gate/browser so
 /// callers like `persona.refresh` preserve exit codes (e.g. `exit::BUDGET`).
@@ -86,12 +67,9 @@ fn macro_gate_with_err(cx: &Cx, err: Option<GateErr>) -> MacroGate {
             }
             super::http::spend_async(&cx, 1).await.map_err(&capture)?;
             let permit = pool.try_slot();
-            let resolve = match crate::egress::EgressGate::for_session(&cx) {
-                Some(g) => kage_intruder::gated_resolve(g),
-                None => open_resolve(),
-            };
             Ok(MacroAdmit {
-                resolve,
+                resolve: crate::egress::EgressGate::for_session(&cx)
+                    .map(kage_intruder::gated_resolve),
                 wire_check: crate::egress::wire_check(&cx),
                 permit: permit.map(|p| Box::new(p) as Box<dyn Send>),
             })
@@ -1426,6 +1404,79 @@ pub(super) mod tests {
         let captured = gate_err.lock().unwrap().take().expect("captured budget");
         assert_eq!(captured.code, "budget");
         assert_eq!(captured.exit, kage_rpc::exit::BUDGET);
+    }
+
+    /// Answers one request on `s` with a session cookie.
+    async fn log_in(s: &mut tokio::net::TcpStream) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await.expect("request head"));
+        }
+        s.write_all(b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("answer");
+    }
+
+    #[tokio::test]
+    async fn login_macros_leave_the_target_name_to_the_upstream() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let env = TestEnv::new("persona-upstream-name");
+        let refresh = async |key: &str, url: String| {
+            let login = env
+                .d
+                .traffic
+                .record_raw(kage_proxy::RawExchange {
+                    method: "GET".into(),
+                    url,
+                    ..kage_proxy::RawExchange::default()
+                })
+                .expect("record login");
+            env.call("persona.set", json!({"key": key, "refresh_from": login}))
+                .await
+                .expect("set");
+            env.call("persona.refresh", json!({"key": key})).await
+        };
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+
+        // No upstream: the system resolver, as ever.
+        let direct = refresh("direct", format!("http://localhost:{}/login", addr.port()));
+        let serve = async { log_in(&mut ln.accept().await.expect("dial").0).await };
+        let (refreshed, ()) = tokio::join!(direct, serve);
+        refreshed.expect("refresh without an upstream");
+
+        env.call(
+            "config.set",
+            json!({"key": "net.upstream", "value": format!("socks5h://{addr}")}),
+        )
+        .await
+        .expect("upstream");
+        // `.invalid` never resolves here: only the upstream can know the name.
+        let through = refresh("through", "http://login.invalid/login".to_owned());
+        let serve = async {
+            let (mut s, _) = ln.accept().await.expect("dial");
+            let methods = s.read_u16().await.expect("greeting") & 0xff;
+            s.read_exact(&mut vec![0; usize::from(methods)])
+                .await
+                .expect("methods");
+            s.write_all(&[5, 0]).await.expect("no login");
+            let mut request = [0; 5];
+            s.read_exact(&mut request).await.expect("request");
+            let mut rest = vec![0; usize::from(request[4]) + 2];
+            s.read_exact(&mut rest).await.expect("name and port");
+            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .expect("reply");
+            log_in(&mut s).await;
+            (request, rest)
+        };
+        let (request, rest) = tokio::select! {
+            r = through => panic!("refreshed without asking the upstream: {r:?}"),
+            seen = serve => seen,
+        };
+        assert_eq!(request[..4], [5, 1, 0, 3], "CONNECT to a name");
+        assert_eq!(rest, b"login.invalid\x00\x50");
     }
 
     #[tokio::test]
