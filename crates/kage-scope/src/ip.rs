@@ -40,12 +40,16 @@ pub(crate) enum Kind {
     SiteLocal,
 }
 
-// Cloud metadata services: 169.254.169.254 (AWS, GCP, Azure, OpenStack), 100.100.100.200
-// (Alibaba Cloud), 168.63.129.16 (Azure WireServer); over IPv6 fd00:ec2::254 (AWS),
-// fd00:ec2::23 (the credentials of an EKS pod) and fd20:ce::254 (GCP).
+// Cloud metadata services: 169.254.169.254 (AWS, GCP, Azure, OpenStack), 169.254.170.2 and
+// 169.254.170.23 (the credentials of an ECS task and an EKS pod), 100.100.100.200 (Alibaba
+// Cloud), 168.63.129.16 (Azure WireServer), 192.0.0.192 (Oracle Cloud); over IPv6 fd00:ec2::254
+// (AWS), fd00:ec2::23 (EKS) and fd20:ce::254 (GCP).
 pub(crate) const META4_IMDS: u32 = 0xa9fe_a9fe;
+pub(crate) const META4_ECS: u32 = 0xa9fe_aa02;
+pub(crate) const META4_EKS: u32 = 0xa9fe_aa17;
 pub(crate) const META4_ALIBABA: u32 = 0x6464_64c8;
 pub(crate) const META4_AZURE: u32 = 0xa83f_8110;
+pub(crate) const META4_ORACLE: u32 = 0xc000_00c0;
 pub(crate) const META6_AWS: u128 = 0xfd00_0ec2_0000_0000_0000_0000_0000_0254;
 pub(crate) const META6_EKS: u128 = 0xfd00_0ec2_0000_0000_0000_0000_0000_0023;
 pub(crate) const META6_GCP: u128 = 0xfd20_00ce_0000_0000_0000_0000_0000_0254;
@@ -72,7 +76,8 @@ pub(crate) const TWO_80: u128 = 0x1_0000_0000_0000_0000_0000;
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) open spec fn is_meta4(a: u32) -> bool {
-    a == META4_IMDS || a == META4_ALIBABA || a == META4_AZURE
+    a == META4_IMDS || a == META4_ECS || a == META4_EKS || a == META4_ALIBABA || a == META4_AZURE
+        || a == META4_ORACLE
 }
 
 pub(crate) open spec fn is_meta6(a: u128) -> bool {
@@ -236,8 +241,15 @@ pub(crate) fn forbidden4(lo: u32, hi: u32) -> (r: Option<Kind>)
     } else if hits4(lo, hi, 0x7f00_0000, 0x7fff_ffff) {
         assert(is_forbidden4(first(0x7f00_0000)));
         Some(Kind::Loopback)
-    } else if hits4(lo, hi, META4_AZURE, META4_AZURE) || hits4(lo, hi, META4_IMDS, META4_IMDS) {
-        assert(is_forbidden4(META4_AZURE) && is_forbidden4(META4_IMDS));
+    } else if hits4(lo, hi, META4_AZURE, META4_AZURE) || hits4(lo, hi, META4_IMDS, META4_IMDS)
+        || hits4(lo, hi, META4_ECS, META4_ECS) || hits4(lo, hi, META4_EKS, META4_EKS) || hits4(
+        lo,
+        hi,
+        META4_ORACLE,
+        META4_ORACLE,
+    ) {
+        assert(is_forbidden4(META4_AZURE) && is_forbidden4(META4_IMDS) && is_forbidden4(META4_ECS)
+            && is_forbidden4(META4_EKS) && is_forbidden4(META4_ORACLE));
         Some(Kind::Metadata)
     } else if hits4(lo, hi, 0xa9fe_0000, 0xa9fe_ffff) {
         assert(is_forbidden4(first(0xa9fe_0000)));
@@ -461,7 +473,8 @@ fn metadata4(a: u32) -> (r: bool)
     ensures
         r == is_meta4(a),
 {
-    a == META4_IMDS || a == META4_ALIBABA || a == META4_AZURE
+    a == META4_IMDS || a == META4_ECS || a == META4_EKS || a == META4_ALIBABA || a == META4_AZURE
+        || a == META4_ORACLE
 }
 
 /// Whether `ip` is a metadata service, in any embedding.

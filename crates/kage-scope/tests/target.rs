@@ -238,6 +238,9 @@ fn canonical_and_metadata_addrs() {
     for meta in [
         "169.254.169.254",
         "168.63.129.16",
+        "169.254.170.2",
+        "169.254.170.23",
+        "192.0.0.192",
         "100.100.100.200",
         "fd00:ec2::254",
         "fd00:ec2::23",
@@ -255,7 +258,7 @@ fn canonical_and_metadata_addrs() {
         assert!(is_metadata_addr(ip(meta)), "{meta} is metadata");
     }
     for not_meta in [
-        "169.254.170.2",
+        "169.254.170.3",
         "10.0.0.1",
         "127.0.0.1",
         "93.184.216.34",
