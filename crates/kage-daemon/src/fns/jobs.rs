@@ -3504,6 +3504,7 @@ pub(super) mod tests {
             request: req_bytes.iter().map(|&b| char::from(b)).collect(),
             response: Some(resp_bytes.iter().map(|&b| char::from(b)).collect()),
             hops: Vec::new(),
+            release: None,
         };
         let id = record_row(&td.d, kage_proxy::origin::INTRUDER, "t", "", &row, None);
         assert!(!id.is_empty(), "malformed intruder row must be recorded");

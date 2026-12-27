@@ -7,16 +7,24 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::watch;
 
 use crate::engine::{Job, lock};
+use crate::script::SendSlot;
 
 pub(crate) struct Gate {
     /// Requests that have not reached the gate yet; starts at 1 for the first request.
     remaining: AtomicUsize,
     /// Queued requests on this gate not yet dispatched as completed on the script thread.
     active: AtomicUsize,
+    /// Requests queued on this gate; fixed once it opens.
+    size: AtomicUsize,
     opening: AtomicBool,
     open: watch::Sender<bool>,
     /// Gated HTTP/2 jobs, sent as one single-packet batch when the gate opens.
     pub(crate) pending: Mutex<Vec<Job>>,
+    /// Requests that came to [`Gate::seat`].
+    arrived: watch::Sender<usize>,
+    /// The shared slots of a threaded gate, taken all at once.
+    seats: Mutex<Vec<SendSlot>>,
+    seated: watch::Sender<bool>,
     /// `(ttfb_us, id)` of every answered request, for `req.order`.
     answered: Mutex<Vec<(i64, u64)>>,
 }
@@ -26,9 +34,13 @@ impl Gate {
         Gate {
             remaining: AtomicUsize::new(1),
             active: AtomicUsize::new(1),
+            size: AtomicUsize::new(1),
             opening: AtomicBool::new(false),
             open: watch::Sender::new(false),
             pending: Mutex::new(Vec::new()),
+            arrived: watch::Sender::new(0),
+            seats: Mutex::new(Vec::new()),
+            seated: watch::Sender::new(false),
             answered: Mutex::new(Vec::new()),
         }
     }
@@ -47,12 +59,17 @@ impl Gate {
     pub(crate) fn add_waiter(&self) {
         self.remaining.fetch_add(1, Ordering::SeqCst);
         self.active.fetch_add(1, Ordering::SeqCst);
+        self.size.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn finish_one(&self) {
         let _ = self
             .active
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.size.load(Ordering::SeqCst)
     }
 
     pub(crate) fn active(&self) -> usize {
@@ -85,6 +102,26 @@ impl Gate {
         let _ = rx.wait_for(|open| *open).await;
     }
 
+    /// Waits until every request of the gate, whose size is fixed by now, is in [`Gate::seat`].
+    pub(crate) async fn all_arrived(&self) {
+        let size = self.size();
+        let mut arrived = self.arrived.subscribe();
+        let _ = arrived.wait_for(|n| *n >= size).await;
+    }
+
+    /// Hands out `slots` to the requests waiting in [`Gate::seat`].
+    pub(crate) fn set_seats(&self, slots: Vec<SendSlot>) {
+        *lock(&self.seats) = slots;
+        self.seated.send_replace(true);
+    }
+
+    /// One of the gate's slots, once it has them; `None` when there are fewer than requests.
+    pub(crate) async fn seat(&self) -> Option<SendSlot> {
+        self.arrived.send_modify(|n| *n += 1);
+        let _ = self.seated.subscribe().wait_for(|seated| *seated).await;
+        lock(&self.seats).pop()
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         *self.open.borrow()
     }
@@ -93,8 +130,9 @@ impl Gate {
         self.opening.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn set_opening(&self) {
-        self.opening.store(true, Ordering::SeqCst);
+    /// Fixes the size of the gate; whether this is the first call.
+    pub(crate) fn set_opening(&self) -> bool {
+        !self.opening.swap(true, Ordering::SeqCst)
     }
 
     pub(crate) fn open(&self) {

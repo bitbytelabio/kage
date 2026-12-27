@@ -41,10 +41,20 @@ pub(crate) async fn worker(core: Arc<EngineCore>) {
     }
 }
 
+/// The next job, with its slot; `None` when cancelled.
+async fn next_job(core: &Arc<EngineCore>) -> Option<Job> {
+    loop {
+        let job = core.next_job().await?;
+        if let Some(job) = core.seat(job).await {
+            return Some(job);
+        }
+    }
+}
+
 async fn run(core: Arc<EngineCore>) {
     let mut failures: u32 = 0;
     loop {
-        let Some(job) = core.next_job().await else {
+        let Some(job) = next_job(&core).await else {
             return;
         };
         let io = match core.connect().await {
@@ -70,7 +80,7 @@ async fn run(core: Arc<EngineCore>) {
         loop {
             let first = match held.take() {
                 Some(job) => job,
-                None => match core.next_job().await {
+                None => match next_job(&core).await {
                     Some(job) => job,
                     None => return,
                 },
@@ -85,7 +95,7 @@ async fn run(core: Arc<EngineCore>) {
                         Some(mut job) if job.gate.is_some() => {
                             // Do not hold a second pool permit while `batch` runs: release its
                             // slot and return it to the front of the retry queue.
-                            job.slot = None;
+                            job.release_slot();
                             core.queue.push_retry(job);
                             break;
                         }

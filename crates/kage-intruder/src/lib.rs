@@ -10,7 +10,7 @@
 //! `table`, `target` and `wordlists` are reserved names visible everywhere, functions included:
 //!
 //! - `target.req` (the base request, Latin-1 text), `target.raw_req` (BLOB), `target.endpoint`,
-//!   `target.base_input`;
+//!   `target.base_input`, `target.run_id` (random, stored with every request a gate released);
 //! - `wordlists.<name>`, bundled wordlists iterated with `for w in wordlists.<name>`:
 //!   `common`, `quickhits`, `api`, `params`, `extensions`, `subdomains`, `passwords`,
 //!   `passwords_short`, `usernames`, `names`, `special_chars` (from SecLists), `headers`
@@ -42,9 +42,12 @@
 //!   one request ahead of the backlog and returns its `Request` once answered (a failed one
 //!   has `status` 0 and `error` set), running other callbacks meanwhile; the request never
 //!   reaches a callback. Options as `queue` without `gate`, `callback`, `delay`,
-//!   `pause_before`, `pause_time`, `pause_marker`; throws on an engine with an unopened gate;
+//!   `pause_before`, `pause_time`, `pause_marker`; `repeat_of: gate` marks it as
+//!   the lone repeat of the requests that gate released, all answered by then; throws on an
+//!   engine with an unopened gate;
 //! - `open_gate(name)`: a threaded gate sends every request's last byte together; an HTTP/2
-//!   gate sends its requests as one single-packet attack;
+//!   gate sends its requests as one single-packet attack; `max_gated` is how many requests
+//!   may wait behind the unopened gates of the engine;
 //! - `start()`, `complete()`, `complete(timeout)`, `cancel()`, `apply_setting("ignore_length",
 //!   bool)`, and callback-shared state through `state(key)`, `set_state(key, value)` and
 //!   `user_state`.
@@ -125,7 +128,7 @@ pub use error::Error;
 pub use kage_wire::endpoint::{Endpoint, Scheme};
 pub use kage_wire::http1::split_message;
 pub use log::LogSink;
-pub use record::TableRow;
+pub use record::{Release, TableRow};
 pub use scope::{gated_resolve, gated_resolve_for, gated_resolve_udp};
 pub use script::http::{redirect, remove_header, set_header, set_request_line};
 pub use script::insertion::{InsertionPoint, insert_payload, insertion_points};

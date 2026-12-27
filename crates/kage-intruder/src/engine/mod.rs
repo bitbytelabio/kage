@@ -289,6 +289,21 @@ pub(crate) struct Job {
     pub(crate) slot: Option<crate::script::SendSlot>,
 }
 
+impl Job {
+    /// Its gate has not released it: it takes a slot from the gate, not one of its own.
+    pub(crate) fn awaits_gate(&self) -> bool {
+        self.gate.as_ref().is_some_and(|g| !g.is_open())
+    }
+
+    /// Frees the slot of a job that goes back to the queue. One that still waits for its gate
+    /// keeps it: the others of the gate hold theirs, so it must not wait for a slot again.
+    pub(crate) fn release_slot(&mut self) {
+        if !self.awaits_gate() {
+            self.slot = None;
+        }
+    }
+}
+
 pub(crate) enum Event {
     Completed {
         engine: Arc<EngineCore>,
@@ -328,6 +343,16 @@ impl JobQueue {
     pub(crate) fn try_next(&self) -> Option<Job> {
         let mut q = lock(&self.inner);
         q.retry.pop_front().or_else(|| q.main.pop_front())
+    }
+
+    /// The next job when it waits for its gate.
+    fn try_next_gated(&self) -> Option<Job> {
+        let mut q = lock(&self.inner);
+        if q.retry.is_empty() {
+            q.main.pop_front_if(|j| j.awaits_gate())
+        } else {
+            q.retry.pop_front_if(|j| j.awaits_gate())
+        }
     }
 
     pub(crate) fn main_len(&self) -> usize {
@@ -566,7 +591,8 @@ impl EngineCore {
     }
 
     /// The next job to send, once the run is not paused and (with shared slots) a slot is
-    /// free; `None` when cancelled. Cancel-safe: dropping it can only drop a slot, never a job.
+    /// free; `None` when cancelled. A job that waits for its gate comes without a slot, see
+    /// [`EngineCore::seat`]. Cancel-safe: dropping it can only drop a slot, never a job.
     pub(crate) async fn next_job(&self) -> Option<Job> {
         loop {
             if !self.wait_unpaused().await {
@@ -577,6 +603,9 @@ impl EngineCore {
             };
             if !self.queue.ready(&self.cancel).await {
                 return None;
+            }
+            if let Some(job) = self.queue.try_next_gated() {
+                return Some(job);
             }
             let slot = tokio::select! {
                 s = slots.acquire(&self.cfg.endpoint.host) => s,
@@ -591,70 +620,95 @@ impl EngineCore {
             };
             // Another worker may have taken the job meanwhile: the slot goes back.
             if let Some(mut job) = self.queue.try_next() {
-                job.slot = Some(slot);
+                if !job.awaits_gate() {
+                    job.slot = Some(slot);
+                }
                 return Some(job);
             }
         }
     }
 
-    /// Acquires one shared send slot per job in a single-packet batch (waiting out pause and
-    /// host back-off first), so gated H2/H3 bursts respect resource pool concurrency without
-    /// deadlocking across concurrent batches. Returns `false` if cancelled/errored.
+    /// Acquires one shared send slot per job in a single-packet batch. Returns `false` if
+    /// cancelled/errored.
     pub(crate) async fn acquire_batch_slots(self: &Arc<Self>, jobs: &mut Vec<Job>) -> bool {
-        if !self.wait_unpaused().await {
+        if jobs.is_empty() || self.slots.is_none() {
+            return self.wait_unpaused().await;
+        }
+        let Some(got) = self.acquire_slots(jobs.len()).await else {
             return false;
-        }
-        let Some(slots) = &self.slots else {
-            return true;
         };
-        if jobs.is_empty() {
-            return true;
+        let cap = got.len();
+        if jobs.len() > cap {
+            for job in jobs.split_off(cap) {
+                self.fail_permanently(job, over_capacity(cap));
+            }
         }
-        // Paced (rate, spacing, back-off) once per batch: a retry after contention takes plain
+        for (job, slot) in jobs.iter_mut().zip(got) {
+            job.slot = Some(slot);
+        }
+        true
+    }
+
+    /// Gives `gate`, which starts to open, the shared slots of all its requests. Takes them only
+    /// once no request queued ahead of those can need one, or neither would ever go out.
+    pub(crate) async fn seat_gate(self: Arc<Self>, gate: Arc<Gate>) {
+        tokio::select! {
+            () = gate.all_arrived() => {}
+            () = self.cancel.cancelled() => return,
+        }
+        if let Some(slots) = self.acquire_slots(gate.size()).await {
+            gate.set_seats(slots);
+        }
+    }
+
+    /// Whether `job` may go out: one waiting for its gate first waits for a slot of that gate.
+    /// Fails the job when the gate has none left for it.
+    pub(crate) async fn seat(self: &Arc<Self>, mut job: Job) -> Option<Job> {
+        if self.slots.is_some()
+            && job.slot.is_none()
+            && job.awaits_gate()
+            && let Some(gate) = job.gate.clone()
+        {
+            job.slot = gate.seat().await;
+            if job.slot.is_none() {
+                let cap = self.slots.as_ref().map_or(0, |s| s.capacity());
+                self.fail_permanently(job, over_capacity(cap));
+                return None;
+            }
+        }
+        Some(job)
+    }
+
+    /// Takes `need` shared slots at once (waiting out pause and host back-off first), so gated
+    /// requests respect resource pool concurrency without deadlocking across concurrent gates:
+    /// a gate never holds some of its slots while it waits for the others. Fewer when the pool
+    /// became smaller than `need`; `None` if cancelled/errored.
+    async fn acquire_slots(&self, need: usize) -> Option<Vec<crate::script::SendSlot>> {
+        let slots = self.slots.as_ref()?;
+        // Paced (rate, spacing, back-off) once per gate: a retry after contention takes plain
         // slots, so waiting for room never spends the host's rate tokens.
         let mut paced = false;
         loop {
             if !self.wait_unpaused().await {
-                return false;
+                return None;
             }
-            // The pool may shrink while the batch waits: what no longer fits fails.
-            let cap = slots.capacity().max(1);
-            if jobs.len() > cap {
-                let err = format!("gate exceeds pool max_concurrent ({cap})");
-                for job in jobs.split_off(cap) {
-                    self.fail_permanently(job, err.clone());
-                }
-            }
-            let need = jobs.len();
-            let first = if paced {
-                match slots.try_acquire_burst() {
-                    Some(s) => s,
-                    None => {
-                        tokio::select! {
-                            () = tokio::time::sleep(Duration::from_millis(15)) => {}
-                            () = self.cancel.cancelled() => return false,
-                        }
-                        continue;
-                    }
-                }
-            } else {
+            // The pool may shrink while the gate waits.
+            let need = need.min(slots.capacity().max(1));
+            let mut got = Vec::with_capacity(need);
+            if !paced {
                 let first = tokio::select! {
                     s = slots.acquire(&self.cfg.endpoint.host) => s,
-                    () = self.cancel.cancelled() => return false,
+                    () = self.cancel.cancelled() => return None,
                 };
                 match first {
-                    Ok(s) => {
-                        paced = true;
-                        s
-                    }
+                    Ok(s) => got.push(s),
                     Err(e) => {
                         self.cancel(&format!("Pool: {e}"));
-                        return false;
+                        return None;
                     }
                 }
-            };
-            let mut got = Vec::with_capacity(need);
-            got.push(first);
+                paced = true;
+            }
             while got.len() < need {
                 match slots.try_acquire_burst() {
                     Some(s) => got.push(s),
@@ -662,17 +716,14 @@ impl EngineCore {
                 }
             }
             if got.len() == need {
-                for (job, slot) in jobs.iter_mut().zip(got) {
-                    job.slot = Some(slot);
-                }
-                return true;
+                return Some(got);
             }
             // Another concurrent job holds some permits: drop ours and retry shortly so two
-            // concurrent batches cannot deadlock each other.
+            // concurrent gates cannot deadlock each other.
             drop(got);
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_millis(15)) => {}
-                () = self.cancel.cancelled() => return false,
+                () = self.cancel.cancelled() => return None,
             }
         }
     }
@@ -689,7 +740,9 @@ impl EngineCore {
         }
         let slot = slots.try_acquire(&self.cfg.endpoint.host)?;
         let mut job = self.queue.try_next()?;
-        job.slot = Some(slot);
+        if !job.awaits_gate() {
+            job.slot = Some(slot);
+        }
         Some(job)
     }
 
@@ -798,7 +851,7 @@ impl EngineCore {
             return self.fail_permanently(job, "not processed by the server".to_owned());
         }
         unreach_gate(&mut job);
-        job.slot = None;
+        job.release_slot();
         self.queue.push_retry(job);
     }
 
@@ -840,7 +893,7 @@ impl EngineCore {
                 "Autorecovering error ({err}); retrying request {id}"
             ));
             unreach_gate(&mut job);
-            job.slot = None;
+            job.release_slot();
             self.queue.push_retry(job);
             return;
         }
@@ -1067,6 +1120,10 @@ impl AsyncWrite for UpIo {
 impl kage_engine::UpstreamIo for UpIo {}
 
 /// A job that reached its gate and must be sent again waits on the gate again.
+fn over_capacity(cap: usize) -> String {
+    format!("gate exceeds pool max_concurrent ({cap})")
+}
+
 fn unreach_gate(job: &mut Job) {
     if job.gate_reached
         && let Some(gate) = &job.gate

@@ -138,3 +138,77 @@ async fn kettled_escape_error_fails_queue() {
     );
     assert!(out.rows.is_empty());
 }
+
+/// The h2c server answers every request alike, as an idempotent write does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_packet_race_repeats_the_request_once() {
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let l = std::sync::Arc::clone(&lines);
+    let cfg = RunConfig {
+        script: kage_intruder::example("race-single-packet-attack")
+            .expect("bundled example")
+            .to_owned(),
+        request: b"POST /pay HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+        endpoint: h2c_server().await,
+        log: Some(std::sync::Arc::new(move |s: &str| {
+            l.lock().expect("log lock").push(s.to_owned());
+        })),
+        ..RunConfig::default()
+    };
+    let rt = tokio::runtime::Handle::current();
+    let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+        .await
+        .expect("script thread")
+        .expect("run");
+    assert_eq!(out.script_error, None);
+    assert_eq!(out.callback_errors, 0);
+    let copies: Vec<u32> = out
+        .rows
+        .iter()
+        .map(|r| r.release.as_ref().expect("release").copies)
+        .collect();
+    assert_eq!(copies, [vec![20; 20], vec![0]].concat());
+    let lines = lines.lock().expect("log lock");
+    let line = lines.iter().find(|l| l.starts_with('{')).expect("verdict");
+    assert!(
+        line.ends_with(
+            r#""accepted":20,"refused":0,"unclear":0,"repeat":"accepted","verdict":"not_shown"}"#
+        ),
+        "{line}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_needs_an_answered_gate() {
+    let endpoint = h2c_server().await;
+    for (call, want) in [
+        (
+            r#"e.send(t.req, (), #{ repeat_of: "g" })"#,
+            "send: unknown gate 'g'",
+        ),
+        (
+            r#"e.queue(t.req, (), #{ repeat_of: "g" })"#,
+            "queue: option 'repeat_of' needs send",
+        ),
+        (
+            r#"e.queue(t.req, (), #{ gate: "g" }); e.open_gate("g"); e.send(t.req, (), #{ repeat_of: "g" })"#,
+            "send: gate 'g' still has unanswered requests",
+        ),
+    ] {
+        let cfg = RunConfig {
+            script: format!(
+                "fn queue_requests(t, w) {{ let e = request_engine(#{{ endpoint: t.endpoint, engine: \"http2\" }}); {call}; }}\nfn handle_response(req, interesting) {{}}"
+            ),
+            request: b"POST / HTTP/1.1\r\nHost: test\r\n\r\n".to_vec(),
+            endpoint: endpoint.clone(),
+            ..RunConfig::default()
+        };
+        let rt = tokio::runtime::Handle::current();
+        let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+            .await
+            .expect("script thread")
+            .expect("run");
+        let err = out.script_error.expect("script error");
+        assert!(err.contains(want), "{err}");
+    }
+}

@@ -21,7 +21,7 @@ use crate::engine::{
 use crate::engine::{single_packet, single_packet_h3};
 use crate::gate::Gate;
 use crate::h2::translate::to_h2;
-use crate::record::{Filled, ReqRecord, TableRow};
+use crate::record::{Filled, Release, ReqRecord, TableRow};
 use crate::template::{expand, literal, random_string, substitute_random};
 use kage_wire::bytes::{latin1_decode, wire_bytes};
 
@@ -69,6 +69,7 @@ pub(crate) struct TargetHandle {
     pub(crate) raw: Vec<u8>,
     pub(crate) endpoint: ImmutableString,
     pub(crate) base_input: ImmutableString,
+    pub(crate) run_id: ImmutableString,
 }
 
 /// `wordlists` in scripts.
@@ -297,7 +298,7 @@ fn validate_gate_capacity(
     };
     let unopened_total = unopened(&gates);
     drop(gates);
-    // Gated requests hold their pool slot until the gate opens, and the pool is shared by
+    // The requests of a gate hold their pool slots together, and the pool is shared by
     // every engine of the run: their unopened gates count together.
     let pooled_total: usize = shared
         .engines()
@@ -371,6 +372,8 @@ struct QueueOpts {
     delay_ms: u64,
     fix_content_length: bool,
     kettled: bool,
+    /// `send` only: the gate whose released requests this one repeats alone.
+    repeat_of: Option<String>,
     /// The template is sent as-is: `%s` is not a payload marker and `$randomplz` stays.
     literal: bool,
 }
@@ -388,6 +391,7 @@ impl QueueOpts {
             delay_ms: 0,
             fix_content_length: true,
             kettled: false,
+            repeat_of: None,
             literal: false,
         };
         let Some(map) = map else {
@@ -417,6 +421,7 @@ impl QueueOpts {
                 }
                 "gate" => o.gate = Some(string()?),
                 "label" => o.label = string()?,
+                "repeat_of" => o.repeat_of = Some(string()?),
                 "pause_before" => o.pause_before = int(i64::MIN)?,
                 "pause_time" => o.pause_time_ms = int(0)? as u64,
                 "pause_marker" => {
@@ -498,6 +503,19 @@ pub(super) fn queue(
         }
     }
     let o = QueueOpts::from_map(opts, what)?;
+    if let Some(name) = &o.repeat_of {
+        if sync.is_none() {
+            return Err("queue: option 'repeat_of' needs send".into());
+        }
+        let answered = lock(&core.gates).get(name).map(|g| g.active() == 0);
+        match answered {
+            None => return Err(format!("send: unknown gate '{name}'").into()),
+            Some(false) => {
+                return Err(format!("send: gate '{name}' still has unanswered requests").into());
+            }
+            Some(true) => {}
+        }
+    }
     let kind = core.cfg.kind;
     if kind.multiplexed() && (o.pause_before != 0 || !o.pause_markers.is_empty()) {
         return Err("pause_before/pause_marker need the threaded engine".into());
@@ -589,6 +607,11 @@ pub(super) fn queue(
         words,
         label: o.label,
         gate: o.gate.clone(),
+        release: o.repeat_of.map(|gate| Release {
+            run_id: shared.run_id.clone(),
+            gate,
+            copies: 0,
+        }),
         learn: o.learn,
         template,
         request: shared.shown_request(&bytes),
@@ -746,9 +769,12 @@ fn open_gate(
         .cloned()
         .ok_or_else(|| format!("unknown gate '{name}'"))?;
     core.start();
-    gate.set_opening();
+    let first = gate.set_opening();
     match core.cfg.kind {
         EngineKind::Threaded => {
+            if first && shared.slots.is_some() {
+                core.rt.spawn(Arc::clone(core).seat_gate(Arc::clone(&gate)));
+            }
             while gate.remaining() > 0 && !core.is_finished() {
                 pump(engine, shared, Duration::from_millis(10));
             }
@@ -928,6 +954,15 @@ fn register_engine(engine: &mut Engine, shared: &Arc<RunShared>) {
             Ok(())
         },
     );
+    let s = Arc::clone(shared);
+    engine.register_get("max_gated", move |e: &mut EngineHandle| {
+        let connections = match e.0.cfg.kind {
+            EngineKind::Threaded => e.0.cfg.concurrent_connections,
+            EngineKind::Http2 | EngineKind::Http3 => usize::MAX,
+        };
+        let slots = s.slots.as_ref().map_or(usize::MAX, |s| s.capacity());
+        i64::try_from(connections.min(slots)).unwrap_or(i64::MAX)
+    });
     engine.register_get("user_state", |e: &mut EngineHandle| {
         lock(&e.0.user_state).clone()
     });
@@ -1024,7 +1059,8 @@ fn register_values(engine: &mut Engine, shared: &Arc<RunShared>, extra: &[(Strin
         .register_get("reqs", |t: &mut TargetHandle| t.reqs.clone())
         .register_get("raw_req", |t: &mut TargetHandle| -> Blob { t.raw.clone() })
         .register_get("endpoint", |t: &mut TargetHandle| t.endpoint.clone())
-        .register_get("base_input", |t: &mut TargetHandle| t.base_input.clone());
+        .register_get("base_input", |t: &mut TargetHandle| t.base_input.clone())
+        .register_get("run_id", |t: &mut TargetHandle| t.run_id.clone());
 
     engine
         .register_type_with_name::<WordlistsHandle>("Wordlists")

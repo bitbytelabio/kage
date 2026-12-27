@@ -42,7 +42,9 @@
 //! `deflate_*`, `zstd_*`, `brotli_decompress`), `hash`, `hmac`, `aes_ecb_*`, `aes_ctr_*`,
 //! `aes_cfb_*`, `des_cbc_*`, `des_ecb_*`, `rc4` and `xor` take a string or BLOB. `bake` pipes a
 //! value through a recipe of helper names, `unbake` runs a recipe backwards, and `smart_decode`
-//! peels encoding layers and returns the recipe it used.
+//! peels encoding layers and returns the recipe it used. `timing_verdict`, `sqli_verdict`,
+//! `race_answer` and `race_verdict` judge the answers to a series of probes by the proved rules
+//! of `kage-verdict`.
 //!
 //! Every run is bounded: 100 000 operations, 32 call levels, 1 MiB per string or BLOB, 1 000 map
 //! entries, 256 variables, and the caller's deadline.
@@ -74,6 +76,7 @@ mod rpc;
 mod stdlib;
 #[cfg(test)]
 mod tests;
+mod verdict;
 
 pub use error::{CompileError, RunError};
 pub use filter::{Filter, FilterInput};
@@ -90,8 +93,8 @@ pub use rpc::{
 /// `sha512*`, `hmac_sha1*`, `hmac_sha512*`, `aes_gcm_*`, `aes_cbc_*`, `chacha20_poly1305_*`,
 /// `hkdf`, `rsa_encrypt`, `rsa_verify`, `ecdsa_sign`, `ed25519_sign`, `protobuf_*_raw`,
 /// `random_bytes`, `base32_*`, `unix_time`, `totp`, `jwt_decode`, `jwt_sign`, the codec,
-/// compression, `hash`, `hmac` and cipher helpers, `bake`, `unbake`, `smart_decode`) on another
-/// engine.
+/// compression, `hash`, `hmac` and cipher helpers, `bake`, `unbake`, `smart_decode`,
+/// `timing_verdict`, `sqli_verdict`, `race_answer`, `race_verdict`) on another engine.
 pub fn register_stdlib(engine: &mut rhai::Engine) {
     stdlib::register(engine)
 }

@@ -709,7 +709,7 @@ impl Traffic {
     ) -> Result<(url::Url, Vec<(String, String)>, Vec<u8>), String> {
         let t = Arc::clone(self);
         let id = step.exchange_id.clone();
-        let view = tokio::task::spawn_blocking(move || t.scan_view(&id, MACRO_MAX_BODY))
+        let view = tokio::task::spawn_blocking(move || t.base_view(&id, MACRO_MAX_BODY))
             .await
             .map_err(|e| format!("macro exchange read: {e}"))?
             .map_err(|e| e.to_string())?
@@ -1800,6 +1800,7 @@ impl Traffic {
         // A corrupt body is kept encoded, so its Content-Encoding stays with it.
         let decoded_ce = outcome.decoded;
         let exchange = crate::RawExchange {
+            release: None,
             method: wire.method.clone(),
             url: target.to_string(),
             status: i32::from(status),

@@ -34,23 +34,13 @@ fn check(ex) {
             }
         }
         if hit { continue; }
-        if base.ms <= 3000 {
-            for q in kg_time([";sleep 5;", "|sleep 5", "$(sleep 5)", "`sleep 5`", "&& sleep 5 &&", "& ping -n 6 127.0.0.1 &"]) {
-                let r = scan.probe(ex.id, p.id, p.value + q);
-                if r.ms >= base.ms + 4500 {
-                    let again = scan.probe(ex.id, p.id, p.value + q);
-                    if again.ms >= base.ms + 4500 {
-                        found.push(kg_issue("cmdi-time", "OS command injection", "critical", "firm", p, again,
-                            "payload " + q + " delayed the response by " + (again.ms - base.ms) + " ms (twice)",
-                            "A shell command in the value ran on the server.",
-                            "78", remediation()));
-                        hit = true;
-                        break;
-                    }
-                }
-            }
+        let late = kg_delay_confirm(ex, p, [";sleep {s};", "|sleep {s}", "$(sleep {s})", "`sleep {s}`", "&& sleep {s} &&", "& ping -n {n} 127.0.0.1 &"], base);
+        if late != () {
+            found.push(kg_issue("cmdi-time", "OS command injection", "critical", "firm", p, late.r, late.evidence,
+                "A shell command in the value ran on the server: the response waited as long as the command asked for.",
+                "78", remediation()));
+            continue;
         }
-        if hit { continue; }
         // Blind: a DNS lookup of a fresh OAST domain.
         kg_blind(ex.id, p.id, p.value + ";nslookup {{oast:cmdi-oob}};", #{});
         kg_blind(ex.id, p.id, p.value + "$(nslookup {{oast:cmdi-oob}})", #{});

@@ -8,12 +8,13 @@ use std::path::Path;
 
 use base64::Engine as _;
 use kage_rewrite::{OUTCOME_APPLIED, PHASE_REQUEST, PHASE_RESPONSE, SOURCE_KIND_HOOK};
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ToSql, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{Error, Result};
 use crate::listener::raw_tcp::{blob_file, blob_stored, write_blob_atomic};
-use crate::store::evidence::safe_legacy_dir;
+use crate::store::evidence::{Release, safe_legacy_dir};
 use crate::store::sqlite_pool::{
     DbError, TextBytes, TxGuard, row_bytes, row_opt_string, row_string,
 };
@@ -90,6 +91,69 @@ pub struct ArchiveExchange {
     pub tag: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub parent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
+    /// The messages of a WebSocket or an event stream; `None` on any other exchange and in
+    /// archives written before messages were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<ArchiveStream>,
+}
+
+/// The messages of a stream exchange.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchiveStream {
+    /// Its end was not recorded.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub open: bool,
+    #[serde(default)]
+    pub messages: Vec<ArchiveMessage>,
+}
+
+/// A row of `stream_messages`, and that of `stream_message_edits` on it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchiveMessage {
+    pub seq: i64,
+    pub ts: i64,
+    pub direction: String,
+    pub kind: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub event: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub event_id: String,
+    #[serde(default)]
+    pub retry: i32,
+    pub payload: ArchivePayload,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<ArchiveMessageEdit>,
+}
+
+/// What happened to a message on its way.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchiveMessageEdit {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dropped: bool,
+    /// As stored, JSON.
+    pub edited_by: String,
+    /// The other version, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<ArchivePayload>,
+}
+
+/// A payload as stored: whole, or its preview and the blob that holds it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchivePayload {
+    pub size: i64,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "ser_b64",
+        deserialize_with = "de_b64"
+    )]
+    pub inline: Vec<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob: String,
 }
 
 /// The request as the client sent it (`side` `req`) or the response as the client got it
@@ -121,11 +185,15 @@ pub struct ArchiveVersion {
 }
 
 impl ArchiveExchange {
-    /// The blobs its versions refer to.
+    /// The blobs its versions and messages refer to.
     fn blobs(&self) -> impl Iterator<Item = &String> {
         [&self.req_blob, &self.resp_blob]
             .into_iter()
             .chain(self.versions.iter().map(|v| &v.blob))
+            .chain(self.stream.iter().flat_map(|s| &s.messages).flat_map(|m| {
+                let other = m.edit.as_ref().and_then(|e| e.other.as_ref());
+                std::iter::once(&m.payload).chain(other).map(|p| &p.blob)
+            }))
             .filter(|h| !h.is_empty())
     }
 }
@@ -244,13 +312,21 @@ impl Traffic {
         let mut exchanges = Vec::new();
         let mut stmt = c
             .prepare(&format!(
-                "SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,origin,tag,parent_id,path\nFROM exchanges WHERE {cond} ORDER BY ts,id"
+                "SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,origin,tag,parent_id,path,run_id,gate,gate_copies\nFROM exchanges WHERE {cond} ORDER BY ts,id"
             ))
             .map_err(DbError::from)?;
         let mut bodies = c
             .prepare(
                 "SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob\nFROM exchange_bodies WHERE id=?",
             )
+            .map_err(DbError::from)?;
+        let mut messages = c
+            .prepare(
+                "SELECT m.seq,m.ts,m.direction,m.kind,m.event,m.event_id,m.retry,m.size,m.payload,m.payload_blob,m.truncated,e.dropped,e.edited_by,e.size,e.payload,e.payload_blob\nFROM stream_messages m LEFT JOIN stream_message_edits e ON e.exchange_id=m.exchange_id AND e.seq=m.seq WHERE m.exchange_id=? ORDER BY m.seq",
+            )
+            .map_err(DbError::from)?;
+        let mut open = c
+            .prepare("SELECT 1 FROM open_streams WHERE exchange_id=?")
             .map_err(DbError::from)?;
         let mut rows = stmt.query(args).map_err(DbError::from)?;
         while let Some(r) = rows.next().map_err(DbError::from)? {
@@ -278,6 +354,16 @@ impl Traffic {
                         split_legacy_http_for_archive(&resp);
                 }
                 Err(err) => return Err(err.into()),
+            }
+            let stream = ArchiveStream {
+                open: open.exists(params![item.id]).map_err(DbError::from)?,
+                messages: messages
+                    .query_map(params![item.id], archived_message)
+                    .and_then(Iterator::collect)
+                    .map_err(DbError::from)?,
+            };
+            if stream.open || !stream.messages.is_empty() {
+                item.stream = Some(stream);
             }
             let edits = Self::edits_on(c, &item.id)?;
             if !edits.edited.is_empty() || !edits.dropped.is_empty() {
@@ -359,8 +445,9 @@ impl Traffic {
             } else {
                 kage_query::url::template_path(kage_query::url::path_query(&item.url).0)
             };
+            let (run_id, gate, copies) = Release::columns(item.release.as_ref());
             let n = tx.exec(
-                "INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,edited)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)",
+                "INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,edited,run_id,gate,gate_copies)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?,?)",
                 params![
                     item.id,
                     item.ts,
@@ -380,7 +467,10 @@ impl Traffic {
                     item.tag,
                     item.parent_id,
                     // An edited one without its versions is for the conversion.
-                    (!item.rewritten).then_some(0i64)
+                    (!item.rewritten).then_some(0i64),
+                    run_id,
+                    gate,
+                    copies
                 ],
             )?;
             if n == 0 {
@@ -423,6 +513,9 @@ impl Traffic {
                     "INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)",
                     params![hash, item.id],
                 )?;
+            }
+            if let Some(stream) = &item.stream {
+                insert_archived_stream(&mut tx, &item.id, stream)?;
             }
             if let Some(edits) = &item.edits {
                 insert_archived_edits(&mut tx, item, edits)?;
@@ -475,9 +568,93 @@ fn archived_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(ArchiveExchange, Str
         origin: row_string(r, 10)?,
         tag: row_string(r, 11)?,
         parent_id: row_string(r, 12)?,
+        release: Release::of_row(r, 14)?,
         ..ArchiveExchange::default()
     };
     Ok((item, row_string(r, 13)?))
+}
+
+/// A message to archive, with what happened to it.
+fn archived_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveMessage> {
+    let payload = |at: usize| -> rusqlite::Result<ArchivePayload> {
+        Ok(ArchivePayload {
+            size: r.get(at)?,
+            inline: row_bytes(r, at + 1)?,
+            blob: row_opt_string(r, at + 2)?.unwrap_or_default(),
+        })
+    };
+    let edit = match r.get::<_, Option<bool>>(11)? {
+        Some(dropped) => Some(ArchiveMessageEdit {
+            dropped,
+            edited_by: row_string(r, 12)?,
+            // No payload at all: there is no other version.
+            other: (r.get_ref(14)? != ValueRef::Null)
+                .then(|| payload(13))
+                .transpose()?,
+        }),
+        None => None,
+    };
+    Ok(ArchiveMessage {
+        seq: r.get(0)?,
+        ts: r.get(1)?,
+        direction: row_string(r, 2)?,
+        kind: r.get(3)?,
+        event: row_string(r, 4)?,
+        event_id: row_string(r, 5)?,
+        retry: r.get(6)?,
+        payload: payload(7)?,
+        truncated: r.get(10)?,
+        edit,
+    })
+}
+
+/// Restores the messages of exchange `id`.
+fn insert_archived_stream(
+    tx: &mut TxGuard,
+    id: &str,
+    stream: &ArchiveStream,
+) -> Result<(), DbError> {
+    if stream.open {
+        tx.exec(
+            "INSERT OR IGNORE INTO open_streams(exchange_id) VALUES(?)",
+            params![id],
+        )?;
+    }
+    for m in &stream.messages {
+        tx.exec(
+            "INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated)\nVALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                id,
+                m.seq,
+                m.ts,
+                m.direction,
+                m.kind,
+                m.event,
+                m.event_id,
+                m.retry,
+                m.payload.size,
+                m.payload.inline,
+                opt_nonempty(&m.payload.blob),
+                m.truncated
+            ],
+        )?;
+        if let Some(e) = &m.edit {
+            let other = e.other.as_ref();
+            tx.exec(
+                "INSERT INTO stream_message_edits(exchange_id,seq,dropped,edited_by,size,payload,payload_blob) VALUES(?,?,?,?,?,?,?)",
+                params![
+                    id,
+                    m.seq,
+                    e.dropped,
+                    e.edited_by,
+                    other.map_or(0, |o| o.size),
+                    other.map(|o| o.inline.as_slice()),
+                    other.and_then(|o| opt_nonempty(&o.blob))
+                ],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Restores the other versions of `item` and who made them.
@@ -698,6 +875,104 @@ mod tests {
         tr1.close().expect("close src");
         tr2.close().expect("close dst");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_stream_keeps_its_messages_and_older_archives_import_without() {
+        use crate::Version;
+        use crate::capture::stream::StreamStartMeta;
+        use crate::store::{RequestView, ResponseView};
+        let base = std::env::temp_dir().join(format!("kage-arch-stream-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let open = |name: &str| Traffic::open(base.join(name), TrafficOptions::new("")).unwrap();
+        let request = |url: &str| {
+            let headers = http::HeaderMap::new();
+            RequestView::on_the_wire("GET", url.parse().unwrap(), "HTTP/1.1", None, &headers)
+        };
+        let src = open("src");
+        let now = std::time::SystemTime::now();
+        // Over the inline limit: in a blob.
+        let long = "é".repeat(9000);
+        let ws = src
+            .record_ws_replay(
+                &request("ws://arch.test/ws"),
+                &ResponseView::default(),
+                "",
+                crate::origin::PROXY,
+                "",
+                vec![
+                    (true, 1, b"hello".to_vec(), now),
+                    (false, 1, long.clone().into_bytes(), now),
+                    (false, 2, vec![0, 0xa5, b'x'], now),
+                    (true, 1, b"gone".to_vec(), now),
+                ],
+            )
+            .unwrap();
+        src.db()
+            .exec(
+                "INSERT INTO stream_message_edits(exchange_id,seq,dropped,edited_by,size,payload) VALUES(?1,1,0,'[{\"kind\":\"intercept\"}]',3,?2),(?1,4,1,'[]',0,NULL)",
+                params![ws, b"was".as_slice()],
+            )
+            .unwrap();
+        let mut head = http::HeaderMap::new();
+        let sse = http::HeaderValue::from_static("text/event-stream");
+        head.insert("content-type", sse);
+        let live = src
+            .record_stream_start(
+                &request("https://arch.test/feed"),
+                &ResponseView::of(200, &head),
+                "sse",
+                &StreamStartMeta::default(),
+            )
+            .unwrap();
+        let pack = base.join("pack");
+        assert_eq!(
+            src.export_hosts(&["arch.test".to_owned()], &pack).unwrap(),
+            2
+        );
+
+        let read = |tr: &Traffic, id: &str| tr.stream_transcript(id, 1 << 20).unwrap().unwrap();
+        let dst = open("dst");
+        assert_eq!(dst.import_archive(&pack).unwrap(), 2);
+        let restored = read(&dst, &ws);
+        assert_eq!(restored, read(&src, &ws));
+        assert!(!restored.truncated && restored.server.contains(&long));
+        assert!(read(&dst, &live).truncated, "still open");
+        for seq in 1..=4 {
+            for version in [Version::Wire, Version::Original] {
+                let of = |tr: &Traffic| tr.stream_message_at(&ws, seq, version).unwrap();
+                assert!(of(&src).is_some());
+                assert_eq!(of(&dst), of(&src));
+            }
+        }
+
+        // As written before messages were archived.
+        let file = pack.join("traffic.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for e in json["exchanges"].as_array_mut().unwrap() {
+            e.as_object_mut()
+                .unwrap()
+                .remove("stream")
+                .expect("a stream");
+        }
+        fs::write(&file, json.to_string()).unwrap();
+        let old = open("old");
+        assert_eq!(old.import_archive(&pack).unwrap(), 2);
+        let t = read(&old, &ws);
+        assert!(t.truncated);
+        assert_eq!(
+            t.server,
+            "[its messages (18003 bytes) are not in the store]\n"
+        );
+        assert_eq!(
+            t.client.as_deref(),
+            Some("[its messages (9 bytes) are not in the store]\n")
+        );
+        for tr in [src, dst, old] {
+            tr.close().unwrap();
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -367,7 +367,7 @@ impl Traffic {
 
     /// An older version deletes exchanges without their other versions.
     fn purge_orphans(&self) -> Result<(), DbError> {
-        for table in ["exchange_versions", "stream_message_edits"] {
+        for table in ["exchange_versions", "stream_message_edits", "open_streams"] {
             // Reads the primary keys only.
             let gone: Vec<String> = self.db.with_conn(|c| {
                 let mut stmt = c.prepare(&format!(

@@ -754,7 +754,7 @@ impl Traffic {
             args,
         )
         .map_err(|source| CleanupError::DeleteRewriteTrace { source })?;
-        for table in ["exchange_versions", "stream_message_edits"] {
+        for table in ["exchange_versions", "stream_message_edits", "open_streams"] {
             tx.exec(
                 &format!(
                     "DELETE FROM {table} WHERE exchange_id IN (SELECT id FROM exchanges WHERE {where_clause})"

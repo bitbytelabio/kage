@@ -87,6 +87,32 @@ pub struct ExchangeEvent {
     pub note: String,
 }
 
+impl From<ExchangeMeta> for ExchangeEvent {
+    fn from(m: ExchangeMeta) -> Self {
+        Self {
+            id: m.id,
+            ts: m.ts,
+            tag: m.tag,
+            origin: m.origin,
+            parent_id: m.parent_id,
+            proto: m.proto,
+            ip: m.ip,
+            host: m.host,
+            method: m.method,
+            url: m.url,
+            url_template: m.url_template,
+            status: m.status,
+            content_type: m.content_type,
+            resp_len: m.resp_len,
+            rewritten: m.rewritten,
+            edited: m.edited,
+            dropped: m.dropped,
+            hl: String::new(),
+            note: String::new(),
+        }
+    }
+}
+
 /// Distinct recorded host plus its exchange count.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostCount {
@@ -479,7 +505,7 @@ fn push_field(head: &mut String, name: &str, value: &[u8]) {
 }
 
 /// Reads a row of [`META_COLS`](super::versions::META_COLS).
-pub(super) fn scan_exchange_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExchangeMeta> {
+pub(crate) fn scan_exchange_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExchangeMeta> {
     let marks = Marks::from_bits(r.get(15)?);
     Ok(ExchangeMeta {
         id: row_string(r, 0)?,

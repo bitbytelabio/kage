@@ -10,9 +10,10 @@ pub(crate) mod query;
 mod schema;
 pub(crate) mod sqlite_pool;
 pub(crate) mod text_index;
+mod transcript;
 mod upgrade;
 pub(crate) mod versions;
-mod views;
+pub(crate) mod views;
 mod write;
 mod writer;
 
@@ -35,6 +36,7 @@ pub(crate) use schema::{
     RECLAIM_MERGE_PAGES, RECLAIM_MERGE_STEPS,
 };
 pub use text_index::{Narrowing, SearchView};
+pub use transcript::{StreamTranscript, TranscriptMessage, read_transcript};
 pub(crate) use versions::{Changes, OtherVersion};
 pub use versions::{EditedBy, Edits, Version};
 pub use views::{
@@ -139,6 +141,7 @@ pub struct Traffic {
     pub(crate) pacer: Arc<dyn Pacer>,
     pub(crate) intercept: Arc<Intercept>,
     pub(crate) events: tokio::sync::broadcast::Sender<ExchangeEvent>,
+    pub(crate) stream_ends: tokio::sync::broadcast::Sender<ExchangeEvent>,
     pub(crate) writer: WriteQueue,
     pub(crate) sessions: Arc<kage_session::Registry>,
     /// The scope view (`set_scope`); `None` hides nothing.
@@ -294,6 +297,7 @@ impl Traffic {
             Err(_) => 0,
         };
         let (events, _) = tokio::sync::broadcast::channel(EVENT_CAPACITY);
+        let (stream_ends, _) = tokio::sync::broadcast::channel(EVENT_CAPACITY);
         let (writer, write_rx) = WriteQueue::new();
         let traffic = Arc::new(Self {
             dir,
@@ -333,6 +337,7 @@ impl Traffic {
             pacer: Arc::clone(&pacer),
             intercept: Arc::clone(&intercept),
             events,
+            stream_ends,
             writer,
             sessions: Arc::new(kage_session::Registry::new()),
             scope: ArcSwapOption::empty(),
@@ -429,6 +434,13 @@ impl Traffic {
     /// receiver lags (`RecvError::Lagged`) instead of blocking recording.
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ExchangeEvent> {
         self.events.subscribe()
+    }
+
+    /// Subscribes to ended streams: one [`ExchangeEvent`] per WebSocket or event stream, once
+    /// all its messages are stored. Its record event ([`Self::subscribe`]) was sent before the
+    /// first message. A slow receiver lags.
+    pub fn subscribe_stream_ends(&self) -> tokio::sync::broadcast::Receiver<ExchangeEvent> {
+        self.stream_ends.subscribe()
     }
 
     pub(crate) fn emit(&self, ev: ExchangeEvent) {

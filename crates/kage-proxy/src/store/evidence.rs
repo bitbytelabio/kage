@@ -9,11 +9,17 @@ use std::path::{Component, Path};
 use http::Uri;
 use percent_encoding::percent_decode_str;
 use rusqlite::{Params, params};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{BoxError, Error, Result};
 use crate::store::sqlite_pool::{DbError, row_bytes, row_opt_string, row_string};
-use crate::store::{Edits, Traffic, sha256_hex};
+use crate::store::transcript::IS_STREAM;
+use crate::store::{Edits, StreamTranscript, Traffic, sha256_hex};
+
+/// Bytes of each direction of a stream kept as evidence: what the readers of a snapshot take
+/// whole.
+const MAX_EVIDENCE_TRANSCRIPT: usize = 1 << 20;
 
 /// Complete captured exchange handed to the callback inside [`Traffic::read_evidence`]: the
 /// request the server got and the response it gave.
@@ -32,12 +38,46 @@ pub struct EvidenceExchange<'a> {
     pub resp_hash: String,
     pub request: Box<dyn Read + 'a>,
     pub response: Box<dyn Read + 'a>,
+    /// The messages of a WebSocket or an event stream. `request` and `response` are those of its
+    /// handshake, without them, and `resp_len` counts the bytes of the messages.
+    pub stream: Option<StreamTranscript>,
     /// What the client sent or got otherwise, and who changed it.
     pub edits: Edits,
 }
 
+/// The place of an exchange in a gated release of an Intruder run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub run_id: String,
+    pub gate: String,
+    /// How many requests the gate released together; 0: this one was sent alone, once all of
+    /// them were answered.
+    pub copies: u32,
+}
+
+impl Release {
+    /// `run_id`, `gate` and `gate_copies` as stored.
+    pub(crate) fn columns(release: Option<&Self>) -> (&str, &str, u32) {
+        release.map_or(("", "", 0), |r| (&r.run_id, &r.gate, r.copies))
+    }
+
+    /// Reads `run_id`, `gate` and `gate_copies` from column `at` on; `None` without a run.
+    pub(crate) fn of_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<Self>> {
+        let run_id = row_string(r, at)?;
+        if run_id.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            run_id,
+            gate: row_string(r, at + 1)?,
+            copies: r.get(at + 2)?,
+        }))
+    }
+}
+
 /// One exchange as the passive scanner reads it: heads as stored, bodies whole (up to the
-/// caller's cap) with the response content-decoded.
+/// caller's cap) with the response content-decoded. The bodies of a stream are its transcript
+/// ([`StreamTranscript`]): to send its request again, read [`Traffic::base_view`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanView {
     pub url: String,
@@ -52,6 +92,11 @@ pub struct ScanView {
     pub req_body: Vec<u8>,
     pub resp_head: String,
     pub resp_body: Vec<u8>,
+    /// A body is not whole: cut at the caller's cap, its blob gone, or the transcript of a stream
+    /// that is still open or lost messages.
+    pub truncated: bool,
+    /// Its place in a gated Intruder release.
+    pub release: Option<Release>,
 }
 
 /// Result of [`Traffic::latest_probe_response`] and [`Traffic::probe_responses_since`].
@@ -68,9 +113,33 @@ impl Traffic {
     /// Reads exchange `id` for scanning, without the writer lock: a body whose blob was removed
     /// meanwhile reads as empty. Bodies are cut at `max_body`; `None` when `id` is unknown.
     pub fn scan_view(&self, id: &str, max_body: usize) -> Result<Option<ScanView>> {
+        let Some((mut view, stream)) = self.stored_view(id, max_body)? else {
+            return Ok(None);
+        };
+        if stream {
+            // `None`: deleted meanwhile.
+            let Some(t) = self.stream_transcript(id, max_body)? else {
+                return Ok(None);
+            };
+            if let Some(client) = t.client {
+                view.req_body = client.into_bytes();
+            }
+            view.resp_body = t.server.into_bytes();
+            view.truncated |= t.truncated;
+        }
+        Ok(Some(view))
+    }
+
+    /// [`Self::scan_view`] with the bodies as stored, and whether `id` is a stream: the messages
+    /// of one are missing in its view, which `truncated` does not tell.
+    pub(crate) fn stored_view(
+        &self,
+        id: &str,
+        max_body: usize,
+    ) -> Result<Option<(ScanView, bool)>> {
         self.flush();
         let row = self.db.query_row(
-            "SELECT e.url,e.method,e.status,e.content_type,e.url_template,b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.wait_us,e.receive_us\nFROM exchanges e JOIN exchange_bodies b ON b.id=e.id WHERE e.id=?",
+            &format!("SELECT e.url,e.method,e.status,e.content_type,e.url_template,b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.wait_us,e.receive_us,{IS_STREAM},e.run_id,e.gate,e.gate_copies\nFROM exchanges e JOIN exchange_bodies b ON b.id=e.id WHERE e.id=?"),
             params![id],
             |r| {
                 let wait_us = r.get::<_, i64>(11)?;
@@ -91,28 +160,37 @@ impl Traffic {
                         req_body: row_bytes(r, 6)?,
                         resp_head: row_string(r, 8)?,
                         resp_body: row_bytes(r, 9)?,
+                        truncated: false,
+                        release: Release::of_row(r, 14)?,
                     },
                     row_opt_string(r, 7)?,
                     row_opt_string(r, 10)?,
+                    r.get::<_, bool>(13)?,
                 ))
             },
         );
-        let (mut view, req_blob, resp_blob) = match row {
+        let (mut view, req_blob, resp_blob, stream) = match row {
             Ok(v) => v,
             Err(DbError::NoRows) => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let read_blob = |hash: Option<String>, inline: &mut Vec<u8>| {
+        let mut truncated = false;
+        let mut read_blob = |hash: Option<String>, inline: &mut Vec<u8>| {
             if let Some(h) = hash.filter(|h| !h.is_empty()) {
                 *inline = match self.open_blob(&h) {
-                    Ok((r, _)) => {
+                    Ok((r, size)) => {
                         let mut out = Vec::new();
                         let _ = r.take(max_body as u64).read_to_end(&mut out);
+                        truncated |= i64::try_from(out.len()).unwrap_or(i64::MAX) < size;
                         out
                     }
-                    Err(_) => Vec::new(),
+                    Err(_) => {
+                        truncated = true;
+                        Vec::new()
+                    }
                 };
             }
+            truncated |= inline.len() > max_body;
             inline.truncate(max_body);
         };
         read_blob(req_blob, &mut view.req_body);
@@ -126,11 +204,16 @@ impl Traffic {
         }
         if h.has("Content-Encoding")
             && !crate::store::agent::range_slice(&view.resp_head)
-            && let Some(decoded) = crate::encoding::decode_body(&h, &view.resp_body, max_body)
+            && let Some(mut decoded) =
+                // One byte past the cap tells a cut body from one that fits.
+                crate::encoding::decode_body(&h, &view.resp_body, max_body.saturating_add(1))
         {
+            truncated |= decoded.len() > max_body;
+            decoded.truncate(max_body);
             view.resp_body = decoded;
         }
-        Ok(Some(view))
+        view.truncated = truncated;
+        Ok(Some((view, stream)))
     }
 
     /// The wait times of the exchanges `ids`, in whole milliseconds; exchanges without a
@@ -217,6 +300,7 @@ impl Traffic {
         )?;
 
         let edits = self.committed_edits(id)?;
+        let stream = self.stream_transcript(id, MAX_EVIDENCE_TRANSCRIPT)?;
         let body_res = self.db.query_row(
             "SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?",
             params![id],
@@ -254,6 +338,7 @@ impl Traffic {
                     resp_hash: String::new(),
                     request: Box::new(req_reader),
                     response: Box::new(resp_reader),
+                    stream,
                     edits,
                 })
                 .map_err(Error::EvidenceConsumer)
@@ -289,6 +374,7 @@ impl Traffic {
                     resp_hash,
                     request: req_reader,
                     response: resp_reader,
+                    stream,
                     edits,
                 })
                 .map_err(Error::EvidenceConsumer)

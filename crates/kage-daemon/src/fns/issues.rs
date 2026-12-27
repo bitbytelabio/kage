@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
-use kage_proxy::{IssueQuery, IssueRow, NewIssue, severity_rank};
+use kage_proxy::{ExchangeEvent, IssueQuery, IssueRow, NewIssue, severity_rank};
 use kage_scan::policy::{AlertFilter, PolicyConfig, ScanPolicy};
 use kage_scan::{ScanInput, Scanner};
 use kage_script::{Args, CallError, Effect, FnDesc, Registry};
@@ -560,6 +560,21 @@ fn confidence_arg(a: &Args<'_>) -> Result<Option<String>, CallError> {
     Ok(Some(c))
 }
 
+/// Whether the pump scans exchange `ev`: tools that send variants of a request by the hundred
+/// judge the answers themselves, and a dropped request has none.
+pub(crate) fn scanned_live(ev: &ExchangeEvent) -> bool {
+    use kage_proxy::origin;
+    !ev.dropped.has(kage_query::Sides::REQ)
+        && ![
+            origin::INTRUDER,
+            origin::AUTHZ,
+            origin::SEQUENCER,
+            origin::DNS,
+            origin::SCANNER,
+        ]
+        .contains(&ev.origin.as_str())
+}
+
 /// The pump's passive-scan step: scans `ids` on the blocking pool and announces new issues.
 pub(crate) async fn passive_step(d: &Arc<Daemon>, ids: Vec<String>) {
     if ids.is_empty() {
@@ -594,6 +609,44 @@ mod tests {
             url: url.to_owned(),
             action: action.to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_key_in_a_stream_counts_only_when_the_server_sent_it_and_once() {
+        let td = super::super::http::test_support::TestDaemon::new("stream-secret");
+        let stream = |key: &str, direction: &str| {
+            let id = td
+                .cx
+                .d
+                .traffic
+                .record_raw(kage_proxy::RawExchange {
+                    method: "GET".into(),
+                    url: "wss://target.test/socket".into(),
+                    status: 101,
+                    ..kage_proxy::RawExchange::default()
+                })
+                .expect("record ws");
+            rusqlite::Connection::open(td.data.join("_index/index.sqlite"))
+                .expect("open traffic index")
+                .execute(
+                    "INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,size,payload) VALUES(?1,1,1,?2,1,?3,?4)",
+                    rusqlite::params![id, direction, key.len() as i64, key.as_bytes()],
+                )
+                .expect("insert ws msg");
+            id
+        };
+        let keys_of = |id: &String| {
+            let new = td.cx.d.passive.scan(&td.cx.d, std::slice::from_ref(id));
+            let rows = new
+                .iter()
+                .map(|n| td.cx.d.traffic.issue(*n).expect("issue").expect("stored"));
+            rows.filter(|i| i.rule == "secret.aws_key").count()
+        };
+        let sent = stream("AKIACCCCCCCCCCCCCCCC", "c2s");
+        let got = stream("AKIASSSSSSSSSSSSSSSS", "s2c");
+        assert_eq!(keys_of(&sent), 0, "the client's own key is no disclosure");
+        assert_eq!(keys_of(&got), 1);
+        assert_eq!(keys_of(&got), 0, "a second scan files nothing new");
     }
 
     #[test]

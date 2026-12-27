@@ -3760,4 +3760,407 @@ fn scan(ex) {
         assert_eq!(calls[1].2, "/find?a=1&a%5B%24eq%5D=tokb");
         assert_eq!(calls[2].2, "/find?a=1&a%5B%24eq%5D=2");
     }
+
+    /// What a pretend server answers to the value of its parameter: status, body, milliseconds.
+    type Answer = (i64, String, i64);
+    type Serve = dyn Fn(&str, usize) -> Answer + Send + Sync;
+
+    /// Runs the check `name` on a parameter `value`; `server` gets the written value and the
+    /// number of the request. Returns `rule confidence title` of each issue, and the values sent.
+    fn run_against(
+        name: &str,
+        value: &'static str,
+        server: impl Fn(&str, usize) -> Answer + Send + Sync + 'static,
+    ) -> (Vec<String>, Vec<String>) {
+        type Log = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+        #[derive(Clone)]
+        struct Server {
+            answer: std::sync::Arc<Serve>,
+            log: Log,
+        }
+        impl Server {
+            fn probe(&self, written: &str) -> rhai::Map {
+                let mut log = self.log.lock().unwrap();
+                let n = log.len();
+                let (status, body, ms) = (self.answer)(written, n);
+                log.push((written.to_owned(), body.clone()));
+                let mut r = rhai::Map::new();
+                r.insert("x".into(), n.to_string().into());
+                r.insert("status".into(), status.into());
+                r.insert("ms".into(), ms.into());
+                r.insert("headers".into(), rhai::Array::new().into());
+                r.insert("body".into(), body.into());
+                r
+            }
+        }
+
+        let (mut engine, ast) = check_ast(name);
+        kage_hook::register_stdlib(&mut engine);
+        let log = Log::default();
+        let scan = Server {
+            answer: std::sync::Arc::new(server),
+            log: std::sync::Arc::clone(&log),
+        };
+        engine.register_fn("points", move |_: &mut Server, _id: String| {
+            let mut p = rhai::Map::new();
+            for (k, v) in [
+                ("id", "header:v"),
+                ("kind", "header"),
+                ("name", "v"),
+                ("value", value),
+            ] {
+                p.insert(k.into(), v.into());
+            }
+            let mut m = rhai::Map::new();
+            m.insert("items".into(), vec![rhai::Dynamic::from_map(p)].into());
+            m
+        });
+        engine.register_fn("probe", move |s: &mut Server, _id: String| s.probe(value));
+        // Fails like the runners when the answer takes longer than the timeout.
+        fn timed(
+            s: &Server,
+            written: &str,
+            timeout: i64,
+        ) -> Result<rhai::Map, Box<rhai::EvalAltResult>> {
+            let r = s.probe(written);
+            if r["ms"].as_int().unwrap() >= timeout * 1000 {
+                return Err("probe timed out".into());
+            }
+            Ok(r)
+        }
+        engine.register_fn(
+            "probe",
+            |s: &mut Server, _id: String, _point: String, written: String| timed(s, &written, 30),
+        );
+        engine.register_fn(
+            "probe",
+            |s: &mut Server, _id: String, _point: String, written: String, opts: rhai::Map| {
+                let timeout = opts.get("timeout").map_or(30, |t| t.as_int().unwrap());
+                timed(s, &written, timeout)
+            },
+        );
+        let bodies = std::sync::Arc::clone(&log);
+        engine.register_fn("diff", move |a: String, b: String| {
+            let log = bodies.lock().unwrap();
+            let body = |x: &str| &log[x.parse::<usize>().unwrap()].1;
+            let mut m = rhai::Map::new();
+            let similarity = if body(&a) == body(&b) { 1.0_f64 } else { 0.0 };
+            m.insert("similarity".into(), similarity.into());
+            m
+        });
+        #[allow(deprecated)] // volatile upstream, not deprecated: how the namespaces resolve
+        engine.on_var(move |var, _, _| {
+            Ok((var == "scan").then(|| rhai::Dynamic::from(scan.clone())))
+        });
+
+        let mut ex = rhai::Map::new();
+        ex.insert("id".into(), "1-a".into());
+        let issues = engine
+            .call_fn::<rhai::Array>(&mut rhai::Scope::new(), &ast, "check", (ex,))
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .into_iter()
+            .map(|i| {
+                let i = i.cast::<rhai::Map>();
+                format!(
+                    "{} {} {}",
+                    field(&i, "rule"),
+                    field(&i, "confidence"),
+                    field(&i, "title")
+                )
+            })
+            .collect();
+        let sent = log.lock().unwrap().iter().map(|(w, _)| w.clone()).collect();
+        (issues, sent)
+    }
+
+    /// Whether the apostrophes of `v` leave an SQL string open.
+    fn open_quote(v: &str) -> bool {
+        v.matches('\'').count() % 2 == 1
+    }
+
+    const SQL_ERROR: &str = "You have an error in your SQL syntax";
+
+    const FIRM_ERROR: &str = "sqli-error firm SQL injection (error-based) in header v";
+    const TENTATIVE_ERROR: &str = "sqli-error tentative SQL injection (error-based) in header v";
+    const TENTATIVE_BOOLEAN: &str =
+        "sqli-boolean tentative SQL injection (boolean-based) in header v";
+
+    #[test]
+    fn a_quote_error_cured_by_its_escape_is_firm_only_with_a_database_error() {
+        // The second one is any parser that pairs quotes, such as Python's shlex.
+        for (status, body, want) in [
+            (200, SQL_ERROR, FIRM_ERROR),
+            (500, "Internal error", TENTATIVE_ERROR),
+        ] {
+            let (issues, _) = run_against("sqli", "shoes", move |v, _| {
+                if open_quote(v) {
+                    (status, body.to_owned(), 5)
+                } else {
+                    (200, format!("results for {v}"), 5)
+                }
+            });
+            assert_eq!(issues, [want], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_delay_proves_what_a_bare_error_only_suggests() {
+        let (issues, _) = run_against("sqli", "shoes", |v, _| {
+            if open_quote(v) && !v.contains("-- -") {
+                (500, "Internal error".to_owned(), 5)
+            } else {
+                (200, "results".to_owned(), 40 + asked_seconds(v) * 1000)
+            }
+        });
+        assert_eq!(
+            issues,
+            ["sqli-time firm SQL injection (time-based) in header v"]
+        );
+    }
+
+    #[test]
+    fn a_fault_on_every_nth_request_is_never_firm() {
+        for body in ["Internal error", SQL_ERROR] {
+            for backends in 2..6 {
+                for broken in 1..backends {
+                    let (issues, _) = run_against("sqli", "5", move |_, n| {
+                        if n % backends == broken {
+                            (500, body.to_owned(), 5)
+                        } else {
+                            (200, "results".to_owned(), 5)
+                        }
+                    });
+                    let named = body == SQL_ERROR;
+                    assert!(
+                        issues.iter().all(|i| named && i == TENTATIVE_ERROR),
+                        "{broken} of {backends}: {issues:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_by_the_application_is_not_a_filter() {
+        // The value is a key: no row, no access.
+        let key = |v: &str, _: usize| {
+            if v == "KEY" || v.ends_with("' AND '1'='1") {
+                (200, "welcome".to_owned(), 5)
+            } else {
+                (403, r#"{"error":"invalid key"}"#.to_owned(), 5)
+            }
+        };
+        let (issues, _) = run_against("sqli", "KEY", key);
+        assert_eq!(issues, [TENTATIVE_BOOLEAN]);
+        // A filter lets the harmless wrong value through.
+        let (filtered, _) = run_against("sqli", "KEY", |v, _| {
+            if v.contains("'1'='2") {
+                (403, "Forbidden".to_owned(), 5)
+            } else {
+                (200, "welcome".to_owned(), 5)
+            }
+        });
+        assert!(filtered.is_empty(), "{filtered:?}");
+    }
+
+    #[test]
+    fn a_database_error_survives_a_refused_follow_up() {
+        for status in [429, 403] {
+            let (issues, _) = run_against("sqli", "shoes", move |v, _| {
+                if open_quote(v) {
+                    (500, SQL_ERROR.to_owned(), 5)
+                } else if v.contains('\'') {
+                    (status, "Slow down".to_owned(), 5)
+                } else {
+                    (200, "results".to_owned(), 5)
+                }
+            });
+            assert_eq!(issues, [TENTATIVE_ERROR], "{status}");
+        }
+    }
+
+    #[test]
+    fn a_sleep_that_runs_once_per_row_is_confirmed() {
+        for rows in [1, 5, 9] {
+            let (issues, _) = run_against("sqli", "shoes", move |v, _| {
+                (200, "ok".to_owned(), 40 + rows * asked_seconds(v) * 1000)
+            });
+            assert_eq!(
+                issues,
+                ["sqli-time firm SQL injection (time-based) in header v"],
+                "{rows} rows"
+            );
+        }
+    }
+
+    #[test]
+    fn one_slow_control_does_not_hide_a_delay() {
+        for (check, rule) in TIMED {
+            let after = std::sync::Mutex::new((false, false));
+            let (issues, _) = run_against(check, "a", move |v, _| {
+                let asked = asked_seconds(v);
+                // The first answer after a delayed one comes late.
+                let (last, spent) = &mut *after.lock().unwrap();
+                let slow = *last && !*spent;
+                *spent |= slow;
+                *last = asked > 0;
+                let ms = if slow { 700 } else { 50 + asked * 1000 };
+                (200, "ok".to_owned(), ms)
+            });
+            assert_eq!(issues.len(), 1, "{check}: {issues:?}");
+            assert!(issues[0].starts_with(&format!("{rule} firm")), "{issues:?}");
+        }
+    }
+
+    #[test]
+    fn a_quote_error_that_its_escape_does_not_cure_is_no_injection() {
+        let (issues, _) = run_against("sqli", "shoes", |v, _| {
+            if v.contains('\'') {
+                (500, "Internal error".to_owned(), 5)
+            } else {
+                (200, "results".to_owned(), 5)
+            }
+        });
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn a_database_error_alone_is_tentative() {
+        let (uncured, _) = run_against("sqli", "shoes", |v, _| {
+            if v.contains('\'') {
+                (500, SQL_ERROR.to_owned(), 5)
+            } else {
+                (200, "results".to_owned(), 5)
+            }
+        });
+        // An error page that comes once, for whatever reason.
+        let (once, _) = run_against("sqli", "shoes", |_, n| {
+            if n == 1 {
+                (500, SQL_ERROR.to_owned(), 5)
+            } else {
+                (200, "results".to_owned(), 5)
+            }
+        });
+        for issues in [uncured, once] {
+            assert_eq!(
+                issues,
+                ["sqli-error tentative SQL injection (error-based) in header v"]
+            );
+        }
+    }
+
+    #[test]
+    fn an_expression_that_keeps_the_value_is_tentative() {
+        // The page echoes the value and carries a timestamp.
+        let page = |v: &str, n: usize, item: &str| {
+            let at = 1_700_000_000 + n;
+            (200, format!("<p>{v} at {at}: {item}</p>"), 5)
+        };
+        let (number, _) = run_against("sqli", "5", move |v, n| match v {
+            "5" | "5-0" => page(v, n, "a shoe"),
+            _ => page(v, n, "nothing"),
+        });
+        assert_eq!(
+            number,
+            ["sqli-boolean tentative SQL injection (arithmetic) in header v"]
+        );
+        let (text, _) = run_against("sqli", "shoe", move |v, n| match v {
+            "shoe" | "shoe'||'" => page(v, n, "a shoe"),
+            _ => page(v, n, "nothing"),
+        });
+        assert_eq!(
+            text,
+            ["sqli-boolean tentative SQL injection (string concatenation) in header v"]
+        );
+    }
+
+    #[test]
+    fn a_difference_must_repeat_and_come_from_the_application() {
+        let (boolean, _) = run_against("sqli", "shoe", |v, _| {
+            let item = if v.contains("'1'='2") {
+                "nothing"
+            } else {
+                "a shoe"
+            };
+            (200, item.to_owned(), 5)
+        });
+        assert_eq!(
+            boolean,
+            ["sqli-boolean tentative SQL injection (boolean-based) in header v"]
+        );
+        let (blocked, _) = run_against("sqli", "shoe", |v, _| {
+            if v.contains("'1'='2") {
+                (403, "Request blocked".to_owned(), 5)
+            } else {
+                (200, "a shoe".to_owned(), 5)
+            }
+        });
+        assert!(blocked.is_empty(), "{blocked:?}");
+        let seen = std::sync::atomic::AtomicBool::new(false);
+        let (once, _) = run_against("sqli", "shoe", move |v, _| {
+            let first =
+                v.contains("'1'='2") && !seen.swap(true, std::sync::atomic::Ordering::Relaxed);
+            (200, if first { "nothing" } else { "a shoe" }.to_owned(), 5)
+        });
+        assert!(once.is_empty(), "{once:?}");
+    }
+
+    /// The seconds the payload asks one of the time functions to wait for.
+    fn asked_seconds(v: &str) -> i64 {
+        let re = regex::Regex::new(r"(?:SLEEP\(|sleep\(|sleep )([0-9]+)").expect("regex");
+        let n: i64 = re.captures(v).map_or(0, |c| c[1].parse().expect("digits"));
+        if n >= 1000 { n / 1000 } else { n }
+    }
+
+    const TIMED: [(&str, &str); 4] = [
+        ("sqli", "sqli-time"),
+        ("cmdi", "cmdi-time"),
+        ("code-injection", "code-injection"),
+        ("nosqli", "nosqli-time"),
+    ];
+
+    #[test]
+    fn a_server_that_waits_as_asked_is_firm() {
+        for (check, rule) in TIMED {
+            let (issues, _) = run_against(check, "a", |v, n| {
+                let jitter = i64::try_from(n % 7).unwrap() * 20;
+                (200, "ok".to_owned(), 40 + jitter + asked_seconds(v) * 1000)
+            });
+            assert_eq!(issues.len(), 1, "{check}: {issues:?}");
+            assert!(issues[0].starts_with(&format!("{rule} firm")), "{issues:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_gets_slower_is_not_a_delay() {
+        for (check, _) in TIMED {
+            // Wherever in the run the slowdown begins, and for every fixed wait a filter adds.
+            for start in 0..40 {
+                let (issues, _) = run_against(check, "a", move |_, n| {
+                    (200, "ok".to_owned(), if n < start { 40 } else { 5040 })
+                });
+                assert!(issues.is_empty(), "{check} from {start}: {issues:?}");
+            }
+            for wait in [3000, 5000, 6000, 10_000] {
+                let (issues, _) = run_against(check, "a", move |v, _| {
+                    let ms = if asked_seconds(v) > 0 { 40 + wait } else { 40 };
+                    (200, "ok".to_owned(), ms)
+                });
+                assert!(issues.is_empty(), "{check} waiting {wait}: {issues:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_harmless_parameter_costs_few_requests() {
+        let (issues, ignored) = run_against("sqli", "5", |_, _| (200, "ok".to_owned(), 5));
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(ignored.len() <= 19, "{}: {ignored:?}", ignored.len());
+        let (issues, searched) = run_against("sqli", "5", |v, _| {
+            let found = if v == "5" { "a shoe" } else { "nothing" };
+            (200, found.to_owned(), 5)
+        });
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(searched.len() <= 21, "{}: {searched:?}", searched.len());
+    }
 }

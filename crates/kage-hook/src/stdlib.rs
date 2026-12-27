@@ -78,6 +78,7 @@ thread_local! {
 
 pub(crate) fn register(engine: &mut Engine) {
     register_edits(engine);
+    crate::verdict::register(engine);
     engine
         .register_fn(
             "regex_is_match",

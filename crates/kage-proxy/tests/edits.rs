@@ -1437,6 +1437,12 @@ async fn a_websocket_message_of_a_sensitive_rule_is_sent_and_not_stored() {
     assert_eq!(shown(1, Version::Original), ("my token".to_owned(), true));
     assert_eq!(shown(2, Version::Wire), ("token please".to_owned(), true));
     assert_eq!(shown(2, Version::Edited), (MASK.to_owned(), true));
+    let t = tr.stream_transcript(&m.id, 4096).unwrap().unwrap();
+    let client = t.client.expect("a client side");
+    assert!(
+        client.ends_with(&format!("#1 bytes=11 edited masked\n{MASK}\n")),
+        "{client}"
+    );
     tr.close().unwrap();
     assert_eq!(files_with(&dir.0, "s3cr3t"), Vec::<PathBuf>::new());
 }
@@ -2737,6 +2743,12 @@ async fn a_websocket_answer_that_repeats_a_secret_is_hidden() {
         "{answer:?}"
     );
     assert!(answer.masked && !answer.edited && answer.edited_by.is_empty());
+    let t = tr.stream_transcript(&m.id, 4096).unwrap().unwrap();
+    assert!(
+        t.server.ends_with(&format!(" masked\nhello {MASK}\n")),
+        "{}",
+        t.server
+    );
 
     // Held, the next one shows no more than the store.
     intercept(&tr, true, true);

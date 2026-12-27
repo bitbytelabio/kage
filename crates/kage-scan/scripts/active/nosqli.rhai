@@ -150,21 +150,11 @@ fn check(ex) {
                 "943", remediation()));
             continue;
         }
-        if base.ms > 3000 {
-            continue;
-        }
-        for q in kg_time(["';sleep(5000);var kg='", "\";sleep(5000);var kg=\"", "0;sleep(5000)", "' || sleep(5000) && 'kg'=='kg"]) {
-            let r = scan.probe(ex.id, p.id, p.value + q);
-            if r.ms >= base.ms + 4500 {
-                let again = scan.probe(ex.id, p.id, p.value + q);
-                if again.ms >= base.ms + 4500 {
-                    found.push(kg_issue("nosqli-time", "NoSQL injection (time-based)", "high", "firm", p, again,
-                        "payload " + q + " delayed the response by " + (again.ms - base.ms) + " ms (twice)",
-                        "A sleep expression written into the value ran in the database.",
-                        "943", remediation()));
-                    break;
-                }
-            }
+        let late = kg_delay_confirm(ex, p, ["';sleep({ms});var kg='", "\";sleep({ms});var kg=\"", "0;sleep({ms})", "' || sleep({ms}) && 'kg'=='kg"], base);
+        if late != () {
+            found.push(kg_issue("nosqli-time", "NoSQL injection (time-based)", "high", "firm", p, late.r, late.evidence,
+                "A sleep expression written into the value ran in the database: the response waited as long as it asked for.",
+                "943", remediation()));
         }
     }
     found

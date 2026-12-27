@@ -118,14 +118,15 @@ pub use rewrite::mask::MASK;
 pub use rewrite::secrets::Secrets;
 pub use rewrite::unmask::MaskedRequest;
 pub use store::cleanup::{ArchiveHostDelete, HostDeleteStage};
-pub use store::evidence::{EvidenceExchange, ProbeResponse, ScanView};
+pub use store::evidence::{EvidenceExchange, ProbeResponse, Release, ScanView};
 pub use store::sqlite_pool::{DbError, PooledConn, SqlitePool, TextBytes, TxGuard};
 pub use store::{
     BlobLocation, BodyRead, BodySide, EditedBy, Edits, ExchangeEvent, ExchangeMeta, ExchangeParts,
     HostCount, IssueQuery, IssueRow, ListPage, Narrowing, NewHost, NewIssue, PageQuery,
     REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL, REWRITE_FILTER_REWRITTEN, ScopeAuditRow,
-    ScopeFilter, SearchView, SiteMap, SiteMapNode, SiteMapQuery, StoredEvent, Traffic,
-    TrafficOptions, Version, severity_rank, validate_proxy_url, validate_upstream_url,
+    ScopeFilter, SearchView, SiteMap, SiteMapNode, SiteMapQuery, StoredEvent, StreamTranscript,
+    Traffic, TrafficOptions, TranscriptMessage, Version, read_transcript, severity_rank,
+    validate_proxy_url, validate_upstream_url,
 };
 pub use store::{MAX_BLOB_READ, MAX_DECODED_TOTAL, clamp_range, clip_bytes, truncate_utf8};
 pub use wg_upstream::{

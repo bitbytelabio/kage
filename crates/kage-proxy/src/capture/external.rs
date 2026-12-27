@@ -18,6 +18,7 @@ use crate::rewrite::flow::write_trace;
 use crate::rewrite::mask::MASK_PATH;
 use crate::rewrite::secrets::Secrets;
 use crate::rewrite::unmask::MaskedRequest;
+use crate::store::evidence::Release;
 use crate::store::fts_queue::FtsJob;
 use crate::store::text_index::{BodyText, IndexText};
 use crate::store::{
@@ -76,6 +77,8 @@ pub struct RawExchange {
     /// What sensitive rules wrote to the requests that led to this one, which a redirect may
     /// repeat: not stored either.
     pub known: Secrets,
+    /// Its place in a gated Intruder release.
+    pub release: Option<Release>,
 }
 
 /// The request head `head` with `target` in its first line.
@@ -232,6 +235,7 @@ impl Traffic {
                 wait_us: e.wait_us.unwrap_or(-1),
                 ..RecordTiming::default()
             },
+            release: e.release,
         };
 
         let req_body = self.adopt_body(req_body);

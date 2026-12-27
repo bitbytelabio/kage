@@ -5500,6 +5500,29 @@ async fn ws_intercept_holds_edits_drops_and_injects() {
         payloads.iter().any(|p| p == "drop-me") && !payloads.iter().any(|p| p == "hello"),
         "{payloads:?}"
     );
+    let transcript = tr
+        .stream_transcript(&id, 1 << 20)
+        .expect("transcript")
+        .expect("a stream");
+    let client = transcript.client.expect("a WebSocket has a client side");
+    assert!(client.contains("drop-me"), "{client}");
+    assert!(client.contains(" dropped\n"), "{client}");
+    // The server never sent what was injected into the client.
+    assert!(
+        transcript.server.contains("to-server"),
+        "{}",
+        transcript.server
+    );
+    assert!(
+        !transcript.server.contains("to-client"),
+        "{}",
+        transcript.server
+    );
+    assert!(
+        transcript.server.contains(" bytes=0 injected\n"),
+        "{}",
+        transcript.server
+    );
     let gone = timeout(TEST_TIMEOUT, async {
         while !tr.websockets().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -6075,6 +6098,44 @@ async fn persona_macros_learn_cookies_expand_and_decode() {
         "{:?}",
         bodies.lock().expect("bodies")
     );
+
+    // A step from a WebSocket sends its handshake, not what was said on the socket.
+    let (ws_origin, ws_task) = ws_echo_origin().await;
+    let socket = tr
+        .replay_ws(
+            kage_proxy::WsReplayRequest {
+                url: format!("ws://{ws_origin}/chat"),
+                messages: vec![kage_proxy::WsReplayMessage {
+                    data: b"said on the socket".to_vec(),
+                    ..kage_proxy::WsReplayMessage::default()
+                }],
+                idle_ms: 200,
+                ..kage_proxy::WsReplayRequest::default()
+            },
+            None,
+        )
+        .await
+        .expect("ws replay")
+        .exchange_id;
+    tr.sessions().upsert(Persona {
+        key: "ws".into(),
+        refresh: Some(RefreshMacro {
+            exchange_id: socket.clone(),
+            steps: vec![MacroStep {
+                exchange_id: socket,
+                url: Some(format!("http://{addr}/login")),
+                ..MacroStep::default()
+            }],
+            ..RefreshMacro::default()
+        }),
+        ..Persona::default()
+    });
+    bodies.lock().expect("bodies").clear();
+    tr.refresh_persona("ws", Some(Arc::clone(&gate)), None, None, None, None)
+        .await
+        .expect("refresh from a socket");
+    assert_eq!(*bodies.lock().expect("bodies"), [""]);
+    ws_task.abort();
 
     // A gzip reply through the proxy is decoded, so JSON pointers read it.
     let res = tr

@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kage_intruder::{LogSink, RunConfig, RunOutcome, TableRow, example, run};
+use kage_intruder::{LogSink, RunConfig, RunOutcome, SendSlot, SendSlots, TableRow, example, run};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -275,6 +275,63 @@ async fn answer(target: &str, head: &str, body: &str, cache: &Cache) -> (u16, St
         }
         "/notime" => {
             return (200, String::new(), "ok".to_owned());
+        }
+        "/redeem" => {
+            let number = |name: &str| param(name).parse::<u16>().expect(name);
+            let mut cache = cache.lock().expect("cache lock");
+            let used = cache.len();
+            cache.insert(used.to_string(), String::new());
+            return if used < usize::from(number("passes")) {
+                (200, String::new(), "credited".to_owned())
+            } else {
+                (number("then"), String::new(), "used up".to_owned())
+            };
+        }
+        // Each a page over a query with `v` in it, as text or as a number.
+        "/sql-text" | "/sql-uncured" | "/sql-waf" | "/sql-silent" => {
+            let v = pct_decode(param("v"));
+            let open = v.matches('\'').count() % 2 == 1;
+            return match path {
+                "/sql-text" if open => (500, String::new(), "SQLSTATE[42000]: near".to_owned()),
+                "/sql-silent" if open => (500, String::new(), "Internal error".to_owned()),
+                "/sql-uncured" if v.contains('\'') => (500, String::new(), "oops".to_owned()),
+                "/sql-waf" if v.contains('\'') => (403, String::new(), "Forbidden".to_owned()),
+                _ => (200, String::new(), format!("results for {v}")),
+            };
+        }
+        // Refuses what is no known key.
+        "/sql-key" => {
+            let v = pct_decode(param("v"));
+            return if v == "KEY" || v.ends_with("' AND '1'='1") {
+                (200, String::new(), "welcome".to_owned())
+            } else {
+                (403, String::new(), "invalid key".to_owned())
+            };
+        }
+        // Its rate limit hits the escaped quote.
+        "/sql-limited" => {
+            let v = pct_decode(param("v"));
+            return match v.strip_prefix("shoes") {
+                Some("'") => (500, String::new(), "SQLSTATE[42000]: near".to_owned()),
+                Some("''") => (429, String::new(), "Slow down".to_owned()),
+                _ => (200, String::new(), "results".to_owned()),
+            };
+        }
+        "/sql-number" => {
+            let v = pct_decode(param("v"));
+            let item = if matches!(v.as_str(), "5" | "5-0") {
+                "a shoe"
+            } else {
+                "nothing"
+            };
+            return (200, String::new(), format!("item {v}: {item}"));
+        }
+        // The page is another one every time.
+        "/sql-unsteady" => {
+            let mut cache = cache.lock().expect("cache lock");
+            let n = cache.len();
+            cache.insert(n.to_string(), String::new());
+            return (200, String::new(), "word ".repeat(n));
         }
         "/waf" if head.starts_with("POST ") => {
             return if body.contains("union") {
@@ -746,11 +803,269 @@ async fn timing() {
     assert!(log.iter().any(|l| l.starts_with("Confidence:")), "{log:#?}");
 }
 
+const REDEEM_REQ: &str = "POST /redeem?%q HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
+
+/// Runs race-threaded against `/redeem`, which accepts its first `passes` requests and answers
+/// the others with `then`; the rows and the verdict line.
+async fn race(passes: u32, then: u16) -> (Vec<TableRow>, serde_json::Value) {
+    let req = REDEEM_REQ.replace("%q", &format!("passes={passes}&then={then}"));
+    let (out, lines) = run_example("race-threaded", &req, "").await;
+    let v = verdict(&lines);
+    (out.rows, v)
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn race_threaded() {
-    let (out, _) = run_example("race-threaded", ADMIN_REQ, "").await;
-    assert_eq!(out.rows.len(), 20);
-    assert!(out.rows.iter().all(|r| r.status == 200));
+async fn race_verdicts() {
+    for (passes, then, counts, repeat, want) in [
+        (3, 409, [3, 17, 0], Some("refused"), "shown"),
+        (1, 409, [1, 19, 0], None, "not_shown"),
+        (20, 409, [20, 0, 0], Some("refused"), "shown"),
+        (21, 409, [20, 0, 0], Some("accepted"), "not_shown"),
+        (3, 429, [3, 0, 17], Some("unclear"), "doubt"),
+    ] {
+        let (rows, v) = race(passes, then).await;
+        assert_eq!(v["verdict"], want, "{v}");
+        assert_eq!(v["repeat"], serde_json::json!(repeat), "{v}");
+        let got = ["accepted", "refused", "unclear"].map(|k| v[k].as_u64());
+        assert_eq!(got, counts.map(Some), "{v}");
+        assert_eq!(rows.len(), 20 + usize::from(repeat.is_some()), "{v}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn race_rows_name_their_run_and_gate() {
+    let (rows, v) = race(3, 409).await;
+    let releases: Vec<_> = rows
+        .iter()
+        .map(|r| r.release.as_ref().expect("release"))
+        .collect();
+    assert!(
+        releases
+            .iter()
+            .all(|r| v["run_id"] == r.run_id && v["gate"] == r.gate)
+    );
+    let (repeat, volley) = releases.split_last().expect("rows");
+    assert!(volley.iter().all(|r| r.copies == 20), "{volley:?}");
+    assert_eq!(repeat.copies, 0, "sent alone");
+    let (_, other) = race(3, 409).await;
+    assert_ne!(other["run_id"], v["run_id"]);
+}
+
+/// A pool with room for `.0` requests.
+struct Room(usize);
+
+impl SendSlots for Room {
+    fn capacity(&self) -> usize {
+        self.0
+    }
+    fn acquire<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<SendSlot, String>> + Send + 'a>> {
+        Box::pin(async { Ok(Box::new(()) as SendSlot) })
+    }
+    fn try_acquire(&self, _: &str) -> Option<SendSlot> {
+        Some(Box::new(()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_race_fits_into_the_pool_of_its_run() {
+    for (room, sent, error) in [(2, 3, ""), (1, 0, "only one request in flight")] {
+        let cfg = RunConfig {
+            script: example("race-threaded")
+                .expect("bundled example")
+                .to_owned(),
+            request: REDEEM_REQ.replace("%q", "passes=2&then=409").into_bytes(),
+            endpoint: serve().await,
+            slots: Some(Arc::new(Room(room))),
+            ..RunConfig::default()
+        };
+        let rt = tokio::runtime::Handle::current();
+        let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+            .await
+            .expect("script thread")
+            .expect("run");
+        assert_eq!(out.rows.len(), sent, "room for {room}");
+        let got = out.script_error.unwrap_or_default();
+        assert!(
+            got.contains(error) && got.is_empty() == error.is_empty(),
+            "{got}"
+        );
+    }
+}
+
+/// One run's view of a pool with room for 2. Its first request gets a slot only together with the
+/// first one of the other run, so both hold one.
+struct SharedRoom {
+    room: Arc<tokio::sync::Semaphore>,
+    both: Arc<tokio::sync::Barrier>,
+    met: std::sync::atomic::AtomicBool,
+}
+
+impl SendSlots for SharedRoom {
+    fn capacity(&self) -> usize {
+        2
+    }
+    fn acquire<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<SendSlot, String>> + Send + 'a>> {
+        Box::pin(async {
+            let slot = Arc::clone(&self.room)
+                .acquire_owned()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !self.met.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.both.wait().await;
+            }
+            Ok(Box::new(slot) as SendSlot)
+        })
+    }
+    fn try_acquire(&self, _: &str) -> Option<SendSlot> {
+        let slot = Arc::clone(&self.room).try_acquire_owned().ok()?;
+        Some(Box::new(slot))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_races_on_one_pool_both_end() {
+    let room = Arc::new(tokio::sync::Semaphore::new(2));
+    let both = Arc::new(tokio::sync::Barrier::new(2));
+    let mut runs = Vec::new();
+    let mut cancels = Vec::new();
+    for _ in 0..2 {
+        let cfg = RunConfig {
+            script: example("race-threaded")
+                .expect("bundled example")
+                .to_owned(),
+            request: REDEEM_REQ.replace("%q", "passes=2&then=409").into_bytes(),
+            endpoint: serve().await,
+            slots: Some(Arc::new(SharedRoom {
+                room: Arc::clone(&room),
+                both: Arc::clone(&both),
+                met: std::sync::atomic::AtomicBool::new(false),
+            })),
+            ..RunConfig::default()
+        };
+        cancels.push(cfg.cancel.clone());
+        let rt = tokio::runtime::Handle::current();
+        runs.push(tokio::task::spawn_blocking(move || run(cfg, rt)));
+    }
+    let watchdog = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        for c in cancels {
+            c.cancel();
+        }
+    });
+    for r in runs {
+        let out = r.await.expect("script thread").expect("run");
+        assert_eq!(out.script_error, None);
+        assert_eq!(out.rows.len(), 3, "two copies and the repeat");
+    }
+    watchdog.abort();
+    all_free(&room).await;
+}
+
+/// Waits until both slots of `room` are back: a worker frees its slot just after it reports the
+/// answer, so the run may end first.
+async fn all_free(room: &tokio::sync::Semaphore) {
+    let _slots = tokio::time::timeout(Duration::from_secs(5), room.acquire_many(2))
+        .await
+        .expect("every slot is back")
+        .expect("open pool");
+}
+
+/// A pool of 2 slots that starts requests 20 ms apart. They wait for their start without a slot.
+struct SpacedRoom {
+    room: Arc<tokio::sync::Semaphore>,
+    next: Mutex<tokio::time::Instant>,
+}
+
+impl SendSlots for SpacedRoom {
+    fn capacity(&self) -> usize {
+        2
+    }
+    fn acquire<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<SendSlot, String>> + Send + 'a>> {
+        Box::pin(async {
+            let start = {
+                let mut next = self.next.lock().expect("next start");
+                let start = (*next).max(tokio::time::Instant::now());
+                *next = start + Duration::from_millis(20);
+                start
+            };
+            tokio::time::sleep_until(start).await;
+            let slot = Arc::clone(&self.room).acquire_owned().await;
+            slot.map(|s| Box::new(s) as SendSlot)
+                .map_err(|e| e.to_string())
+        })
+    }
+    fn try_acquire(&self, _: &str) -> Option<SendSlot> {
+        let slot = Arc::clone(&self.room).try_acquire_owned().ok()?;
+        Some(Box::new(slot))
+    }
+}
+
+/// Runs `queue` (the body of `queue_requests`, with an `engine` of 2 connections) in a pool of 2;
+/// the number of answers. A run that hangs is cancelled after 10 s.
+async fn answers_in_a_pool_of_two(queue: &str) -> usize {
+    let room = Arc::new(tokio::sync::Semaphore::new(2));
+    let cfg = RunConfig {
+        script: format!(
+            "fn queue_requests(target, wordlists) {{
+                let engine = request_engine(#{{ endpoint: target.endpoint, concurrent_connections: 2 }});
+                {queue}
+            }}
+            fn handle_response(req, interesting) {{ table.add(req); }}"
+        ),
+        request: b"GET /notime HTTP/1.1\r\nHost: t\r\n\r\n".to_vec(),
+        endpoint: serve().await,
+        slots: Some(Arc::new(SpacedRoom {
+            room: Arc::clone(&room),
+            next: Mutex::new(tokio::time::Instant::now()),
+        })),
+        ..RunConfig::default()
+    };
+    let cancel = cfg.cancel.clone();
+    let watchdog = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        cancel.cancel();
+    });
+    let rt = tokio::runtime::Handle::current();
+    let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+        .await
+        .expect("script thread")
+        .expect("run");
+    watchdog.abort();
+    assert_eq!(out.script_error, None);
+    all_free(&room).await;
+    out.rows.iter().filter(|r| r.status == 200).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_as_large_as_the_pool_opens_behind_warm_ups() {
+    let answers = answers_in_a_pool_of_two(
+        r#"for i in 0..6 { engine.queue(target.req); }
+        for i in 0..2 { engine.queue(target.req, (), #{ gate: "g" }); }
+        engine.open_gate("g");"#,
+    )
+    .await;
+    assert_eq!(answers, 8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_opened_twice_leaves_the_pool_free() {
+    let answers = answers_in_a_pool_of_two(
+        r#"for i in 0..2 { engine.queue(target.req, (), #{ gate: "g" }); }
+        engine.open_gate("g");
+        engine.open_gate("g");
+        for i in 0..20 { table.add(engine.send(target.req)); }"#,
+    )
+    .await;
+    assert_eq!(answers, 22);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1110,6 +1425,36 @@ async fn verify_timing_constant_slow() {
     let (_, lines) = run_example("verify-timing", req, TIMING_INPUT).await;
     let v = verdict(&lines);
     assert_eq!(v["verdict"], "not_delayed", "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_sqli_verdicts() {
+    for (path, want, sent) in [
+        ("sql-text?v=shoes", "confirmed", 8),
+        ("sql-silent?v=shoes", "likely", 8),
+        ("sql-uncured?v=shoes", "not_detected", 14),
+        ("sql-number?v=5", "likely", 10),
+        ("sql-waf?v=shoes", "filtered", 15),
+        ("sql-key?v=KEY", "likely", 17),
+        ("sql-limited?v=shoes", "likely", 12),
+        ("notime?v=shoes", "not_detected", 14),
+        ("sql-unsteady?v=shoes", "inconclusive", 24),
+    ] {
+        let req = format!("GET /{path} HTTP/1.1\r\nHost: t\r\n\r\n");
+        let (out, lines) = run_example("verify-sqli", &req, "point=query:v").await;
+        let v = verdict(&lines);
+        assert_eq!(v["verdict"], want, "{path}: {v} {:?}", labels(&out.rows));
+        assert_eq!(v["sent"], sent, "{path}: {v}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_sqli_names_the_payloads_and_the_error() {
+    let req = "GET /sql-text?v=shoes HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("verify-sqli", req, "point=query:v").await;
+    let v = verdict(&lines);
+    assert_eq!(names(&v["payloads"]), ["'", "''"], "{v}");
+    assert_eq!(v["db_error"], "SQLSTATE[", "{v}");
 }
 
 const FUZZ_REQ: &str = "POST /fuzz HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"q\":\"a\",\"n\":1}";

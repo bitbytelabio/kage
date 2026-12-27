@@ -299,6 +299,7 @@ Building the feature needs CMake, a C++17 compiler and libclang (BoringSSL and i
 | [`kage-rewrite`](crates/kage-rewrite) | Request and response rewrite rules |
 | [`kage-hook`](crates/kage-hook) | Scriptable traffic hooks |
 | [`kage-scope`](crates/kage-scope) | Scope controls |
+| [`kage-verdict`](crates/kage-verdict) | Verdicts of timing, SQL injection and race tests |
 | [`kage-oast`](crates/kage-oast) | Interactsh client |
 | [`kage-intruder`](crates/kage-intruder) | Scripted request engine |
 | [`kage-api`](crates/kage-api) | gRPC and GraphQL clients |

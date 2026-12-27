@@ -25,6 +25,7 @@ use super::views::{
 use super::{Traffic, unix_now};
 use crate::error::{RecordError, RecordStep, Result};
 use crate::rewrite::flow::{applied_rules, write_trace};
+use crate::store::evidence::Release;
 use crate::store::fts_queue::FtsJob;
 use crate::store::sqlite_pool::{TextBytes, TxGuard};
 use crate::store::views::ExchangeEvent;
@@ -48,6 +49,7 @@ pub(crate) struct RecordMeta {
     pub ip: String,
     /// Start and phase durations of a proxied exchange (HAR `timings`).
     pub timing: RecordTiming,
+    pub release: Option<Release>,
 }
 
 impl Default for RecordMeta {
@@ -62,6 +64,7 @@ impl Default for RecordMeta {
             proto: String::new(),
             ip: String::new(),
             timing: RecordTiming::default(),
+            release: None,
         }
     }
 }
@@ -509,6 +512,7 @@ impl Traffic {
     ) -> Result<Option<FtsJob>, RecordError> {
         clear_replaced_exchange(tx, e.id, self.fts)?;
         write_fingerprint(tx, e.meta, e.ts)?;
+        let (run_id, gate, copies) = Release::columns(e.meta.release.as_ref());
         tx.exec(
             INSERT_EXCHANGE_SQL,
             params![
@@ -533,7 +537,10 @@ impl Traffic {
                 e.meta.timing.wait_us,
                 e.meta.timing.receive_us,
                 e.index.map_or(0, |i| i.rev),
-                e.marks.bits()
+                e.marks.bits(),
+                run_id,
+                gate,
+                copies
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;
@@ -880,7 +887,7 @@ pub(crate) fn head_proto(head: &str) -> &str {
 }
 
 /// Inserts (or replaces) one `exchanges` row with its provenance columns.
-pub(crate) const INSERT_EXCHANGE_SQL: &str = "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,fp_id,proto,ip,started_ms,blocked_us,wait_us,receive_us,fts_rev,edited)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?,?,?)";
+pub(crate) const INSERT_EXCHANGE_SQL: &str = "INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,origin,tag,parent_id,fp_id,proto,ip,started_ms,blocked_us,wait_us,receive_us,fts_rev,edited,run_id,gate,gate_copies)\nVALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
 
 /// Cleans dependent rows if an `id` already exists in `exchanges` before `INSERT OR REPLACE`.
 pub(crate) fn clear_replaced_exchange(
@@ -913,7 +920,7 @@ pub(crate) fn clear_replaced_exchange(
         params![id],
     )
     .map_err(RecordError::at(RecordStep::ClearRewriteTrace))?;
-    for table in ["exchange_versions", "stream_message_edits"] {
+    for table in ["exchange_versions", "stream_message_edits", "open_streams"] {
         tx.exec(
             &format!("DELETE FROM {table} WHERE exchange_id=?"),
             params![id],
@@ -1045,6 +1052,71 @@ mod tests {
 
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn released(copies: u32) -> Release {
+        Release {
+            run_id: "r1".to_owned(),
+            gate: "race1".to_owned(),
+            copies,
+        }
+    }
+
+    fn record_released(tr: &Traffic, release: Option<Release>) -> String {
+        tr.record_raw(crate::RawExchange {
+            method: "POST".to_owned(),
+            url: "https://shop.test/redeem".to_owned(),
+            status: 200,
+            release,
+            ..crate::RawExchange::default()
+        })
+        .expect("record")
+    }
+
+    #[test]
+    fn an_index_written_before_releases_takes_them() {
+        let dir = std::env::temp_dir().join(format!("kage-release-{}", uuid::Uuid::new_v4()));
+        let release_of = |tr: &Traffic, id: &str| {
+            let view = tr.scan_view(id, 1024).expect("read").expect("exchange");
+            view.release
+        };
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let old = record_released(&tr, None);
+        tr.close().expect("close");
+        rusqlite::Connection::open(dir.join("_index/index.sqlite"))
+            .expect("open index")
+            .execute_batch(
+                "ALTER TABLE exchanges DROP COLUMN run_id;
+                 ALTER TABLE exchanges DROP COLUMN gate;
+                 ALTER TABLE exchanges DROP COLUMN gate_copies;",
+            )
+            .expect("older version");
+
+        for _ in 0..2 {
+            let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("reopen");
+            assert_eq!(release_of(&tr, &old), None);
+            for release in [released(20), released(0)] {
+                let id = record_released(&tr, Some(release.clone()));
+                assert_eq!(release_of(&tr, &id), Some(release));
+            }
+            tr.close().expect("close");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_release_survives_an_archive() {
+        let base = std::env::temp_dir().join(format!("kage-release-{}", uuid::Uuid::new_v4()));
+        let tr = Traffic::open(base.join("src"), crate::TrafficOptions::new("")).expect("open");
+        let id = record_released(&tr, Some(released(2)));
+        tr.export_all(&base.join("pack")).expect("export");
+        let to = Traffic::open(base.join("dst"), crate::TrafficOptions::new("")).expect("open");
+        assert_eq!(to.import_archive(&base.join("pack")).expect("import"), 1);
+        let view = to.scan_view(&id, 1024).expect("read").expect("exchange");
+        assert_eq!(view.release, Some(released(2)));
+        tr.close().expect("close");
+        to.close().expect("close");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The store held the blob when the body was prepared, and GC took it before it was stored.

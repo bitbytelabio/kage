@@ -289,6 +289,16 @@ mod tests {
         }
     }
 
+    /// Twenty copies behind one gate; the engine may retry.
+    const GATED: &str = r#"
+        fn queue_requests(target, wordlists) {
+            let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 1, engine: "http2" });
+            for i in 0..20 { engine.queue(target.req, (), #{ gate: "g" }); }
+            engine.open_gate("g");
+        }
+        fn handle_response(req, interesting) { table.add(req); }
+    "#;
+
     async fn race(request: &str) -> (Vec<crate::TableRow>, ReadLog) {
         let (rows, reads, _) = race_with(request, Answer::AtEnd).await;
         (rows, reads)
@@ -297,7 +307,7 @@ mod tests {
     async fn race_with(request: &str, answer: Answer) -> (Vec<crate::TableRow>, ReadLog, usize) {
         let server = h2c_logging_server(answer).await;
         let cfg = RunConfig {
-            script: include_str!("../../scripts/race-single-packet-attack.rhai").to_owned(),
+            script: GATED.to_owned(),
             request: request.as_bytes().to_vec(),
             endpoint: server.endpoint,
             ..RunConfig::default()

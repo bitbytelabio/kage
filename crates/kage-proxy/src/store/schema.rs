@@ -67,6 +67,9 @@ CREATE TABLE IF NOT EXISTS stream_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_stream_messages_ex ON stream_messages(exchange_id, seq);
 
+-- Streams whose end was not recorded: live ones, and those a stop of the proxy cut off.
+CREATE TABLE IF NOT EXISTS open_streams (exchange_id TEXT PRIMARY KEY) WITHOUT ROWID;
+
 -- The other version of an edited side: exchanges and exchange_bodies hold the request the
 -- server got and the response it gave, this the request as the client sent it ('req') or
 -- the response as the client got it ('resp').
@@ -379,6 +382,19 @@ fn ensure_exchanges_meta_columns(conn: &PooledConn) -> Result<(), DbError> {
         ),
         // Edited and dropped sides (`versions::Marks`); NULL on rows of a version without it.
         ("edited", "ALTER TABLE exchanges ADD COLUMN edited INTEGER"),
+        // Place in a gated release (`evidence::Release`); empty on every other exchange.
+        (
+            "run_id",
+            "ALTER TABLE exchanges ADD COLUMN run_id TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "gate",
+            "ALTER TABLE exchanges ADD COLUMN gate TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "gate_copies",
+            "ALTER TABLE exchanges ADD COLUMN gate_copies INTEGER NOT NULL DEFAULT 0",
+        ),
     ] {
         if !existing.contains(name) {
             conn.exec_batch(ddl)?;

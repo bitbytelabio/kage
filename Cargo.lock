@@ -6099,6 +6099,7 @@ dependencies = [
  "kage-charset",
  "kage-http",
  "kage-vault",
+ "kage-verdict",
  "md-5 0.11.0",
  "md4",
  "nix 0.32.0",
@@ -6449,6 +6450,13 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
  "webauthn-rs-core",
+]
+
+[[package]]
+name = "kage-verdict"
+version = "4.1.3"
+dependencies = [
+ "vstd",
 ]
 
 [[package]]

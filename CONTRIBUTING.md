@@ -26,8 +26,8 @@ zizmor .github/workflows
 Building `--all-features` compiles BoringSSL (`browser-fingerprint`), which needs `cmake` and `clang`.
 
 `scripts/verus.sh` checks the [Verus](https://github.com/verus-lang/verus) proofs in `verus! { … }` blocks (address and
-CIDR decisions in `kage-scope`, QPACK insert counts in `kage-quic`). When you change such code, change its `ensures` only
-if the behavior is meant to change. Proofs do not cover the code around them: keep its tests.
+CIDR decisions in `kage-scope`, QPACK insert counts in `kage-quic`, scan verdicts in `kage-verdict`). When you change
+such code, change its `ensures` only if the behavior is meant to change. Proofs do not cover the code around them: keep its tests.
 
 ## Pull requests
 

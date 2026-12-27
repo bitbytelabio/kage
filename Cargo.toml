@@ -38,6 +38,7 @@ kage-browser = { path = "crates/kage-browser" }
 kage-sys = { path = "crates/kage-sys" }
 kage-mime = { path = "crates/kage-mime" }
 kage-charset = { path = "crates/kage-charset" }
+kage-verdict = { path = "crates/kage-verdict" }
 # Without `store` only the OTP algorithms build (kage-hook uses them).
 kage-vault = { path = "crates/kage-vault", default-features = false }
 

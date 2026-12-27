@@ -23,7 +23,7 @@ fn print_cases(a, b) {
 }
 
 fn delay_cases() {
-    ["';sleep(5);$kg='", ";sleep(5);", "'+__import__('time').sleep(5)+'", "\"+__import__('time').sleep(5)+\""]
+    ["';sleep({s});$kg='", ";sleep({s});", "'+__import__('time').sleep({s})+'", "\"+__import__('time').sleep({s})+\""]
 }
 
 fn check(ex) {
@@ -46,21 +46,14 @@ fn check(ex) {
                 break;
             }
         }
-        if hit || base.ms > 3000 {
+        if hit {
             continue;
         }
-        for q in kg_time(delay_cases()) {
-            let r = scan.probe(ex.id, p.id, p.value + q);
-            if r.ms >= base.ms + 4500 {
-                let again = scan.probe(ex.id, p.id, p.value + q);
-                if again.ms >= base.ms + 4500 {
-                    found.push(kg_issue("code-injection", "Server-side code injection (delay)", "critical", "firm", p, again,
-                        "payload " + q + " delayed the response by " + (again.ms - base.ms) + " ms (twice)",
-                        "Code written into the value ran on the server and slept for five seconds.",
-                        "94", remediation()));
-                    break;
-                }
-            }
+        let late = kg_delay_confirm(ex, p, delay_cases(), base);
+        if late != () {
+            found.push(kg_issue("code-injection", "Server-side code injection (delay)", "critical", "firm", p, late.r, late.evidence,
+                "Code written into the value ran on the server: the response waited as long as the code asked for.",
+                "94", remediation()));
         }
     }
     found

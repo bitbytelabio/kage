@@ -14,7 +14,7 @@ use crate::engine::{
     Callback, EngineCore, EngineKind, Event, Job, STATE_COMPLETED, STATE_LIVE, STATE_QUEUED, lock,
 };
 use crate::fingerprint::Fingerprint;
-use crate::record::{Filled, ReqRecord};
+use crate::record::{Filled, Release, ReqRecord};
 use kage_wire::bytes::{latin1_decode, wire_bytes};
 use kage_wire::endpoint::{Endpoint, Scheme};
 
@@ -122,6 +122,14 @@ pub(super) fn dispatch(engine: &Engine, shared: &RunShared, event: Event) {
             callback,
             gate,
         } => {
+            if let Some(g) = &gate {
+                let mut rec = lock(&record);
+                rec.release = rec.gate.clone().map(|gate| Release {
+                    run_id: shared.run_id.clone(),
+                    gate,
+                    copies: u32::try_from(g.size()).unwrap_or(u32::MAX),
+                });
+            }
             // The first engine of a redirect chain that left it: its held count goes when the
             // chain ends (or moves to the next hop), including when this hop engine was cancelled.
             let mut hold = {

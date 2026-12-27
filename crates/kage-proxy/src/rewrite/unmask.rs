@@ -142,11 +142,12 @@ impl Traffic {
     }
 
     /// [`Traffic::scan_view`] with the request new ones start from
-    /// ([`Traffic::request_version`]).
+    /// ([`Traffic::request_version`]). Of a stream it has the handshake alone, no messages.
     pub fn base_view(&self, id: &str, max_body: usize) -> Result<Option<ScanView>> {
-        let Some(mut view) = self.scan_view(id, max_body)? else {
+        let Some((mut view, stream)) = self.stored_view(id, max_body)? else {
             return Ok(None);
         };
+        view.truncated |= stream;
         let version = self.request_version(id, Version::Wire)?;
         if version == Version::Original {
             let p = self.exchange_parts_at(id, version)?;

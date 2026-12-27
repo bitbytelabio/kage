@@ -442,6 +442,7 @@ impl Sink {
             // Through an upstream proxy this is the proxy's address.
             ip: flow_server_ip(flow),
             timing: RecordTiming::from_flow(flow),
+            release: None,
         }
     }
 

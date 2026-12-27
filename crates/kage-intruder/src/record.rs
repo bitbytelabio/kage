@@ -23,6 +23,8 @@ pub(crate) struct ReqRecord {
     pub(crate) words: Vec<String>,
     pub(crate) label: String,
     pub(crate) gate: Option<String>,
+    /// Set once the gate released the request and it was answered, or from `send`'s `repeat_of`.
+    pub(crate) release: Option<Release>,
     pub(crate) learn: u32,
     /// The template as passed to `queue`, before `$randomplz` and payload substitution.
     pub(crate) template: rhai::ImmutableString,
@@ -49,6 +51,28 @@ pub(crate) struct ReqRecord {
     pub(crate) endpoint: String,
     /// The 3xx answers followed to reach this request, oldest first (`RunConfig::redirects`).
     pub(crate) hops: Vec<TableRow>,
+}
+
+/// The place of a request in a gated release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Release {
+    /// Random, one per run.
+    pub run_id: String,
+    pub gate: String,
+    /// How many requests the gate released together; 0: this one was sent alone, once all of
+    /// them were answered.
+    pub copies: u32,
+}
+
+#[cfg(feature = "proxy")]
+impl From<Release> for kage_proxy::Release {
+    fn from(r: Release) -> Self {
+        Self {
+            run_id: r.run_id,
+            gate: r.gate,
+            copies: r.copies,
+        }
+    }
 }
 
 /// A request before and after secrets were filled in.
@@ -141,6 +165,7 @@ impl ReqRecord {
             request: latin1_decode(&self.request),
             response: self.response.as_deref().map(latin1_decode),
             hops: self.hops.clone(),
+            release: self.release.clone(),
         }
     }
 }
@@ -169,6 +194,9 @@ pub struct TableRow {
     /// The redirects followed to reach this response, oldest first; empty unless
     /// [`crate::RunConfig::redirects`] is set.
     pub hops: Vec<TableRow>,
+    /// `None` for a request that no gate held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
 }
 
 #[cfg(test)]

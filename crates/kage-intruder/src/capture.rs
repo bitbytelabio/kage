@@ -176,6 +176,7 @@ impl TableRow {
             response_headers: raw.response_headers,
             response_body: raw.response_body,
             request_head_raw: Some(raw.request_head_raw),
+            release: self.release.clone().map(Into::into),
             ..RawExchange::default()
         })
     }
@@ -203,6 +204,7 @@ mod tests {
             request: format!("GET {request_target} HTTP/1.1\r\nHost: shop.example\r\n\r\n"),
             response: Some("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()),
             hops: Vec::new(),
+            release: None,
         }
     }
 

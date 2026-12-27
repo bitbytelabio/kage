@@ -328,3 +328,108 @@ fn kg_set_query(ex, name, value) {
     }
     kg_origin(ex) + kg_path(ex) + "?" + kg_join(pairs, "&")
 }
+
+// Whether `r` is, by its text, the block page of a filter in front of the application, and `base`
+// is not.
+fn kg_block_page(r, base) {
+    let re = "(?i)request (was |has been |is )?(blocked|rejected)|web application firewall|mod_?security|you have been blocked|attack (was )?detected";
+    regex_is_match(re, r.body) && !regex_is_match(re, base.body)
+}
+
+// Whether `r` has a status filters block with. Applications refuse with the same ones.
+fn kg_block_status(r, base) {
+    r.status != base.status && r.status in [403, 406, 418, 451, 501, 999]
+}
+
+// `text` without what changes by itself: dates, times, ids and tokens.
+fn kg_mask(text) {
+    regex_replace_all("[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}:[0-9]{2}(?::[0-9]{2}(?:\\.[0-9]+)?)?|(?i:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})|(?i:[0-9a-f]{16,})|[A-Za-z0-9_]{24,}|[0-9]{10,}", text, "~")
+}
+
+// `text` with every form of the echoed `written` turned back into `value`, masked.
+fn kg_plain(text, written, value) {
+    let text = kg_mask(text);
+    if written != "" {
+        let json = json_encode(written);
+        let html = written;
+        html.replace("&", "&amp;");
+        html.replace("<", "&lt;");
+        html.replace(">", "&gt;");
+        html.replace("\"", "&quot;");
+        let forms = [written, json.sub_string(1, json.len() - 2), url_encode(written)];
+        for quote in ["'", "&#39;", "&#039;", "&#x27;", "&apos;"] {
+            let form = html;
+            form.replace("'", quote);
+            forms.push(form);
+        }
+        let value = kg_mask(value);
+        for form in forms {
+            text.replace(kg_mask(form), value);
+        }
+    }
+    text
+}
+
+// Whether `r`, the answer to `written` in place of `value`, is the page `base`.
+fn kg_same(base, r, written, value) {
+    if r.status != base.status
+        || kg_plain(kg_header(r, "location"), written, value) != kg_plain(kg_header(base, "location"), written, value)
+    {
+        return false;
+    }
+    kg_similar(base, r) >= 0.95 || kg_plain(r.body, written, value) == kg_plain(base.body, written, value)
+}
+
+// `template` with its delay: {s} in seconds, {n} one more (the count of `ping`), {ms}.
+fn kg_delay_payload(template, seconds) {
+    template.replace("{s}", "" + seconds);
+    template.replace("{n}", "" + (seconds + 1));
+    template.replace("{ms}", "" + seconds * 1000);
+    template
+}
+
+// The first of `templates` (see `kg_delay_payload`) whose delay the server really waits for, as
+// #{r, evidence}, or (). Asks for 3 and then 6 seconds, each between two answers without a
+// delay (the fastest of up to three); a payload that is not late costs one request.
+fn kg_delay_confirm(ex, p, templates, base) {
+    if base.ms > 3000 {
+        return ();
+    }
+    let before = base.ms;
+    for template in kg_time(templates) {
+        let controls = [before];
+        let delayed = [];
+        for seconds in [3, 6] {
+            let payload = kg_delay_payload(template, seconds);
+            // A sleep in a condition runs once per row, so it may last a multiple of the delay.
+            let r = scan.probe(ex.id, p.id, p.value + payload, #{timeout: 60});
+            delayed.push([seconds * 1000, r.ms]);
+            // As if the next control were as fast as the last one.
+            if timing_verdict(controls + [before], delayed) == "not_delayed" {
+                break;
+            }
+            let without = p.value + kg_delay_payload(template, 0);
+            before = scan.probe(ex.id, p.id, without).ms;
+            let verdict = timing_verdict(controls + [before], delayed);
+            // Only that control speaks against the delay: it may have been slow by chance.
+            for retry in 0..2 {
+                if verdict != "not_delayed" { break; }
+                let again = scan.probe(ex.id, p.id, without).ms;
+                if again < before { before = again; }
+                verdict = timing_verdict(controls + [before], delayed);
+            }
+            controls.push(before);
+            if verdict == "confirmed" {
+                return #{
+                    r: r,
+                    evidence: "payload " + payload + " took " + r.ms + " ms, with a 3 s delay " + delayed[0][1]
+                        + " ms, without a delay " + kg_join(controls, ", ") + " ms"
+                };
+            }
+            if verdict == "not_delayed" {
+                break;
+            }
+        }
+    }
+    ()
+}

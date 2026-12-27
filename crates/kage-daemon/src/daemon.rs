@@ -1331,6 +1331,7 @@ async fn signals(shutdown: CancellationToken) {
 /// first sights.
 async fn pump(d: Arc<Daemon>) {
     let mut rx = d.traffic.subscribe();
+    let mut ended = d.traffic.subscribe_stream_ends();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let mut batch_hosts: std::collections::BTreeMap<String, u64> = Default::default();
     let mut batch_n: u64 = 0;
@@ -1351,7 +1352,7 @@ async fn pump(d: Arc<Daemon>) {
                     if !ev.tag.is_empty() {
                         d.sessions.touch_tag(&ev.tag);
                     }
-                    if to_scan.len() < 5000 && !ev.dropped.has(kage_query::Sides::REQ) && ![kage_proxy::origin::INTRUDER, kage_proxy::origin::AUTHZ, kage_proxy::origin::SEQUENCER, kage_proxy::origin::DNS, kage_proxy::origin::SCANNER].contains(&ev.origin.as_str()) {
+                    if to_scan.len() < 5000 && crate::fns::issues::scanned_live(&ev) {
                         to_scan.push(ev.id.clone());
                     }
                     if to_tap.len() < crate::fns::tap::MAX_PENDING && !d.taps.is_empty() {
@@ -1402,6 +1403,16 @@ async fn pump(d: Arc<Daemon>) {
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             },
+            // The scan of its record event came before its messages.
+            ev = ended.recv() => {
+                if let Ok(ev) = ev
+                    && to_scan.len() < 5000
+                    && crate::fns::issues::scanned_live(&ev)
+                    && !to_scan.contains(&ev.id)
+                {
+                    to_scan.push(ev.id);
+                }
+            }
             _ = row_tick.tick() => {
                 if !rows.is_empty() || rows_overflow {
                     d.events.rows(std::mem::take(&mut rows), std::mem::take(&mut rows_overflow));

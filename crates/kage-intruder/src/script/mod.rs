@@ -21,7 +21,7 @@ use crate::engine::{EngineCore, Event, lock};
 use crate::filters::Filters;
 use crate::log::{Log, LogSink};
 use crate::record::TableRow;
-use crate::template::normalize_line_endings;
+use crate::template::{normalize_line_endings, random_string};
 use api::{ReqHandle, TargetHandle, WordlistsHandle};
 use kage_wire::bytes::latin1_decode;
 
@@ -49,7 +49,7 @@ pub type SendSlot = Box<dyn Send + Sync>;
 /// A shared cap on requests in flight (a kage resource pool): engines take a slot before
 /// sending a job and hold it until the job completes or goes back to the queue.
 pub trait SendSlots: Send + Sync {
-    /// Slots in total (more unopened gated requests would deadlock).
+    /// Slots in total (more unopened gated requests could never go out together).
     fn capacity(&self) -> usize;
     /// Waits for a slot for `host` (including back-off and spacing); an error cancels the engine.
     fn acquire<'a>(
@@ -58,8 +58,8 @@ pub trait SendSlots: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SendSlot, String>> + Send + 'a>>;
     /// A slot for `host` if one is free now and `host` is not backed off (pipelined batch).
     fn try_acquire(&self, host: &str) -> Option<SendSlot>;
-    /// A concurrency slot for an additional request in an already-admitted single-packet burst
-    /// (does not re-apply inter-request spacing between requests in the same packet).
+    /// A concurrency slot for an additional request behind a gate whose first request was
+    /// admitted (does not re-apply inter-request spacing between requests released together).
     fn try_acquire_burst(&self) -> Option<SendSlot> {
         self.try_acquire("")
     }
@@ -230,6 +230,8 @@ pub(crate) struct RunShared {
     filters: OnceLock<Filters>,
     callback_errors: AtomicU64,
     next_id: Arc<AtomicU64>,
+    /// `target.run_id`, stored with the requests of a gate.
+    run_id: String,
     rt: Handle,
     log: Log,
     open_file: Option<OpenFile>,
@@ -374,6 +376,7 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         filters: OnceLock::new(),
         callback_errors: AtomicU64::new(0),
         next_id: Arc::new(AtomicU64::new(0)),
+        run_id: random_string(16, true),
         rt,
         log,
         open_file: config.open_file,
@@ -410,6 +413,7 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         raw: config.request,
         endpoint: config.endpoint.into(),
         base_input: config.base_input.into(),
+        run_id: shared.run_id.as_str().into(),
     };
     let engine = api::build(&shared, target.clone(), &config.extra_wordlists);
 
@@ -595,6 +599,7 @@ mod tests {
             filters: OnceLock::new(),
             callback_errors: AtomicU64::new(0),
             next_id: Arc::new(AtomicU64::new(1)),
+            run_id: "run".to_owned(),
             rt,
             log: Log(None),
             open_file: None,
@@ -671,6 +676,7 @@ mod tests {
             raw: Vec::new(),
             endpoint: "http://a.test:80".into(),
             base_input: "".into(),
+            run_id: "".into(),
         };
         let engine = api::build(&shared, target, &[]);
         let ast = Arc::new(
@@ -734,6 +740,7 @@ mod tests {
             raw: Vec::new(),
             endpoint: "http://a.test:80".into(),
             base_input: "".into(),
+            run_id: "".into(),
         };
         let engine = api::build(&shared, target, &[]);
         let ast = Arc::new(
@@ -780,6 +787,7 @@ mod tests {
             raw: Vec::new(),
             endpoint: "http://a.test:80".into(),
             base_input: "".into(),
+            run_id: "".into(),
         };
         let engine = api::build(&shared, target, &[]);
         let ast = Arc::new(
@@ -846,6 +854,7 @@ mod tests {
             raw: Vec::new(),
             endpoint: "http://a.test:80".into(),
             base_input: "".into(),
+            run_id: "".into(),
         };
         let engine = api::build(&shared, target, &[]);
         let ast = Arc::new(

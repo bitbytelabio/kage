@@ -23,6 +23,8 @@ use crate::store::sqlite_pool::{
     DbError, TextBytes, TxGuard, row_bytes, row_opt_string, row_string,
 };
 use crate::store::text_index::{BodyText, IndexText};
+use crate::store::versions::META_COLS;
+use crate::store::views::scan_exchange_meta;
 use crate::store::{
     Changes, EditedBy, ExchangeEvent, INSERT_EXCHANGE_SQL, MAX_STREAM_BYTES, MAX_STREAM_MESSAGES,
     MAX_STREAM_PAYLOAD, PreparedBody, RequestView, ResponseView, StoredBody, Traffic, Version,
@@ -81,6 +83,8 @@ struct StreamRow {
 #[derive(Default)]
 struct RowEdit {
     dropped: bool,
+    /// The proxy wrote it to the client: the server never sent it.
+    injected: bool,
     /// A value of a sensitive rule was hidden in what its sender sent.
     hid: bool,
     by: Vec<MessageEditor>,
@@ -417,8 +421,10 @@ fn ws_messages_since(ws: &WebSocketData, st: &mut StreamState) -> Vec<StreamRow>
             st.req_bytes += wire.len() as i64;
         }
         let mut row = ws_row(m.from_client, m.msg_type, wire, m.timestamp);
-        row.edit = (m.dropped || hid || other.is_some()).then_some(RowEdit {
+        let injected = m.injected && !m.from_client;
+        row.edit = (m.dropped || injected || hid || other.is_some()).then_some(RowEdit {
             dropped: m.dropped,
+            injected,
             hid,
             by: m.edited_by,
             other,
@@ -604,11 +610,19 @@ impl Traffic {
                 -1i64,
                 -1i64,
                 index.as_ref().map_or(0, |i| i.rev),
-                marks.bits()
+                marks.bits(),
+                "",
+                "",
+                0i64
             ],
         )
         .map_err(RecordError::at(RecordStep::WriteIndex))?;
         let rowid = tx.last_insert_rowid();
+        tx.exec(
+            "INSERT INTO open_streams(exchange_id) VALUES(?)",
+            params![id],
+        )
+        .map_err(RecordError::at(RecordStep::WriteIndex))?;
         tx.exec(
             "INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)\nVALUES(?,?,?,?,?,NULL,NULL)",
             params![
@@ -865,10 +879,15 @@ impl Traffic {
                     fields: Vec::new(),
                     sensitive: b.sensitive,
                 })
-                .chain(e.hid.then(|| EditedBy {
-                    kind: KIND_HIDDEN.to_owned(),
-                    ..EditedBy::default()
-                }))
+                .chain(
+                    [(e.hid, KIND_HIDDEN), (e.injected, KIND_INJECTED)]
+                        .into_iter()
+                        .filter(|(is, _)| *is)
+                        .map(|(_, kind)| EditedBy {
+                            kind: kind.to_owned(),
+                            ..EditedBy::default()
+                        }),
+                )
                 .collect();
         let hash = other.as_ref().and_then(|b| opt_nonempty(&b.hash));
         tx.exec(
@@ -897,7 +916,7 @@ impl Traffic {
         if st.id.is_empty() {
             return;
         }
-        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = self.db.exec(
             "UPDATE exchanges SET req_len=?, resp_len=? WHERE id=?",
             params![st.req_bytes, st.resp_bytes, st.id],
@@ -923,6 +942,31 @@ impl Traffic {
                 Err(err) => {
                     error!(exchange_id = %st.id, err = %err, "[traffic] failed to update stream limit marker");
                 }
+            }
+        }
+        // Last: readers take a stream that is not open for whole.
+        if let Err(err) = self.db.exec(
+            "DELETE FROM open_streams WHERE exchange_id=?",
+            params![st.id],
+        ) {
+            error!(exchange_id = %st.id, err = %err, "[traffic] failed to record the end of a stream");
+        }
+        drop(guard);
+        if self.stream_ends.receiver_count() == 0 {
+            return;
+        }
+        match self.db.query_row(
+            &format!("SELECT {META_COLS} FROM exchanges WHERE id=?"),
+            params![st.id],
+            scan_exchange_meta,
+        ) {
+            Ok(meta) => {
+                let _ = self.stream_ends.send(meta.into());
+            }
+            // Deleted while it was open.
+            Err(DbError::NoRows) => {}
+            Err(err) => {
+                error!(exchange_id = %st.id, err = %err, "[traffic] failed to announce the end of a stream");
             }
         }
     }
@@ -1129,18 +1173,22 @@ impl Traffic {
 
 /// The entry among a message's editors that marks a hidden value of a sensitive rule in it.
 const KIND_HIDDEN: &str = "hidden";
+/// The entry that marks a message the proxy wrote to the client itself.
+const KIND_INJECTED: &str = "injected";
 
-const MESSAGE_COLS: &str = "m.seq,m.ts,m.direction,m.kind,m.event,m.event_id,m.retry,m.size,m.payload,m.payload_blob,m.truncated,e.dropped,e.edited_by,e.size,e.payload,e.payload_blob,e.payload IS NOT NULL";
+pub(crate) const MESSAGE_COLS: &str = "m.seq,m.ts,m.direction,m.kind,m.event,m.event_id,m.retry,m.size,m.payload,m.payload_blob,m.truncated,e.dropped,e.edited_by,e.size,e.payload,e.payload_blob,e.payload IS NOT NULL";
 
 /// A row of [`MESSAGE_COLS`]: the message without its payload, and that as stored.
-struct MessageRow {
-    message: StreamMessage,
-    payload: Vec<u8>,
-    blob: String,
+pub(crate) struct MessageRow {
+    pub message: StreamMessage,
+    pub payload: Vec<u8>,
+    pub blob: String,
+    /// The proxy wrote it to the client: the server never sent it.
+    pub injected: bool,
 }
 
 impl MessageRow {
-    fn read(r: &rusqlite::Row<'_>, version: Version) -> rusqlite::Result<Self> {
+    pub(crate) fn read(r: &rusqlite::Row<'_>, version: Version) -> rusqlite::Result<Self> {
         let direction = row_string(r, 2)?;
         // `stream_messages` holds what the server got or sent.
         let other = match version {
@@ -1153,9 +1201,9 @@ impl MessageRow {
         let mut edited_by: Vec<EditedBy> = row_opt_string(r, 12)?
             .and_then(|j| serde_json::from_str(&j).ok())
             .unwrap_or_default();
-        let changers = edited_by.len();
-        edited_by.retain(|b| b.kind != KIND_HIDDEN);
-        let hid = edited_by.len() < changers;
+        let marked = |kind| edited_by.iter().any(|b| b.kind == kind);
+        let (hid, injected) = (marked(KIND_HIDDEN), marked(KIND_INJECTED));
+        edited_by.retain(|b| b.kind != KIND_HIDDEN && b.kind != KIND_INJECTED);
         Ok(Self {
             message: StreamMessage {
                 seq: r.get(0)?,
@@ -1175,10 +1223,11 @@ impl MessageRow {
             },
             payload: row_bytes(r, at + 1)?,
             blob: row_opt_string(r, at + 2)?.unwrap_or_default(),
+            injected,
         })
     }
 
-    fn msg_type(&self) -> &'static str {
+    pub(crate) fn msg_type(&self) -> &'static str {
         match (self.message.direction.as_str(), self.message.kind) {
             ("meta", _) => "meta",
             (_, WS_BINARY) => "binary",
