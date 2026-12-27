@@ -7,6 +7,9 @@ publish.workspace = true
 repository.workspace = true
 description = "QUIC primitives (RFC 9001 packet protection, client Initial parsing, transport parameters), HTTP/3 and QPACK for kage"
 
+[package.metadata.verus]
+verify = true
+
 [features]
 # Loopback HTTP/3 origin and self-signed QUIC server config for other crates' tests.
 testing = ["dep:rcgen"]
@@ -36,9 +39,6 @@ h3 = { workspace = true }
 h3-quinn = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
-
-[package.metadata.verus]
-verify = true
 
 [lints]
 workspace = true

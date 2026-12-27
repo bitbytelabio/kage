@@ -7,6 +7,9 @@ publish.workspace = true
 repository.workspace = true
 description = "Target scope primitives for kage embedders: normalized targets, reserved addresses, DNS resolver and cache, and the ScopeGate policy trait"
 
+[package.metadata.verus]
+verify = true
+
 [dependencies]
 jiff = { workspace = true }
 futures-util = { workspace = true }
@@ -20,9 +23,6 @@ vstd = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-
-[package.metadata.verus]
-verify = true
 
 [lints]
 workspace = true

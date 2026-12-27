@@ -7,11 +7,11 @@ publish.workspace = true
 repository.workspace = true
 description = "What repeated probes prove: verdicts of timing and SQL injection tests, proved with Verus"
 
-[dependencies]
-vstd = { workspace = true }
-
 [package.metadata.verus]
 verify = true
+
+[dependencies]
+vstd = { workspace = true }
 
 [lints]
 workspace = true
