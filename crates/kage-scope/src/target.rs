@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use serde::{Deserialize, Serialize};
 
 use crate::addr::join_host_port;
+use crate::ip;
 
 pub const TARGET_DOMAIN: &str = "domain";
 pub const TARGET_IP: &str = "ip";
@@ -134,24 +135,14 @@ pub fn parse_netip_prefix_masked(s: &str) -> Option<String> {
             if bits > 32 {
                 return None;
             }
-            let mask = if bits == 0 {
-                0u32
-            } else {
-                u32::MAX << (32 - bits)
-            };
-            let masked = Ipv4Addr::from(u32::from(v4) & mask);
+            let masked = Ipv4Addr::from(ip::net4(v4.into(), bits).0);
             Some(format!("{masked}/{bits}"))
         }
         IpAddr::V6(v6) => {
             if bits > 128 {
                 return None;
             }
-            let mask = if bits == 0 {
-                0u128
-            } else {
-                u128::MAX << (128 - bits)
-            };
-            let masked = Ipv6Addr::from(u128::from(v6) & mask);
+            let masked = Ipv6Addr::from(ip::net6(v6.into(), bits).0);
             Some(format!("{}/{bits}", format_netip_addr(IpAddr::V6(masked))))
         }
     }

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use tokio::sync::Notify;
 
-use super::{huffman, static_table, take_int};
+use super::{huffman, insert_count, static_table, take_int};
 
 /// A decoded field section.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -385,31 +385,12 @@ impl Decoder {
     }
 
     fn required_insert_count(&self, enc: u64, total_inserts: u64) -> Result<u64, DecodeError> {
-        if enc == 0 {
-            return Ok(0);
-        }
-        let max_entries = self.max_capacity / 32;
-        let full_range = 2 * max_entries;
-        if enc > full_range {
-            return Err(DecodeError::Decompression(
-                "required insert count out of range",
-            ));
-        }
-        let max_value = total_inserts + max_entries;
-        let max_wrapped = (max_value / full_range) * full_range;
-        let mut ric = max_wrapped + enc - 1;
-        if ric > max_value {
-            if ric <= full_range {
-                return Err(DecodeError::Decompression(
-                    "required insert count out of range",
-                ));
-            }
-            ric -= full_range;
-        }
-        if ric == 0 {
-            return Err(DecodeError::Decompression("zero required insert count"));
-        }
-        Ok(ric)
+        insert_count::decode(enc, self.max_capacity, total_inserts).map_err(|e| {
+            DecodeError::Decompression(match e {
+                insert_count::Invalid::OutOfRange => "required insert count out of range",
+                insert_count::Invalid::Zero => "zero required insert count",
+            })
+        })
     }
 
     async fn wait_for(&self, ric: u64) -> Result<(), DecodeError> {

@@ -4,6 +4,7 @@
 pub mod decoder;
 pub mod encoder;
 pub mod huffman;
+mod insert_count;
 pub mod static_table;
 
 pub use decoder::{DecodeError, DecodedSection, Decoder};

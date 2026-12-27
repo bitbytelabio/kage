@@ -17,12 +17,17 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo nextest run --workspace --all-features --locked --no-tests=pass
 cargo test --workspace --all-features --locked --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+scripts/verus.sh
 cargo deny --all-features check bans licenses sources
 (cd brand && bun install --frozen-lockfile && bun run typecheck)
 zizmor .github/workflows
 ```
 
 Building `--all-features` compiles BoringSSL (`browser-fingerprint`), which needs `cmake` and `clang`.
+
+`scripts/verus.sh` checks the [Verus](https://github.com/verus-lang/verus) proofs in `verus! { … }` blocks (address and
+CIDR decisions in `kage-scope`, QPACK insert counts in `kage-quic`). When you change such code, change its `ensures` only
+if the behavior is meant to change. Proofs do not cover the code around them: keep its tests.
 
 ## Pull requests
 

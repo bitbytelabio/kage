@@ -29,12 +29,16 @@ serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tracing = { workspace = true }
+vstd = { workspace = true }
 
 [dev-dependencies]
 h3 = { workspace = true }
 h3-quinn = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[package.metadata.verus]
+verify = true
 
 [lints]
 workspace = true

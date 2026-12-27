@@ -15,6 +15,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ip;
 use crate::target::{parse_netip_addr, parse_netip_prefix_masked, unmap_ip};
 
 /// The on-disk `scope.toml`.
@@ -274,28 +275,6 @@ fn parse_rule(raw: &str) -> Result<Rule, RuleError> {
     })
 }
 
-fn cidr_contains(net: IpAddr, bits: u8, ip: IpAddr) -> bool {
-    match (net, unmap_ip(ip)) {
-        (IpAddr::V4(n), IpAddr::V4(i)) => {
-            let mask = if bits == 0 {
-                0
-            } else {
-                u32::MAX << (32 - u32::from(bits))
-            };
-            u32::from(n) & mask == u32::from(i) & mask
-        }
-        (IpAddr::V6(n), IpAddr::V6(i)) => {
-            let mask = if bits == 0 {
-                0
-            } else {
-                u128::MAX << (128 - u32::from(bits))
-            };
-            u128::from(n) & mask == u128::from(i) & mask
-        }
-        _ => false,
-    }
-}
-
 impl HostPat {
     fn matches(&self, host: &str) -> bool {
         match self {
@@ -305,9 +284,9 @@ impl HostPat {
                     && host.ends_with(s.as_str())
                     && host.as_bytes()[host.len() - s.len() - 1] == b'.'
             }
-            HostPat::Cidr(net, bits) => {
-                parse_netip_addr(host).is_some_and(|ip| cidr_contains(*net, *bits, ip))
-            }
+            HostPat::Cidr(net, bits) => parse_netip_addr(host).is_some_and(|ip| {
+                ip::net_contains((*net).into(), u32::from(*bits), unmap_ip(ip).into())
+            }),
         }
     }
 }

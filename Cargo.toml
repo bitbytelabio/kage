@@ -111,6 +111,9 @@ tokio-tungstenite = "0.30"
 tokio-util = "0.7.20"
 tracing = "0.1.44"
 url = "2"
+# Proofs (scripts/verus.sh). Verus checks the code against exactly this version; kage, noruma
+# and sato end up in one binary, so all three pin the same one.
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false }
 uuid = "1"
 brotli-decompressor = "6"
 prost = "0.14"
@@ -193,6 +196,8 @@ rtnetlink = "0.24"
 unsafe_code = "deny"
 unused_lifetimes = "warn"
 trivial_numeric_casts = "warn"
+# Set by Verus, for imports that only proofs use.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
 unreachable_pub = "warn"
 
 [workspace.lints.clippy]
