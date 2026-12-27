@@ -41,11 +41,14 @@ pub(crate) enum Kind {
 }
 
 // Cloud metadata services: 169.254.169.254 (AWS, GCP, Azure, OpenStack), 100.100.100.200
-// (Alibaba Cloud), 168.63.129.16 (Azure WireServer), fd00:ec2::254 (AWS over IPv6).
+// (Alibaba Cloud), 168.63.129.16 (Azure WireServer); over IPv6 fd00:ec2::254 (AWS),
+// fd00:ec2::23 (the credentials of an EKS pod) and fd20:ce::254 (GCP).
 pub(crate) const META4_IMDS: u32 = 0xa9fe_a9fe;
 pub(crate) const META4_ALIBABA: u32 = 0x6464_64c8;
 pub(crate) const META4_AZURE: u32 = 0xa83f_8110;
 pub(crate) const META6_AWS: u128 = 0xfd00_0ec2_0000_0000_0000_0000_0000_0254;
+pub(crate) const META6_EKS: u128 = 0xfd00_0ec2_0000_0000_0000_0000_0000_0023;
+pub(crate) const META6_GCP: u128 = 0xfd20_00ce_0000_0000_0000_0000_0000_0254;
 
 // The /96 prefixes that carry an IPv4 address in their low 32 bits.
 pub(crate) const COMPAT: u128 = 0;
@@ -70,6 +73,10 @@ pub(crate) const TWO_80: u128 = 0x1_0000_0000_0000_0000_0000;
 
 pub(crate) open spec fn is_meta4(a: u32) -> bool {
     a == META4_IMDS || a == META4_ALIBABA || a == META4_AZURE
+}
+
+pub(crate) open spec fn is_meta6(a: u128) -> bool {
+    a == META6_AWS || a == META6_EKS || a == META6_GCP
 }
 
 pub(crate) open spec fn is_loop4(a: u32) -> bool {
@@ -121,7 +128,7 @@ pub(crate) open spec fn embeds(a: u128, v4: u32) -> bool {
 
 /// ::, ::1, metadata, link-local, site-local, multicast, or carrying a forbidden IPv4 address.
 pub(crate) open spec fn is_forbidden6(a: u128) -> bool {
-    a <= 1 || a == META6_AWS || 0xfe80_0000_0000_0000_0000_0000_0000_0000 <= a
+    a <= 1 || is_meta6(a) || 0xfe80_0000_0000_0000_0000_0000_0000_0000 <= a
         || exists|v4: u32| #[trigger] embeds(a, v4) && is_forbidden4(v4)
 }
 
@@ -149,7 +156,7 @@ pub(crate) open spec fn is_forbidden(ip: Ip) -> bool {
 pub(crate) open spec fn is_meta(ip: Ip) -> bool {
     match ip {
         Ip::V4(a) => is_meta4(a),
-        Ip::V6(a) => a == META6_AWS || exists|v4: u32| #[trigger] embeds(a, v4) && is_meta4(v4),
+        Ip::V6(a) => is_meta6(a) || exists|v4: u32| #[trigger] embeds(a, v4) && is_meta4(v4),
     }
 }
 
@@ -374,7 +381,12 @@ pub(crate) fn forbidden6(lo: u128, hi: u128) -> (r: Option<Kind>)
         Some(Kind::Unspecified)
     } else if hits6(lo, hi, 1, 1) {
         Some(Kind::Loopback)
-    } else if hits6(lo, hi, META6_AWS, META6_AWS) {
+    } else if hits6(lo, hi, META6_AWS, META6_AWS) || hits6(lo, hi, META6_EKS, META6_EKS) || hits6(
+        lo,
+        hi,
+        META6_GCP,
+        META6_GCP,
+    ) {
         Some(Kind::Metadata)
     } else if hits6(
         lo,
@@ -468,7 +480,7 @@ pub(crate) fn metadata(ip: Ip) -> (r: bool)
             metadata4(v4)
         },
         Ip::V6(a) => {
-            if a == META6_AWS {
+            if a == META6_AWS || a == META6_EKS || a == META6_GCP {
                 return true;
             }
             if SIX_TO_FOUR <= a && a <= SIX_TO_FOUR_END {
@@ -573,7 +585,7 @@ proof fn meta_is_forbidden(ip: Ip)
         !is_loop(canon(ip)),
 {
     if let Ip::V6(a) = ip {
-        if a != META6_AWS {
+        if !is_meta6(a) {
             let v4 = choose|v4: u32| #[trigger] embeds(a, v4) && is_meta4(v4);
             assert(embeds(a, v4) && is_forbidden4(v4));
         }
