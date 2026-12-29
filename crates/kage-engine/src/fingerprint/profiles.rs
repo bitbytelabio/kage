@@ -241,7 +241,6 @@ fn without_alpn_sni(spec: &HelloSpec) -> HelloSpec {
 /// Whether `spec` exhibits browser TLS traits or matches an embedded profile (ignoring ALPN/SNI).
 pub(crate) fn is_browser_like(spec: &HelloSpec) -> bool {
     if spec.uses_grease()
-        || spec.alpn.iter().any(|p| p.as_slice() == b"h2")
         || spec.record_size_limit.is_some()
         || !spec.delegated_credentials.is_empty()
     {
@@ -410,13 +409,17 @@ mod tests {
             assert_eq!(stealth_hello_for(&spec), None);
         }
 
-        // The curl LibreSSL fixture advertises `h2` in ALPN, so the `h2` guard keeps it as None.
+        // The curl LibreSSL fixture advertises `h2` in ALPN without browser traits, so it is substituted.
         let curl_h2 = HelloSpec::parse_records(include_bytes!(
             "../../tests/fixtures/hello/curl8.7.1-macos-libressl.bin"
         ))
         .expect("parse curl fixture");
         assert!(curl_h2.alpn.iter().any(|p| p.as_slice() == b"h2"));
-        assert_eq!(stealth_hello_for(&curl_h2), None);
+        assert!(!is_browser_like(&curl_h2));
+        assert_eq!(
+            stealth_hello_for(&curl_h2),
+            Some(stealth_profile.tcp_hello.clone())
+        );
 
         // Unlisted GREASE client (e.g., newer Chrome/Safari or mobile WebView).
         let unlisted_grease = HelloSpec {
@@ -425,12 +428,26 @@ mod tests {
         };
         assert_eq!(stealth_hello_for(&unlisted_grease), None);
 
-        // Unlisted ALPN h2 client without GREASE.
+        // Unlisted ALPN h2 clients without GREASE, record_size_limit, or delegated_credentials.
         let unlisted_h2 = HelloSpec {
             alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             ..script_http1.clone()
         };
-        assert_eq!(stealth_hello_for(&unlisted_h2), None);
+        assert!(!is_browser_like(&unlisted_h2));
+        assert_eq!(
+            stealth_hello_for(&unlisted_h2),
+            Some(stealth_profile.tcp_hello.clone())
+        );
+
+        let unlisted_h2_only = HelloSpec {
+            alpn: vec![b"h2".to_vec()],
+            ..script_http1.clone()
+        };
+        assert!(!is_browser_like(&unlisted_h2_only));
+        assert_eq!(
+            stealth_hello_for(&unlisted_h2_only),
+            Some(stealth_profile.tcp_hello.clone())
+        );
 
         // Firefox WebSocket (http/1.1-only ALPN) via record_size_limit or delegated_credentials.
         let firefox_rsl = HelloSpec {
