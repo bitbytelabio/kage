@@ -270,7 +270,8 @@ impl Traffic {
     /// `note:` terms.
     ///
     /// The query's positive top-level terms narrow the scan: `method:`, `status:` and `origin:`
-    /// where `base` leaves them open, `id:` (replacing `base.ids`), and the ids `ann` lists for
+    /// where `base` leaves them open, `id:` (replacing `base.ids`), `host:` when every branch
+    /// has one ([`kage_query::Hints::hosts`]), and the ids `ann` lists for
     /// `hl:`/`note:any` or a filter that needs a note (at most [`ANNOTATED_IDS`]; past that
     /// every row is scanned).
     #[allow(clippy::too_many_arguments)]
@@ -556,6 +557,7 @@ fn narrowed<A: Annotations>(
     {
         base.origin = o;
     }
+    base.host_any = hints.hosts;
     base.ids = hints.ids;
     let note_any = hints.note_any || needs_note;
     if hints.hl.is_some() || note_any {
@@ -835,6 +837,65 @@ mod tests {
         assert_eq!(ids, [a.as_str()]);
         assert_eq!(page.scanned, 2, "a note filter scans only the noted rows");
         assert_eq!(sorted(seen), sorted(vec![a, b]));
+    }
+
+    /// `host:` reads only the rows of the hosts it can match, and never leaves out a row the
+    /// query matches: not of the branches without a host, not of an excluded one.
+    #[test]
+    fn host_terms_narrow_the_scan_and_change_no_result() {
+        let fx = Fixture::new("host");
+        let extra = [
+            ("http://a.test:8080/4", "needle of a port"),
+            ("https://sub.a.test/5", "nothing"),
+            ("http://[::1]:9000/6", "needle"),
+        ];
+        for (url, body) in extra {
+            let recorded = fx.tr.record_raw(RawExchange {
+                method: "GET".into(),
+                url: url.into(),
+                status: 200,
+                response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                response_body: body.into(),
+                ..RawExchange::default()
+            });
+            recorded.expect("record");
+        }
+        let page = |q: &str| {
+            let query = Query::parse(q, TextOpts::default()).expect("query");
+            let view = SearchView {
+                redact: true,
+                mask: None,
+            };
+            let base = PageQuery::default();
+            let page = fx
+                .tr
+                .query_page(&NoAnnotations, &base, &query, None, None, 50, view)
+                .expect("page");
+            let urls: Vec<&str> = page.rows.iter().map(|(m, _, _)| m.url.as_str()).collect();
+            let mut paths: Vec<String> = urls
+                .iter()
+                .map(|url| url.rsplit('/').next().unwrap_or_default().to_owned())
+                .collect();
+            paths.sort();
+            (paths.concat(), page.scanned)
+        };
+        for (q, paths, scanned) in [
+            ("host:A.test", "145", 3),
+            ("host:a.test respbody:needle", "14", 3),
+            ("host:a.test:8080", "4", 3),
+            ("host:a.test (respbody:needle OR status:404)", "14", 3),
+            ("host:b.test OR host:c.test", "23", 2),
+            // The second branch takes any host.
+            ("host:b.test respbody:x OR respbody:needle", "146", 6),
+            ("host:b.test OR status:404", "23", 6),
+            ("-host:a.test", "236", 6),
+            ("-host:a.test host:test", "23", 5),
+            ("host:8080", "4", 6),
+            ("host:[::1]", "6", 6),
+            ("host:gone.test", "", 0),
+        ] {
+            assert_eq!(page(q), (paths.to_owned(), scanned), "{q}");
+        }
     }
 
     #[test]

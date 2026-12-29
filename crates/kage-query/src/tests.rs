@@ -131,16 +131,13 @@ fn commas_or_values_unless_quoted() {
 }
 
 #[test]
-fn urls_and_unknown_keys_stay_text() {
+fn urls_and_words_are_text() {
     let x = get("GET", "https://x.test/p", 200);
     assert!(keeps("https://x.test", &x));
     assert!(!keeps("https://y.test", &x));
     assert!(keeps(
-        "len:big",
-        &X {
-            url: "https://a/len:big",
-            ..X::default()
-        }
+        "x.test:8080 \"tls:1.3\"",
+        &get("GET", "https://x.test:8080/tls:1.3", 200)
     ));
     assert!(keeps("x.test /p", &x), "bare words are ANDed");
     assert!(!keeps("x.test /q", &x));
@@ -247,16 +244,6 @@ fn class_params_edited() {
     assert!(keeps("dropped:yes dropped:resp -dropped:req", &edited));
     assert!(keeps("edited:no dropped:no", &X::default()));
     assert_eq!(q("original:secret").deep()[0].fields, Fields::ORIGINAL);
-    assert!(
-        keeps(
-            "class:nope",
-            &X {
-                url: "https://a/class:nope",
-                ..X::default()
-            }
-        ),
-        "an unknown class is text"
-    );
 }
 
 #[test]
@@ -323,6 +310,7 @@ fn hints_take_top_level_positive_single_values() {
             method: Some("POST".into()),
             status: Some("4xx".into()),
             origin: Some("proxy".into()),
+            hosts: Vec::new(),
             ids: vec!["a".into(), "b".into()],
             hl: Some("red".into()),
             note_any: true,
@@ -336,6 +324,76 @@ fn hints_take_top_level_positive_single_values() {
     assert_eq!(q("hl:none").hints().hl, None);
     assert!(q("").is_empty());
     assert_eq!(local("", &X::default()), Tri::Yes);
+}
+
+/// The host limits a scan only when every branch of the query has it.
+#[test]
+fn host_hints_hold_for_every_branch() {
+    for (query, hosts) in [
+        ("host:a.test", &["a.test"][..]),
+        ("host:a.test,B.test status:200", &["a.test", "B.test"]),
+        ("host:a respbody:x", &["a"]),
+        ("host:a (respbody:x OR respbody:y)", &["a"]),
+        // AND binds tighter: the second branch takes any host.
+        ("host:a respbody:x OR respbody:y", &[]),
+        ("host:a x OR host:b y OR host:a z", &["a", "b"]),
+        ("(host:a OR host:b) (host:c OR path:/x)", &["a", "b"]),
+        ("host:a,b host:c", &["c"]),
+        ("-host:a", &[]),
+        ("NOT (host:a OR host:b)", &[]),
+        ("-host:a host:b", &["b"]),
+        ("host:a.test:8080", &["a.test"]),
+        ("host:10.0.0.1", &["10.0.0.1"]),
+        // May be a port, an IPv6 address or a Punycode name in history.
+        ("host:8080", &[]),
+        ("host::8080", &[]),
+        ("host:[::1]", &[]),
+        ("host:bücher.test", &[]),
+        ("host:a,8080", &[]),
+        ("path:/x", &[]),
+        ("", &[]),
+    ] {
+        assert_eq!(q(query).hints().hosts, hosts, "{query}");
+    }
+}
+
+#[test]
+fn host_terms_limit_the_branches_they_stand_in() {
+    for (query, want) in [
+        (
+            "host:a path:/x respbody:y OR respbody:z",
+            HostTerms::SomeBranches,
+        ),
+        ("path:/p (host:a OR status:404)", HostTerms::SomeBranches),
+        (
+            "host:a path:/x (respbody:y OR respbody:z)",
+            HostTerms::EveryBranch,
+        ),
+        ("host:a (host:b OR path:/x)", HostTerms::EveryBranch),
+        ("host:a x OR host:8080 y", HostTerms::EveryBranch),
+        ("-host:a OR path:/x", HostTerms::Absent),
+        ("path:/x", HostTerms::Absent),
+        ("", HostTerms::Absent),
+    ] {
+        assert_eq!(q(query).host_terms(), want, "{query}");
+    }
+}
+
+#[test]
+fn host_terms_read_host_and_port_only() {
+    let x = X {
+        url: "https://user:pw@a.test:8080/b.test",
+        ..X::default()
+    };
+    for (query, want) in [
+        ("host:A.test", Tri::Yes),
+        ("host:a.test:8080", Tri::Yes),
+        ("host:8080", Tri::Yes),
+        ("host:user", Tri::No),
+        ("host:b.test", Tri::No),
+    ] {
+        assert_eq!(local(query, &x), want, "{query}");
+    }
 }
 
 #[test]
@@ -504,19 +562,310 @@ fn tool_parameter_names_are_keys() {
     assert_eq!(q("body_contains:tok").deep()[0].fields, Fields::ALL);
 }
 
+/// Whether the first header or body term of `query` matches `text`.
+fn finds(query: &str, text: &str) -> bool {
+    q(query).deep()[0].regex.is_match(text)
+}
+
 #[test]
-fn a_value_that_a_key_does_not_take_is_named() {
-    let note = |q: &str| Query::parse(q, TextOpts::default()).unwrap().note();
+fn regex_flags() {
+    assert!(finds("respbody:/cache|hit/i", "a HIT"));
+    assert!(finds(r#"respbody:"/a b/i""#, "A B"));
+    let case = TextOpts {
+        case: true,
+        ..TextOpts::default()
+    };
+    for (query, want) in [("any:/token/", false), ("any:/token/i", true)] {
+        let query = Query::parse(query, case).expect("parses");
+        assert_eq!(query.deep()[0].regex.is_match("TOKEN"), want);
+    }
+    assert!(!finds("body:/a.b/", "a\nb") && finds("body:/a.b/s", "a\nb"));
+    assert!(!finds("body:/^b$/", "a\r\nb\r\nc") && finds("body:/^b$/m", "a\r\nb\r\nc"));
+    assert!(finds("body:/^b.c$/ism", "a\nB\nC\n"));
+    // A flag ends the regex as the bare slash does: quotes and parentheses in it stay its own.
+    let query = q(r#"(respbody:/"(id|sub)":"[^"]+"/i OR status:404)"#);
+    assert!(query.deep()[0].regex.is_match(r#"{"ID":"7"}"#));
+    // The index narrows by the pattern's text, flags included.
+    let query = q("body:/needle.*pin/is");
     assert_eq!(
-        note("host:a.test tls:1.3 len:big").as_deref(),
-        Some(
-            "Searched as text: tls:1.3 (tls takes yes or no); len:big (len takes 1000, >1000, <=1000 or 10-20)."
-        )
+        literal::required(query.deep()[0].regex.as_str(), 3, |c| c.is_alphanumeric()),
+        [["needle"], ["pin"]]
+    );
+    for bad in ["respbody:/x/g", "respbody:/x/ix", "any:\"/x y/u\""] {
+        assert!(err(bad).starts_with("Unknown regex flag "), "{bad}");
+    }
+    // Paths are text.
+    for path in ["/etc/passwd", "/api/session", "/admin/sms", "/a/I"] {
+        let query = format!("respbody:{path}");
+        assert!(finds(&query, path), "{path}");
+        assert!(!finds(&query, "/"), "{path}");
+    }
+}
+
+#[test]
+fn a_head_is_a_list_of_lines() {
+    let head = "HTTP/1.1 200 OK\r\nServer: a\r\nX-Cache: HIT\r\n\r\n";
+    for query in ["respheader:/^x-cache: hit$/", "header:/^server:/i"] {
+        assert!(finds(query, head), "{query}");
+    }
+    assert!(!finds("resp:/^server:/", head), "a body is one text");
+}
+
+#[test]
+fn a_regex_may_hold_blanks() {
+    assert!(finds(
+        "respbody:/used or has expired/",
+        "It was USED or has expired."
+    ));
+    assert!(finds(
+        "status:200 respbody:/[1-9] found/i path:/x",
+        "3 found"
+    ));
+    assert!(finds(r"body:/a [^/]+ b\/c/", "a x b/c"));
+    assert!(finds(r#"(body:/say "(hi|ho) x"/)"#, r#"say "ho x""#));
+    // Other terms end it.
+    assert_eq!(
+        q("respbody:/internal OR respbody:/localhost").deep().len(),
+        2
+    );
+    assert!(finds("respbody:/webhook OR path:/", "/webhook"));
+    assert!(finds("respbody:/webhook -path:/assets/", "/webhook"));
+}
+
+#[test]
+fn a_blank_after_the_colon() {
+    let x = get("GET", "https://a.test/api", 404);
+    assert!(keeps("status: 404 path: /api method: \"get\"", &x));
+    assert!(!keeps("status: 500", &x));
+    assert!(finds("respbody: /a b/i", "A B"));
+    for (query, key) in [
+        ("query: status:404", "query"),
+        ("path:/a query:", "query"),
+        ("status: OR path:/a", "status"),
+        ("status: (404)", "status"),
+        ("tag:\"\"", "tag"),
+        ("host:! path:/", "host"),
+    ] {
+        let e = err(query);
+        assert!(e.starts_with(&format!("Nothing after {key}: ")), "{e}");
+    }
+}
+
+#[test]
+fn unknown_keys_are_errors_that_list_the_keys() {
+    for bad in [
+        "content:review",
+        "-near:next",
+        "str:\"/docs\"",
+        "Location:",
+        "search: String",
+        "resp.body:x",
+    ] {
+        let e = err(bad);
+        assert!(
+            e.starts_with("Unknown key ") && e.contains(" respbody,"),
+            "{e}"
+        );
+    }
+    assert!(err("a:b").contains("any:\"a:b\" for headers and bodies"));
+    let x = get("GET", "http://10.0.0.1:8080/", 200);
+    for text in ["10.0.0.1:8080", "http://10.0.0.1", "\"p://1\""] {
+        assert!(keeps(text, &x), "{text}");
+    }
+    assert!(keeps(
+        "localhost:3000/a",
+        &get("GET", "http://localhost:3000/a", 200)
+    ));
+    // The search box of a desktop filter over bodies, or for a regex.
+    let deep = TextOpts {
+        deep: true,
+        ..TextOpts::default()
+    };
+    assert!(Query::parse("platform:admin", deep).is_ok());
+}
+
+#[test]
+fn every_key_is_a_key_of_the_grammar() {
+    for key in KEYS.iter().chain([&BODY_CONTAINS]) {
+        let value = match *key {
+            "status" | "len" => "200",
+            "class" => "html",
+            "hl" => "red",
+            "params" | "edited" | "dropped" | "tls" => "yes",
+            _ => "x",
+        };
+        for query in [format!("{key}: {value}"), format!("not {key}:{value}")] {
+            let query = Query::parse(&query, TextOpts::default()).expect("a term");
+            assert_eq!(query.note(), None, "{key}");
+        }
+    }
+}
+
+#[test]
+fn quotes_have_to_close() {
+    for bad in ["respbody:\"a b", "\"a", "path:/x \"", r#"any:"c:\""#] {
+        assert!(err(bad).starts_with("Missing closing \" "), "{bad}");
+    }
+    assert!(finds(
+        r#"respbody:"\"role\": \"admin\"""#,
+        r#"{"role": "admin"}"#
+    ));
+    assert!(
+        finds(r#"respbody:"c:\\dir\\""#, r"c:\\dir\\"),
+        "other escapes stay"
+    );
+    assert!(finds("respbody:/\"/", "a\"b"));
+}
+
+#[test]
+fn operators_in_lower_case_and_glued() {
+    let x = get("GET", "https://a.test/x", 404);
+    assert!(keeps("status:500 or status:404", &x));
+    assert!(keeps("status:404 and path:/x", &x));
+    assert!(!keeps("not status:404", &x) && !keeps("!status:404", &x));
+    assert!(!keeps("not (status:404)", &x) && !keeps("!(status:404)", &x));
+    assert!(!keeps("not granted", &x), "text");
+}
+
+#[test]
+fn comparisons_and_negated_values() {
+    let x = get("GET", "https://a.test/graphql", 404);
+    for yes in [
+        "status:>=400",
+        "status>=400 status<500",
+        "status:<=404",
+        "status:!=500",
+        "status!=500",
+        "status:!500,503",
+        "status:40x",
+        "status:4XX",
+        "status:499-400",
+        "status:500|404",
+        "method!=POST",
+        "path:!/api",
+        "contains=/graph",
+    ] {
+        assert!(keeps(yes, &x), "{yes}");
+    }
+    for no in [
+        "status:>404",
+        "status:<404",
+        "status:!404",
+        "status:41x",
+        "path:!/graphql",
+    ] {
+        assert!(!keeps(no, &x), "{no}");
+    }
+    assert!(
+        !keeps("status:<400", &get("GET", "https://a/", 0)),
+        "no response"
+    );
+    assert_eq!(q("body_contains=tok").deep()[0].fields, Fields::ALL);
+    assert!(finds("respbody:!important", "a !important"));
+    assert!(keeps(
+        "len>100",
+        &X {
+            len: 200,
+            ..X::default()
+        }
+    ));
+}
+
+#[test]
+fn values_as_people_write_them() {
+    let x = get("GET", "https://id.a.test:8443/api/search?q=1&x=2", 200);
+    for yes in [
+        "host:*.a.test",
+        "host:https://id.a.test:8443/",
+        "host:id.a.test:8443|b.test",
+        "path:/api/*",
+        "path:/search?q",
+        "url:*/api/search*",
+        "query:?q=1",
+        "ext:*.php OR path:/api",
+    ] {
+        assert!(keeps(yes, &x), "{yes}");
+    }
+    assert!(!keeps("path:/search?z", &x) && !keeps("path:q=1", &x));
+    assert_eq!(q("host:https://a.test/").hints().hosts, ["a.test"]);
+    for grey in ["hl:gray", "hl:grey"] {
+        let query = q(grey);
+        assert_eq!(query.hints().hl.as_deref(), Some("any"));
+        for hl in ["gray", "grey"] {
+            assert!(keeps(grey, &X { hl, ..X::default() }));
+        }
+    }
+    assert!(finds("respbody:alert(1)", "<x onerror=alert(1)>"));
+    assert!(finds("respbody:f(g(1),2)", "f(g(1),2)"));
+}
+
+#[test]
+fn terms_that_run_together_are_errors() {
+    for (bad, start) in [
+        (
+            "status:200 respbody:f(a, b)",
+            "The ( right after respbody:f ",
+        ),
+        ("respbody:f(\"a\")", "The ( right after "),
+        ("req:/a|req:/b", "Write OR with blanks "),
+        ("method:GET|status:404", "Write OR with blanks "),
+        ("method:GET, POST", "Nothing after the last comma "),
+        ("host:a.test/api", "host takes part of a host name"),
+        ("host:a.*b", "host takes part of a host name"),
+    ] {
+        let e = err(bad);
+        assert!(e.starts_with(start), "{bad}: {e}");
+    }
+    assert!(err(&"(".repeat(100_000)).starts_with("Too many nested"));
+    assert!(err(&format!("a{}", "(".repeat(100_000))).starts_with("Too many nested"));
+}
+
+#[test]
+fn a_value_that_a_key_does_not_take_is_an_error() {
+    for (bad, want) in [
+        ("tls:1.3", "tls takes yes or no, not 1.3."),
+        (
+            "len:big",
+            "len takes 1000, >1000, <=1000 or 10-20, not big.",
+        ),
+        (
+            "status:ok",
+            "status takes 404, 4xx, >=400 or 400-403, not ok.",
+        ),
+    ] {
+        assert_eq!(err(bad), want);
+    }
+    assert!(err("class:nope").starts_with("class takes html,"));
+    assert!(err("hl:mauve").starts_with("hl takes red,"));
+}
+
+#[test]
+fn the_note_names_what_was_read_as_text() {
+    let note = |s: &str| q(s).note();
+    assert_eq!(
+        note("path:/a|/b").as_deref(),
+        Some("Searched as text: path:/a|/b (separate alternatives with commas: path:/a,/b).")
+    );
+    for doubtful in [
+        "path:/^/api.*/",
+        r"url:/v\d+/i",
+        "respbody:a|b",
+        "respbody:'a",
+        "status=404",
+    ] {
+        let n = note(doubtful).expect("a note");
+        assert!(n.starts_with("Searched as text: "), "{n}");
+    }
+    let n = note("createWebhook \"address internal\"").expect("a note");
+    assert!(
+        n.starts_with("Bare words (createWebhook, address internal) "),
+        "{n}"
     );
     for fine in [
-        "tls:yes status:4xx,500",
-        "https://a.test/x foo:bar",
-        "\"tls:1.3\"",
+        "tls:yes status:4xx,500 -ext:js",
+        "https://a.test/x POST next= format=pdf",
+        "path:\"/a|/b\" respbody:/a|b/ respbody:\"a|b\" any:x",
+        r"path:..\..\windows",
         "",
     ] {
         assert_eq!(note(fine), None, "{fine}");

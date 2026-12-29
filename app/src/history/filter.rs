@@ -15,7 +15,7 @@ pub(in crate::desktop) static QUERY_HELP: Help = Help {
     text: &[
         "Words match URL, method, MIME type, tag, note and tool.",
         "Combine terms with AND (or a space), OR, NOT or -term, and ( ). Commas OR values: method:GET,POST.",
-        "A value is plain text or /regex/; quote values with spaces or ( ).",
+        "A value is plain text, /regex/ or /regex/ with the flags i, s, m; quote values with spaces.",
         "Header and body keys are checked by kaged.",
     ],
     terms: &[

@@ -527,7 +527,7 @@ impl Traffic {
         self.scope_sync()?;
         let limit = limit.clamp(1, 500);
         let active = self.scope_active();
-        let (where_clause, args) = self.page_where(q);
+        let (where_clause, args) = self.page_where(q)?;
         let refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
         let total: i64 = self.db.query_row(
             &format!("SELECT COUNT(*) FROM exchanges{where_clause}"),
@@ -545,7 +545,7 @@ impl Traffic {
                 scope: ScopeFilter::All,
                 ..q.clone()
             };
-            let (w, a) = self.page_where(&all);
+            let (w, a) = self.page_where(&all)?;
             let joiner = if w.is_empty() { " WHERE " } else { " AND " };
             let hidden_where = format!("{w}{joiner}NOT {IN_SCOPE_SQL}");
             let arefs: Vec<&dyn ToSql> = a.iter().map(Box::as_ref).collect();
@@ -582,7 +582,7 @@ impl Traffic {
     ) -> Result<(Vec<ExchangeMeta>, Option<String>)> {
         self.flush();
         self.scope_sync()?;
-        let (w, args) = self.page_where(q);
+        let (w, args) = self.page_where(q)?;
         self.page_rows(&w, args, cursor, limit.clamp(1, 500))
     }
 

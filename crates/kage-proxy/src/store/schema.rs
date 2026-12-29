@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS exchanges (
 -- Replaces idx_ex_host(host): host lists skip the ts sort and Hosts() reads only the index.
 CREATE INDEX IF NOT EXISTS idx_ex_host_ts ON exchanges(host, ts);
 DROP INDEX IF EXISTS idx_ex_host;
-CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
+-- All a site map shows but the parameter names, so that it reads no table row. Replaces
+-- idx_ex_tmpl(host, url_template). Created after the columns of ensure_exchanges_meta_columns.
+DROP INDEX IF EXISTS idx_ex_tmpl;
 CREATE INDEX IF NOT EXISTS idx_ex_ts   ON exchanges(ts);
 CREATE INDEX IF NOT EXISTS idx_ex_status ON exchanges(status);
 CREATE INDEX IF NOT EXISTS idx_ex_resp   ON exchanges(resp_len);
@@ -403,6 +405,7 @@ fn ensure_exchanges_meta_columns(conn: &PooledConn) -> Result<(), DbError> {
     conn.exec_batch(
         "CREATE INDEX IF NOT EXISTS idx_ex_parent ON exchanges(parent_id) WHERE parent_id<>'';\n\
          CREATE INDEX IF NOT EXISTS idx_ex_origin ON exchanges(origin);\n\
+         CREATE INDEX IF NOT EXISTS idx_ex_map ON exchanges(host, url_template, ts, method, status, tag, origin);\n\
          CREATE INDEX IF NOT EXISTS idx_ex_unconverted ON exchanges(id) WHERE edited IS NULL;\n\
          -- Client TLS/HTTP-2 fingerprints, one row per client configuration; rows no exchange references are pruned when the store opens.\n\
          CREATE TABLE IF NOT EXISTS client_fingerprints (\n\

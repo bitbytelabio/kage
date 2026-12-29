@@ -764,8 +764,17 @@ impl Traffic {
             .filter_map(|l| l.split_once(':'))
             .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
             .filter(|(n, _)| {
-                !n.eq_ignore_ascii_case("content-length")
-                    && !n.eq_ignore_ascii_case("transfer-encoding")
+                // The old connection's, and what would turn a fresh token into a 304.
+                const STALE: [&str; 5] = [
+                    "Content-Length",
+                    "Transfer-Encoding",
+                    "Expect",
+                    "If-None-Match",
+                    "If-Modified-Since",
+                ];
+                let is_any = |names: &[&str]| names.iter().any(|d| n.eq_ignore_ascii_case(d));
+                !is_any(&STALE)
+                    && !(step_body.is_some() && is_any(&kage_http::BODY_DEPENDENT_HEADERS))
             })
             .collect();
         if step_url.is_some() {

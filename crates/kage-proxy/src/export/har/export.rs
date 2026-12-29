@@ -54,7 +54,7 @@ impl Traffic {
             }
         };
 
-        let (where_clause, args) = self.page_where(f);
+        let (where_clause, args) = self.page_where(f)?;
         let arg_refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
         // One transaction: every entry as one commit left it.
         let tx = self.db.begin_read()?;

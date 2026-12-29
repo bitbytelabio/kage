@@ -194,6 +194,8 @@ impl Fields {
         self.0 & f.0 != 0
     }
 
+    const ALL_BUT_HEADS: Self = Self(1 | 4 | 16 | 32);
+
     const fn or(self, f: Self) -> Self {
         Self(self.0 | f.0)
     }
@@ -216,11 +218,25 @@ pub struct Hints {
     pub status: Option<String>,
     /// Lower-case origin.
     pub origin: Option<String>,
+    /// The name of every matching row's host contains one of these, ignoring ASCII case; empty
+    /// when the query does not limit the host. Unlike the other terms, taken from every branch
+    /// of the query: `host:a x OR host:b y` gives both.
+    pub hosts: Vec<String>,
     pub ids: Vec<String>,
     /// A color, or `any`.
     pub hl: Option<String>,
     /// The query needs a non-empty note.
     pub note_any: bool,
+}
+
+/// Which branches of a query a `host:` term limits. `AND` binds tighter than `OR`, so the one in
+/// `host:a x OR y` leaves `y` open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostTerms {
+    /// No branch: there is none, or it only excludes hosts.
+    Absent,
+    SomeBranches,
+    EveryBranch,
 }
 
 /// A compiled query.
@@ -229,19 +245,24 @@ pub struct Query {
     root: Option<Node>,
     deep: Vec<Deep>,
     annotations: bool,
-    misread: Vec<String>,
+    doubts: Vec<String>,
+    words: Vec<String>,
 }
 
 impl Query {
     /// Parses `input`; errors are sentences a filter bar can show.
     pub fn parse(input: &str, opts: TextOpts) -> Result<Query, String> {
+        if nesting(input) > MAX_NESTING {
+            return Err("Too many nested ( ) in the filter.".into());
+        }
         let mut pairs = QueryParser::parse(Rule::query, input)
             .map_err(|e| format!("Cannot read the filter: {}.", e.variant.message()))?;
         let mut b = Builder {
             opts,
             deep: Vec::new(),
             annotations: false,
-            misread: Vec::new(),
+            doubts: Vec::new(),
+            words: Vec::new(),
         };
         let mut root = None;
         for p in pairs.next().into_iter().flat_map(Pair::into_inner) {
@@ -255,16 +276,27 @@ impl Query {
             root,
             deep: b.deep,
             annotations: b.annotations,
-            misread: b.misread,
+            doubts: b.doubts,
+            words: b.words,
         })
     }
 
-    /// Names the words that were searched as text although they look like a term, because their
-    /// key does not take their value (`tls:1.3`): such a query usually finds nothing.
+    /// Names what the query searches as plain text although it reads like syntax (`path:/a|/b`),
+    /// and the bare words, which read no headers or bodies: such a query often finds nothing.
     #[must_use]
     pub fn note(&self) -> Option<String> {
-        (!self.misread.is_empty())
-            .then(|| format!("Searched as text: {}.", self.misread.join("; ")))
+        let mut out = Vec::new();
+        if !self.doubts.is_empty() {
+            out.push(format!("Searched as text: {}.", self.doubts.join("; ")));
+        }
+        if !self.words.is_empty() {
+            out.push(format!(
+                "Bare words ({}) are searched in the URL, method, content type, tag, origin and \
+                 note only; put any: before a word to search headers and bodies.",
+                self.words.join(", ")
+            ));
+        }
+        (!out.is_empty()).then(|| out.join(" "))
     }
 
     #[must_use]
@@ -292,6 +324,15 @@ impl Query {
     }
 
     #[must_use]
+    pub fn host_terms(&self) -> HostTerms {
+        match &self.root {
+            Some(n) if n.limits_host() => HostTerms::EveryBranch,
+            Some(n) if n.limits_host_in_part() => HostTerms::SomeBranches,
+            _ => HostTerms::Absent,
+        }
+    }
+
+    #[must_use]
     pub fn hints(&self) -> Hints {
         let mut h = Hints::default();
         let top: &[Node] = match &self.root {
@@ -312,13 +353,17 @@ impl Query {
                     h.origin = Some(v[0].to_ascii_lowercase());
                 }
                 Leaf::Id(v) if h.ids.is_empty() => h.ids.clone_from(v),
-                Leaf::Hl(v) if v.len() == 1 && v[0] != "none" && h.hl.is_none() => {
-                    h.hl = Some(v[0].clone());
+                Leaf::Hl(v) if h.hl.is_none() && !v.iter().any(|c| c == "none") => {
+                    h.hl = Some(match v.as_slice() {
+                        [one] => one.clone(),
+                        _ => "any".to_owned(),
+                    });
                 }
                 Leaf::Note(Presence::Any) => h.note_any = true,
                 _ => {}
             }
         }
+        h.hosts = self.root.as_ref().and_then(Node::hosts).unwrap_or_default();
         h
     }
 }
@@ -332,6 +377,45 @@ enum Node {
 }
 
 impl Node {
+    /// [`Hints::hosts`] of the rows this node matches; `None` when some may have any host.
+    fn hosts(&self) -> Option<Vec<String>> {
+        match self {
+            Node::Leaf(Leaf::Host(values)) => values.iter().map(|v| host_name(v)).collect(),
+            Node::Leaf(_) | Node::Not(_) => None,
+            // Every limit holds: the one of the fewest names narrows as well as any.
+            Node::And(all) => all.iter().filter_map(Node::hosts).min_by_key(Vec::len),
+            Node::Or(all) => {
+                let mut names = Vec::new();
+                for branch in all {
+                    for name in branch.hosts()? {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                }
+                Some(names)
+            }
+        }
+    }
+
+    /// Whether a `host:` term holds for every row this node matches.
+    fn limits_host(&self) -> bool {
+        match self {
+            Node::Leaf(l) => matches!(l, Leaf::Host(_)),
+            Node::Not(_) => false,
+            Node::And(all) => all.iter().any(Node::limits_host),
+            Node::Or(all) => all.iter().all(Node::limits_host),
+        }
+    }
+
+    /// Whether some branch of this node has a `host:` term.
+    fn limits_host_in_part(&self) -> bool {
+        match self {
+            Node::And(all) | Node::Or(all) => all.iter().any(Node::limits_host_in_part),
+            Node::Leaf(_) | Node::Not(_) => self.limits_host(),
+        }
+    }
+
     fn has_deep(&self) -> bool {
         match self {
             Node::And(v) | Node::Or(v) => v.iter().any(Node::has_deep),
@@ -377,7 +461,7 @@ impl Node {
     }
 }
 
-/// A `status:` value: `2xx`, `400-499` or `404`.
+/// A `status:` value: `2xx`, `40x`, `>=400`, `400-499` or `404`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StatusRange {
     lo: i32,
@@ -387,25 +471,37 @@ struct StatusRange {
 impl StatusRange {
     fn parse(v: &str) -> Option<Self> {
         let v = v.trim();
-        if let Some(d) = v
-            .strip_suffix("xx")
-            .or_else(|| v.strip_suffix("XX"))
-            .filter(|d| d.len() == 1)
-            .and_then(|d| d.parse::<i32>().ok())
-        {
+        let num = |s: &str| s.trim().parse::<i32>().ok();
+        let digits = v.trim_end_matches(['x', 'X']);
+        if digits.len() < v.len() {
+            let unit = match v.len() - digits.len() {
+                1 if digits.len() == 2 => 10,
+                2 if digits.len() == 1 => 100,
+                _ => return None,
+            };
+            let lo = num(digits)? * unit;
             return Some(Self {
-                lo: d * 100,
-                hi: d * 100 + 99,
+                lo,
+                hi: lo + unit - 1,
             });
         }
-        if let Some((a, b)) = v.split_once('-') {
-            return Some(Self {
-                lo: a.trim().parse().ok()?,
-                hi: b.trim().parse().ok()?,
-            });
-        }
-        let n = v.parse().ok()?;
-        Some(Self { lo: n, hi: n })
+        // Status 0, no response, is below no limit.
+        let (lo, hi) = if let Some(n) = v.strip_prefix(">=") {
+            (num(n)?, i32::MAX)
+        } else if let Some(n) = v.strip_prefix("<=") {
+            (1, num(n)?)
+        } else if let Some(n) = v.strip_prefix('>') {
+            (num(n)?.saturating_add(1), i32::MAX)
+        } else if let Some(n) = v.strip_prefix('<') {
+            (1, num(n)?.saturating_sub(1))
+        } else if let Some((a, b)) = v.split_once('-') {
+            let (a, b) = (num(a)?, num(b)?);
+            (a.min(b), a.max(b))
+        } else {
+            let n = num(v)?;
+            (n, n)
+        };
+        Some(Self { lo, hi })
     }
 
     /// The form a store's status filter takes (`404`, `4xx`), when there is one.
@@ -447,7 +543,8 @@ impl Len {
             return num(n).map(Len::Lt);
         }
         if let Some((a, b)) = v.split_once('-') {
-            return Some(Len::Range(num(a)?, num(b)?));
+            let (a, b) = (num(a)?, num(b)?);
+            return Some(Len::Range(a.min(b), a.max(b)));
         }
         num(v).map(Len::Eq)
     }
@@ -496,6 +593,22 @@ impl Text {
     }
 }
 
+/// The part of a `host:` value that the host name of every match contains; `None` when the value
+/// may match the port alone (`8080`, `:80`), the brackets of an IPv6 address, or a name that
+/// history can hold in another form (non-ASCII ones, as Punycode).
+fn host_name(value: &str) -> Option<String> {
+    let mut parts = value.split(':');
+    let name = parts.next().filter(|n| !n.is_empty() && n.is_ascii())?;
+    let port = parts.next();
+    let plain = parts.next().is_none() && !value.contains(['[', ']']);
+    let in_port = port.is_none() && name.bytes().all(|b| b.is_ascii_digit());
+    (plain && !in_port).then(|| name.to_owned())
+}
+
+fn without_userinfo(authority: &str) -> &str {
+    authority.rsplit_once('@').map_or(authority, |(_, h)| h)
+}
+
 #[derive(Clone, Debug)]
 enum Leaf {
     Host(Vec<String>),
@@ -534,7 +647,7 @@ impl Leaf {
         let any = |vals: &[String], hay: &str| vals.iter().any(|v| contains_ci(hay, v));
         let eq = |vals: &[String], s: &str| vals.iter().any(|v| v.eq_ignore_ascii_case(s));
         match self {
-            Leaf::Host(v) => any(v, host_of(x.url())),
+            Leaf::Host(v) => any(v, without_userinfo(host_of(x.url()))),
             Leaf::Method(v) => eq(v, x.method()),
             Leaf::Status(v) => v.iter().any(|r| (r.lo..=r.hi).contains(&x.status())),
             Leaf::Ext(v) => eq(v, extension(path_query(x.url()).0)),
@@ -542,7 +655,12 @@ impl Leaf {
             Leaf::Class(v) => v.contains(&mime_class(x.content_type(), x.url())),
             Leaf::Tag(v) => any(v, x.tag()),
             Leaf::Origin(v) => eq(v, x.origin()),
-            Leaf::Path(v) => any(v, path_query(x.url()).0),
+            Leaf::Path(v) => {
+                any(v, path_query(x.url()).0)
+                    // `/search?q` and `https://a/search` go beyond the path.
+                    || v.iter()
+                        .any(|v| (v.contains('?') || v.contains("://")) && contains_ci(x.url(), v))
+            }
             Leaf::Url(v) => any(v, x.url()),
             Leaf::QueryString(v) => any(v, path_query(x.url()).1),
             Leaf::Len(l) => l.matches(x.resp_len()),
@@ -617,23 +735,174 @@ fn sides(v: &str) -> Option<(Sides, bool)> {
     }
 }
 
+/// The keys of the language, as the `key` rule of the grammar lists them.
+const KEYS: [&str; 35] = [
+    "host",
+    "method",
+    "status",
+    "path",
+    "url",
+    "contains",
+    "query",
+    "ext",
+    "mime",
+    "class",
+    "tag",
+    "origin",
+    "tool",
+    "len",
+    "id",
+    "parent",
+    "hl",
+    "note",
+    "params",
+    "edited",
+    "dropped",
+    "proto",
+    "protocol",
+    "ip",
+    "tls",
+    "req",
+    "resp",
+    "body",
+    "header",
+    "reqbody",
+    "respbody",
+    "reqheader",
+    "respheader",
+    "any",
+    "original",
+];
+
+/// The name `any` has as a tool parameter.
+const BODY_CONTAINS: &str = "body_contains";
+
+fn is_key(key: &str) -> bool {
+    KEYS.iter()
+        .chain([&BODY_CONTAINS])
+        .any(|k| k.eq_ignore_ascii_case(key))
+}
+
+/// The highlight colors of kage and of embedders, `gray` in both spellings.
+const COLORS: [&str; 10] = [
+    "red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink", "gray", "grey",
+];
+
+/// Letters some regex dialect takes as a flag, as the `re_flag` rule of the grammar lists them.
+/// Only `i`, `s` and `m` mean something here.
+const FLAG_LETTERS: &str = "dgimsuvxyU";
+
+/// Open parentheses inside each other that a query may have; the parser recurses for each.
+const MAX_NESTING: usize = 100;
+
+/// The most parentheses of `input` that are open at once.
+fn nesting(input: &str) -> usize {
+    let (mut depth, mut most) = (0_usize, 0);
+    for b in input.bytes() {
+        match b {
+            b'(' => {
+                depth += 1;
+                most = most.max(depth);
+            }
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    most
+}
+
 /// The values that `key:` takes.
 fn takes(key: &str) -> &'static str {
     match key {
-        "status" => "404, 4xx or 400-403",
+        "status" => "404, 4xx, >=400 or 400-403",
         "class" => "html, script, json, xml, css, image, font, text, binary or unknown",
         "len" => "1000, >1000, <=1000 or 10-20",
+        "hl" => "red, orange, yellow, green, cyan, blue, purple, pink, gray, any or none",
         "edited" | "dropped" => "yes, no, req or resp",
         "params" | "tls" => "yes or no",
         _ => "a value",
     }
 }
 
+/// The key a word starts with and what follows it: `status:404`, but also `status>=400`,
+/// `method!=GET` and `contains=x`, which nobody searches as text.
+fn split_key(word: &str) -> Option<(&str, &str)> {
+    let at = word.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))?;
+    let (key, rest) = word.split_at(at);
+    if !key.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    if let Some(value) = rest.strip_prefix(':') {
+        // Blanks follow the colon only in `key: value`.
+        return Some((key, value.trim_start()));
+    }
+    let is = |k: &str| key.eq_ignore_ascii_case(k);
+    if let Some(value) = rest.strip_prefix('=') {
+        return (is("contains") || is(BODY_CONTAINS)).then_some((key, value));
+    }
+    let compares = rest.starts_with(['<', '>']) && (is("status") || is("len"));
+    (compares || (rest.starts_with("!=") && is_key(key))).then_some((key, rest))
+}
+
+/// Whether `key:value` with an unknown key is a URL (`https://a`), an address (`a.test:8080/x`,
+/// `fe80::1`) and no mistyped term.
+fn is_address(value: &str) -> bool {
+    let digits = value.trim_start_matches(|c: char| c.is_ascii_digit());
+    value.starts_with("//")
+        || value.starts_with(':')
+        || (digits.len() < value.len()
+            && (digits.is_empty() || digits.starts_with(['/', '?', '#', ':'])))
+}
+
+/// The pattern and the flags of `/re/` and `/re/is`; `None` for a path such as `/etc/passwd`.
+fn regex_term(value: &str) -> Option<(&str, &str)> {
+    let (re, flags) = value.strip_prefix('/')?.rsplit_once('/')?;
+    let flag = |(i, c): (usize, char)| FLAG_LETTERS.contains(c) && !flags[..i].contains(c);
+    (!re.is_empty() && flags.char_indices().all(flag)).then_some((re, flags))
+}
+
+/// Whether a value of a key that takes plain text reads like a regex.
+fn looks_like_regex(v: &str) -> bool {
+    v.starts_with('^')
+        || v.starts_with("/^")
+        || [".*", ".+", r"\/", r"\d"].iter().any(|s| v.contains(s))
+}
+
+/// `host:` values are part of `name[:port]`: the host of a URL, `*.a.test` as `.a.test`.
+fn host_value(v: &str) -> Result<String, String> {
+    let rest = v.split_once("://").map_or(v, |(_, rest)| rest);
+    let name = rest.strip_suffix('/').unwrap_or(rest).trim_matches('*');
+    if name.contains(['/', '?', '#', '*', '^', '$', '\\', '(', '+']) {
+        return Err(format!(
+            "host takes part of a host name, not {v}: write host:a.test, and path:/x for the path."
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// `req:/a|req:/b` is one word: refuses a literal that holds another term.
+fn joined_terms(key: &str, value: &str) -> Result<(), String> {
+    let joined = value
+        .split('|')
+        .skip(1)
+        .any(|part| part.split_once(':').is_some_and(|(k, _)| is_key(k)));
+    if joined {
+        return Err(format!(
+            "Write OR with blanks around it between terms ({key}:a OR {key}:b), or quote the value \
+             of {key}."
+        ));
+    }
+    Ok(())
+}
+
 struct Builder {
     opts: TextOpts,
     deep: Vec<Deep>,
     annotations: bool,
-    misread: Vec<String>,
+    /// Terms read as plain text that look like syntax, each with what to write instead.
+    doubts: Vec<String>,
+    /// Bare words that say nothing about the URL.
+    words: Vec<String>,
 }
 
 impl Builder {
@@ -664,7 +933,20 @@ impl Builder {
     fn term(&mut self, p: Pair<'_, Rule>) -> Result<Node, String> {
         let mut factors = Vec::new();
         let mut after_op = false;
+        let mut word: Option<pest::Span<'_>> = None;
         for c in p.into_inner() {
+            let span = c.as_span();
+            if let Some(w) = &word
+                && w.end() == span.start()
+                && span.as_str().starts_with('(')
+            {
+                return Err(format!(
+                    "The ( right after {} starts a group: quote a value with parentheses or \
+                     blanks in them, as respbody:\"f(a, b)\".",
+                    w.as_str()
+                ));
+            }
+            word = (c.as_rule() == Rule::factor && !span.as_str().ends_with(')')).then_some(span);
             match c.as_rule() {
                 Rule::and_op if factors.is_empty() => return Err("Nothing before AND.".into()),
                 Rule::and_op if after_op => return Err("Nothing after AND.".into()),
@@ -725,109 +1007,255 @@ impl Builder {
     }
 
     fn atom(&mut self, p: Pair<'_, Rule>) -> Result<Node, String> {
-        // (quoted, text) runs of the word.
-        let pieces: Vec<(bool, &str)> = p
-            .into_inner()
-            .map(|c| match c.as_rule() {
-                Rule::quoted => (true, c.into_inner().next().map_or("", |i| i.as_str())),
-                _ => (false, c.as_str()),
-            })
-            .collect();
-        if let Some(&(false, first)) = pieces.first()
-            && let Some((key, rest)) = first.split_once(':')
-            && !key.is_empty()
-        {
-            let mut value = rest.to_owned();
-            let mut quoted = false;
-            for &(q, s) in &pieces[1..] {
-                value.push_str(s);
-                quoted |= q;
+        // The runs of the word without their quotes; `first` ends where the first quote opens.
+        let mut word = String::new();
+        let mut first = None;
+        let mut quoted = false;
+        for c in p.into_inner() {
+            if c.as_rule() != Rule::quoted {
+                word.push_str(c.as_str());
+                continue;
             }
-            if !value.is_empty()
-                && let Some(node) = self.keyed(&key.to_ascii_lowercase(), &value, quoted)?
-            {
-                return Ok(node);
+            first.get_or_insert(word.len());
+            quoted = true;
+            let whole = c.as_str().len();
+            let inner = c.into_inner().next().map_or("", |i| i.as_str());
+            if whole < inner.len() + 2 {
+                return Err(
+                    r#"Missing closing " in the filter. Inside quotes write \" for the character; any:/"/ finds it."#
+                        .into(),
+                );
             }
+            word.push_str(&inner.replace(r#"\""#, "\""));
         }
-        let text: String = pieces.iter().map(|(_, s)| *s).collect();
-        self.text(text)
+        let Some((key, _)) = split_key(&word[..first.unwrap_or(word.len())]) else {
+            return self.text(word, quoted);
+        };
+        // The same split, now with the quoted runs in the value.
+        let value = split_key(&word).map_or("", |(_, value)| value);
+        if is_key(key) {
+            return self.keyed(&key.to_ascii_lowercase(), value, quoted);
+        }
+        // Text of any form is searched in bodies too, and a regex may hold a colon.
+        if self.opts.regex || self.opts.deep || is_address(value) {
+            return self.text(word, quoted);
+        }
+        let text = if word.contains('"') { "…" } else { &word };
+        Err(format!(
+            "Unknown key {key} in the filter. The keys are {}. To search for the text itself, \
+             quote it: any:\"{text}\" for headers and bodies, url:\"{text}\" for the URL.",
+            KEYS.join(", ")
+        ))
     }
 
-    /// A `key:value` term; `None` when the key is unknown or the value does not parse, so the
-    /// word is free text.
-    fn keyed(&mut self, key: &str, value: &str, quoted: bool) -> Result<Option<Node>, String> {
+    /// A `key:value` term of a known key; errors say which values the key takes.
+    fn keyed(&mut self, key: &str, value: &str, quoted: bool) -> Result<Node, String> {
+        let deep = Fields::from_key(key);
+        // `status:!404`, `method!=GET`; a body may well hold the `!`.
+        let (negated, value) = match value.strip_prefix("!=") {
+            Some(v) => (true, v),
+            None if deep.is_none() && !quoted => match value.strip_prefix('!') {
+                Some(v) => (true, v),
+                None => (false, value),
+            },
+            None => (false, value),
+        };
+        if value.is_empty() {
+            return Err(format!(
+                "Nothing after {key}: in the filter. It takes {}; quote a value with blanks or \
+                 parentheses, and separate alternatives with commas.",
+                takes(key)
+            ));
+        }
+        let leaf = match deep {
+            Some(fields) => self.deep_term(key, fields, value, quoted)?,
+            None => self
+                .meta_term(key, value, quoted)?
+                .ok_or_else(|| format!("{key} takes {}, not {value}.", takes(key)))?,
+        };
+        let node = Node::Leaf(leaf);
+        Ok(if negated {
+            Node::Not(Box::new(node))
+        } else {
+            node
+        })
+    }
+
+    /// `None` when `key` does not take `value`.
+    fn meta_term(&mut self, key: &str, value: &str, quoted: bool) -> Result<Option<Leaf>, String> {
+        // Only these can hold a `|` themselves.
+        let url_part = matches!(key, "path" | "url" | "contains" | "query");
         let list = || -> Vec<String> {
             if quoted {
-                vec![value.to_owned()]
-            } else {
-                value
-                    .split(',')
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
-                    .collect()
+                return vec![value.to_owned()];
             }
+            value
+                .split(|c| c == ',' || (c == '|' && !url_part))
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect()
         };
-        let nonempty = |v: Vec<String>| (!v.is_empty()).then_some(v);
-        let leaf = match key {
-            "host" => nonempty(list()).map(Leaf::Host),
-            "method" => nonempty(list()).map(Leaf::Method),
-            "status" => nonempty(list())
-                .and_then(|v| v.iter().map(|s| StatusRange::parse(s)).collect())
-                .map(Leaf::Status),
-            "ext" => nonempty(list()).map(|v| {
-                Leaf::Ext(
-                    v.iter()
-                        .map(|e| e.trim_start_matches('.').to_owned())
-                        .collect(),
-                )
-            }),
-            "mime" => nonempty(list()).map(Leaf::Mime),
-            "class" => nonempty(list())
-                .and_then(|v| v.iter().map(|s| Mime::from_name(s)).collect())
-                .map(Leaf::Class),
-            "tag" => nonempty(list()).map(Leaf::Tag),
-            "origin" | "tool" => nonempty(list()).map(Leaf::Origin),
-            "path" => nonempty(list()).map(Leaf::Path),
+        // Matched as substrings, so a wildcard at an end says nothing more.
+        let parts = || -> Vec<String> {
+            let mut v = list();
+            if !quoted {
+                for v in &mut v {
+                    if !looks_like_regex(v) {
+                        *v = v.trim_matches('*').to_owned();
+                    }
+                }
+            }
+            v
+        };
+        if !quoted {
+            joined_terms(key, value)?;
+            if value.ends_with(',') {
+                return Err(format!(
+                    "Nothing after the last comma of {key}:{value} in the filter: write \
+                     alternatives without blanks, as method:GET,POST."
+                ));
+            }
+            if matches!(
+                key,
+                "path"
+                    | "url"
+                    | "contains"
+                    | "query"
+                    | "mime"
+                    | "tag"
+                    | "proto"
+                    | "protocol"
+                    | "ip"
+            ) {
+                if looks_like_regex(value) {
+                    self.doubts.push(format!(
+                        "{key}:{value} ({key} takes no regex; req:/regex/ reads the URL and the \
+                         request)"
+                    ));
+                } else if url_part && value.contains('|') {
+                    self.doubts.push(format!(
+                        "{key}:{value} (separate alternatives with commas: {key}:{})",
+                        value.replace('|', ",")
+                    ));
+                }
+            }
+        }
+        Ok(Some(match key {
+            "host" => Leaf::Host(
+                list()
+                    .iter()
+                    .map(|v| host_value(v))
+                    .collect::<Result<_, _>>()?,
+            ),
+            "method" => Leaf::Method(list()),
+            "status" => {
+                let Some(v) = list().iter().map(|s| StatusRange::parse(s)).collect() else {
+                    return Ok(None);
+                };
+                Leaf::Status(v)
+            }
+            "ext" => Leaf::Ext(
+                list()
+                    .iter()
+                    .map(|e| e.trim_start_matches(['*', '.']).to_owned())
+                    .collect(),
+            ),
+            "mime" => Leaf::Mime(parts()),
+            "class" => {
+                let Some(v) = list().iter().map(|s| Mime::from_name(s)).collect() else {
+                    return Ok(None);
+                };
+                Leaf::Class(v)
+            }
+            "tag" => Leaf::Tag(parts()),
+            "origin" | "tool" => Leaf::Origin(list()),
+            "path" => Leaf::Path(parts()),
             // The names the same filters have as tool parameters.
-            "url" | "contains" => nonempty(list()).map(Leaf::Url),
-            "query" => nonempty(list()).map(Leaf::QueryString),
-            "len" => Len::parse(value).map(Leaf::Len),
-            "id" => nonempty(list()).map(Leaf::Id),
-            "parent" => nonempty(list()).map(Leaf::Parent),
-            "hl" => nonempty(list()).map(|v| {
+            "url" | "contains" => Leaf::Url(parts()),
+            "query" => Leaf::QueryString(
+                parts()
+                    .iter()
+                    .map(|v| v.strip_prefix('?').unwrap_or(v).to_owned())
+                    .collect(),
+            ),
+            "len" => return Ok(Len::parse(value).map(Leaf::Len)),
+            "id" => Leaf::Id(list()),
+            "parent" => Leaf::Parent(list()),
+            "hl" => {
                 self.annotations = true;
-                Leaf::Hl(v.iter().map(|c| c.to_ascii_lowercase()).collect())
-            }),
+                let mut colors = Vec::new();
+                for c in list() {
+                    match c.to_ascii_lowercase().as_str() {
+                        "gray" | "grey" => colors.extend(["gray".to_owned(), "grey".to_owned()]),
+                        c if matches!(c, "any" | "none") || COLORS.contains(&c) => {
+                            colors.push(c.to_owned());
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                Leaf::Hl(colors)
+            }
             "note" => {
                 self.annotations = true;
-                Some(Leaf::Note(match value {
+                Leaf::Note(match value {
                     "any" if !quoted => Presence::Any,
                     "none" if !quoted => Presence::None,
                     _ => Presence::Contains(value.to_owned()),
-                }))
+                })
             }
-            "params" => yes_no(value).map(Leaf::Params),
-            "edited" => sides(value).map(|(s, want)| Leaf::Edited(s, want)),
-            "dropped" => sides(value).map(|(s, want)| Leaf::Dropped(s, want)),
-            "proto" | "protocol" => nonempty(list()).map(Leaf::Proto),
-            "ip" => nonempty(list()).map(Leaf::Ip),
-            "tls" => yes_no(value).map(Leaf::Tls),
-            _ => match Fields::from_key(key) {
-                Some(fields) => {
-                    let pattern = match value.strip_prefix('/').and_then(|v| v.strip_suffix('/')) {
-                        Some(re) if value.len() >= 2 => re.to_owned(),
-                        _ => regex::escape(value),
-                    };
-                    Some(self.deep(fields, &pattern)?)
+            "params" => return Ok(yes_no(value).map(Leaf::Params)),
+            "edited" => return Ok(sides(value).map(|(s, want)| Leaf::Edited(s, want))),
+            "dropped" => return Ok(sides(value).map(|(s, want)| Leaf::Dropped(s, want))),
+            "proto" | "protocol" => Leaf::Proto(parts()),
+            "ip" => Leaf::Ip(parts()),
+            "tls" => return Ok(yes_no(value).map(Leaf::Tls)),
+            _ => return Ok(None),
+        }))
+    }
+
+    /// A header or body term: a literal, `/re/` or `/re/` with flags.
+    fn deep_term(
+        &mut self,
+        key: &str,
+        fields: Fields,
+        value: &str,
+        quoted: bool,
+    ) -> Result<Leaf, String> {
+        let Some((re, flags)) = regex_term(value) else {
+            if !quoted {
+                joined_terms(key, value)?;
+                if value.contains('|') {
+                    self.doubts.push(format!(
+                        "{key}:{value} (a regex takes slashes: {key}:/a|b/)"
+                    ));
+                } else if value.len() > 1 && value.starts_with('\'') {
+                    self.doubts.push(format!(
+                        "{key}:{value} (only double quotes quote: {key}:\"a b\")"
+                    ));
                 }
-                None => return Ok(None),
-            },
+            }
+            return self.deep(fields, &regex::escape(value));
         };
-        if leaf.is_none() {
-            self.misread
-                .push(format!("{key}:{value} ({key} takes {})", takes(key)));
+        if let Some(c) = flags.chars().find(|c| !matches!(c, 'i' | 's' | 'm')) {
+            return Err(format!(
+                "Unknown regex flag {c} in {key}:{value}. The flags are i (any case), s (. matches \
+                 line breaks) and m (^ and $ match at every line); for a path, leave out its \
+                 first /."
+            ));
         }
-        Ok(leaf.map(Node::Leaf))
+        // In the pattern, not in the builder: whoever reads the regex's text sees them. Lines end
+        // in CR LF in heads and often in bodies (`R`), and a head is a list of lines.
+        let lines = flags.contains('m') || !fields.has(Fields::ALL_BUT_HEADS);
+        let mut set = String::new();
+        set.extend(flags.chars().filter(|c| *c != 'm'));
+        if lines {
+            set.push_str("mR");
+        }
+        if set.is_empty() {
+            self.deep(fields, re)
+        } else {
+            self.deep(fields, &format!("(?{set}){re}"))
+        }
     }
 
     fn deep(&mut self, fields: Fields, pattern: &str) -> Result<Leaf, String> {
@@ -836,8 +1264,28 @@ impl Builder {
         Ok(Leaf::Deep(self.deep.len() - 1))
     }
 
-    fn text(&mut self, text: String) -> Result<Node, String> {
+    /// Notes a bare word that was probably meant for a key, or for bodies: one that is no part of
+    /// a URL and no method.
+    fn doubt_text(&mut self, text: &str, quoted: bool) {
+        const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+        if let Some((key, value)) = text.split_once('=') {
+            if !quoted && !value.is_empty() && is_key(key) {
+                self.doubts
+                    .push(format!("{text} (the key is written {key}:{value})"));
+            }
+        } else if !text.is_empty()
+            && !text.contains('/')
+            && !METHODS.iter().any(|m| m.eq_ignore_ascii_case(text))
+        {
+            self.words.push(text.to_owned());
+        }
+    }
+
+    fn text(&mut self, text: String, quoted: bool) -> Result<Node, String> {
         self.annotations = true;
+        if !self.opts.regex && !self.opts.deep {
+            self.doubt_text(&text, quoted);
+        }
         let TextOpts {
             regex,
             case,

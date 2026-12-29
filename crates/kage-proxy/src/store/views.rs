@@ -157,6 +157,9 @@ pub struct SiteMapNode {
     /// Exchanges at or below the node.
     pub count: i64,
     pub last_ts: i64,
+    /// The source tag of the endpoint's newest exchange; empty on other nodes.
+    #[serde(skip)]
+    pub last_tag: String,
 }
 
 /// The site map of recorded traffic.
@@ -191,6 +194,8 @@ pub struct PageQuery {
     pub origin: String,
     /// Exact host; empty matches every host.
     pub host_exact: String,
+    /// Host names contain one of these, ignoring ASCII case; empty matches every host.
+    pub host_any: Vec<String>,
     /// Exact URL template ("/" also matches an empty template); empty matches every template.
     pub template: String,
     /// Literal URL-template prefix (no wildcards); empty matches every template.
@@ -262,6 +267,7 @@ impl Default for PageQuery {
             rewritten: String::new(),
             origin: String::new(),
             host_exact: String::new(),
+            host_any: Vec::new(),
             template: String::new(),
             template_prefix: String::new(),
             exclude_probes: false,

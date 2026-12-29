@@ -642,7 +642,11 @@ mod tests {
             x.values,
             [value("user", 3, 2, &[&b, &a]), value("admin", 1, 1, &[&a])]
         );
-        assert_eq!((x.matched, x.scanned, x.distinct, x.cut), (3, 4, 2, 0));
+        assert_eq!(
+            (x.matched, x.scanned, x.distinct, x.cut),
+            (3, 3, 2, 0),
+            "rows of the other host are not examined"
+        );
         assert!(
             fx.extract("", r"role=\w+", "req", REDACTED)
                 .values

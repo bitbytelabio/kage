@@ -1,10 +1,12 @@
 //! Read path: blobs, searches, pages and single-exchange lookups.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::LazyLock;
 
 use kage_engine::Headers;
+use kage_query::url::contains_ci;
 use regex::bytes::Regex;
 use rusqlite::{ToSql, params};
 
@@ -12,8 +14,7 @@ use super::agent::{BodySide, IN_SCOPE_SQL};
 use super::schema::{MAX_INDEX_BODY, MIN_TRIGRAM};
 use super::versions::{EDITED_SQL, META_COLS, Version};
 use super::views::{
-    ExchangeMeta, HostCount, PageQuery, ScopeFilter, SiteMap, SiteMapNode, SiteMapQuery,
-    assemble_raw, scan_exchange_meta,
+    ExchangeMeta, HostCount, PageQuery, ScopeFilter, assemble_raw, scan_exchange_meta,
 };
 use super::{Traffic, normalize_search_host};
 use crate::encoding::decode_body;
@@ -245,7 +246,7 @@ impl Traffic {
         ))
     }
 
-    pub(crate) fn page_where(&self, f: &PageQuery) -> (String, Vec<Box<dyn ToSql>>) {
+    pub(crate) fn page_where(&self, f: &PageQuery) -> Result<(String, Vec<Box<dyn ToSql>>)> {
         let mut where_clause = String::new();
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         let mut add = |cond: &str, vs: Vec<Box<dyn ToSql>>| {
@@ -258,24 +259,10 @@ impl Traffic {
             args.extend(vs);
         };
 
-        let h = f.host.trim();
-        if !h.is_empty() {
-            add(
-                "host LIKE ? ESCAPE '\\'",
-                vec![Box::new(format!("%{}%", escape_like(h)))],
-            );
-        }
         if f.match_none {
             add("1=0", Vec::new());
-        }
-        if !f.hosts.is_empty() {
-            let ph = vec!["?"; f.hosts.len()].join(",");
-            let vs: Vec<Box<dyn ToSql>> = f
-                .hosts
-                .iter()
-                .map(|x| Box::new(x.trim().to_ascii_lowercase()) as Box<dyn ToSql>)
-                .collect();
-            add(&format!("lower(host) IN ({ph})"), vs);
+        } else if let Some((cond, vs)) = self.host_filter(f)? {
+            add(cond, vs);
         }
         if !f.ids.is_empty() {
             let ph = vec!["?"; f.ids.len()].join(",");
@@ -307,10 +294,6 @@ impl Traffic {
         if !o.is_empty() {
             add("origin=?", vec![Box::new(o.to_owned())]);
         }
-        let he = f.host_exact.trim();
-        if !he.is_empty() {
-            add("lower(host)=?", vec![Box::new(he.to_ascii_lowercase())]);
-        }
         if !f.template.is_empty() {
             if f.template == "/" {
                 add("(url_template='/' OR url_template='')", Vec::new());
@@ -319,10 +302,12 @@ impl Traffic {
             }
         }
         if !f.template_prefix.is_empty() {
-            let n = f.template_prefix.chars().count() as i64;
             add(
-                "substr(url_template,1,?)=?",
-                vec![Box::new(n), Box::new(f.template_prefix.clone())],
+                "(url_template>=? AND url_template<?)",
+                vec![
+                    Box::new(f.template_prefix.clone()),
+                    Box::new(format!("{}{}", f.template_prefix, char::MAX)),
+                ],
             );
         }
         if f.exclude_probes {
@@ -404,7 +389,51 @@ impl Traffic {
                 );
             }
         }
-        (where_clause, args)
+        Ok((where_clause, args))
+    }
+
+    /// The condition of the host filters of `f`, by the names of the recorded hosts that pass
+    /// all of them; `None` without any.
+    fn host_filter(&self, f: &PageQuery) -> Result<Option<HostFilter>> {
+        let (part, exact) = (f.host.trim(), f.host_exact.trim());
+        if part.is_empty() && exact.is_empty() && f.hosts.is_empty() && f.host_any.is_empty() {
+            return Ok(None);
+        }
+        let listed: HashSet<String> = f
+            .hosts
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect();
+        let pass = |h: &str| {
+            contains_ci(h, part)
+                && (exact.is_empty() || h.eq_ignore_ascii_case(exact))
+                && (listed.is_empty() || listed.contains(&h.to_ascii_lowercase()))
+                && (f.host_any.is_empty() || f.host_any.iter().any(|p| contains_ci(h, p)))
+        };
+        let mut hosts = self.stored_hosts(pass)?;
+        if hosts.len() <= 1 {
+            return Ok(Some(match hosts.pop() {
+                // The index has the rows of one host in time order.
+                Some(host) => ("host=?", vec![Box::new(host)]),
+                None => ("1=0", Vec::new()),
+            }));
+        }
+        // Those of several hosts have to be sorted: rather than many of them, SQLite reads the
+        // history newest first (`+` keeps it from the index of hosts).
+        let hosts = serde_json::Value::from(hosts).to_string();
+        let few: bool = self.db.query_row(
+            &format!(
+                "SELECT COUNT(*)<{SORTED_ROWS} FROM (SELECT 1 FROM exchanges WHERE {HOST_IN_SQL} LIMIT {SORTED_ROWS})"
+            ),
+            [&hosts],
+            |r| r.get(0),
+        )?;
+        let cond = if few {
+            HOST_IN_SQL
+        } else {
+            UNINDEXED_HOST_IN_SQL
+        };
+        Ok(Some((cond, vec![Box::new(hosts)])))
     }
 
     /// Returns one page of filtered exchange metadata plus total count.
@@ -415,7 +444,7 @@ impl Traffic {
         }
         let size = if size <= 0 || size > 500 { 100 } else { size };
         let page = page.max(0);
-        let (where_clause, args) = self.page_where(f);
+        let (where_clause, args) = self.page_where(f)?;
         let count_sql = format!("SELECT COUNT(*) FROM exchanges{where_clause}");
         let arg_refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
         let total: i32 = self
@@ -631,117 +660,6 @@ impl Traffic {
             .map_err(Error::from)
     }
 
-    /// The hosts the site map of the exchanges whose source tag starts with `tag_prefix` holds,
-    /// sorted.
-    pub fn sitemap_hosts(&self, tag_prefix: &str) -> Result<Vec<String>> {
-        self.flush();
-        let args = tag_prefix_args(tag_prefix);
-        let refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
-        self.db
-            .with_conn(|c| {
-                let mut stmt = c.prepare(&format!(
-                    "SELECT DISTINCT host FROM exchanges WHERE {TAG_PREFIX_SQL} AND {NOT_PROBE_SQL} ORDER BY host"
-                ))?;
-                let mut rows = stmt.query(refs.as_slice())?;
-                let mut out = Vec::new();
-                while let Some(r) = rows.next()? {
-                    out.push(row_string(r, 0)?);
-                }
-                Ok(out)
-            })
-            .map_err(Error::from)
-    }
-
-    /// Builds the site map of recorded traffic: hosts, path directories and endpoints (URL
-    /// templates) with their methods, statuses, query parameter names and counts. Intruder and
-    /// authorization-matrix probes are left out.
-    pub fn sitemap(&self, q: &SiteMapQuery) -> Result<SiteMap> {
-        self.flush();
-        if q.match_none {
-            return Ok(SiteMap::default());
-        }
-        // The per-exchange scope index (recorded scheme and port included) decides the view.
-        self.scope_sync()?;
-        let mut base = String::from(NOT_PROBE_SQL);
-        let mut args: Vec<Box<dyn ToSql>> = Vec::new();
-        let h = q.host.trim();
-        if !h.is_empty() {
-            base.push_str(" AND host LIKE ? ESCAPE '\\'");
-            args.push(Box::new(format!("%{}%", escape_like(h))));
-        }
-        if !q.hosts.is_empty() {
-            base.push_str(&format!(
-                " AND lower(host) IN ({})",
-                vec!["?"; q.hosts.len()].join(",")
-            ));
-            args.extend(
-                q.hosts
-                    .iter()
-                    .map(|x| Box::new(x.trim().to_ascii_lowercase()) as Box<dyn ToSql>),
-            );
-        }
-        if !q.tag_prefix.is_empty() {
-            base.push_str(" AND ");
-            base.push_str(TAG_PREFIX_SQL);
-            args.extend(tag_prefix_args(&q.tag_prefix));
-        }
-        let pred = if self.scope_active() {
-            match q.scope {
-                ScopeFilter::All => None,
-                ScopeFilter::In => Some(IN_SCOPE_SQL.to_owned()),
-                ScopeFilter::Out => Some(format!("NOT {IN_SCOPE_SQL}")),
-            }
-        } else {
-            None
-        };
-        let mut sql =
-            format!("SELECT host,url_template,method,status,ts,url FROM exchanges WHERE {base}");
-        if let Some(p) = &pred {
-            sql.push_str(&format!(" AND {p}"));
-        }
-        sql.push_str(&format!(
-            " ORDER BY host, url_template LIMIT {SITEMAP_MAX_ROWS}"
-        ));
-        let refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
-        let mut map = SiteMapBuilder::default();
-        let rows = self.db.with_conn(|c| {
-            let mut stmt = c.prepare(&sql)?;
-            let mut rows = stmt.query(refs.as_slice())?;
-            let mut n = 0usize;
-            while let Some(r) = rows.next()? {
-                n += 1;
-                map.add(
-                    &row_string(r, 0)?,
-                    &row_string(r, 1)?,
-                    &row_string(r, 2)?,
-                    r.get::<_, Option<i32>>(3)?.unwrap_or(0),
-                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                    &row_string(r, 5)?,
-                );
-            }
-            Ok(n)
-        })?;
-        let hidden_hosts = match &pred {
-            Some(p) => self.db.with_conn(|c| {
-                let mut stmt = c.prepare(&format!(
-                    "SELECT host FROM exchanges WHERE {base} GROUP BY host HAVING SUM(CASE WHEN {p} THEN 1 ELSE 0 END)=0 ORDER BY host LIMIT {SITEMAP_HIDDEN_HOSTS}"
-                ))?;
-                let mut rows = stmt.query(refs.as_slice())?;
-                let mut out = Vec::new();
-                while let Some(r) = rows.next()? {
-                    out.push(row_string(r, 0)?);
-                }
-                Ok(out)
-            })?,
-            None => Vec::new(),
-        };
-        Ok(SiteMap {
-            nodes: map.finish(),
-            truncated: rows >= SITEMAP_MAX_ROWS,
-            hidden_hosts,
-        })
-    }
-
     /// Returns total recorded exchanges.
     pub fn count(&self) -> Result<i32> {
         self.flush();
@@ -844,6 +762,16 @@ impl Traffic {
     }
 }
 
+/// A condition on `exchanges.host` and its arguments.
+type HostFilter = (&'static str, Vec<Box<dyn ToSql>>);
+
+/// The hosts of a JSON array.
+pub(super) const HOST_IN_SQL: &str = "host IN (SELECT value FROM json_each(?))";
+const UNINDEXED_HOST_IN_SQL: &str = "+host IN (SELECT value FROM json_each(?))";
+
+/// Rows of several hosts a page sorts at most instead of reading the history in order.
+const SORTED_ROWS: usize = 20_000;
+
 pub(super) fn clamp_blob_range(offset: i64, length: i64, size: i64) -> (i64, i64, bool) {
     let off = offset.max(0);
     if size <= 0 || off >= size {
@@ -859,13 +787,13 @@ pub(super) fn clamp_blob_range(offset: i64, length: i64, size: i64) -> (i64, i64
 }
 
 /// Leaves out the probes the site map does not show.
-const NOT_PROBE_SQL: &str = "origin NOT IN ('intruder','authz','sequencer','scanner')";
+pub(super) const NOT_PROBE_SQL: &str = "origin NOT IN ('intruder','authz','sequencer','scanner')";
 
 /// Tags starting with a prefix, as a range so that `idx_ex_tag_ts` serves it.
-const TAG_PREFIX_SQL: &str = "(tag>=? AND tag<?)";
+pub(super) const TAG_PREFIX_SQL: &str = "(tag>=? AND tag<?)";
 
 /// The arguments of [`TAG_PREFIX_SQL`].
-fn tag_prefix_args(prefix: &str) -> Vec<Box<dyn ToSql>> {
+pub(super) fn tag_prefix_args(prefix: &str) -> Vec<Box<dyn ToSql>> {
     vec![
         Box::new(prefix.to_owned()),
         Box::new(format!("{prefix}{}", char::MAX)),
@@ -940,130 +868,6 @@ fn zstd_content_size(f: &mut File) -> Result<i64> {
         _ => {
             Err(io::Error::new(io::ErrorKind::InvalidData, "zstd blob without content size").into())
         }
-    }
-}
-
-/// Exchange rows a site map reads at most.
-const SITEMAP_MAX_ROWS: usize = 100_000;
-/// Hosts `sitemap` lists as hidden by the scope view.
-const SITEMAP_HIDDEN_HOSTS: i64 = 50;
-/// Query parameter names kept per endpoint.
-const SITEMAP_MAX_PARAMS: usize = 50;
-
-/// Accumulates site map nodes, grouped by host and ordered by key.
-#[derive(Default)]
-struct SiteMapBuilder {
-    nodes: std::collections::BTreeMap<(String, String), SiteMapAcc>,
-}
-
-struct SiteMapAcc {
-    node: SiteMapNode,
-    methods: std::collections::BTreeSet<String>,
-    statuses: std::collections::BTreeSet<i32>,
-    params: std::collections::BTreeSet<String>,
-}
-
-impl SiteMapBuilder {
-    fn node(
-        &mut self,
-        host: &str,
-        key: String,
-        parent: String,
-        label: String,
-        kind: &'static str,
-        path: &str,
-    ) -> &mut SiteMapAcc {
-        self.nodes
-            .entry((host.to_owned(), key.clone()))
-            .or_insert_with(|| SiteMapAcc {
-                node: SiteMapNode {
-                    key,
-                    parent,
-                    label,
-                    kind,
-                    host: host.to_owned(),
-                    path: path.to_owned(),
-                    ..SiteMapNode::default()
-                },
-                methods: Default::default(),
-                statuses: Default::default(),
-                params: Default::default(),
-            })
-    }
-
-    fn bump(acc: &mut SiteMapAcc, ts: i64) {
-        acc.node.count += 1;
-        acc.node.last_ts = acc.node.last_ts.max(ts);
-    }
-
-    fn add(&mut self, host: &str, tmpl: &str, method: &str, status: i32, ts: i64, url: &str) {
-        let tmpl = if tmpl.is_empty() { "/" } else { tmpl };
-        let host_acc = self.node(
-            host,
-            host.to_owned(),
-            String::new(),
-            host.to_owned(),
-            "host",
-            "",
-        );
-        Self::bump(host_acc, ts);
-
-        let segments: Vec<&str> = tmpl.split('/').filter(|s| !s.is_empty()).collect();
-        let mut parent = host.to_owned();
-        let mut prefix = String::new();
-        for seg in segments.iter().take(segments.len().saturating_sub(1)) {
-            prefix.push('/');
-            prefix.push_str(seg);
-            let key = format!("{host}{prefix}/");
-            let dir = self.node(
-                host,
-                key.clone(),
-                parent,
-                format!("{seg}/"),
-                "dir",
-                &format!("{prefix}/"),
-            );
-            Self::bump(dir, ts);
-            parent = key;
-        }
-        // An endpoint ending in '/' would share its key with the directory of that path.
-        let key = if tmpl.len() > 1 && tmpl.ends_with('/') {
-            format!("{host}{tmpl}#")
-        } else {
-            format!("{host}{tmpl}")
-        };
-        let label = match segments.last() {
-            Some(last) if tmpl.ends_with('/') => format!("{last}/"),
-            Some(last) => (*last).to_owned(),
-            None => "/".to_owned(),
-        };
-        let ep = self.node(host, key, parent, label, "endpoint", tmpl);
-        Self::bump(ep, ts);
-        ep.methods.insert(method.to_uppercase());
-        ep.statuses.insert(status);
-        if ep.params.len() < SITEMAP_MAX_PARAMS
-            && let Ok(u) = url::Url::parse(url)
-        {
-            for (name, _) in u.query_pairs() {
-                if ep.params.len() >= SITEMAP_MAX_PARAMS {
-                    break;
-                }
-                ep.params.insert(name.into_owned());
-            }
-        }
-    }
-
-    fn finish(self) -> Vec<SiteMapNode> {
-        self.nodes
-            .into_values()
-            .map(|acc| {
-                let mut node = acc.node;
-                node.methods = acc.methods.into_iter().collect();
-                node.statuses = acc.statuses.into_iter().collect();
-                node.params = acc.params.into_iter().collect();
-                node
-            })
-            .collect()
     }
 }
 

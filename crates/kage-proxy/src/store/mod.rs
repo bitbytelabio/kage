@@ -8,6 +8,7 @@ pub(crate) mod fts_queue;
 pub(crate) mod perms;
 pub(crate) mod query;
 mod schema;
+mod site_map;
 pub(crate) mod sqlite_pool;
 pub(crate) mod text_index;
 mod transcript;

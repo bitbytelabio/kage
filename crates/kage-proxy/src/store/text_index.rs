@@ -34,6 +34,10 @@ const FTS_REV: i64 = 1;
 const MAX_GROUPS: usize = 3;
 /// Masked values looked up; with more, every row is read.
 const MAX_HIDDEN: usize = 128;
+/// Index entries one lookup goes through at most for every row it is about (some 2 µs each; a row
+/// takes at least 10 µs to read), and at least.
+const ENTRIES_PER_ROW: usize = 20;
+const MIN_ENTRIES: usize = if cfg!(test) { 0 } else { 1000 };
 /// Characters of a masked value looked up.
 const HIDDEN_PREFIX: usize = 32;
 
@@ -331,33 +335,41 @@ impl Traffic {
         let (Some(&lo), Some(&hi)) = (indexed.keys().min(), indexed.keys().max()) else {
             return Ok(Vec::new());
         };
-        let matching = |expr: &str| -> Result<HashSet<i64>, DbError> {
+        // The rows of one host can lie anywhere in the history: to go through all entries of a
+        // common word between the first and the last takes far longer than to read those rows.
+        let most = (indexed.len() * ENTRIES_PER_ROW).max(MIN_ENTRIES);
+        // `None`: too many, so any row may match.
+        let matching = |expr: &str| -> Result<Option<HashSet<i64>>, DbError> {
             let mut found = HashSet::new();
-            lookup(
+            let mut whole = lookup(
                 c,
                 "SELECT rowid FROM ex_fts WHERE ex_fts MATCH ? AND rowid BETWEEN ? AND ?",
                 (expr, lo, hi),
+                most,
                 &mut found,
             )?;
-            if n.credentials {
-                lookup(
+            if n.credentials && whole {
+                whole = lookup(
                     c,
                     "SELECT rowid FROM ex_fts_cred WHERE ex_fts_cred MATCH ? AND rowid BETWEEN ? AND ?",
                     (expr, lo, hi),
+                    most,
                     &mut found,
                 )?;
             }
-            Ok(found)
+            Ok(whole.then_some(found))
         };
         let hidden = match &n.hidden {
             Some(expr) => matching(expr)?,
-            None => HashSet::new(),
+            None => Some(HashSet::new()),
         };
-        let groups = n
-            .groups
-            .iter()
-            .map(|g| matching(g))
-            .collect::<Result<Vec<_>, _>>()?;
+        let Some(hidden) = hidden else {
+            return Ok(Vec::new());
+        };
+        let mut groups = Vec::with_capacity(n.groups.len());
+        for g in &n.groups {
+            groups.extend(matching(g)?);
+        }
         indexed.retain(|rowid, _| {
             !hidden.contains(rowid) && !groups.iter().all(|g| g.contains(rowid))
         });
@@ -365,18 +377,24 @@ impl Traffic {
     }
 }
 
+/// Adds the rows `sql` gives to `found`; whether that is all of them, and not more than `most`
+/// are in it.
 fn lookup(
     c: &Connection,
     sql: &str,
     args: (&str, i64, i64),
+    most: usize,
     found: &mut HashSet<i64>,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
     let mut stmt = c.prepare_cached(sql)?;
     let mut rows = stmt.query(args)?;
     while let Some(r) = rows.next()? {
+        if found.len() >= most {
+            return Ok(false);
+        }
         found.insert(r.get(0)?);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The FTS5 expression matching text that contains one of `literals`.
@@ -809,6 +827,34 @@ mod tests {
             fx.read("packed needle", view) < all / 2,
             "the index rules out most rows"
         );
+    }
+
+    /// Two rows with a hundred others between them: a word most of those hold rules nothing out,
+    /// a rare one does.
+    #[test]
+    fn a_common_word_is_not_looked_up_for_scattered_rows() {
+        let fx = Fixture::new("scattered");
+        let record = |host: &str, body: &str| {
+            let url = format!("https://{host}/");
+            fx.record(&url, "text/plain", "", body.as_bytes().to_vec())
+        };
+        let first = record("rare.test", "common and special");
+        for _ in 0..100 {
+            record("busy.test", "common");
+        }
+        let last = record("rare.test", "neither");
+        fx.tr.ftsq.as_ref().expect("index").wait();
+        let rows: Vec<ExchangeMeta> = [&first, &last]
+            .into_iter()
+            .map(|id| fx.tr.meta(id).expect("meta"))
+            .collect();
+        let read = |word: &str| {
+            let re = Regex::new(word).expect("regex");
+            let narrowing = fx.tr.narrowing(&re, SearchView::default());
+            fx.tr.candidates(&narrowing.expect("a literal"), &rows)
+        };
+        assert_eq!(read("special"), HashSet::from([first.clone()]));
+        assert_eq!(read("common"), HashSet::from([first, last]));
     }
 
     /// Guessing a hidden value reads the same rows and returns the same page as any other

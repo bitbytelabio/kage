@@ -182,14 +182,15 @@ pub fn combine(gates: &str, user: &str) -> String {
 
 /// The filter bar's help: the query keys.
 pub const QUERY_HELP: &str = "Words match URL, method, MIME type, tag, note and tool.\n\
-host:  method:  status:4xx,500  ext:php  mime:  class:json  tag:  tool:proxy\n\
+host:  method:  status:4xx,500,>=400  ext:php  mime:  class:json  tag:  tool:proxy\n\
 path:  url:  query:  len:>1000  id:  parent:  params:yes\n\
 edited:yes|req|resp  dropped:yes  original:text (the request before it was edited)\n\
 proto:2  ip:10.0.  tls:yes\n\
 hl:red|any|none  note:text|any|none\n\
 Headers and bodies (checked by kaged): req:  resp:  body:  header:  reqbody:  respbody:\n\
-reqheader:  respheader:  any:  — a value or /regex/; quote values with spaces or ( )\n\
-Combine with AND (or a space), OR, NOT or -term, and ( ). Commas OR values: method:GET,POST";
+reqheader:  respheader:  any:  — a value, /regex/ or /regex/ism; quote values with spaces\n\
+Combine with AND (or a space), OR, NOT or -term, and ( ). Commas OR values: method:GET,POST\n\
+Quote a word with a colon to search it as text: \"a:b\"";
 
 #[cfg(test)]
 mod tests {

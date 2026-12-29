@@ -18,12 +18,13 @@ Contents: 1. Views · 2. Query language · 3. Import and export
 
 ## 2. Query language
 Query language (`kage ls --q`, `history.query`, the desktop filters): bare words match URL,
-method, MIME type, tag, note and tool; keys `host:` `method:` `status:4xx,500` `ext:` `mime:`
+method, MIME type, tag, note and tool; keys `host:` `method:` `status:4xx,500,>=400` `ext:` `mime:`
 `class:json` `tag:` `tool:` `path:` `url:` `query:` `len:>1000` `id:` `parent:` `params:yes`
 `edited:yes|req|resp` `dropped:yes|req|resp` `original:text` (the request before it was edited) `proto:2` `ip:10.0.` `tls:yes` `hl:red|any|none` `note:text|any|none`, and over heads and bodies `req:` `resp:`
 `body:` `header:` `reqbody:` `respbody:` `reqheader:` `respheader:` `any:` (a value or
-`/regex/`). Combine with a space or `AND`, `OR`, `NOT` or `-term`, and `( )`; quote values with
-spaces or parentheses; commas OR values (`method:GET,POST`).
+`/regex/`, with the flags `i`, `s`, `m` as in `/a.b/s`; any case matches either way). Combine with a space or `AND`, `OR`, `NOT` or `-term`, and `( )`; quote values with
+spaces or parentheses; commas OR values (`method:GET,POST`), `key:!value` excludes one. Bare words never read heads or
+bodies: write `any:word`. Quote text with a colon (`"a:b"`); an unknown key is an error.
 
 ## 3. Import and export
 | Task | Command |

@@ -22,22 +22,51 @@ close = { ")" }
 
 boundary = _{ WHITESPACE | "(" | ")" | EOI }
 
-or_op  = @{ ("OR" | "||" | "|") ~ &boundary }
-and_op = @{ ("AND" | "&&" | "&") ~ &boundary }
-not_op = @{ ("NOT" | "!") ~ &boundary | neg }
+// `or` and `and` read the same in lower case. `not` and a glued `!` are operators only before a
+// term or a group: `not granted` is text.
+or_op  = @{ (^"OR" | "||" | "|") ~ &boundary }
+and_op = @{ (^"AND" | "&&" | "&") ~ &boundary }
+not_op = @{
+    ("NOT" | "!") ~ &boundary
+  | ^"NOT" ~ &(WHITESPACE* ~ "(" | WHITESPACE+ ~ term_start)
+  | "!" ~ &term_start
+  | neg
+}
 // A leading `-` negates the atom or group right after it.
 neg = @{ "-" ~ !(WHITESPACE | EOI | ")" | "-") }
 
-keyword = _{ "OR" | "AND" | "NOT" | "||" | "|" | "&&" | "&" | "!" }
+keyword = _{ ^"OR" | ^"AND" | "NOT" | "||" | "|" | "&&" | "&" | "!" }
+
+// The keys of `KEYS` in lib.rs, a longer one before its prefix.
+key = _{
+    deep_key | ^"host" | ^"method" | ^"status" | ^"path" | ^"parent" | ^"params" | ^"url"
+  | ^"contains" | ^"query" | ^"ext" | ^"mime" | ^"class" | ^"tag" | ^"origin" | ^"tool" | ^"len"
+  | ^"id" | ^"hl" | ^"note" | ^"edited" | ^"dropped" | ^"protocol" | ^"proto" | ^"ip" | ^"tls"
+}
+deep_key = _{
+    ^"body_contains" | (^"req" | ^"resp") ~ (^"body" | ^"header")? | ^"body" | ^"header" | ^"any"
+  | ^"original"
+}
+term_start = _{ "-"? ~ key ~ ":" }
 
 // One whitespace-separated word: bare runs and quoted runs glued together. `"` toggles
-// quoting (an unclosed quote runs to the end); unquoted `(` and `)` end the word.
-atom   = ${ !(keyword ~ boundary) ~ (regexp | (quoted | bare)+) }
+// quoting (the builder refuses an unclosed quote); unquoted `(` and `)` end the word, except a
+// pair inside it without blanks (`alert(1)`).
+atom   = ${ !(keyword ~ boundary) ~ (regexp | gap? ~ (quoted | bare)+) }
+// `key: value` is `key:value`, unless an operator, a term or a group follows.
+gap    = @{ key ~ ":" ~ WHITESPACE+ ~ !(keyword ~ boundary | "-"? ~ "(" | ")" | term_start | EOI) }
 // A header or body key with a `/regex/`: quotes and parentheses in it are the regex's.
-regexp = @{ deep_key ~ ":/" ~ (!("/" ~ boundary) ~ !WHITESPACE ~ ANY)+ ~ "/" ~ &boundary }
-deep_key = _{
-    (^"req" | ^"resp") ~ (^"body" | ^"header")? | ^"body" | ^"header" | ^"any" | ^"original"
-}
+regexp = @{ deep_key ~ ":" ~ WHITESPACE* ~ "/" ~ (tight | spaced) }
+tight  = _{ (!re_end ~ !WHITESPACE ~ ("\\" ~ !WHITESPACE ~ ANY | ANY))+ ~ re_end }
+// With blanks it ends at its first bare slash and holds no other term: `body:/a OR path:/b` and
+// `body:/etc/passwd path:/x/` are paths.
+spaced = _{ (!"/" ~ !(WHITESPACE+ ~ term_start) ~ (re_class | "\\" ~ ANY | ANY))+ ~ re_end }
+re_class = _{ "[" ~ "^"? ~ "]"? ~ ("\\" ~ ANY | !"]" ~ ANY)* ~ "]" }
+re_end   = _{ "/" ~ re_flag* ~ &boundary }
+re_flag  = _{ "d" | "g" | "i" | "m" | "s" | "u" | "v" | "x" | "y" | "U" }
 quoted = ${ "\"" ~ inner ~ "\""? }
-inner  = @{ (!"\"" ~ ANY)* }
-bare   = @{ (!(WHITESPACE | "\"" | "(" | ")") ~ ANY)+ }
+// `\"` is a quote.
+inner  = @{ ("\\" ~ ANY | !"\"" ~ ANY)* }
+bare   = @{ plain ~ (plain | parens)* }
+plain  = _{ !(WHITESPACE | "\"" | "(" | ")") ~ ANY }
+parens = _{ "(" ~ (plain | parens)* ~ ")" }
