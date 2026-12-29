@@ -270,8 +270,9 @@ impl Traffic {
     /// `note:` terms.
     ///
     /// The query's positive top-level terms narrow the scan: `method:`, `status:` and `origin:`
-    /// where `base` leaves them open, `id:` (replacing `base.ids`), `host:` when every branch
-    /// has one ([`kage_query::Hints::hosts`]), and the ids `ann` lists for
+    /// where `base` leaves them open, `id:` (intersecting `base.ids`), `host:` when every branch
+    /// has one ([`kage_query::Hints::hosts`], intersecting `base.host_any`), and the ids `ann`
+    /// lists for
     /// `hl:`/`note:any` or a filter that needs a note (at most [`ANNOTATED_IDS`]; past that
     /// every row is scanned).
     #[allow(clippy::too_many_arguments)]
@@ -557,8 +558,20 @@ fn narrowed<A: Annotations>(
     {
         base.origin = o;
     }
-    base.host_any = hints.hosts;
-    base.ids = hints.ids;
+    if base.host_any.is_empty() && !hints.hosts.is_empty() {
+        base.host_any = hints.hosts;
+    }
+    if !hints.ids.is_empty() {
+        if base.ids.is_empty() {
+            base.ids = hints.ids;
+        } else {
+            let hinted: HashSet<String> = hints.ids.into_iter().collect();
+            base.ids.retain(|id| hinted.contains(id));
+            if base.ids.is_empty() {
+                return Ok(None);
+            }
+        }
+    }
     let note_any = hints.note_any || needs_note;
     if hints.hl.is_some() || note_any {
         let marked = ann
@@ -896,6 +909,105 @@ mod tests {
         ] {
             assert_eq!(page(q), (paths.to_owned(), scanned), "{q}");
         }
+    }
+
+    #[test]
+    fn narrowed_preserves_and_intersects_caller_filters() {
+        let fx = Fixture::new("narrowed");
+        let [a, b, c] = fx.ids.clone();
+        let parse = |q: &str| Query::parse(q, TextOpts::default()).expect("query");
+
+        let host_base = PageQuery {
+            host_any: vec!["a.test".to_owned()],
+            ..PageQuery::default()
+        };
+        let kept = narrowed(&NoAnnotations, &host_base, &parse("method:GET"), false)
+            .expect("ok")
+            .expect("some");
+        assert_eq!(kept.host_any, ["a.test"]);
+
+        // An OR branch without host: yields empty hints.hosts; base.host_any must remain intact.
+        let or_query = parse("host:b.test OR method:GET");
+        let kept = narrowed(&NoAnnotations, &host_base, &or_query, false)
+            .expect("ok")
+            .expect("some");
+        assert_eq!(kept.host_any, ["a.test"]);
+        let view = SearchView {
+            redact: true,
+            mask: None,
+        };
+        let page = fx
+            .tr
+            .query_page(&NoAnnotations, &host_base, &or_query, None, None, 50, view)
+            .expect("page");
+        let got: Vec<&str> = page.rows.iter().map(|(m, _, _)| m.id.as_str()).collect();
+        assert_eq!(got, [a.as_str()]);
+
+        // Existing base.host_any is always preserved so substring host: leaves are enforced by
+        // `q.eval` without falsely dropping overlapping matches such as `api.a.test`.
+        let multi_base = PageQuery {
+            host_any: vec!["a.test".to_owned(), "b.test".to_owned()],
+            ..PageQuery::default()
+        };
+        let got = narrowed(
+            &NoAnnotations,
+            &multi_base,
+            &parse("host:A.TEST OR host:c.test"),
+            false,
+        )
+        .expect("ok")
+        .expect("some");
+        assert_eq!(got.host_any, ["a.test", "b.test"]);
+
+        let overlap_base = PageQuery {
+            host_any: vec!["a.test".to_owned()],
+            ..PageQuery::default()
+        };
+        let kept = narrowed(&NoAnnotations, &overlap_base, &parse("host:sub"), false)
+            .expect("ok")
+            .expect("some");
+        assert_eq!(kept.host_any, ["a.test"]);
+
+        // Disjoint host: filter still yields zero rows via `q.eval`.
+        let empty = fx
+            .tr
+            .query_page(
+                &NoAnnotations,
+                &host_base,
+                &parse("host:b.test"),
+                None,
+                None,
+                50,
+                view,
+            )
+            .expect("page");
+        assert!(empty.rows.is_empty());
+
+        // base.ids preserved when query omits id:, intersected when both set, None when disjoint.
+        let ids_base = PageQuery {
+            ids: vec![a.clone(), b.clone()],
+            ..PageQuery::default()
+        };
+        let kept = narrowed(&NoAnnotations, &ids_base, &parse("method:GET"), false)
+            .expect("ok")
+            .expect("some");
+        assert_eq!(kept.ids, [a.clone(), b.clone()]);
+
+        let got = narrowed(
+            &NoAnnotations,
+            &ids_base,
+            &parse(&format!("id:{b},{c}")),
+            false,
+        )
+        .expect("ok")
+        .expect("some");
+        assert_eq!(got.ids, [b]);
+
+        assert!(
+            narrowed(&NoAnnotations, &ids_base, &parse(&format!("id:{c}")), false)
+                .expect("ok")
+                .is_none()
+        );
     }
 
     #[test]

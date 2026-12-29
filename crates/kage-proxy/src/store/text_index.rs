@@ -337,6 +337,8 @@ impl Traffic {
         };
         // The rows of one host can lie anywhere in the history: to go through all entries of a
         // common word between the first and the last takes far longer than to read those rows.
+        // `MIN_ENTRIES` is 0 under `cfg(test)`.
+        #[allow(clippy::unnecessary_min_or_max)]
         let most = (indexed.len() * ENTRIES_PER_ROW).max(MIN_ENTRIES);
         // `None`: too many, so any row may match.
         let matching = |expr: &str| -> Result<Option<HashSet<i64>>, DbError> {
