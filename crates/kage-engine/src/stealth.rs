@@ -16,9 +16,10 @@ pub const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,
 /// `Accept-Language` matching the profile.
 pub const ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
-/// `Sec-CH-UA` client hints of Chrome 159 on Windows.
+/// `Sec-CH-UA` client hints of Chrome 159 on Windows. The order and the made-up brand follow from
+/// the major version.
 pub const SEC_CH_UA: &str =
-    "\"Google Chrome\";v=\"159\", \"Chromium\";v=\"159\", \"Not?A_Brand\";v=\"24\"";
+    "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"";
 
 /// `Sec-CH-UA-Mobile` for the Windows desktop profile.
 pub const SEC_CH_UA_MOBILE: &str = "?0";
@@ -108,6 +109,40 @@ mod tests {
     fn constants_match_the_embedded_profile() {
         let p = crate::fingerprint::profiles::by_id(PROFILE_ID).expect("profile");
         assert_eq!(p.profile.user_agent, USER_AGENT);
+    }
+
+    #[test]
+    fn client_hints_are_those_chromium_builds_for_the_version() {
+        // The tables of `GenerateBrandVersionList` in Chromium's
+        // `components/embedder_support/user_agent_utils.cc`.
+        const CHARS: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+        const VERSIONS: [&str; 3] = ["8", "99", "24"];
+        const ORDERS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let (_, version) = USER_AGENT.split_once("Chrome/").expect("Chrome");
+        let (major, _) = version.split_once('.').expect("version");
+        let seed: usize = major.parse().expect("major version");
+        let brands = [
+            format!(
+                "\"Not{}A{}Brand\";v=\"{}\"",
+                CHARS[seed % CHARS.len()],
+                CHARS[(seed + 1) % CHARS.len()],
+                VERSIONS[seed % VERSIONS.len()]
+            ),
+            format!("\"Chromium\";v=\"{major}\""),
+            format!("\"Google Chrome\";v=\"{major}\""),
+        ];
+        let mut list = [""; 3];
+        for (brand, at) in brands.iter().zip(ORDERS[seed % ORDERS.len()]) {
+            list[at] = brand;
+        }
+        assert_eq!(SEC_CH_UA, list.join(", "));
     }
 
     #[test]

@@ -135,8 +135,8 @@ pub enum ReplayMode {
     #[default]
     Proxy,
     /// `Fingerprint` when the parent exchange has a recorded client fingerprint (https only),
-    /// else the stealth browser profile over https when `stealth` and fingerprint mirroring are
-    /// on and the request is not raw; otherwise `Raw`.
+    /// else the stealth browser profile over https when stealth ([`ReplayRequest::stealth`]) and
+    /// fingerprint mirroring are on and the request is not raw; otherwise `Raw`.
     Auto,
     /// Direct, byte-faithful: the request goes out exactly as built or given.
     Raw,
@@ -279,6 +279,10 @@ pub struct ReplayRequest {
     /// Browser profile id (`kage_engine::browser_profiles`): fingerprint and auto modes send
     /// with its fingerprint instead of the parent exchange's.
     pub profile: Option<String>,
+    /// Whether an https [`ReplayMode::Auto`] replay without a fingerprint of its own presents the
+    /// stealth browser profile; `None` takes [`crate::TrafficOptions::stealth`]. Proxy mode ignores
+    /// it: the proxy normalizes by its own setting.
+    pub stealth: Option<bool>,
     /// The exchange this replay derives from (`exchanges.parent_id`); empty if none.
     pub parent_id: String,
     /// Source tag the replay is attributed to (sent as the proxy password); empty if none.
@@ -320,6 +324,7 @@ impl std::fmt::Debug for ReplayRequest {
             .field("origin", &self.origin)
             .field("persona", &self.persona)
             .field("profile", &self.profile)
+            .field("stealth", &self.stealth)
             .finish_non_exhaustive()
     }
 }
@@ -1447,7 +1452,7 @@ impl Traffic {
                 #[cfg(feature = "browser-fingerprint")]
                 if use_stealth_fallback(
                     https,
-                    self.stealth,
+                    req.stealth.unwrap_or(self.stealth),
                     kage_engine::fingerprint_mirroring(),
                     req.raw.is_some(),
                 ) && let Ok(fp) = profile_fp(kage_engine::stealth::PROFILE_ID)
@@ -2479,19 +2484,38 @@ mod tests {
             ..structured_https.clone()
         };
 
-        let (mode, fp) = tr_stealth
-            .resolve_mode(&structured_https)
-            .await
-            .expect("structured https stealth");
-        if kage_engine::fingerprint_mirroring() {
-            assert_eq!(mode, ReplayMode::Fingerprint);
-            assert!(fp.is_some(), "expected chrome stealth profile fingerprint");
-        } else {
-            assert_eq!(mode, ReplayMode::Raw);
-            assert!(fp.is_none());
-        }
+        let with_stealth = |stealth: bool| ReplayRequest {
+            stealth: Some(stealth),
+            ..structured_https.clone()
+        };
+        let (asked_on, asked_off) = (with_stealth(true), with_stealth(false));
 
         for (label, tr, req) in [
+            ("stealth on, not asked", &tr_stealth, &structured_https),
+            ("stealth on, asked on", &tr_stealth, &asked_on),
+            ("stealth off, asked on", &tr_plain, &asked_on),
+        ] {
+            let (mode, fp) = tr.resolve_mode(req).await.expect(label);
+            if kage_engine::fingerprint_mirroring() {
+                assert_eq!(mode, ReplayMode::Fingerprint, "{label}");
+                assert!(fp.is_some(), "{label}: expected the chrome stealth profile");
+            } else {
+                assert_eq!(mode, ReplayMode::Raw, "{label}");
+                assert!(fp.is_none(), "{label}");
+            }
+        }
+
+        // A profile the caller names is sent whatever the request says about stealth.
+        let profiled = ReplayRequest {
+            profile: Some(kage_engine::stealth::PROFILE_ID.to_owned()),
+            ..asked_off.clone()
+        };
+        let (mode, fp) = tr_stealth.resolve_mode(&profiled).await.expect("profile");
+        assert_eq!(mode, ReplayMode::Fingerprint);
+        assert!(fp.is_some(), "stealth off dropped the named profile");
+
+        for (label, tr, req) in [
+            ("stealth on, asked off", &tr_stealth, &asked_off),
             ("stealth off structured https", &tr_plain, &structured_https),
             ("stealth on raw https", &tr_stealth, &raw_https),
             ("stealth off raw https", &tr_plain, &raw_https),
