@@ -135,7 +135,8 @@ pub enum ReplayMode {
     #[default]
     Proxy,
     /// `Fingerprint` when the parent exchange has a recorded client fingerprint (https only),
-    /// else `Raw`.
+    /// else the stealth browser profile over https when `stealth` and fingerprint mirroring are
+    /// on and the request is not raw; otherwise `Raw`.
     Auto,
     /// Direct, byte-faithful: the request goes out exactly as built or given.
     Raw,
@@ -1440,10 +1441,17 @@ impl Traffic {
         match (fp, req.mode) {
             (Some(fp), _) => Ok((ReplayMode::Fingerprint, Some(fp))),
             (None, ReplayMode::Auto) => {
-                // HTTPS auto replay without a captured fingerprint still presents a browser
-                // profile instead of a bare rustls ClientHello.
+                // HTTPS auto replay without a captured fingerprint presents the stealth browser
+                // profile only when stealth and fingerprint mirroring are on and the request is
+                // structured; raw requests stay byte-faithful.
                 #[cfg(feature = "browser-fingerprint")]
-                if https && let Ok(fp) = profile_fp(kage_engine::stealth::PROFILE_ID) {
+                if use_stealth_fallback(
+                    https,
+                    self.stealth,
+                    kage_engine::fingerprint_mirroring(),
+                    req.raw.is_some(),
+                ) && let Ok(fp) = profile_fp(kage_engine::stealth::PROFILE_ID)
+                {
                     return Ok((ReplayMode::Fingerprint, Some(fp)));
                 }
                 Ok((ReplayMode::Raw, None))
@@ -1640,13 +1648,15 @@ impl Traffic {
                 // The mirroring stack presents no client certificate.
                 Some(fp) if policy.client_cert(&tls_target).is_none() => {
                     ja4 = fp_ja4(fp);
-                    tokio::time::timeout(
-                        remaining(),
-                        fp_tls(io, fp, &host, &policy, req.http_version),
-                    )
-                    .await
-                    .map_err(|_| fail(ReplayFailure::Timeout))?
-                    .map_err(|e| fail(ReplayFailure::Wire(e)))?
+                    // Raw requests default to HTTP/1.1 even with a captured fingerprint so
+                    // verbatim bytes are never translated into HTTP/2 fields unless asked.
+                    let tls_http = req
+                        .http_version
+                        .or_else(|| req.raw.is_some().then_some(ReplayHttp::Http1));
+                    tokio::time::timeout(remaining(), fp_tls(io, fp, &host, &policy, tls_http))
+                        .await
+                        .map_err(|_| fail(ReplayFailure::Timeout))?
+                        .map_err(|e| fail(ReplayFailure::Wire(e)))?
                 }
                 _ => {
                     // Without the mirrored hello (none, or a client certificate is needed) the
@@ -2022,6 +2032,13 @@ fn normalize_multiplexed_fields(fields: &mut Vec<(Vec<u8>, Vec<u8>)>) {
             _ => true,
         }
     });
+}
+
+/// Whether an HTTPS `auto` replay without a captured fingerprint falls back to the
+/// embedded stealth browser profile instead of sending a raw request.
+#[cfg(any(feature = "browser-fingerprint", test))]
+fn use_stealth_fallback(https: bool, stealth: bool, mirroring: bool, has_raw: bool) -> bool {
+    https && stealth && mirroring && !has_raw
 }
 
 /// The fingerprint of browser profile `id`.
@@ -2419,5 +2436,75 @@ mod tests {
 
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn use_stealth_fallback_requires_https_stealth_mirroring_and_structured_request() {
+        assert!(use_stealth_fallback(true, true, true, false));
+        assert!(!use_stealth_fallback(true, true, true, true));
+        assert!(!use_stealth_fallback(true, false, true, true));
+        assert!(!use_stealth_fallback(true, false, true, false));
+        assert!(!use_stealth_fallback(true, true, false, false));
+        assert!(!use_stealth_fallback(false, true, true, false));
+    }
+
+    #[cfg(feature = "browser-fingerprint")]
+    #[tokio::test]
+    async fn resolve_mode_gates_stealth_fallback_and_keeps_raw_requests_raw() {
+        let stamp = format!("{}-{}", std::process::id(), crate::store::unix_now());
+        let stealth_dir = std::env::temp_dir().join(format!("kage-stealth-on-{stamp}"));
+        let plain_dir = std::env::temp_dir().join(format!("kage-stealth-off-{stamp}"));
+        let _ = std::fs::remove_dir_all(&stealth_dir);
+        let _ = std::fs::remove_dir_all(&plain_dir);
+
+        let mut stealth_opts = crate::TrafficOptions::new("");
+        stealth_opts.stealth = true;
+        let tr_stealth = Traffic::open(&stealth_dir, stealth_opts).expect("open stealth");
+        let tr_plain = Traffic::open(&plain_dir, crate::TrafficOptions::new("")).expect("open");
+        assert!(tr_stealth.stealth);
+        assert!(!tr_plain.stealth);
+
+        let structured_https = ReplayRequest {
+            mode: ReplayMode::Auto,
+            method: "GET".into(),
+            url: "https://a.test/".into(),
+            ..ReplayRequest::default()
+        };
+        let raw_https = ReplayRequest {
+            raw: Some(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n".to_vec()),
+            ..structured_https.clone()
+        };
+        let structured_http = ReplayRequest {
+            url: "http://a.test/".into(),
+            ..structured_https.clone()
+        };
+
+        let (mode, fp) = tr_stealth
+            .resolve_mode(&structured_https)
+            .await
+            .expect("structured https stealth");
+        if kage_engine::fingerprint_mirroring() {
+            assert_eq!(mode, ReplayMode::Fingerprint);
+            assert!(fp.is_some(), "expected chrome stealth profile fingerprint");
+        } else {
+            assert_eq!(mode, ReplayMode::Raw);
+            assert!(fp.is_none());
+        }
+
+        for (label, tr, req) in [
+            ("stealth off structured https", &tr_plain, &structured_https),
+            ("stealth on raw https", &tr_stealth, &raw_https),
+            ("stealth off raw https", &tr_plain, &raw_https),
+            ("stealth on structured http", &tr_stealth, &structured_http),
+        ] {
+            let (mode, fp) = tr.resolve_mode(req).await.expect(label);
+            assert_eq!(mode, ReplayMode::Raw, "{label}");
+            assert!(fp.is_none(), "{label}");
+        }
+
+        tr_stealth.close().expect("close stealth");
+        tr_plain.close().expect("close plain");
+        let _ = std::fs::remove_dir_all(&stealth_dir);
+        let _ = std::fs::remove_dir_all(&plain_dir);
     }
 }

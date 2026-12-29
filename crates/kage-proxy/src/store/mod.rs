@@ -107,6 +107,10 @@ pub struct Traffic {
     pub(crate) seq: AtomicI64,
     pub(crate) proxy: Arc<Proxy>,
     pub(crate) fts: bool,
+    /// Opt-in stealth normalization (including the browser profile fallback for HTTPS `auto`
+    /// replay without a captured fingerprint).
+    #[cfg_attr(not(feature = "browser-fingerprint"), allow(dead_code))]
+    pub(crate) stealth: bool,
     pub(crate) ftsq: Option<Arc<FtsQueue>>,
     pub(crate) incremental_vacuum: AtomicBool,
     pub(crate) reclaiming: Arc<AtomicBool>,
@@ -315,6 +319,7 @@ impl Traffic {
             seq: AtomicI64::new(seq0),
             proxy: Arc::clone(&proxy),
             fts,
+            stealth,
             ftsq,
             incremental_vacuum: AtomicBool::new(inc_vac),
             reclaiming: Arc::new(AtomicBool::new(false)),
