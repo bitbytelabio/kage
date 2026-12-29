@@ -1439,7 +1439,15 @@ impl Traffic {
         };
         match (fp, req.mode) {
             (Some(fp), _) => Ok((ReplayMode::Fingerprint, Some(fp))),
-            (None, ReplayMode::Auto) => Ok((ReplayMode::Raw, None)),
+            (None, ReplayMode::Auto) => {
+                // HTTPS auto replay without a captured fingerprint still presents a browser
+                // profile instead of a bare rustls ClientHello.
+                #[cfg(feature = "browser-fingerprint")]
+                if https && let Ok(fp) = profile_fp(kage_engine::stealth::PROFILE_ID) {
+                    return Ok((ReplayMode::Fingerprint, Some(fp)));
+                }
+                Ok((ReplayMode::Raw, None))
+            }
             (None, _) => Err(ReplayError::FingerprintUnavailable {
                 exchange_id: req.parent_id.clone(),
             }),

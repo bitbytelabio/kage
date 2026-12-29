@@ -71,6 +71,9 @@ pub struct ProxyOptions {
     pub scope_gate: Option<Arc<dyn kage_scope::ScopeGate>>,
     /// When requests of HTTP/1 and HTTP/2 clients go upstream over HTTP/3.
     pub upstream_h3: crate::UpstreamH3,
+    /// Rewrites scanner User-Agents and mirrors a browser TLS/HTTP-2 profile for non-browser
+    /// clients. Off by default; the server opts in.
+    pub stealth: bool,
 }
 
 impl Default for ProxyOptions {
@@ -83,6 +86,7 @@ impl Default for ProxyOptions {
             upstream: None,
             scope_gate: None,
             upstream_h3: crate::UpstreamH3::Off,
+            stealth: false,
         }
     }
 }
@@ -97,6 +101,7 @@ impl fmt::Debug for ProxyOptions {
             .field("upstream", &self.upstream)
             .field("scope_gate", &self.scope_gate.is_some())
             .field("upstream_h3", &self.upstream_h3)
+            .field("stealth", &self.stealth)
             .finish()
     }
 }
@@ -147,6 +152,7 @@ impl Proxy {
             alt_svc: crate::altsvc::AltSvcCache::default(),
             direct_tcp: std::sync::RwLock::new(None),
             allow_tunnel_h3: std::sync::atomic::AtomicBool::new(true),
+            stealth: opts.stealth,
         });
         let (shutdown, _) = watch::channel(false);
         Ok(Arc::new(Self {

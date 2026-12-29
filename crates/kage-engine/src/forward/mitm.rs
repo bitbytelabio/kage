@@ -110,27 +110,37 @@ pub(crate) async fn handle_https_mitm<C>(
                 return;
             }
         };
-        let spec = HelloSpec::parse_records(&raw);
+        let client_raw = raw;
+        let mut spec = HelloSpec::parse_records(&client_raw);
         let dump = Dump::new(
             spec.as_ref()
                 .and_then(|s| s.server_name.as_deref())
                 .unwrap_or(&connect_authority),
         );
         if let Some(d) = &dump {
-            d.write("hello", &raw);
+            d.write("hello", &client_raw);
+        }
+        let mut capture_raw = client_raw.clone();
+        if core.stealth
+            && let Some(current) = &spec
+            && let Some(sub) = crate::fingerprint::profiles::stealth_hello_for(current)
+        {
+            spec = Some(sub.hello);
+            capture_raw = sub.raw;
+            let _ = conn_ctx.stealth_h2_substitute.set(true);
         }
         if let Some(spec) = spec {
             spec.report_unknown();
             let _ = conn_ctx
                 .client_hello_raw
                 .set(crate::connection::HelloCapture {
-                    raw: raw.clone(),
+                    raw: capture_raw,
                     ja4: spec.ja4(),
                     identity: spec.identity(),
                 });
             let _ = conn_ctx.client_hello.set(spec);
         }
-        let client_io = PrefixedStream::new(raw, client_io);
+        let client_io = PrefixedStream::new(client_raw, client_io);
         mitm_tunnel(
             core,
             conn_ctx,
@@ -352,6 +362,17 @@ async fn mitm_tunnel<C>(
             if let Some(d) = &dump {
                 d.write("h2", &tapped);
             }
+            let substitute = core.stealth
+                && conn_ctx
+                    .stealth_h2_substitute
+                    .get()
+                    .copied()
+                    .unwrap_or(false);
+            let spec = if substitute {
+                crate::fingerprint::profiles::stealth_h2_spec().or(spec)
+            } else {
+                spec
+            };
             if let Some(s) = &spec {
                 let _ = conn_ctx
                     .client_h2
@@ -638,6 +659,17 @@ async fn serve_client<I>(
             if let Some(d) = dump {
                 d.write("h2", &tapped);
             }
+            let substitute = core.stealth
+                && conn_ctx
+                    .stealth_h2_substitute
+                    .get()
+                    .copied()
+                    .unwrap_or(false);
+            let spec = if substitute {
+                crate::fingerprint::profiles::stealth_h2_spec().or(spec)
+            } else {
+                spec
+            };
             if let Some(s) = &spec {
                 let _ = conn_ctx
                     .client_h2
@@ -988,7 +1020,7 @@ pub(crate) async fn upgrade_websocket(
     conn_ctx.flow_count.fetch_add(1, Ordering::Relaxed);
     let addons = core.addons_snapshot();
 
-    let (flow, short_circuit) = run_request_headers(&addons, flow).await;
+    let (mut flow, short_circuit) = run_request_headers(&addons, flow).await;
     if short_circuit {
         let resp = flow
             .response
@@ -996,6 +1028,9 @@ pub(crate) async fn upgrade_websocket(
             .unwrap_or_else(|| FlowResponse::new(200, Headers::new()));
         flow.finish();
         return build_client_response(&flow.request.method, resp, None, None, None, req.version());
+    }
+    if core.stealth {
+        super::stealth::apply(&mut flow.request);
     }
     let base_req = flow.request.clone();
     let retargeted = crate::detect::uri_host_port(&base_req.url) != orig_host

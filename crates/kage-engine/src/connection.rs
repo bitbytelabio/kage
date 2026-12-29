@@ -129,6 +129,10 @@ pub struct ConnContext {
     must_inspect: AtomicBool,
     /// Client TLS ClientHello SNI captured on a MITM tunnel, if non-empty.
     pub(crate) client_sni: OnceLock<String>,
+    /// The client hello was non-browser and stealth mode substituted the browser profile's
+    /// HTTP/2 preface for it too.
+    #[cfg(feature = "browser-fingerprint")]
+    pub(crate) stealth_h2_substitute: OnceLock<bool>,
 }
 
 /// The client's ClientHello as captured on a MITM connection.
@@ -184,6 +188,8 @@ impl ConnContext {
             tunnel_dial: OnceLock::new(),
             must_inspect: AtomicBool::new(false),
             client_sni: OnceLock::new(),
+            #[cfg(feature = "browser-fingerprint")]
+            stealth_h2_substitute: OnceLock::new(),
         }
     }
 

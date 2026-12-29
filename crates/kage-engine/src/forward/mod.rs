@@ -6,6 +6,7 @@ mod hooks;
 mod mitm;
 mod request;
 mod response;
+mod stealth;
 
 pub(crate) use body::{HttpBody, RecvBody, empty_body, full_body};
 pub(crate) use mitm::{
@@ -75,6 +76,8 @@ pub(crate) struct ProxyCore {
     pub direct_tcp: std::sync::RwLock<Option<crate::upstream::DirectTcpDialFn>>,
     /// Set `false` while macOS `--tun` is active so unbound QUIC sockets do not loop into `utunN`.
     pub allow_tunnel_h3: std::sync::atomic::AtomicBool,
+    /// Stealth normalization of scanner User-Agents and non-browser TLS/HTTP-2 fingerprints.
+    pub stealth: bool,
 }
 
 impl ProxyCore {
@@ -576,6 +579,10 @@ pub(crate) async fn forward_flow(
         let shared = new_shared_trailers();
         req_body_stream = Some(incoming_to_stream(incoming_body, Arc::clone(&shared)));
         req_stream_trailers = Some(shared);
+    }
+
+    if core.stealth {
+        stealth::apply(&mut flow.request);
     }
 
     // 3. StreamRequestModifier hook (called exactly once per flow).

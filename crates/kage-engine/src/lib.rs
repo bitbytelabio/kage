@@ -23,6 +23,7 @@ mod pkcs11;
 mod quic;
 mod reverse;
 mod sse;
+pub mod stealth;
 mod udp;
 mod upstream;
 mod websocket;
@@ -46,7 +47,9 @@ pub use fingerprint::enabled as fingerprint_mirroring;
 #[cfg(feature = "browser-fingerprint")]
 pub use fingerprint::oracle::serve_fingerprint_oracle;
 #[cfg(feature = "browser-fingerprint")]
-pub use fingerprint::profiles::{BrowserProfileInfo, browser_profiles, profile_fingerprint};
+pub use fingerprint::profiles::{
+    BrowserProfileInfo, browser_profiles, profile_fingerprint, stealth_profile_fingerprint,
+};
 #[cfg(feature = "browser-fingerprint")]
 pub use fingerprint::public::{
     ClientFingerprint, QuicFingerprint, connect_fingerprinted_tls, connect_fingerprinted_tls_h1,

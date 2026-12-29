@@ -181,6 +181,9 @@ pub struct TrafficOptions {
     /// Serve `http://kage/` ([`crate::INTERNAL_PAGE_URL`]) on the MITM proxy and record the TLS
     /// echo probes its check sends. Off, requests to `kage` go upstream like any other host.
     pub internal_page: bool,
+    /// Stealth normalization of scanner User-Agents and non-browser TLS/HTTP-2 fingerprints on
+    /// proxied traffic. Off by default; the server opts in.
+    pub stealth: bool,
 }
 
 impl TrafficOptions {
@@ -194,6 +197,7 @@ impl TrafficOptions {
             upstream_h3: kage_engine::UpstreamH3::Off,
             ca_dir: None,
             internal_page: true,
+            stealth: false,
         }
     }
 }
@@ -249,6 +253,7 @@ impl Traffic {
             upstream_h3,
             ca_dir,
             internal_page,
+            stealth,
         } = opts;
         let ca_dir = ca_dir.unwrap_or_else(|| dir.join("_ca"));
         for sub in [dir.clone(), dir.join("_index"), ca_dir.clone()] {
@@ -272,6 +277,7 @@ impl Traffic {
             ca_root_path: Some(ca_dir.clone()),
             scope_gate,
             upstream_h3,
+            stealth,
             ..ProxyOptions::default()
         })?;
 

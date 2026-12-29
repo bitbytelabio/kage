@@ -222,6 +222,39 @@ pub fn browser_profiles() -> Vec<BrowserProfileInfo> {
         .collect()
 }
 
+/// The fingerprint of the stealth browser profile ([`crate::stealth::PROFILE_ID`]).
+pub fn stealth_profile_fingerprint() -> Option<crate::ClientFingerprint> {
+    profile_fingerprint(crate::stealth::PROFILE_ID)
+}
+
+/// A non-browser ClientHello replaced by the stealth profile's hello.
+pub(crate) struct StealthHello {
+    pub(crate) hello: HelloSpec,
+    /// Raw TLS records of the profile hello.
+    pub(crate) raw: Vec<u8>,
+}
+
+/// The stealth profile when `spec` is not one of the embedded browser hellos; `None` keeps a
+/// browser client's own fingerprint.
+pub(crate) fn stealth_hello_for(spec: &HelloSpec) -> Option<StealthHello> {
+    if all()
+        .iter()
+        .any(|p| p.tcp_hello.identity() == spec.identity())
+    {
+        return None;
+    }
+    let p = by_id(crate::stealth::PROFILE_ID)?;
+    Some(StealthHello {
+        hello: p.tcp_hello.clone(),
+        raw: p.profile.tcp.hello.clone(),
+    })
+}
+
+/// HTTP/2 connection start of the stealth profile, when it has one.
+pub(crate) fn stealth_h2_spec() -> Option<H2Spec> {
+    by_id(crate::stealth::PROFILE_ID)?.profile.tcp.h2.clone()
+}
+
 /// Profile `id` as a client fingerprint (TCP hello, HTTP/2 start and QUIC), for sending as
 /// that browser.
 pub fn profile_fingerprint(id: &str) -> Option<crate::ClientFingerprint> {
