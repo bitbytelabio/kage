@@ -532,6 +532,10 @@ pub(crate) async fn forward_flow(
         return build_client_response(&flow.request.method, resp, None, None, None, client_version);
     }
 
+    if core.stealth {
+        stealth::apply(&mut flow.request);
+    }
+
     // 2. Buffer request body up to exact StreamLargeBodies (5 MiB) threshold.
     let mut req_body_stream: Option<BodyStream> = None;
     let mut req_stream_trailers: Option<SharedTrailers> = None;
@@ -579,10 +583,6 @@ pub(crate) async fn forward_flow(
         let shared = new_shared_trailers();
         req_body_stream = Some(incoming_to_stream(incoming_body, Arc::clone(&shared)));
         req_stream_trailers = Some(shared);
-    }
-
-    if core.stealth {
-        stealth::apply(&mut flow.request);
     }
 
     // 3. StreamRequestModifier hook (called exactly once per flow).
