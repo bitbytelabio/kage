@@ -75,6 +75,34 @@ type DumpSlot = Option<crate::fingerprint::Dump>;
 #[cfg(not(feature = "browser-fingerprint"))]
 type DumpSlot = Option<Infallible>;
 
+/// Records the client's actual hello capture, while substituting only the upstream mirroring spec
+/// (and enabling H2 substitution) when stealth mode sees a non-browser ClientHello.
+#[cfg(feature = "browser-fingerprint")]
+fn record_client_hello(
+    stealth: bool,
+    conn_ctx: &ConnContext,
+    client_raw: &[u8],
+    client_spec: crate::fingerprint::hello::HelloSpec,
+) {
+    client_spec.report_unknown();
+    let _ = conn_ctx
+        .client_hello_raw
+        .set(crate::connection::HelloCapture {
+            raw: client_raw.to_vec(),
+            ja4: client_spec.ja4(),
+            identity: client_spec.identity(),
+        });
+    let upstream_spec = if stealth
+        && let Some(sub) = crate::fingerprint::profiles::stealth_hello_for(&client_spec)
+    {
+        let _ = conn_ctx.stealth_h2_substitute.set(true);
+        sub
+    } else {
+        client_spec
+    };
+    let _ = conn_ctx.client_hello.set(upstream_spec);
+}
+
 /// Performs client-hello inspection, upstream TLS handshake, leaf cert issuance, and serves
 /// inner HTTP/1 or HTTP/2 over the MITM TLS tunnel (`attacker.httpsTlsDial`).
 ///
@@ -111,7 +139,7 @@ pub(crate) async fn handle_https_mitm<C>(
             }
         };
         let client_raw = raw;
-        let mut spec = HelloSpec::parse_records(&client_raw);
+        let spec = HelloSpec::parse_records(&client_raw);
         let dump = Dump::new(
             spec.as_ref()
                 .and_then(|s| s.server_name.as_deref())
@@ -120,25 +148,8 @@ pub(crate) async fn handle_https_mitm<C>(
         if let Some(d) = &dump {
             d.write("hello", &client_raw);
         }
-        let mut capture_raw = client_raw.clone();
-        if core.stealth
-            && let Some(current) = &spec
-            && let Some(sub) = crate::fingerprint::profiles::stealth_hello_for(current)
-        {
-            spec = Some(sub.hello);
-            capture_raw = sub.raw;
-            let _ = conn_ctx.stealth_h2_substitute.set(true);
-        }
-        if let Some(spec) = spec {
-            spec.report_unknown();
-            let _ = conn_ctx
-                .client_hello_raw
-                .set(crate::connection::HelloCapture {
-                    raw: capture_raw,
-                    ja4: spec.ja4(),
-                    identity: spec.identity(),
-                });
-            let _ = conn_ctx.client_hello.set(spec);
+        if let Some(client_spec) = spec {
+            record_client_hello(core.stealth, &conn_ctx, &client_raw, client_spec);
         }
         let client_io = PrefixedStream::new(client_raw, client_io);
         mitm_tunnel(
@@ -1224,5 +1235,52 @@ mod tests {
         assert!(alt().is_some());
         core.alt_svc.learn(&key, r#"h3=":8443""#);
         assert!(alt().is_none(), "port 8443 goes through the other tunnel");
+    }
+
+    #[cfg(feature = "browser-fingerprint")]
+    #[test]
+    fn record_client_hello_keeps_actual_capture_and_substitutes_only_upstream_spec() {
+        use super::record_client_hello;
+        use crate::connection::{ClientConn, ConnContext};
+        use crate::fingerprint::hello::{EXT_ALPN, EXT_SERVER_NAME, HelloSpec};
+
+        let non_browser = HelloSpec {
+            legacy_version: 0x0303,
+            cipher_suites: vec![0x1301, 0x1302, 0xc02f],
+            extensions: vec![EXT_SERVER_NAME, EXT_ALPN],
+            server_name: Some("target.example".to_owned()),
+            alpn: vec![b"http/1.1".to_vec()],
+            ..HelloSpec::default()
+        };
+        let raw = b"raw-client-hello-bytes";
+        let stealth_profile =
+            crate::fingerprint::profiles::by_id(crate::stealth::PROFILE_ID).expect("profile");
+
+        let sub_ctx = ConnContext::new(Arc::new(ClientConn::new(None)));
+        record_client_hello(true, &sub_ctx, raw, non_browser.clone());
+        let cap = sub_ctx.client_hello_raw.get().expect("capture stored");
+        assert_eq!(cap.raw, raw);
+        assert_eq!(cap.ja4, non_browser.ja4());
+        assert_eq!(cap.identity, non_browser.identity());
+        assert_eq!(sub_ctx.client_hello(), Some(&stealth_profile.tcp_hello));
+        assert_eq!(sub_ctx.stealth_h2_substitute.get(), Some(&true));
+
+        let off_ctx = ConnContext::new(Arc::new(ClientConn::new(None)));
+        record_client_hello(false, &off_ctx, raw, non_browser.clone());
+        assert_eq!(off_ctx.client_hello(), Some(&non_browser));
+        assert_eq!(off_ctx.stealth_h2_substitute.get(), None);
+
+        let browser = HelloSpec::parse_records(include_bytes!(
+            "../../tests/fixtures/hello/firefox161-macos.bin"
+        ))
+        .expect("firefox fixture");
+        let browser_ctx = ConnContext::new(Arc::new(ClientConn::new(None)));
+        record_client_hello(true, &browser_ctx, raw, browser.clone());
+        let browser_cap = browser_ctx.client_hello_raw.get().expect("capture stored");
+        assert_eq!(browser_cap.raw, raw);
+        assert_eq!(browser_cap.ja4, browser.ja4());
+        assert_eq!(browser_cap.identity, browser.identity());
+        assert_eq!(browser_ctx.client_hello(), Some(&browser));
+        assert_eq!(browser_ctx.stealth_h2_substitute.get(), None);
     }
 }
