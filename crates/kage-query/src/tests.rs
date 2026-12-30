@@ -871,3 +871,25 @@ fn the_note_names_what_was_read_as_text() {
         assert_eq!(note(fine), None, "{fine}");
     }
 }
+
+#[test]
+fn a_tag_is_matched_by_a_part_or_by_its_start() {
+    let of = |tag: &'static str| X {
+        tag,
+        ..get("GET", "http://h.test/", 200)
+    };
+    for (query, tags) in [
+        ("tag:t1-", &["t1-i1", "ct1-i1", "x-t1-y"][..]),
+        ("tag:^t1-", &["t1-i1"][..]),
+        ("tag:^T1-,^c-", &["t1-i1", "c-conv-1"][..]),
+        ("-tag:^t1-", &["ct1-i1", "x-t1-y", "c-conv-1", ""][..]),
+        ("tag:^", &["t1-i1", "ct1-i1", "x-t1-y", "c-conv-1"][..]),
+        ("-(-tag:^) tag:^c", &["ct1-i1", "c-conv-1"][..]),
+        ("(-tag:^) OR tag:^c-", &["c-conv-1", ""][..]),
+    ] {
+        let all = ["t1-i1", "ct1-i1", "x-t1-y", "c-conv-1", ""];
+        let found: Vec<&str> = all.into_iter().filter(|t| keeps(query, &of(t))).collect();
+        assert_eq!(found, tags, "{query}");
+        assert_eq!(q(query).note(), None, "{query}");
+    }
+}

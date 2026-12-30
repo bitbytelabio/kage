@@ -262,18 +262,8 @@ impl Traffic {
     }
 
     pub(crate) fn page_where(&self, f: &PageQuery) -> Result<(String, Vec<Box<dyn ToSql>>)> {
-        let few: bool = match &f.any_of {
-            Some(any) if !f.match_none => {
-                let picked = self.pick(any)?;
-                self.db.query_row(
-                    &format!(
-                        "SELECT COUNT(*)<{SORTED_ROWS} FROM ({} LIMIT {SORTED_ROWS})",
-                        tag_or_host_rows("exchanges", "rowid")
-                    ),
-                    refs(&picked.by_index()).as_slice(),
-                    |r| r.get(0),
-                )?
-            }
+        let few = match &f.any_of {
+            Some(any) if !f.match_none => self.few_rows(any)?,
             _ => true,
         };
         self.page_where_read(f, if few { Lookup::Index } else { Lookup::Newest })
@@ -470,6 +460,20 @@ impl Traffic {
             args.extend(self.pick(any)?.by_index());
         }
         Ok((conds.join(" AND "), args))
+    }
+
+    /// Whether `any` selects so few exchanges that the indexes give them sooner than a look at
+    /// every row does.
+    pub(super) fn few_rows(&self, any: &TagsOrHosts) -> Result<bool, DbError> {
+        let picked = self.pick(any)?;
+        self.db.query_row(
+            &format!(
+                "SELECT COUNT(*)<{SORTED_ROWS} FROM ({} LIMIT {SORTED_ROWS})",
+                tag_or_host_rows("exchanges", "rowid")
+            ),
+            refs(&picked.by_index()).as_slice(),
+            |r| r.get(0),
+        )
     }
 
     /// What `any` selects by, of what is recorded.

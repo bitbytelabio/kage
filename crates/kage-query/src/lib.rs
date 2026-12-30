@@ -653,7 +653,19 @@ impl Leaf {
             Leaf::Ext(v) => eq(v, extension(path_query(x.url()).0)),
             Leaf::Mime(v) => any(v, x.content_type()),
             Leaf::Class(v) => v.contains(&mime_class(x.content_type(), x.url())),
-            Leaf::Tag(v) => any(v, x.tag()),
+            Leaf::Tag(v) => {
+                let tag = x.tag();
+                v.iter().any(|v| match v.strip_prefix('^') {
+                    // How the tag starts; alone, that there is one.
+                    Some(start) => {
+                        !tag.is_empty()
+                            && tag
+                                .get(..start.len())
+                                .is_some_and(|s| s.eq_ignore_ascii_case(start))
+                    }
+                    None => contains_ci(tag, v),
+                })
+            }
             Leaf::Origin(v) => eq(v, x.origin()),
             Leaf::Path(v) => {
                 any(v, path_query(x.url()).0)
@@ -1127,7 +1139,12 @@ impl Builder {
                     | "protocol"
                     | "ip"
             ) {
-                if looks_like_regex(value) {
+                // `tag:^x` is the start of a tag.
+                let plain = match key {
+                    "tag" => value.trim_start_matches('^'),
+                    _ => value,
+                };
+                if looks_like_regex(plain) {
                     self.doubts.push(format!(
                         "{key}:{value} ({key} takes no regex; req:/regex/ reads the URL and the \
                          request)"

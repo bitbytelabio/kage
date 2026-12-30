@@ -316,8 +316,9 @@ fn after_dir(prefix: &str) -> String {
 const ENDPOINT_COLS: &str = "host,url_template,ts,method,status,tag";
 
 impl Traffic {
-    /// The exchanges `q` selects for a map.
-    fn shown(&self, q: &SiteMapQuery) -> Result<Shown> {
+    /// The exchanges `q` selects for a map. `of_one_host`: the statements name the host, so its
+    /// rows are looked at one by one.
+    fn shown(&self, q: &SiteMapQuery, of_one_host: bool) -> Result<Shown> {
         self.flush();
         // The per-exchange scope index (recorded scheme and port included) decides the view.
         self.scope_sync()?;
@@ -349,10 +350,15 @@ impl Traffic {
             base.push_str(UNTAGGED_SQL);
         }
         if let Some(any) = &q.any_of {
-            // Row by row: the map reads one host at a time, or all of it from the index.
             base.push_str(" AND ");
-            base.push_str(TAG_OR_HOST_SQL);
-            args.extend(self.tag_or_host_args(any)?);
+            if !of_one_host && self.few_rows(any)? {
+                let (senders, picked) = self.senders_where("", false, Some(any))?;
+                base.push_str(&senders);
+                args.extend(picked);
+            } else {
+                base.push_str(TAG_OR_HOST_SQL);
+                args.extend(self.tag_or_host_args(any)?);
+            }
         }
         let scope = match q.scope {
             ScopeFilter::In if self.scope_active() => Some(IN_SCOPE_SQL.to_owned()),
@@ -405,7 +411,7 @@ impl Traffic {
         if q.match_none {
             return Ok(SiteMap::default());
         }
-        let shown = self.shown(q)?;
+        let shown = self.shown(q, false)?;
         let mut nodes = Nodes::default();
         // The key of the endpoint of each template, by host.
         let mut endpoints: HashMap<String, HashMap<String, String>> = HashMap::new();
@@ -477,7 +483,7 @@ impl Traffic {
         if !path.is_empty() && (dir.is_empty() || !path.ends_with('/')) {
             return Ok(SiteMap::default());
         }
-        let shown = self.shown(q)?;
+        let shown = self.shown(q, !host.is_empty())?;
         let sql = shown.sql();
         if host.is_empty() {
             let nodes = self.db.with_conn(|c| {
@@ -545,7 +551,8 @@ impl Traffic {
         if q.match_none || word.is_empty() {
             return Ok((SiteMap::default(), HashSet::new()));
         }
-        let shown = self.shown(q)?;
+        let shown = self.shown(q, false)?;
+        let of_one_host = self.shown(q, true)?;
         let sql = shown.sql();
         let mut out = Nodes::default();
         let mut hits: HashSet<String> = HashSet::new();
@@ -578,7 +585,7 @@ impl Traffic {
                 },
             )?;
             finish(&mut of_host);
-            read_params(c, &shown, out.0.values_mut())
+            read_params(c, &of_one_host, out.0.values_mut())
         })?;
         let map = SiteMap {
             nodes: out.into_vec(),
@@ -625,7 +632,7 @@ fn level(mut nodes: Vec<SiteMapNode>) -> SiteMap {
     }
 }
 
-/// Fills in the parameter names of the endpoints among `nodes`.
+/// Fills in the parameter names of the endpoints among `nodes`; `shown` is that of one host.
 fn read_params<'n>(
     c: &Connection,
     shown: &Shown,
@@ -833,6 +840,41 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.tr.close();
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The map of a small sender does not read what all others sent; below a host only that host
+    /// is read.
+    #[test]
+    fn the_map_of_a_sender_does_not_read_every_exchange() {
+        let s = Store::filled("plan");
+        let q = SiteMapQuery {
+            any_of: Some(crate::TagsOrHosts {
+                tag_prefixes: vec!["t2-".into()],
+                hosts: vec!["c.test:8443".into()],
+                not_tag_prefixes: vec!["t1-".into()],
+            }),
+            ..SiteMapQuery::default()
+        };
+        for (of_one_host, host) in [(false, ""), (true, " AND host='a.test'")] {
+            let shown = s.tr.shown(&q, of_one_host).expect("shown");
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT host,COUNT(*) FROM exchanges WHERE {}{host} GROUP BY host",
+                shown.sql()
+            );
+            let plan: Vec<String> =
+                s.tr.db
+                    .with_conn(|c| {
+                        let mut stmt = c.prepare(&sql)?;
+                        stmt.query_map(shown.args(&[]).as_slice(), |r| r.get(3))?
+                            .collect::<rusqlite::Result<_>>()
+                            .map_err(DbError::from)
+                    })
+                    .expect("plan");
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN exchanges")),
+                "{plan:#?}"
+            );
         }
     }
 
