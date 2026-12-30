@@ -280,6 +280,7 @@ pub(crate) fn register(engine: &mut Engine) {
     crate::codec::register(engine);
     crate::compress::register(engine);
     crate::bake::register(engine);
+    crate::offline::register(engine);
 }
 
 /// Runs `f` on the compiled `pattern`.

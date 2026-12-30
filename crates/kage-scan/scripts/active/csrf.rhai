@@ -31,7 +31,7 @@ fn check(ex) {
     }
     let has_token = tokens.len() > 0;
     for p in tokens {
-        let garbage = "kg" + kg_token() + kg_token();
+        let garbage = kg_token() + kg_token();
         let r = scan.probe(ex.id, p.id, garbage);
         if accepted(base, r) {
             let hit = kg_issue("csrf-token-not-verified", "Anti-CSRF token not verified", "medium", "firm", p, r,

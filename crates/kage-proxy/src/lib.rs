@@ -125,15 +125,15 @@ pub use store::{
     HostCount, IssueQuery, IssueRow, ListPage, Narrowing, NewHost, NewIssue, PageQuery,
     REWRITE_FILTER_ALL, REWRITE_FILTER_ORIGINAL, REWRITE_FILTER_REWRITTEN, ScopeAuditRow,
     ScopeFilter, SearchView, SiteMap, SiteMapNode, SiteMapQuery, StoredEvent, StreamTranscript,
-    Traffic, TrafficOptions, TranscriptMessage, Version, read_transcript, severity_rank,
-    validate_proxy_url, validate_upstream_url,
+    TagsOrHosts, Traffic, TrafficOptions, TranscriptMessage, Version, read_transcript,
+    severity_rank, validate_proxy_url, validate_upstream_url,
 };
 pub use store::{MAX_BLOB_READ, MAX_DECODED_TOTAL, clamp_range, clip_bytes, truncate_utf8};
 pub use wg_upstream::{
     WireGuardClientConfig, WireGuardUpstreamStatus, valid_wireguard_upstream_name,
 };
 pub use ws_client::{WsOpenRequest, WsOpened};
-pub use ws_live::{LiveWebSocket, WsRow, WsSendError};
+pub use ws_live::{LiveWebSocket, WsPageQuery, WsRow, WsSendError};
 pub use ws_replay::{
     DEFAULT_WS_IDLE_MS, MAX_WS_IDLE_MS, MAX_WS_REPLAY_MESSAGES, MAX_WS_REPLAY_RECEIVED,
     WsReplayMessage, WsReplayRequest, WsReplayResult,

@@ -135,6 +135,7 @@ impl Traffic {
             }),
             scope_url: ws_url.clone(),
             hooks: req.hooks,
+            tag: req.tag.clone(),
             st: StreamState {
                 id: id.clone(),
                 ..StreamState::default()
@@ -205,6 +206,7 @@ struct Link {
     handshake: Arc<rewrite::Request>,
     scope_url: String,
     hooks: bool,
+    tag: String,
     st: StreamState,
 }
 
@@ -322,9 +324,10 @@ impl Link {
         let t = Arc::clone(&self.traffic);
         let handshake = Arc::clone(&self.handshake);
         let url = self.scope_url.clone();
+        let tag = self.tag.clone();
         let content = m.content.clone();
         let change = tokio::task::spawn_blocking(move || {
-            ws_transform(&t, &handshake, &url, from_client, binary, &content)
+            ws_transform(&t, &handshake, &url, from_client, binary, &content, &tag)
         })
         .await;
         match change {
@@ -400,6 +403,7 @@ mod tests {
             }),
             scope_url: "ws://a.test/ws".into(),
             hooks: false,
+            tag: String::new(),
             st: StreamState {
                 id: "ws-1".into(),
                 ..StreamState::default()

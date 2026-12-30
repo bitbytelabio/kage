@@ -73,7 +73,8 @@ fn queue_requests(target, wordlists) {
     last.label = last_cls;
     table.add(last);
 
-    let verdict = `{"passed":${json_encode(passed)},"changed":${json_encode(changed)},"blocked":${json_encode(blocked_names)},"drift":${drift}}`;
+    let outcome = if drift { "open" } else if passed.len() > 0 { "confirmed" } else { "not_shown" };
+    let verdict = `{"verdict":"${outcome}","outcome":"${outcome}","passed":${json_encode(passed)},"changed":${json_encode(changed)},"blocked":${json_encode(blocked_names)},"drift":${drift},"sent":${engine.state("sent")},"unsent":[],"next":${json_encode(atk_next("fuzz-params", "list"))}}`;
     print(verdict);
 }
 
@@ -189,7 +190,7 @@ fn ct_variants(kreq) {
     let out = [];
     let ct = ct_of(kreq);
     if ct == "" { return out; }
-    let req = set_framed(http_set_header(kreq, "Content-Type", ct + "; x-sato=1"), http_body(kreq), false);
+    let req = set_framed(http_set_header(kreq, "Content-Type", ct + "; x" + randstr(4, false) + "=1"), http_body(kreq), false);
     out.push(variant("content_type_extra_param", req));
     out
 }

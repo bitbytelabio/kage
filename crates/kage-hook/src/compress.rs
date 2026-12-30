@@ -84,7 +84,7 @@ fn zlib_compress(input: &[u8]) -> Fallible<Vec<u8>> {
     encode(enc, input, ZlibEncoder::finish, "zlib_compress")
 }
 
-fn zlib_decompress(input: &[u8]) -> Fallible<Vec<u8>> {
+pub(crate) fn zlib_decompress(input: &[u8]) -> Fallible<Vec<u8>> {
     read_bounded(ZlibDecoder::new(input), "zlib_decompress")
 }
 

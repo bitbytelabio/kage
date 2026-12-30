@@ -25,6 +25,7 @@ use crate::net::{
     LazyConn, Udp4ResolverFn, direct_dialer, system_udp4_resolver,
 };
 use crate::pace::{GovernedDialError, PACE_WAIT_MAX, Pacer, addr_host_key, governed_dial};
+use crate::rewrite::flow::proxy_tag;
 use crate::store::{BLOB_PREVIEW, Traffic, is_loopback_addr};
 use kage_scope::join_host_port;
 
@@ -482,6 +483,7 @@ async fn handle_socks5_conn(
             })
         })
     };
+    let tag = proxy_tag(&connect_headers.get("Proxy-Authorization")).unwrap_or_default();
     let tunnel = Tunnel {
         client,
         remote,
@@ -497,6 +499,7 @@ async fn handle_socks5_conn(
     let ended_at = SystemTime::now();
 
     srv.record_capture(RawTcpCapture {
+        tag,
         host,
         port,
         started_at: Some(started_at),

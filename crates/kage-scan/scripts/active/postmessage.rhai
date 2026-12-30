@@ -29,14 +29,14 @@ fn check(ex) {
         if !xss && h.tainted && pm_sinks().contains(h.sink) && (!pm_html_sinks().contains(h.sink) || h.arg.contains(markup)) {
             xss = true;
             found.push(kg_url_issue("postmessage-xss", "postMessage XSS", "high", "firm", #{x: "", url: url},
-                "a message from https://kage-attacker.example reached " + h.sink + ": " + h.arg,
+                "a message from another origin reached " + h.sink + ": " + h.arg,
                 "A message listener writes message data into the " + h.sink + " sink without checking the sender's origin, so any page that frames or opens this one can run script in it.",
                 "79", "Check event.origin against an allow-list in every message listener and never write message data into HTML or script sinks."));
         }
-        if !redirect && (h.sink == "navigate" || h.sink == "window.open") && h.arg.contains("kage-redirect.example/" + tok) {
+        if !redirect && (h.sink == "navigate" || h.sink == "window.open") && h.arg.contains(tok) {
             redirect = true;
             found.push(kg_url_issue("postmessage-redirect", "postMessage open redirect", "medium", "firm", #{x: "", url: url},
-                "a message from https://kage-attacker.example → " + h.sink + " " + h.arg,
+                "a message from another origin → " + h.sink + " " + h.arg,
                 "A message listener navigates to a URL from message data without checking the sender's origin, so any page that frames or opens this one can redirect it (javascript: URLs may run script).",
                 "601", "Check event.origin against an allow-list in every message listener and navigate only to allow-listed URLs."));
         }

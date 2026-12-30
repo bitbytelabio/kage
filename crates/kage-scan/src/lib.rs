@@ -1047,6 +1047,49 @@ fn parse_http_date(s: &str) -> Option<i64> {
 /// Helpers prepended to every built-in active check.
 pub const ACTIVE_PRELUDE: &str = include_str!("../scripts/active/prelude.rhai");
 
+/// Longest custom active-check script a caller may send.
+pub const MAX_ACTIVE_SOURCE_BYTES: usize = 64 * 1024;
+
+/// Compiles a custom active check (`fn check(ex)` with the active prelude) without running it.
+pub fn validate_active_script(source: &str) -> Result<(), String> {
+    if source.len() > MAX_ACTIVE_SOURCE_BYTES {
+        return Err(format!(
+            "custom check exceeds {MAX_ACTIVE_SOURCE_BYTES} bytes"
+        ));
+    }
+    // Compile the prelude and the caller's source apart and merge, so error positions name the
+    // caller's lines. The real engine adds `scan`, `history` and `browser` dynamically, so
+    // compile with strict variables off.
+    let mut engine = rhai::Engine::new();
+    engine
+        .set_max_operations(100_000)
+        .set_max_call_levels(32)
+        .set_max_expr_depths(64, 32)
+        .set_max_string_size(8 << 20)
+        .set_max_array_size(10_000)
+        .set_max_map_size(1_000)
+        .set_max_variables(256)
+        .set_max_functions(64)
+        .set_strict_variables(false)
+        .disable_symbol("eval");
+    let prelude = engine
+        .compile(format!(
+            "fn kg_strength() {{ \"medium\" }}\n{ACTIVE_PRELUDE}"
+        ))
+        .map_err(|e| format!("active prelude does not compile: {e}"))?;
+    let body = engine
+        .compile(source)
+        .map_err(|e| format!("custom check does not compile: {e}"))?;
+    let ast = prelude.merge(&body);
+    if !ast
+        .iter_functions()
+        .any(|f| f.name == "check" && f.params.len() == 1)
+    {
+        return Err("custom check must define fn check(ex)".to_owned());
+    }
+    Ok(())
+}
+
 /// Where an active check runs within a scan job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckScope {

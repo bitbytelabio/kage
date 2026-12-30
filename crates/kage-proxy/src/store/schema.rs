@@ -217,6 +217,7 @@ pub(super) fn init_index(db: &SqlitePool) -> Result<(bool, bool), DbError> {
     conn.exec_batch(INDEX_SCHEMA)?;
     ensure_exchange_rewrites_hook_columns(&conn)?;
     ensure_exchanges_meta_columns(&conn)?;
+    ensure_raw_tag_columns(&conn)?;
     backfill_url_templates(&conn)?;
     if let Err(err) = conn.exec_batch(FTS_SCHEMA) {
         warn!(err = %err, "[traffic] full-text index unavailable; body search will be disabled");
@@ -419,6 +420,29 @@ fn ensure_exchanges_meta_columns(conn: &PooledConn) -> Result<(), DbError> {
          DELETE FROM client_fingerprints WHERE id NOT IN (SELECT fp_id FROM exchanges WHERE fp_id<>'');",
     )?;
     ensure_fingerprint_quic_columns(conn)
+}
+
+/// Adds the source tag of raw captures to tables created before they had one, and its indexes.
+fn ensure_raw_tag_columns(conn: &PooledConn) -> Result<(), DbError> {
+    for (table, time) in [
+        ("raw_tcp_streams", "started_at"),
+        ("raw_udp_datagrams", "ts"),
+    ] {
+        let has_tag: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='tag')",
+            params![table],
+            |r| r.get(0),
+        )?;
+        if !has_tag {
+            conn.exec_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN tag TEXT NOT NULL DEFAULT ''"
+            ))?;
+        }
+        conn.exec_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_{table}_tag ON {table}(tag, {time})"
+        ))?;
+    }
+    Ok(())
 }
 
 /// Adds the QUIC columns (hello, JA4, spec JSON) to a `client_fingerprints` table created

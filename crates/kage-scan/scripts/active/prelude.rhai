@@ -105,7 +105,7 @@ fn kg_join(list, sep) {
 
 // A short random marker.
 fn kg_token() {
-    "kg" + hex_encode(random_bytes(4))
+    hex_encode(random_bytes(5))
 }
 
 // Up to 160 characters of `body` around `needle` ("" when absent).

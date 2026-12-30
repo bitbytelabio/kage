@@ -4,7 +4,7 @@
 
 fn check(ex) {
     let found = [];
-    let host = "kage-dangle.example";
+    let host = kg_token() + ".com";
     let lines = [];
     for it in scan.xss_cheatsheet("dangling-markup", #{}).items {
         for l in it.code.split("\n") {

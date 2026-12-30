@@ -115,6 +115,8 @@ pub struct RunConfig {
     pub endpoint: String,
     /// `target.base_input`.
     pub base_input: String,
+    /// `target.exchange_id` (the captured exchange the run started from, empty for raw requests).
+    pub exchange_id: String,
     pub on_table_add: Option<TableSink>,
     /// Diagnostics and script output; stderr and stdout when `None`.
     pub log: Option<LogSink>,
@@ -339,6 +341,14 @@ fn required(ast: &AST) -> Result<(), Error> {
     Ok(())
 }
 
+/// Compiles the shared prelude (helpers `atk_*`) and `script` separately and merges their
+/// functions, so error positions name lines of the caller's script, not of the prelude.
+pub(crate) fn compile_with_prelude(engine: &Engine, script: &str) -> Result<AST, rhai::ParseError> {
+    let prelude = engine.compile(include_str!("prelude.rhai"))?;
+    let body = engine.compile(script)?;
+    Ok(prelude.merge(&body))
+}
+
 /// Compiles `script` without running it: syntax plus `queue_requests(target, wordlists)` and
 /// `handle_response(req, interesting)`.
 ///
@@ -350,7 +360,7 @@ pub fn check(script: &str) -> Result<(), Error> {
     let mut engine = Engine::new_raw();
     engine.set_max_expr_depths(128, 64);
     engine.disable_symbol("eval");
-    let ast = engine.compile(script)?;
+    let ast = compile_with_prelude(&engine, script)?;
     required(&ast)
 }
 
@@ -413,11 +423,12 @@ pub fn run(config: RunConfig, rt: Handle) -> Result<RunOutcome, Error> {
         raw: config.request,
         endpoint: config.endpoint.into(),
         base_input: config.base_input.into(),
+        exchange_id: config.exchange_id.into(),
         run_id: shared.run_id.as_str().into(),
     };
     let engine = api::build(&shared, target.clone(), &config.extra_wordlists);
 
-    let ast = engine.compile(&config.script)?;
+    let ast = compile_with_prelude(&engine, &config.script)?;
     required(&ast)?;
     let ast = Arc::new(ast);
     let _ = shared.ast.set(Arc::clone(&ast));
@@ -676,6 +687,7 @@ mod tests {
             raw: Vec::new(),
             endpoint: "http://a.test:80".into(),
             base_input: "".into(),
+            exchange_id: "".into(),
             run_id: "".into(),
         };
         let engine = api::build(&shared, target, &[]);
@@ -740,6 +752,7 @@ mod tests {
             raw: Vec::new(),
             endpoint: "http://a.test:80".into(),
             base_input: "".into(),
+            exchange_id: "".into(),
             run_id: "".into(),
         };
         let engine = api::build(&shared, target, &[]);
@@ -787,6 +800,7 @@ mod tests {
             raw: Vec::new(),
             endpoint: "http://a.test:80".into(),
             base_input: "".into(),
+            exchange_id: "".into(),
             run_id: "".into(),
         };
         let engine = api::build(&shared, target, &[]);
@@ -854,6 +868,7 @@ mod tests {
             raw: Vec::new(),
             endpoint: "http://a.test:80".into(),
             base_input: "".into(),
+            exchange_id: "".into(),
             run_id: "".into(),
         };
         let engine = api::build(&shared, target, &[]);

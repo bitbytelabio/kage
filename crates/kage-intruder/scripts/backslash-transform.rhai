@@ -1,19 +1,33 @@
 // Backslash Powered Scanner transformations: %s is a reflected input. Needs \\ to come back as \; then keeps each of \101 \x41 \u0041 \0 \1 \x0 and 19 special characters that is reflected unexpectedly, labelled "probe => reflection". Payloads are URL-encoded unless base_input is "raw".
 fn queue_requests(target, wordlists) {
     let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 1, requests_per_connection: 100, max_queue_size: 0 });
+    let lines = atk_lines(target.base_input);
+    engine.set_state("point", atk_opt(lines, "point", ""));
+    engine.set_state("tail", randstr(2, false));
     send(engine, "b", "");
 }
-// Queues anchor, two backslashes, "z7", the probe and a closing anchor; the label keeps what the callback needs: kind (1 char), anchors (3 and 4 chars), probe.
+
+// One verdict line after all callbacks: confirmed when an unexpected reflection was kept.
+fn completed(requests) {
+    let verdict = if requests.len() > 0 { "confirmed" } else { "not_shown" };
+    print(json_encode(#{ verdict: verdict, rows: requests.len(), sent: requests.len(), unsent: [], next: atk_next("verify-sqli", "point=") }));
+}
+// Queues anchor, two backslashes, a random two-letter tail, the probe and a closing anchor; the label keeps what the callback needs: kind (1 char), anchors (3 and 4 chars), probe.
 fn send(engine, kind, probe) {
     let left = randstr(3, false);
     let right = "z" + randstr(3, false);
-    let payload = left + "\\\\z7" + probe + right;
+    let payload = left + "\\\\" + engine.state("tail") + probe + right;
+    let point = engine.state("point");
+    if point != "" {
+        engine.queue(http_insert(target.req, point, payload), (), #{ literal: true, label: kind + left + right + probe });
+        return;
+    }
     if target.base_input != "raw" { payload = url_encode(payload); }
     engine.queue(target.req, payload, #{ label: kind + left + right + probe });
 }
-// What followed anchor\z7 in the response: the reflected probe, "Truncated" past 20 chars, or () without the anchor.
-fn reflected(response, left, right) {
-    let at = response.index_of(left + "\\z7");
+// What followed anchor\<tail> in the response: the reflected probe, "Truncated" past 20 chars, or () without the anchor.
+fn reflected(response, left, right, tail) {
+    let at = response.index_of(left + "\\" + tail);
     if at < 0 { return (); }
     let window = response.sub_string(at + 6, 20);
     let stop = window.index_of(right);
@@ -24,7 +38,7 @@ fn handle_response(req, interesting) {
     let label = req.label;
     let kind = label.sub_string(0, 1);
     let probe = label.sub_string(8);
-    let got = reflected(req.response, label.sub_string(1, 3), label.sub_string(4, 4));
+    let got = reflected(req.response, label.sub_string(1, 3), label.sub_string(4, 4), engine.state("tail"));
     if kind == "b" {
         // Two backslashes coming back as one: the input passes through an unescaping layer.
         if got == () { print("backslash-transform: \\\\ is not reflected as \\"); } else { send(engine, "z", "\\zz"); }

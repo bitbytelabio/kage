@@ -492,6 +492,8 @@ async fn handle_transparent_conn(srv: Arc<TransparentServer>, client: TcpStream)
         return;
     };
     let cap = RawTcpCapture {
+        // Nothing in the stream says who sent it.
+        tag: String::new(),
         host,
         port: orig_port,
         started_at: Some(started_at),

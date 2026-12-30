@@ -243,7 +243,7 @@ impl Engine {
         follow_ip_region(&mut profile.config);
         if self.sdk.profile_in_use(id) {
             return Err(Error::Engine(format!(
-                "profile {id} is held by another running browser (an engine left over from a crashed kaged?); quit it first"
+                "profile {id} is held by another running browser (an engine left over from a crash?); quit it first"
             )));
         }
         let mut forwarder = None;

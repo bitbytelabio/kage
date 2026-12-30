@@ -6,7 +6,9 @@ fn check(ex) {
     for p in kg_points(ex, 30) {
         let a = kg_token();
         let b = kg_token();
-        let d = "<!--#set var=\"kga\" value=\"" + a + "\"--><!--#set var=\"kgb\" value=\"" + b + "\"--><!--#echo var=\"kga\"--><!--#echo var=\"kgb\"-->";
+        let va = "a" + kg_token();
+        let vb = "b" + kg_token();
+        let d = "<!--#set var=\"" + va + "\" value=\"" + a + "\"--><!--#set var=\"" + vb + "\" value=\"" + b + "\"--><!--#echo var=\"" + va + "\"--><!--#echo var=\"" + vb + "\"-->";
         for q in kg_take([d, "\">" + d + "<"]) {
             let r = scan.probe(ex.id, p.id, p.value + q);
             if r.body.contains(a + b) {

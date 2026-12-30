@@ -632,7 +632,7 @@ impl Traffic {
             .refresh(key, seen, |state| async move {
                 if let Some(login) = mac.browser.clone() {
                     let run = browser.ok_or_else(|| {
-                        "persona logs in with a browser; refresh it through kaged".to_owned()
+                        "persona logs in with a browser and none is attached here; refresh the persona first".to_owned()
                     })?;
                     let harvest = run(login, deadline).await?;
                     let mut next = state;

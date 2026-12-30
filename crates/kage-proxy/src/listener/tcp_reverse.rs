@@ -24,6 +24,9 @@ use crate::net::{BoxConn, ConnIo, DialFn, HintDialFn, LAZY_DIAL_GRACE, LazyConn}
 use crate::pace::Pacer;
 use crate::store::{Traffic, split_host_port_strict};
 
+/// The source tag of what passes a TCP reverse listener.
+const TAG: &str = "tcp-reverse";
+
 /// Where a TCP reverse listener listens and the one target it forwards to.
 #[derive(Clone, Default)]
 pub struct TcpReverseConfig {
@@ -216,11 +219,11 @@ async fn handle(srv: Arc<TcpReverseServer>, client: TcpStream) {
             })
         })
     };
-    // Exchanges of this listener carry the `tcp-reverse` tag.
+    // Exchanges and raw streams of this listener carry its tag.
     let mut connect_headers = Headers::new();
     connect_headers.set(
         "Proxy-Authorization",
-        format!("Basic {}", STANDARD.encode("tcp-reverse:tcp-reverse")),
+        format!("Basic {}", STANDARD.encode(format!("{TAG}:{TAG}"))),
     );
     let tunnel = Tunnel {
         client,
@@ -238,6 +241,7 @@ async fn handle(srv: Arc<TcpReverseServer>, client: TcpStream) {
         return;
     };
     let cap = RawTcpCapture {
+        tag: TAG.to_owned(),
         host,
         port: port.parse().unwrap_or(0),
         started_at: Some(started_at),

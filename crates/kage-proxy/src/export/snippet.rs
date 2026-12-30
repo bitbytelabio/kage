@@ -335,7 +335,7 @@ fn render_python(p: &Parsed, url: &str, authority: &str, body: &[u8]) -> String 
     if !extra_hosts.is_empty() {
         let _ = writeln!(
             out,
-            "# kage: requests sends one Host header; the request also had: {}",
+            "# note: requests sends one Host header; the request also had: {}",
             py_str(&extra_hosts.join(", "))
         );
     }
@@ -424,7 +424,7 @@ mod tests {
         let out = py(&twice);
         assert!(
             out.starts_with(
-                "import requests\n\n# kage: requests sends one Host header; the request also had: \"target.com\"\n"
+                "import requests\n\n# note: requests sends one Host header; the request also had: \"target.com\"\n"
             ),
             "{out}"
         );

@@ -6,12 +6,12 @@ fn remediation() {
 }
 
 // `[language, payload]` cases whose evaluation prints `a * b` (`a` `b` are digits).
-fn print_cases(a, b) {
+fn print_cases(a, b, v) {
     let e = "" + a + "*" + b;
     [
         ["PHP", ";print(" + e + ");"],
-        ["PHP", "';print(" + e + ");$kg='"],
-        ["PHP", "\";print(" + e + ");$kg=\""],
+        ["PHP", "';print(" + e + ");$" + v + "='"],
+        ["PHP", "\";print(" + e + ");$" + v + "=\""],
         ["PHP", "${@print(" + e + ")}"],
         ["JavaScript", "'+(" + e + ")+'"],
         ["JavaScript", "\"+(" + e + ")+\""],
@@ -22,8 +22,8 @@ fn print_cases(a, b) {
     ]
 }
 
-fn delay_cases() {
-    ["';sleep({s});$kg='", ";sleep({s});", "'+__import__('time').sleep({s})+'", "\"+__import__('time').sleep({s})+\""]
+fn delay_cases(v) {
+    ["';sleep({s});$" + v + "='", ";sleep({s});", "'+__import__('time').sleep({s})+'", "\"+__import__('time').sleep({s})+\""]
 }
 
 fn check(ex) {
@@ -34,7 +34,8 @@ fn check(ex) {
         let a = kg_rand(1000, 9999);
         let b = kg_rand(1000, 9999);
         let n = "" + (a * b);
-        for c in kg_take(print_cases(a, b)) {
+        let v = "v" + kg_token();
+        for c in kg_take(print_cases(a, b, v)) {
             let q = c[1];
             let r = scan.probe(ex.id, p.id, p.value + q);
             if r.body.contains(n) && !base.body.contains(n) && !r.body.contains(q) {
@@ -49,7 +50,7 @@ fn check(ex) {
         if hit {
             continue;
         }
-        let late = kg_delay_confirm(ex, p, delay_cases(), base);
+        let late = kg_delay_confirm(ex, p, delay_cases(v), base);
         if late != () {
             found.push(kg_issue("code-injection", "Server-side code injection (delay)", "critical", "firm", p, late.r, late.evidence,
                 "Code written into the value ran on the server: the response waited as long as the code asked for.",

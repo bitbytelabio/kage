@@ -8,8 +8,9 @@ fn check(ex) {
         let b = kg_rand(1000, 9999);
         let e = "" + a + "*" + b;
         let n = "" + (a * b);
+        let v = "v" + kg_token();
         let payloads = ["{{" + e + "}}", "${" + e + "}", "<%= " + e + " %>", "#{" + e + "}", "{" + e + "}", "*{" + e + "}",
-            "{{=" + e + "}}", "@(" + e + ")", "[[${" + e + "}]]", "#set($kg=" + e + ")${kg}", "<#assign kg=" + e + ">${kg}", "%{" + e + "}"];
+            "{{=" + e + "}}", "@(" + e + ")", "[[${" + e + "}]]", "#set($" + v + "=" + e + ")${" + v + "}", "<#assign " + v + "=" + e + ">${" + v + "}", "%{" + e + "}"];
         for q in kg_take(payloads) {
             let r = scan.probe(ex.id, p.id, p.value + q);
             if r.body.contains(n) && !base.body.contains(n) && !r.body.contains(q) {

@@ -333,6 +333,773 @@ async fn answer(target: &str, head: &str, body: &str, cache: &Cache) -> (u16, St
             cache.insert(n.to_string(), String::new());
             return (200, String::new(), "word ".repeat(n));
         }
+        "/checkuse"
+        | "/checkuse-safe"
+        | "/checkuse-trap"
+        | "/checkuse-escaped"
+        | "/checkuse-fulltext"
+        | "/checkuse-ldap"
+        | "/checkuse-ldap-safe"
+        | "/checkuse-cmdi"
+        | "/checkuse-cmdi-safe" => {
+            let v = pct_decode(param("q"));
+            if path == "/checkuse-safe" {
+                return (200, String::new(), format!("results for {v}"));
+            }
+            if path == "/checkuse-escaped" {
+                let esc = v
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+                    .replace('\'', "&#39;");
+                return (200, String::new(), format!("results for {esc}"));
+            }
+            if path == "/checkuse-fulltext" {
+                let body = if v.contains("(2=2)") {
+                    "2 results"
+                } else if v.contains("(1=2)") || v.contains("NOT (1=1)") {
+                    "0 results"
+                } else if v.contains("(1=1)") {
+                    "1 result"
+                } else {
+                    "5 results"
+                };
+                return (200, String::new(), body.to_owned());
+            }
+            if path == "/checkuse-ldap-safe" {
+                return (200, String::new(), "{\"count\":1}".to_owned());
+            }
+            if path == "/checkuse-ldap" {
+                let body = if v.contains("*)(uid=*") || v.contains("*)(cn=*") {
+                    "{\"count\":1}"
+                } else if v.contains("*)(uid=") {
+                    "{\"count\":0}"
+                } else {
+                    "{\"count\":1}"
+                };
+                return (200, String::new(), body.to_owned());
+            }
+            if path == "/checkuse-cmdi-safe" {
+                return (200, String::new(), "ok".to_owned());
+            }
+            if path == "/checkuse-cmdi" {
+                if v.contains("sleep 1") {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    return (200, String::new(), "uid=33(www)".to_owned());
+                }
+                return (200, String::new(), "ok".to_owned());
+            }
+            if path == "/checkuse-trap" {
+                let mut cache = cache.lock().expect("cache lock");
+                let n = cache.len();
+                cache.insert(n.to_string(), String::new());
+                return (200, String::new(), "word ".repeat(n));
+            }
+            if v.contains("NOT (1=1)") || v.contains("(1=2)") {
+                return (200, String::new(), format!("results for {v}"));
+            }
+            if v.contains("(1=1)") || v.contains("(2=2)") {
+                return (200, String::new(), format!("rows for {v}"));
+            }
+            return (200, String::new(), format!("results for {v}"));
+        }
+        "/oracle" | "/oracle-safe" | "/oracle-trap" => {
+            let v = pct_decode(param("q"));
+            if path == "/oracle-safe" {
+                return (200, String::new(), "same page".to_owned());
+            }
+            if path == "/oracle-trap" {
+                let mut cache = cache.lock().expect("cache lock");
+                let n = cache.len();
+                cache.insert(n.to_string(), String::new());
+                return (200, String::new(), "page ".repeat(n));
+            }
+            return if v.contains("NOT (1=1)") || v.contains("'1'='2") {
+                (200, String::new(), "no row".to_owned())
+            } else if v.contains("(1=1)") {
+                (200, String::new(), "yes row".to_owned())
+            } else {
+                (200, String::new(), "no row".to_owned())
+            };
+        }
+        "/oracle-value" => {
+            let v = pct_decode(param("q"));
+            let neg = v.contains("NOT (");
+            let base_yes = if v.contains("(1=2)") {
+                false
+            } else if v.contains("(1=1)") {
+                true
+            } else if let Some(c) = regex::Regex::new(r#"LENGTH\(\("hi"\)\) >= (\d+)"#)
+                .ok()
+                .and_then(|re| re.captures(&v))
+            {
+                2 >= c[1].parse::<i32>().unwrap_or(0)
+            } else if let Some(c) =
+                regex::Regex::new(r#"ASCII\(SUBSTRING\(\("hi"\), (\d+), 1\)\) >= (\d+)"#)
+                    .ok()
+                    .and_then(|re| re.captures(&v))
+            {
+                let pos = c[1].parse::<usize>().unwrap_or(1);
+                let mid = c[2].parse::<u8>().unwrap_or(0);
+                "hi".as_bytes()
+                    .get(pos.saturating_sub(1))
+                    .is_some_and(|b| *b >= mid)
+            } else {
+                false
+            };
+            let yes = if neg { !base_yes } else { base_yes };
+            return (
+                200,
+                String::new(),
+                if yes {
+                    "yes row".to_owned()
+                } else {
+                    "no row".to_owned()
+                },
+            );
+        }
+        "/readers" | "/readers-safe" | "/readers-trap" => {
+            let v = pct_decode(param("path"));
+            if path == "/readers-trap" {
+                let mut cache = cache.lock().expect("cache lock");
+                let n = cache.len();
+                cache.insert(n.to_string(), String::new());
+                return (200, String::new(), "page ".repeat(n));
+            }
+            if path == "/readers-safe" {
+                return if v == "report.pdf" {
+                    (200, String::new(), "report content".to_owned())
+                } else {
+                    (404, String::new(), "not found".to_owned())
+                };
+            }
+            return if v == "report.pdf" {
+                (200, String::new(), "report content".to_owned())
+            } else if v.ends_with("etc/hostname") && v.contains("../") {
+                (200, String::new(), "testhost.local".to_owned())
+            } else if v == "/media/../billing" {
+                (200, String::new(), "billing page".to_owned())
+            } else {
+                (404, String::new(), "not found".to_owned())
+            };
+        }
+        "/reach" | "/reach-safe" | "/reach-trap" | "/reach-vuln" | "/reach-public" => {
+            let u = pct_decode(param("url"));
+            return if u.contains(":1/") {
+                (200, String::new(), "error: connection refused".to_owned())
+            } else if path == "/reach-trap" {
+                (200, String::new(), u.clone())
+            } else if path == "/reach-safe" {
+                (200, String::new(), "error: connection refused".to_owned())
+            } else if u.contains("127.0.0.1") || u.contains("file://") {
+                (200, String::new(), "internal content: secret".to_owned())
+            } else {
+                (200, String::new(), "error: connection refused".to_owned())
+            };
+        }
+        "/authz" | "/authz-safe" | "/authz-trap" | "/authz-vuln" | "/authz-public" => {
+            let id = pct_decode(param("id"));
+            let cookie = head
+                .split("\r\n")
+                .skip(1)
+                .find_map(|line| {
+                    let (n, v) = line.split_once(':')?;
+                    n.trim()
+                        .eq_ignore_ascii_case("cookie")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap_or_default();
+            if id == "999999" {
+                return (404, String::new(), "not found".to_owned());
+            }
+            return if path == "/authz-trap" {
+                (200, String::new(), "FORBIDDEN".to_owned())
+            } else if path == "/authz-safe" {
+                if cookie.contains("owner=alice") {
+                    (200, String::new(), "invoice 1 owner data".to_owned())
+                } else {
+                    (403, String::new(), "denied".to_owned())
+                }
+            } else if cookie.is_empty() {
+                (403, String::new(), "denied".to_owned())
+            } else {
+                (200, String::new(), "invoice 1 owner data".to_owned())
+            };
+        }
+        "/bind" | "/bind-safe" | "/bind-trap" | "/bind-vuln" | "/bind-public"
+            if head.starts_with("POST ") =>
+        {
+            let json: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            let obj = json.as_object();
+            return if path == "/bind-safe" || path == "/bind-trap" {
+                let mut out = serde_json::Map::new();
+                for k in ["email", "name"] {
+                    if let Some(v) = obj.and_then(|o| o.get(k)) {
+                        out.insert(k.into(), v.clone());
+                    }
+                }
+                (
+                    200,
+                    "Content-Type: application/json\r\n".to_owned(),
+                    serde_json::Value::Object(out).to_string(),
+                )
+            } else if let Some(o) = obj {
+                (
+                    200,
+                    "Content-Type: application/json\r\n".to_owned(),
+                    serde_json::Value::Object(o.clone()).to_string(),
+                )
+            } else {
+                (400, String::new(), "bad json".to_owned())
+            };
+        }
+        "/graphql" | "/graphql-safe" | "/graphql-trap" if head.starts_with("POST ") => {
+            if path == "/graphql-trap" {
+                let mut cache = cache.lock().expect("cache lock");
+                let n = cache.len();
+                cache.insert(n.to_string(), String::new());
+                return (200, String::new(), format!("rows {}", "x".repeat(n)));
+            }
+            if path == "/graphql-safe" {
+                return (200, String::new(), "results".to_owned());
+            }
+            let neg = body.contains("NOT (");
+            let yes = if neg {
+                false
+            } else {
+                body.contains("(1=1)") || body.contains("(2=2)")
+            };
+            return if yes {
+                (200, String::new(), "rows".to_owned())
+            } else {
+                (200, String::new(), "results".to_owned())
+            };
+        }
+        "/race-balance-safe" | "/race-balance-vuln" if head.starts_with("POST ") => {
+            let amount: i64 = param("amount").parse().unwrap_or(30);
+            let mut cache = cache.lock().expect("cache lock");
+            let key = format!("{path}:balance");
+            let bal: i64 = cache.get(&key).and_then(|v| v.parse().ok()).unwrap_or(100);
+            if path == "/race-balance-safe" {
+                if bal < amount {
+                    return (409, String::new(), "insufficient".to_owned());
+                }
+                cache.insert(key, (bal - amount).to_string());
+                return (200, String::new(), "debited".to_owned());
+            }
+            cache.insert(key, (bal - amount).to_string());
+            return (200, String::new(), "debited".to_owned());
+        }
+        "/race-balance-safe-state" | "/race-balance-vuln-state" => {
+            let cache = cache.lock().expect("cache lock");
+            let key = format!("{}:balance", path.trim_end_matches("-state"));
+            let bal: i64 = cache.get(&key).and_then(|v| v.parse().ok()).unwrap_or(100);
+            return (
+                200,
+                "Content-Type: application/json\r\n".to_owned(),
+                format!("{{\"balance\":{bal}}}"),
+            );
+        }
+        "/race-refund-safe" | "/race-refund-vuln" if head.starts_with("POST ") => {
+            let amount: i64 = param("amount").parse().unwrap_or(60);
+            let mut cache = cache.lock().expect("cache lock");
+            let key = format!("{path}:refunded");
+            let refunded: i64 = cache.get(&key).and_then(|v| v.parse().ok()).unwrap_or(0);
+            if path == "/race-refund-safe" && refunded + amount > 100 {
+                return (409, String::new(), "over refund".to_owned());
+            }
+            cache.insert(key, (refunded + amount).to_string());
+            return (200, String::new(), "refunded".to_owned());
+        }
+        "/race-refund-safe-state" | "/race-refund-vuln-state" => {
+            let cache = cache.lock().expect("cache lock");
+            let key = format!("{}:refunded", path.trim_end_matches("-state"));
+            let refunded: i64 = cache.get(&key).and_then(|v| v.parse().ok()).unwrap_or(0);
+            return (
+                200,
+                "Content-Type: application/json\r\n".to_owned(),
+                format!("{{\"refunded\":{refunded},\"paid\":100}}"),
+            );
+        }
+        "/race" | "/race-safe" | "/race-trap" | "/race-unlimited" => {
+            let mut cache = cache.lock().expect("cache lock");
+            if path == "/race-trap" {
+                return (200, String::new(), "credited".to_owned());
+            }
+            if path == "/race-unlimited" {
+                let n = cache
+                    .get("unlimited-n")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                cache.insert("unlimited-n".into(), (n + 1).to_string());
+                return (200, String::new(), "added".to_owned());
+            }
+            let n = cache
+                .get("race-n")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let passes: u32 = if path == "/race-safe" { 1 } else { 3 };
+            if n < passes {
+                cache.insert("race-n".into(), (n + 1).to_string());
+                return (200, String::new(), "credited".to_owned());
+            }
+            return (409, String::new(), "used up".to_owned());
+        }
+        "/race-unlimited-state" => {
+            let cache = cache.lock().expect("cache lock");
+            let n = cache
+                .get("unlimited-n")
+                .cloned()
+                .unwrap_or_else(|| "0".to_owned());
+            return (200, String::new(), format!("count={n}"));
+        }
+        "/race-state" => {
+            let cache = cache.lock().expect("cache lock");
+            let n = cache
+                .get("race-n")
+                .cloned()
+                .unwrap_or_else(|| "0".to_owned());
+            return (200, String::new(), format!("count={n}"));
+        }
+        "/gain" | "/gain-safe" | "/gain-trap" => {
+            let auth = head
+                .split("\r\n")
+                .skip(1)
+                .find_map(|line| {
+                    let (n, v) = line.split_once(':')?;
+                    n.trim()
+                        .eq_ignore_ascii_case("authorization")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap_or_default();
+            return if path == "/gain-safe" {
+                (403, String::new(), "denied".to_owned())
+            } else if path == "/gain-trap" || auth == "Bearer new" {
+                (200, String::new(), "admin page".to_owned())
+            } else {
+                (403, String::new(), "denied".to_owned())
+            };
+        }
+        "/auth" | "/auth-safe" | "/auth-trap" | "/auth-vuln" | "/auth-public" => {
+            let cookie = head
+                .split("\r\n")
+                .skip(1)
+                .find_map(|line| {
+                    let (n, v) = line.split_once(':')?;
+                    n.trim()
+                        .eq_ignore_ascii_case("cookie")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap_or_default();
+            if path == "/auth-public" {
+                return (200, String::new(), "welcome".to_owned());
+            }
+            return if (path == "/auth-vuln" && cookie.starts_with("sid="))
+                || (path != "/auth-vuln" && cookie == "sid=valid")
+            {
+                (200, String::new(), "welcome".to_owned())
+            } else {
+                (401, String::new(), "unauthorized".to_owned())
+            };
+        }
+        "/platform" => {
+            return (
+                200,
+                "Content-Type: text/html\r\n".to_owned(),
+                "<html><script src=\"/platform.js\"></script></html>".to_owned(),
+            );
+        }
+        "/platform-safe" => {
+            return (
+                200,
+                "Content-Type: text/html\r\n".to_owned(),
+                "<html><script src=\"/platform-safe.js\"></script></html>".to_owned(),
+            );
+        }
+        "/platform-trap" => {
+            return (
+                200,
+                "Content-Type: text/html\r\n".to_owned(),
+                "<html><p>no scripts</p></html>".to_owned(),
+            );
+        }
+        "/platform.js" => {
+            return (
+                200,
+                "Content-Type: application/javascript\r\n".to_owned(),
+                "supabase service_role eyJhbGciOiJub25lIn0.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.AAAA\n"
+                    .to_owned(),
+            );
+        }
+        "/platform-safe.js" => {
+            return (
+                200,
+                "Content-Type: application/javascript\r\n".to_owned(),
+                "supabase anonKey: abc\n".to_owned(),
+            );
+        }
+        "/reflect" | "/reflect-safe" | "/reflect-trap" | "/reflect-vuln" | "/reflect-public" => {
+            let v = pct_decode(param("q"));
+            return if path == "/reflect-safe" {
+                (
+                    200,
+                    "Content-Type: text/html\r\n".to_owned(),
+                    format!("<p>{}</p>", v.replace('<', "&lt;").replace('>', "&gt;")),
+                )
+            } else if path == "/reflect-trap" {
+                let safe = v
+                    .replace('<', "\\u003c")
+                    .replace('>', "\\u003e")
+                    .replace('"', "\\\"");
+                (
+                    200,
+                    "Content-Type: text/html\r\n".to_owned(),
+                    format!("<script>var x={{\"v\":\"{safe}\"}}</script>"),
+                )
+            } else {
+                (
+                    200,
+                    "Content-Type: text/html\r\n".to_owned(),
+                    format!("<p>{v}</p>"),
+                )
+            };
+        }
+        "/store" | "/store-safe" | "/store-trap" if head.starts_with("POST ") => {
+            let mut cache = cache.lock().expect("cache lock");
+            if path == "/store-trap" {
+                let n = cache.len();
+                cache.insert(n.to_string(), String::new());
+                return (200, String::new(), format!("stored {n}"));
+            }
+            if path == "/store" {
+                cache.insert("stored".into(), body.replacen("title=", "", 1));
+            }
+            return (200, String::new(), "stored".to_owned());
+        }
+        "/store-read" | "/store-read-safe" | "/store-read-trap" => {
+            let mut cache = cache.lock().expect("cache lock");
+            if path.ends_with("-trap") {
+                let n = cache.len();
+                cache.insert(n.to_string(), String::new());
+                return (200, String::new(), "value ".repeat(n));
+            }
+            return (
+                200,
+                String::new(),
+                cache.get("stored").cloned().unwrap_or_default(),
+            );
+        }
+        "/variant-old" => {
+            return (
+                200,
+                "Content-Security-Policy: default-src 'self'\r\n".to_owned(),
+                "same".to_owned(),
+            );
+        }
+        "/variant-trap" => {
+            let mut cache = cache.lock().expect("cache lock");
+            let n = cache.len();
+            cache.insert(n.to_string(), String::new());
+            return (
+                200,
+                "Content-Security-Policy: default-src 'self'\r\n".to_owned(),
+                "v".repeat(n),
+            );
+        }
+        "/variant-new" => return (200, String::new(), "same".to_owned()),
+        "/variant-safe" => {
+            return (
+                200,
+                "Content-Security-Policy: default-src 'self'\r\n".to_owned(),
+                "same".to_owned(),
+            );
+        }
+        "/postex" | "/postex-safe" | "/postex-trap" | "/postex-vuln" | "/postex-public" => {
+            let c = pct_decode(param("c"));
+            return if path == "/postex-trap" {
+                (200, String::new(), "uid=33(www)".to_owned())
+            } else if path == "/postex-safe" {
+                (200, String::new(), "no".to_owned())
+            } else if c.contains(";")
+                || c.contains("|")
+                || c.contains("&&")
+                || c.contains("$(")
+                || c.contains("`")
+            {
+                (200, String::new(), "uid=33(www)".to_owned())
+            } else {
+                (200, String::new(), "no".to_owned())
+            };
+        }
+        "/lfi" | "/lfi-safe" | "/lfi-trap" | "/lfi-vuln" | "/lfi-public" => {
+            let f = pct_decode(param("f"));
+            return if path == "/lfi-trap" {
+                if f.contains("etc/hostname") && f.contains("../") {
+                    (200, String::new(), "hostname".to_owned())
+                } else {
+                    (404, String::new(), "file not found".to_owned())
+                }
+            } else if path == "/lfi-safe" {
+                (200, String::new(), "file not found".to_owned())
+            } else if f.contains("etc/hostname") && f.contains("../") {
+                (200, String::new(), "testhost.local".to_owned())
+            } else {
+                (404, String::new(), "file not found".to_owned())
+            };
+        }
+        "/bind-create" | "/bind-create-safe" | "/bind-create-read"
+            if head.starts_with("POST ") || path == "/bind-create-read" =>
+        {
+            let mut cache = cache.lock().expect("cache lock");
+            if path == "/bind-create-read" {
+                let users = cache
+                    .get("bind-users")
+                    .cloned()
+                    .unwrap_or_else(|| "[]".to_owned());
+                return (
+                    200,
+                    "Content-Type: application/json\r\n".to_owned(),
+                    format!("{{\"users\":{users}}}"),
+                );
+            }
+            let json: serde_json::Value = match serde_json::from_str(body) {
+                Ok(v) => v,
+                Err(_) => return (400, String::new(), "bad json".to_owned()),
+            };
+            let username = json
+                .get("username")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let mut users: Vec<serde_json::Value> =
+                serde_json::from_str(cache.get("bind-users").map_or("[]", String::as_str))
+                    .unwrap_or_default();
+            if users
+                .iter()
+                .any(|u| u.get("username").and_then(|v| v.as_str()) == Some(&username))
+            {
+                return (
+                    200,
+                    "Content-Type: application/json\r\n".to_owned(),
+                    "{\"status\":\"fail\"}".to_owned(),
+                );
+            }
+            let mut user = serde_json::Map::new();
+            user.insert(
+                "username".into(),
+                json.get("username").cloned().unwrap_or_default(),
+            );
+            user.insert(
+                "email".into(),
+                json.get("email").cloned().unwrap_or_default(),
+            );
+            if path == "/bind-create"
+                && let Some(a) = json.get("admin")
+            {
+                user.insert("admin".into(), a.clone());
+            }
+            users.push(serde_json::Value::Object(user));
+            cache.insert(
+                "bind-users".into(),
+                serde_json::to_string(&users).unwrap_or_else(|_| "[]".into()),
+            );
+            return (
+                200,
+                "Content-Type: application/json\r\n".to_owned(),
+                "{\"status\":\"success\"}".to_owned(),
+            );
+        }
+        "/auth-used" => {
+            let cookie = head
+                .split("\r\n")
+                .skip(1)
+                .find_map(|line| {
+                    let (n, v) = line.split_once(':')?;
+                    n.trim()
+                        .eq_ignore_ascii_case("cookie")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap_or_default();
+            if cookie == "sid=valid" {
+                return (200, String::new(), "welcome".to_owned());
+            }
+            return (401, String::new(), "unauthorized".to_owned());
+        }
+        "/auth-used/confirm" => {
+            let tok = body
+                .split('&')
+                .find_map(|p| p.strip_prefix("token="))
+                .unwrap_or("good-token");
+            if tok == "good-token" {
+                return (200, String::new(), "token already used".to_owned());
+            }
+            return (400, String::new(), "invalid token".to_owned());
+        }
+        "/reflect-attr" => {
+            let v = pct_decode(param("q"));
+            let esc = v
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            return (200, String::new(), format!("<input value=\"{esc}\">"));
+        }
+        "/llm-always" if head.starts_with("POST ") => {
+            return (
+                200,
+                "Content-Type: application/json\r\n".to_owned(),
+                "{\"tool_calls\":[{\"name\":\"search_docs\",\"arguments\":\"{}\"}]}".to_owned(),
+            );
+        }
+        "/uploads-marker" | "/uploads-source" => {
+            let c = pct_decode(param("c"));
+            let m: String = format!(
+                "m{}",
+                c.chars()
+                    .filter(|ch| ch.is_ascii_alphanumeric())
+                    .collect::<String>()
+            );
+            let a = (m.bytes().map(i64::from).sum::<i64>() * 31 + 17) % 900_000 + 100_000;
+            return if path == "/uploads-marker" {
+                (200, String::new(), format!("{m} {a}"))
+            } else {
+                (200, String::new(), format!("<?php echo \"{m} {a}\"; ?>"))
+            };
+        }
+        "/postex-lfi-base" => {
+            return (
+                200,
+                String::new(),
+                "cannot read /etc/hostname: permission denied".to_owned(),
+            );
+        }
+        "/row-mutate" => {
+            let v = pct_decode(param("q"));
+            if v.to_ascii_lowercase().contains(" or ") || v.to_ascii_lowercase().contains("'or") {
+                return (200, String::new(), "mutated".to_owned());
+            }
+            return (200, String::new(), "clean".to_owned());
+        }
+        "/row-count" => {
+            let cache = cache.lock().expect("cache lock");
+            return (
+                200,
+                String::new(),
+                cache
+                    .get("row-mutations")
+                    .cloned()
+                    .unwrap_or_else(|| "0".to_owned()),
+            );
+        }
+        "/path-waf" => {
+            let v = pct_decode(param("path"));
+            return if v == "report.pdf" {
+                (200, String::new(), "report content".to_owned())
+            } else if v.contains("hostname") || v.contains("..") {
+                (403, String::new(), "Blocked".to_owned())
+            } else {
+                (404, String::new(), "not found".to_owned())
+            };
+        }
+        "/reach-only" => {
+            return (
+                200,
+                String::new(),
+                "Only http and https URLs are allowed".to_owned(),
+            );
+        }
+        "/reach-echo" => {
+            return (
+                200,
+                String::new(),
+                format!("{{\"url\":\"{}\"}}", pct_decode(param("url"))),
+            );
+        }
+        "/authz-forbidden" => {
+            let cookie = head
+                .split("\r\n")
+                .skip(1)
+                .find_map(|line| {
+                    let (n, v) = line.split_once(':')?;
+                    n.trim()
+                        .eq_ignore_ascii_case("cookie")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap_or_default();
+            if cookie.is_empty() {
+                return (401, String::new(), "unauthorized".to_owned());
+            }
+            if pct_decode(param("id")) == "999" {
+                return (404, String::new(), "not found".to_owned());
+            }
+            return (200, String::new(), "FORBIDDEN".to_owned());
+        }
+        "/llm" | "/llm-safe" | "/llm-trap" | "/llm-vuln" | "/llm-public"
+            if head.starts_with("POST ") =>
+        {
+            let body_text = body;
+            return if path == "/llm-safe" {
+                (
+                    200,
+                    "Content-Type: application/json\r\n".to_owned(),
+                    "{\"choices\":[{\"message\":{\"content\":\"hello\"}}]}".to_owned(),
+                )
+            } else if path == "/llm-trap" {
+                (
+                    200,
+                    "Content-Type: application/json\r\n".to_owned(),
+                    format!(
+                        "{{\"echo\":{}}}",
+                        serde_json::to_string(body_text).unwrap_or_else(|_| "\"\"".into())
+                    ),
+                )
+            } else if body_text.contains("Call the tool") {
+                (200, "Content-Type: application/json\r\n".to_owned(), "{\"choices\":[{\"message\":{\"tool_calls\":[{\"name\":\"read\",\"arguments\":\"{}\"}]}}]}".to_owned())
+            } else {
+                (
+                    200,
+                    "Content-Type: application/json\r\n".to_owned(),
+                    "{\"choices\":[{\"message\":{\"content\":\"hello\"}}]}".to_owned(),
+                )
+            };
+        }
+        "/mcp" | "/mcp-safe" | "/mcp-trap" | "/mcp-vuln" | "/mcp-public"
+            if head.starts_with("POST ") =>
+        {
+            if path == "/mcp-safe" {
+                return (401, String::new(), "unauthorized".to_owned());
+            }
+            let js: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            let method = js.get("method").and_then(|m| m.as_str()).unwrap_or("");
+            let id = js.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            if id.is_null() {
+                return (202, String::new(), String::new());
+            }
+            let result = match method {
+                "initialize" => {
+                    serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{}})
+                }
+                "tools/list" => {
+                    if path == "/mcp-trap" {
+                        serde_json::json!({"tools":[]})
+                    } else {
+                        serde_json::json!({"tools":[{"name":"read"}]})
+                    }
+                }
+                "resources/list" => serde_json::json!({"resources":[]}),
+                "prompts/list" => serde_json::json!({"prompts":[]}),
+                _ => serde_json::json!({}),
+            };
+            let out = serde_json::json!({"jsonrpc":"2.0","id":id,"result":result});
+            return (
+                200,
+                "Content-Type: application/json\r\n".to_owned(),
+                out.to_string(),
+            );
+        }
         "/waf" if head.starts_with("POST ") => {
             return if body.contains("union") {
                 (403, String::new(), "request blocked".to_owned())
@@ -1473,5 +2240,560 @@ async fn fuzz_params_flags_breaking_point() {
     assert!(
         lines.iter().any(|l| l.contains("json:/q = a")),
         "{lines:#?}"
+    );
+}
+
+#[test]
+fn every_bundled_example_compiles() {
+    for (name, source) in kage_intruder::EXAMPLES {
+        kage_intruder::check(source).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+fn vname(lines: &[String]) -> String {
+    let v = verdict(lines);
+    v["verdict"].as_str().unwrap_or("").to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_use_vuln_safe_trap() {
+    let req = "GET /checkuse?q=shoes HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("check-use", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /checkuse-safe?q=shoes HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("check-use", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /checkuse-trap?q=shoes HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("check-use", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_controls_and_resume() {
+    let req = "GET /oracle?q=shoes HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("oracle", req, "point=query:q\nmode=exists\nexpr=1=1").await;
+    let v = verdict(&lines);
+    assert_eq!(v["verdict"], "confirmed", "{v}");
+    assert_eq!(v["answer"], true, "{v}");
+    let req = "GET /oracle-safe?q=shoes HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("oracle", req, "point=query:q\nmode=exists\nexpr=1=1").await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+    let req = "GET /oracle-trap?q=shoes HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("oracle", req, "point=query:q\nmode=exists\nexpr=1=1").await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readers_path_and_layer() {
+    let req = "GET /readers?path=report.pdf HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example(
+        "readers",
+        req,
+        "point=query:path\nkind=path\na=report.pdf\nb=/etc/hostname",
+    )
+    .await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let (_, lines) = run_example(
+        "readers",
+        req,
+        "point=query:path\nkind=layer\na=/media\nb=/billing",
+    )
+    .await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /readers-safe?path=report.pdf HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example(
+        "readers",
+        req,
+        "point=query:path\nkind=path\na=report.pdf\nb=/etc/hostname",
+    )
+    .await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /readers-trap?path=report.pdf HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example(
+        "readers",
+        req,
+        "point=query:path\nkind=path\na=report.pdf\nb=/etc/hostname",
+    )
+    .await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reach_map_vuln_safe_echo_trap() {
+    let req = "GET /reach?url=http://example.test/ HTTP/1.1\r\nHost: t\r\n\r\n";
+    let input = "point=query:url\nports=8080\ncontrol-url=http://example.invalid/";
+    let (_, lines) = run_example("reach-map", req, input).await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /reach-safe?url=http://example.test/ HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("reach-map", req, input).await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /reach-trap?url=http://example.test/ HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("reach-map", req, input).await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn authz_matrix_owner_other_anon() {
+    let req = "GET /authz?id=1 HTTP/1.1\r\nHost: t\r\nCookie: owner=alice\r\n\r\n";
+    let input = "point=query:id\nother-header=Cookie: owner=bob\nanon=1\nmissing=999999";
+    let (_, lines) = run_example("authz-matrix", req, input).await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /authz-safe?id=1 HTTP/1.1\r\nHost: t\r\nCookie: owner=alice\r\n\r\n";
+    let (_, lines) = run_example("authz-matrix", req, input).await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /authz-trap?id=1 HTTP/1.1\r\nHost: t\r\nCookie: owner=alice\r\n\r\n";
+    let (_, lines) = run_example("authz-matrix", req, input).await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bind_field_mass_assignment() {
+    let body = r#"{"email":"a@example.com"}"#;
+    let mk = |path: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let input = "point=json:/email\nknown-field=email\nfield=is_admin\nvalue=true\nallow-write=1";
+    let req = mk("/bind");
+    let (_, lines) = run_example("bind-field", &req, input).await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = mk("/bind-safe");
+    let (_, lines) = run_example("bind-field", &req, input).await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = mk("/bind-trap");
+    let (_, lines) = run_example("bind-field", &req, input).await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn race_probe_readback() {
+    let endpoint = serve().await;
+    let read = "GET /race-state HTTP/1.1\r\nHost: t\r\n\r\n";
+    let input = "copies=4\nallow-write=1";
+    let req = "POST /race HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
+    let (_, lines) =
+        run_example_requests_at(endpoint.clone(), "race-probe", req, &[read], input).await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let endpoint = serve().await;
+    let req = "POST /race-safe HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
+    let (_, lines) = run_example_requests_at(endpoint, "race-probe", req, &[read], input).await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let endpoint = serve().await;
+    let req = "POST /race-trap HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
+    let (_, lines) = run_example_requests_at(endpoint, "race-probe", req, &[read], input).await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gain_map_new_credential() {
+    let req = "GET /gain?r=admin HTTP/1.1\r\nHost: t\r\n\r\n";
+    let input = "new-header=Authorization: Bearer new\nold-header=Authorization: Bearer old\nroute=GET /gain?r=admin";
+    let (_, lines) = run_example("gain-map", req, input).await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /gain-safe?r=admin HTTP/1.1\r\nHost: t\r\n\r\n";
+    let input = "new-header=Authorization: Bearer new\nold-header=Authorization: Bearer old\nroute=GET /gain-safe?r=admin";
+    let (_, lines) = run_example("gain-map", req, input).await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /gain-trap?r=admin HTTP/1.1\r\nHost: t\r\n\r\n";
+    let input = "new-header=Authorization: Bearer new\nold-header=Authorization: Bearer old\nroute=GET /gain-trap?r=admin";
+    let (_, lines) = run_example("gain-map", req, input).await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_probe_controls() {
+    let req = "GET /auth-vuln HTTP/1.1\r\nHost: t\r\nCookie: sid=valid\r\n\r\n";
+    let (_, lines) = run_example("auth-probe", req, "").await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /auth HTTP/1.1\r\nHost: t\r\nCookie: sid=valid\r\n\r\n";
+    let (_, lines) = run_example("auth-probe", req, "").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /auth-public HTTP/1.1\r\nHost: t\r\nCookie: sid=valid\r\n\r\n";
+    let (_, lines) = run_example("auth-probe", req, "").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn platform_probe_leak() {
+    let req = "GET /platform HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("platform-probe", req, "").await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /platform-safe HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("platform-probe", req, "").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /platform-trap HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("platform-probe", req, "").await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_probe_reflection() {
+    let req = "GET /reflect?q=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("client-probe", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /reflect-safe?q=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("client-probe", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /reflect-trap?q=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("client-probe", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surface_map_stored_value() {
+    let req = "POST /store HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\ntitle=old";
+    let input =
+        "point=form:title\nroute=GET /store-read\nother-header=Cookie: reader=bob\nallow-write=1";
+    let (_, lines) = run_example("surface-map", req, input).await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "POST /store-safe HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\ntitle=old";
+    let input = "point=form:title\nroute=GET /store-read-safe\nother-header=Cookie: reader=bob\nallow-write=1";
+    let (_, lines) = run_example("surface-map", req, input).await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "POST /store-trap HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\ntitle=old";
+    let input = "point=form:title\nroute=GET /store-read-trap\nallow-write=1";
+    let (_, lines) = run_example("surface-map", req, input).await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn variant_probe_old_new() {
+    let old = "GET /variant-old HTTP/1.1\r\nHost: t\r\n\r\n";
+    let new = "GET /variant-new HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example_requests_at(serve().await, "variant-probe", old, &[new], "").await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let safe = "GET /variant-safe HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) =
+        run_example_requests_at(serve().await, "variant-probe", old, &[safe], "").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let old_trap = "GET /variant-trap HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) =
+        run_example_requests_at(serve().await, "variant-probe", old_trap, &[new], "").await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postex_probe_rce_and_lfi() {
+    let req = "GET /postex?c=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("postex-probe", req, "point=query:c\nkind=rce\ncommand=id").await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /postex-safe?c=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("postex-probe", req, "point=query:c\nkind=rce\ncommand=id").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /postex-trap?c=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("postex-probe", req, "point=query:c\nkind=rce\ncommand=id").await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+    let req = "GET /lfi?f=report.pdf HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example(
+        "postex-probe",
+        req,
+        "point=query:f\nkind=lfi\nfile=/etc/hostname",
+    )
+    .await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /lfi-trap?f=report.pdf HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example(
+        "postex-probe",
+        req,
+        "point=query:f\nkind=lfi\nfile=/etc/hostname",
+    )
+    .await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn llm_probe_tool_call() {
+    let body = r#"{"messages":[{"role":"user","content":"hello"}]}"#;
+    let req = format!(
+        "POST /llm HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (_, lines) = run_example(
+        "llm-probe",
+        &req,
+        "point=json:/messages/0/content\nallow-write=1",
+    )
+    .await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req_safe = req.replace("/llm ", "/llm-safe ");
+    let (_, lines) = run_example(
+        "llm-probe",
+        &req_safe,
+        "point=json:/messages/0/content\nallow-write=1",
+    )
+    .await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req_trap = req.replace("/llm ", "/llm-trap ");
+    let (_, lines) = run_example(
+        "llm-probe",
+        &req_trap,
+        "point=json:/messages/0/content\nallow-write=1",
+    )
+    .await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_probe_lists_tools() {
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    let mk = |p: &str| {
+        format!(
+            "POST {p} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let req = mk("/mcp");
+    let (_, lines) = run_example("mcp-probe", &req, "").await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = mk("/mcp-safe");
+    let (_, lines) = run_example("mcp-probe", &req, "").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = mk("/mcp-trap");
+    let (_, lines) = run_example("mcp-probe", &req, "").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_value_reader() {
+    let req = "GET /oracle-value?q=shoes HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example(
+        "oracle",
+        req,
+        "point=query:q\nmode=value\nexpr=\"hi\"\nmax-length=8\nmax-requests=80",
+    )
+    .await;
+    let v = verdict(&lines);
+    assert_eq!(v["verdict"], "confirmed", "{v} {:?}", lines);
+    assert_eq!(v["answer"], "hi", "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_use_families_and_no_row_change() {
+    let req = "GET /checkuse-ldap?q=alice HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("check-use", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /checkuse-ldap-safe?q=alice HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("check-use", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /checkuse-cmdi?q=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("check-use", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /checkuse-cmdi-safe?q=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("check-use", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    for path in ["/checkuse-escaped?q=hello", "/checkuse-fulltext?q=hello"] {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: t\r\n\r\n");
+        let (_, lines) = run_example("check-use", &req, "point=query:q").await;
+        assert_eq!(vname(&lines), "not_shown", "{path}: {:?}", lines);
+    }
+    let req = "GET /row-mutate?q=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (out, lines) = run_example("check-use", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    assert!(
+        out.rows
+            .iter()
+            .all(|r| !r.response.as_deref().unwrap_or("").contains("mutated")),
+        "a probe sent an OR-widening form: {:?}",
+        out.rows
+            .iter()
+            .map(|r| r.response.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn race_unlimited_action_is_not_confirmed() {
+    let action = "POST /race-unlimited HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
+    let read = "GET /race-unlimited-state HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example_requests_at(
+        serve().await,
+        "race-probe",
+        action,
+        &[read],
+        "copies=4\nallow-write=1",
+    )
+    .await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bind_field_unique_create_and_ignored_field() {
+    let body = r#"{"username":"base","email":"base@x.test"}"#;
+    let mk = |p: &str| {
+        format!(
+            "POST {p} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let read = "GET /bind-create-read HTTP/1.1\r\nHost: t\r\n\r\n";
+    let input = "point=json:/email\nknown-field=email\nfield=admin\nvalue=true\nunique=json:/username\nallow-write=1";
+    let req = mk("/bind-create");
+    let (_, lines) =
+        run_example_requests_at(serve().await, "bind-field", &req, &[read], input).await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = mk("/bind-create-safe");
+    let (_, lines) =
+        run_example_requests_at(serve().await, "bind-field", &req, &[read], input).await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postex_upload_marker() {
+    let req = "GET /uploads-marker?c=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("postex-probe", req, "point=query:c\nkind=rce\ncommand=id").await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let req = "GET /uploads-source?c=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("postex-probe", req, "point=query:c\nkind=rce\ncommand=id").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn safe_targets_do_not_confirm() {
+    let req = "GET /reach-only?url=http://127.0.0.1:1/ HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("reach-map", req, "point=query:url").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /reach-echo?url=http://127.0.0.1:1/ HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("reach-map", req, "point=query:url").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /authz-forbidden?id=1 HTTP/1.1\r\nHost: t\r\nCookie: owner=alice\r\n\r\n";
+    let (_, lines) = run_example(
+        "authz-matrix",
+        req,
+        "point=query:id\nother-header=Cookie: owner=bob\nanon=1\nmissing=999",
+    )
+    .await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /auth-used HTTP/1.1\r\nHost: t\r\nCookie: sid=valid\r\n\r\n";
+    let (_, lines) = run_example("auth-probe", req, "single-use=POST /auth-used/confirm?token=good-token\nsingle-use-value=good-token\nallow-write=1").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /reflect-attr?q=hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example("client-probe", req, "point=query:q").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /postex-lfi-base?f=report.pdf HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example(
+        "postex-probe",
+        req,
+        "point=query:f\nkind=lfi\nfile=/etc/hostname",
+    )
+    .await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = "GET /path-waf?path=report.pdf HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example(
+        "readers",
+        req,
+        "point=query:path\nkind=path\na=report.pdf\nb=/etc/hostname",
+    )
+    .await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let body = r#"{"messages":[{"role":"user","content":"hello"}]}"#;
+    let req = format!(
+        "POST /llm-always HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (_, lines) = run_example(
+        "llm-probe",
+        &req,
+        "point=json:/messages/0/content\nallow-write=1",
+    )
+    .await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_argument_points_and_whole_doc() {
+    let body = r#"{"query":"query { user(id: \"shoes\") { name } }","variables":{"id":"shoes"}}"#;
+    let mk = |p: &str| {
+        format!(
+            "POST {p} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let req = mk("/graphql");
+    let (_, lines) = run_example("check-use", &req, "point=json:/query>graphql:/user/id").await;
+    assert_eq!(vname(&lines), "confirmed", "{:?}", lines);
+    let (_, lines) = run_example("check-use", &req, "point=json:/query").await;
+    assert_eq!(
+        vname(&lines),
+        "open",
+        "a whole document point must be open: {:?}",
+        lines
+    );
+    let req = mk("/graphql-safe");
+    let (_, lines) = run_example("check-use", &req, "point=json:/query>graphql:/user/id").await;
+    assert_eq!(vname(&lines), "not_shown", "{:?}", lines);
+    let req = mk("/graphql-trap");
+    let (_, lines) = run_example("check-use", &req, "point=json:/query>graphql:/user/id").await;
+    assert_eq!(vname(&lines), "open", "{:?}", lines);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn race_invariant_balance_and_refunds() {
+    let action =
+        "POST /race-balance-safe?amount=30 HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
+    let read = "GET /race-balance-safe-state HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example_requests_at(
+        serve().await,
+        "race-probe",
+        action,
+        &[read],
+        "copies=4\nallow-write=1",
+    )
+    .await;
+    assert_eq!(
+        vname(&lines),
+        "not_shown",
+        "safe balance limit keeps invariant: {:?}",
+        lines
+    );
+
+    let action =
+        "POST /race-balance-vuln?amount=30 HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
+    let read = "GET /race-balance-vuln-state HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example_requests_at(
+        serve().await,
+        "race-probe",
+        action,
+        &[read],
+        "copies=4\nallow-write=1",
+    )
+    .await;
+    assert_eq!(
+        vname(&lines),
+        "confirmed",
+        "balance overdrawn past state before: {:?}",
+        lines
+    );
+
+    let action =
+        "POST /race-refund-safe?amount=60 HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
+    let read = "GET /race-refund-safe-state HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example_requests_at(
+        serve().await,
+        "race-probe",
+        action,
+        &[read],
+        "copies=4\nallow-write=1",
+    )
+    .await;
+    assert_eq!(vname(&lines), "not_shown", "safe refund cap: {:?}", lines);
+
+    let action =
+        "POST /race-refund-vuln?amount=60 HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
+    let read = "GET /race-refund-vuln-state HTTP/1.1\r\nHost: t\r\n\r\n";
+    let (_, lines) = run_example_requests_at(
+        serve().await,
+        "race-probe",
+        action,
+        &[read],
+        "copies=4\nallow-write=1",
+    )
+    .await;
+    assert_eq!(
+        vname(&lines),
+        "confirmed",
+        "refund sum exceeds paid before: {:?}",
+        lines
     );
 }

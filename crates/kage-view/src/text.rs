@@ -56,12 +56,18 @@ pub fn wrap(s: &str, width: usize) -> String {
     out
 }
 
-/// `<<<kage:untrusted {kind} {id}>>>` … `<<<end>>>`; the body always ends in a newline.
-/// A `<<<` inside the body is written `<‹<`, so target data cannot end the fence early or
-/// open a fake one.
+/// `<<<kage:untrusted {kind} {id}>>>` … `<<<end>>>`: [`fence_as`] with the marker that kage's
+/// own skill names.
 pub fn fence(kind: &str, id: &str, body: &str) -> String {
+    fence_as("kage:untrusted", kind, id, body)
+}
+
+/// `<<<{marker} {kind} {id}>>>` … `<<<end>>>`; the body always ends in a newline.
+/// A `<<<` inside the body is written `<‹<`, so target data cannot end the fence early or
+/// open a fake one. `marker` is the word an embedder's agents are told about.
+pub fn fence_as(marker: &str, kind: &str, id: &str, body: &str) -> String {
     let mut out = String::with_capacity(body.len() + 64);
-    let _ = writeln!(out, "<<<kage:untrusted {kind} {}>>>", one_line(id, 200));
+    let _ = writeln!(out, "<<<{marker} {kind} {}>>>", one_line(id, 200));
     if body.contains("<<<") {
         out.push_str(&body.replace("<<<", "<‹<"));
     } else {

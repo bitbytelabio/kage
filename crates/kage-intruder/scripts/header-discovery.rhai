@@ -1,7 +1,7 @@
 // Param Miner header guessing: %s alone on a header line of target.req takes each wordlists.headers entry with a canary value. Keeps responses unlike a random-header baseline and those reflecting the canary (" reflection" in the label).
 fn queue_requests(target, wordlists) {
     let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 5, requests_per_connection: 100 });
-    let canary = "zwrtxqva" + randstr(6);
+    let canary = atk_word(14);
     let host = target.endpoint.split("://")[1];
     // Param Miner's boring headers: they change the request itself, so every response would differ.
     let boring = ["accept", "accept-encoding", "accept-language", "action", "authorization", "cf-connecting-ip", "connection", "content-encoding", "content-length", "content-range", "content-type", "cookie", "date", "expect", "host", "if", "if-match", "if-modified-since", "if-unmodified-since", "keep-alive", "proxy", "range", "referer", "trailer", "transfer-encoding", "upgrade", "user-agent", "vary"];

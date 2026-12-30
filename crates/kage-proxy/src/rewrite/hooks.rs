@@ -49,6 +49,10 @@ pub struct HookDef {
     pub source_sha256: String,
     pub version: i32,
     pub note: String,
+    /// Only traffic whose source tag starts with this prefix may be rewritten; empty = every flow.
+    pub tag_prefix: String,
+    /// Source tags (or prefixes) this hook never rewrites, e.g. operator, review, validation, health.
+    pub skip_tags: Vec<String>,
 }
 
 struct CompiledHook {
@@ -58,6 +62,26 @@ struct CompiledHook {
     snapshot: String,
     matchers: CompiledMatchers,
     prog: Program,
+    tag_prefix: String,
+    skip_tags: Vec<String>,
+}
+
+impl CompiledHook {
+    /// Whether a flow whose source tag is `tag` may be rewritten by this hook. `tag` is
+    /// `None` for direct runs (dry-run), which skip the tag filter.
+    fn allows_tag(&self, tag: Option<&str>) -> bool {
+        let Some(tag) = tag else {
+            return true;
+        };
+        if self
+            .skip_tags
+            .iter()
+            .any(|s| !s.is_empty() && tag.starts_with(s))
+        {
+            return false;
+        }
+        self.tag_prefix.is_empty() || tag.starts_with(&self.tag_prefix)
+    }
 }
 
 #[derive(Default)]
@@ -157,6 +181,8 @@ fn compile_hook_def(def: &HookDef) -> Result<CompiledHook, HookError> {
         snapshot,
         matchers: cm,
         prog,
+        tag_prefix: def.tag_prefix.clone(),
+        skip_tags: def.skip_tags.clone(),
     })
 }
 
@@ -219,7 +245,7 @@ pub fn dry_run_hook(
     }
     // A dry run sends nothing, so it never reaches the operator's `local_rpc` helper.
     Ok(kage_hook::without_local_rpc(|| {
-        hs.apply(&phase, input, None)
+        hs.apply_tagged(&phase, input, None, None)
     }))
 }
 
@@ -262,7 +288,7 @@ pub fn dry_run_ws_hook(
         phase_timeout: DEFAULT_PHASE_HOOK_TIMEOUT,
     };
     Ok(kage_hook::without_local_rpc(|| {
-        hs.apply_ws(handshake, from_client, binary, body)
+        hs.apply_ws_tagged(handshake, from_client, binary, body, None)
     }))
 }
 
@@ -303,6 +329,18 @@ impl HookSet {
         input: Input<'_>,
         tainted: Option<&BTreeSet<String>>,
     ) -> ApplyResult {
+        self.apply_tagged(phase, input, tainted, Some(""))
+    }
+
+    /// Like [`HookSet::apply`], applying only hooks whose tag filter admits `tag` (`None` skips
+    /// the filter, for dry runs).
+    pub fn apply_tagged(
+        &self,
+        phase: &str,
+        input: Input<'_>,
+        tainted: Option<&BTreeSet<String>>,
+        tag: Option<&str>,
+    ) -> ApplyResult {
         let mut res = ApplyResult {
             request: input.request.clone(),
             response: input.response.clone(),
@@ -332,6 +370,9 @@ impl HookSet {
         let mut changed = false;
 
         for h in hooks {
+            if !h.allows_tag(tag) {
+                continue;
+            }
             if !h.matchers.match_head(&cur_req, &cur_resp) {
                 continue;
             }
@@ -395,6 +436,18 @@ impl HookSet {
         binary: bool,
         body: &[u8],
     ) -> WsApply {
+        self.apply_ws_tagged(handshake, from_client, binary, body, Some(""))
+    }
+
+    /// Like [`HookSet::apply_ws`], applying only hooks whose tag filter admits `tag`.
+    pub fn apply_ws_tagged(
+        &self,
+        handshake: &Request,
+        from_client: bool,
+        binary: bool,
+        body: &[u8],
+        tag: Option<&str>,
+    ) -> WsApply {
         let mut msg = VmWsMessage {
             from_client,
             binary,
@@ -422,6 +475,9 @@ impl HookSet {
             self.hook_timeout
         };
         for h in &self.ws {
+            if !h.allows_tag(tag) {
+                continue;
+            }
             if !h.matchers.match_head(handshake, &no_resp) {
                 continue;
             }
@@ -1060,5 +1116,112 @@ mod tests {
             "the dial target stays the URL"
         );
         assert!(r.lines.iter().any(|l| l.field == "header:Host"));
+    }
+
+    #[test]
+    fn task_hooks_only_rewrite_their_own_traffic() {
+        let hook = HookDef {
+            id: 1,
+            name: "task-hook".into(),
+            phase: PHASE_REQUEST.into(),
+            enabled: true,
+            priority: 1,
+            source: r#"fn on_request(req) { req.set_header("X-Hook", "yes"); }"#.into(),
+            version: 1,
+            tag_prefix: "t1-".into(),
+            skip_tags: vec![
+                "t1-operator".into(),
+                "t1-review".into(),
+                "t1-validation".into(),
+                "t1-health".into(),
+            ],
+            ..HookDef::default()
+        };
+        let (set, errs) = compile_hooks(&[hook], &[0u8; 32]);
+        assert!(errs.is_empty(), "hook compile errors: {errs:?}");
+        let input = |url: &str| Input {
+            request: Request {
+                method: "GET".into(),
+                url: url.parse().expect("uri"),
+                header: BTreeMap::new(),
+                body: Vec::new(),
+            },
+            response: Response::default(),
+            stream: false,
+            is_binary: None,
+            in_scope: Some(true),
+        };
+        for (tag, want) in [
+            ("t1-i1", true),
+            ("t10-i1", false),
+            ("t1-operator", false),
+            ("t1-review12", false),
+            ("t1-validation", false),
+            ("t1-health", false),
+            ("", false),
+            ("c-session-1", false),
+        ] {
+            let r = set.apply_tagged(
+                PHASE_REQUEST,
+                input("https://app.example.test/api"),
+                None,
+                Some(tag),
+            );
+            assert_eq!(r.changed, want, "tag {tag:?}: {:?}", r.lines);
+        }
+        let direct = set.apply(PHASE_REQUEST, input("https://app.example.test/api"), None);
+        assert!(
+            !direct.changed,
+            "kage callers without a tag get no tag-prefixed hooks"
+        );
+        let dry = super::dry_run_hook(
+            &HookDef {
+                id: 1,
+                name: "dry".into(),
+                phase: PHASE_REQUEST.into(),
+                enabled: true,
+                priority: 1,
+                source: r#"fn on_request(req) { req.set_header("X-Hook", "yes"); }"#.into(),
+                version: 1,
+                tag_prefix: "t1-".into(),
+                ..HookDef::default()
+            },
+            input("https://app.example.test/api"),
+            &[0u8; 32],
+        )
+        .expect("dry run");
+        assert!(dry.changed, "dry runs ignore the tag filter");
+    }
+
+    #[test]
+    fn ws_hooks_respect_the_tag_filter() {
+        let hook = HookDef {
+            id: 2,
+            name: "ws-hook".into(),
+            phase: PHASE_WS_MESSAGE.into(),
+            enabled: true,
+            priority: 1,
+            source: r#"fn on_ws_message(req, msg) { msg.body_text = "edited"; }"#.into(),
+            version: 1,
+            tag_prefix: "t1-".into(),
+            skip_tags: vec!["t1-operator".into()],
+            ..HookDef::default()
+        };
+        let (set, errs) = compile_hooks(&[hook], &[0u8; 32]);
+        assert!(errs.is_empty(), "hook compile errors: {errs:?}");
+        let handshake = Request {
+            method: "GET".into(),
+            url: "https://app.example.test/ws".parse().expect("uri"),
+            header: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        let own = set.apply_ws_tagged(&handshake, true, false, b"orig", Some("t1-i2"));
+        assert!(own.changed, "own traffic rewritten");
+        assert_eq!(own.body, b"edited");
+        for tag in ["t10-i1", "t1-operator", ""] {
+            let other = set.apply_ws_tagged(&handshake, true, false, b"orig", Some(tag));
+            assert!(!other.changed, "tag {tag:?} must not be rewritten");
+            assert_eq!(other.body, b"orig");
+        }
     }
 }

@@ -27,6 +27,6 @@ pub use handle::{Handle, HandleError, Kind};
 pub use pretty::{content_type_of, html_text, pretty_body, pretty_message};
 pub use redact::{SECRET_SHOWN, is_credential_header, mask_secret, redact_head, redact_value};
 pub use text::{
-    DEFAULT_CLIP, MAX_CLIP, WRAP_WIDTH, clip, fence, grep_lines, longest_run, md_fence, one_line,
-    parse_range, pretty_json, wrap,
+    DEFAULT_CLIP, MAX_CLIP, WRAP_WIDTH, clip, fence, fence_as, grep_lines, longest_run, md_fence,
+    one_line, parse_range, pretty_json, wrap,
 };

@@ -12,14 +12,15 @@ fn check(ex) {
     let base_file = regex_is_match(file_re, base.body);
     for p in kg_points(ex, 20) {
         let t = kg_token();
-        let echo = t + "$((7*191))";
+        let n = "" + kg_rand(1000, 9999);
+        let echo = t + "_" + n;
         let hit = false;
         for q in kg_take([";echo " + echo, "|echo " + echo, "$(echo " + echo + ")", "`echo " + echo + "`", "&&echo " + echo,
                 ";cat /etc/passwd", "&type %SYSTEMROOT%\\win.ini", "|type %SYSTEMROOT%\\win.ini"]) {
             let r = scan.probe(ex.id, p.id, p.value + q);
             let m = "";
-            if r.body.contains(t + "1337") {
-                m = t + "1337";
+            if r.body.contains(echo) {
+                m = echo;
             } else if !base_file {
                 let f = regex_find(file_re, r.body);
                 if f != () { m = f; }

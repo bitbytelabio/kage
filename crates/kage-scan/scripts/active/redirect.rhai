@@ -5,7 +5,7 @@ fn check(ex) {
     let names = ["url", "uri", "redirect", "redirect_uri", "redirect_url", "return", "returnto", "return_to", "returnurl", "next", "continue", "dest", "destination", "goto", "target", "r", "u", "forward", "callback", "to", "found", "view", "login_url", "logout"];
     // Cheat-sheet payloads (medium and high strength) dress the attacker host up as this one,
     // for allow-lists that only check the start, end or presence of the trusted host.
-    let attacker = "kage-redirect.example";
+    let attacker = kg_token() + ".com";
     let host = url_host(ex.url, "");
     let extra = kg_url_bypass("domain-allow-list-bypass", #{tag: "URL", attacker: attacker, allowed: host, scheme: "https://"}, 10);
     extra += kg_url_bypass("fake-relative-urls", #{attacker: attacker, allowed: host}, 5);
@@ -14,7 +14,7 @@ fn check(ex) {
         if !(names.contains(n) || p.value.starts_with("http") || p.value.starts_with("/")) {
             continue;
         }
-        let own = kg_take(["https://kage-redirect.example/", "//kage-redirect.example/", "https:kage-redirect.example", "/\\kage-redirect.example"]);
+        let own = kg_take(["https://" + attacker + "/", "//" + attacker + "/", "https:" + attacker, "/\\" + attacker]);
         let n_own = own.len();
         for (q, i) in own + extra {
             let r = scan.probe(ex.id, p.id, q);
@@ -25,8 +25,8 @@ fn check(ex) {
             // The text matches suit only the own payloads, whose host is the attacker's: many
             // cheat-sheet payloads name it but land on the trusted host (`<attacker>@<allowed>`).
             if i < n_own {
-                let meta = regex_find("(?i)(http-equiv=.refresh[^>]*url=|location(\\.href)?\\s*=\\s*['\"])[^'\"]*kage-redirect\\.example", r.body);
-                redirected = redirected || meta != () || (r.status >= 300 && r.status < 400 && regex_is_match("^(https?:[/\\\\]*|[/\\\\]{2}|/\\\\)kage-redirect\\.example", loc));
+                let meta = regex_find("(?i)(http-equiv=.refresh[^>]*url=|location(\\.href)?\\s*=\\s*['\"])[^'\"]*" + attacker, r.body);
+                redirected = redirected || meta != () || (r.status >= 300 && r.status < 400 && regex_is_match("^(https?:[/\\\\]*|[/\\\\]{2}|/\\\\)" + attacker, loc));
             }
             if redirected {
                 found.push(kg_issue("open-redirect", "Open redirect", "medium", "firm", p, r,

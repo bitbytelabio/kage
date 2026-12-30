@@ -15,7 +15,10 @@ fn transforms(l, r, a, b) {
         ["URL decoding error", l + "\u0391" + r, l + "N\u0011" + r],
         ["Unicode byte truncation", l + "\uCF7B" + r, l + "{" + r],
         ["Unicode case conversion", l + "\u0131" + r, l + "I" + r],
-        ["Unicode combining diacritic", l + ">\u0338" + r, l + "\u226F" + r]
+        ["Unicode combining diacritic", l + ">\u0338" + r, l + "\u226F" + r],
+        ["Fullwidth normalisation", l + "\uFF4B" + r, l + "{" + r],
+        ["NFKC compatibility", "\uFF0F" + "etc", "/etc"],
+        ["Backslash quote escape", l + "\\'" + r, l + "'" + r]
     ]
 }
 

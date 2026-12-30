@@ -28,6 +28,7 @@ use crate::listener::socks5::{
     DEFAULT_SOCKS5_UDP_MAX_DATAGRAM_SIZE, SOCKS5_ATYP_DOMAIN, SOCKS5_ATYP_IPV4,
     SOCKS5_REP_GENERAL_FAILURE, SOCKS5_REP_SUCCESS, Socks5Server, wait_stop, write_socks5_reply,
 };
+use crate::rewrite::flow::proxy_tag;
 use crate::store::unix_now_millis;
 use kage_scope::join_host_port;
 
@@ -250,6 +251,7 @@ pub(crate) async fn handle_udp_associate(
     let (replies, mut tunnel_replies) = mpsc::channel(MAX_QUEUED_TUNNEL_REPLIES);
     let upstream = Arc::new(AssocUpstream {
         assoc_id: new_udp_assoc_id(&srv),
+        tag: proxy_tag(&connect_headers.get("Proxy-Authorization")).unwrap_or_default(),
         srv: Arc::clone(&srv),
         assoc_ctx: assoc_ctx.clone(),
         direct: upstream_sock,
@@ -525,6 +527,7 @@ pub(crate) async fn handle_udp_associate(
                 &srv_s2c,
                 RawUdpCapture {
                     association_id: up_s2c.assoc_id.clone(),
+                    tag: up_s2c.tag.clone(),
                     host: orig_host,
                     port: i32::from(from_v4.port()),
                     direction: "s2c".to_owned(),
@@ -575,6 +578,8 @@ struct Outgoing {
 /// use a task holding the UDP association with that tunnel.
 struct AssocUpstream {
     assoc_id: String,
+    /// Source tag of the client; empty when it has none.
+    tag: String,
     srv: Arc<Socks5Server>,
     /// Ends the tunnel tasks.
     assoc_ctx: CancellationToken,
@@ -665,6 +670,7 @@ impl AssocUpstream {
             &self.srv,
             RawUdpCapture {
                 association_id: self.assoc_id.clone(),
+                tag: self.tag.clone(),
                 host: d.host,
                 port: d.port,
                 direction: "c2s".to_owned(),

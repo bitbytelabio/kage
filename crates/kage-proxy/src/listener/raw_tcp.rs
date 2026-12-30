@@ -14,11 +14,15 @@ use tracing::error;
 
 use crate::error::{RawCaptureError, Result};
 use crate::listener::socks5::DEFAULT_SOCKS5_PREVIEW_BYTES;
+use crate::store::query::{TAG_PREFIX_SQL, UNTAGGED_SQL, tag_or_host_rows, tag_prefix_args};
 use crate::store::sqlite_pool::{DbError, row_bytes, row_opt_string, row_string};
+use crate::store::views::TagsOrHosts;
 use crate::store::{Traffic, create_dir_0700, opt_nonempty, sha256_hex, unix_now_millis};
 
 #[derive(Debug, Clone, Default)]
 pub struct RawTcpCapture {
+    /// Source tag of the client, when it has one.
+    pub tag: String,
     pub host: String,
     pub port: i32,
     pub started_at: Option<SystemTime>,
@@ -34,6 +38,9 @@ pub struct RawTcpCapture {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawTcpStream {
     pub id: String,
+    /// Source tag of the client; empty when it has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tag: String,
     pub protocol: String,
     pub host: String,
     pub port: i32,
@@ -76,6 +83,14 @@ fn de_b64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>, D::Er
 
 #[derive(Debug, Clone, Default)]
 pub struct RawTcpFilter {
+    /// Exact source tag; empty matches every tag.
+    pub tag: String,
+    /// Literal source tag prefix; empty matches every tag.
+    pub tag_prefix: String,
+    /// Only captures without a source tag.
+    pub untagged: bool,
+    /// Only those of these senders or to these hosts; `None` matches all.
+    pub any_of: Option<TagsOrHosts>,
     pub host: String,
     pub port: i32,
     pub limit: i32,
@@ -86,6 +101,48 @@ impl Traffic {
     fn new_raw_tcp_stream_id(&self, started_ms: i64) -> String {
         let n = (self.seq.fetch_add(1, Ordering::Relaxed) + 1) as u64;
         format!("tcp-{started_ms}-{n:08x}")
+    }
+
+    /// The condition, with its arguments, of `tag`, `tag_prefix`, `untagged` and `any_of` on the
+    /// raw captures in `table`. Tags and hosts are read by their indexes, each for itself.
+    /// Empty without any.
+    pub(crate) fn raw_senders_where(
+        &self,
+        table: &str,
+        tag: &str,
+        tag_prefix: &str,
+        untagged: bool,
+        any_of: Option<&TagsOrHosts>,
+    ) -> Result<(String, Vec<Box<dyn ToSql>>)> {
+        let mut conds = Vec::new();
+        let mut args: Vec<Box<dyn ToSql>> = Vec::new();
+        if !tag.is_empty() {
+            conds.push("tag=?".to_owned());
+            args.push(Box::new(tag.to_owned()));
+        }
+        if !tag_prefix.is_empty() {
+            conds.push(TAG_PREFIX_SQL.to_owned());
+            args.extend(tag_prefix_args(tag_prefix));
+        }
+        if untagged {
+            conds.push(UNTAGGED_SQL.to_owned());
+        }
+        if let Some(any) = any_of {
+            let hosts: Vec<String> = any
+                .hosts
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .collect();
+            let hosts = serde_json::Value::from(hosts).to_string();
+            let not_tags = self.tags_at(table, &hosts, &any.not_tag_prefixes)?;
+            conds.push(format!("id IN ({})", tag_or_host_rows(table, "id")));
+            args.push(Box::new(
+                serde_json::Value::from(any.tag_prefixes.clone()).to_string(),
+            ));
+            args.push(Box::new(hosts));
+            args.push(Box::new(not_tags));
+        }
+        Ok((conds.join(" AND "), args))
     }
 
     pub(crate) fn spill_raw_dir(
@@ -152,7 +209,7 @@ impl Traffic {
             .map_err(|source| RawCaptureError::BeginTcpTx { source })?;
 
         tx.exec(
-            "INSERT INTO raw_tcp_streams(\n  id, protocol, host, port, started_at, ended_at, duration_ms,\n  c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob\n) VALUES(?, 'tcp', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO raw_tcp_streams(\n  id, protocol, host, port, started_at, ended_at, duration_ms,\n  c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob, tag\n) VALUES(?, 'tcp', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 id,
                 host,
@@ -166,7 +223,8 @@ impl Traffic {
                 c2s_prev.as_deref(),
                 opt_nonempty(&c2s_blob),
                 s2c_prev.as_deref(),
-                opt_nonempty(&s2c_blob)
+                opt_nonempty(&s2c_blob),
+                rec.tag
             ],
         )
         .map_err(|source| RawCaptureError::InsertTcpStream { source })?;
@@ -190,7 +248,7 @@ impl Traffic {
     /// Fetches a recorded raw TCP stream by ID (`Ok(None)` when not found).
     pub fn get_raw_tcp_stream(&self, id: &str) -> Result<Option<RawTcpStream>> {
         match self.db.query_row(
-            "SELECT id, protocol, host, port, started_at, ended_at, duration_ms,\n       c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob\nFROM raw_tcp_streams WHERE id = ?",
+            "SELECT id, protocol, host, port, started_at, ended_at, duration_ms,\n       c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob, tag\nFROM raw_tcp_streams WHERE id = ?",
             params![id],
             scan_raw_tcp_stream,
         ) {
@@ -202,8 +260,17 @@ impl Traffic {
 
     /// Lists raw TCP streams newest-first along with total matching count.
     pub fn list_raw_tcp_streams(&self, f: &RawTcpFilter) -> Result<(Vec<RawTcpStream>, i32)> {
-        let mut conds: Vec<&str> = Vec::new();
-        let mut args: Vec<Box<dyn ToSql>> = Vec::new();
+        let (senders, mut args) = self.raw_senders_where(
+            "raw_tcp_streams",
+            &f.tag,
+            &f.tag_prefix,
+            f.untagged,
+            f.any_of.as_ref(),
+        )?;
+        let mut conds = Vec::new();
+        if !senders.is_empty() {
+            conds.push(senders.as_str());
+        }
         let h = f.host.trim().to_lowercase();
         if !h.is_empty() {
             conds.push("host = ?");
@@ -235,7 +302,7 @@ impl Traffic {
 
         let out = self.db.with_conn(|c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT id, protocol, host, port, started_at, ended_at, duration_ms,\n       c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob\nFROM raw_tcp_streams{where_clause}\nORDER BY started_at DESC, id DESC\nLIMIT ? OFFSET ?"
+                "SELECT id, protocol, host, port, started_at, ended_at, duration_ms,\n       c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob, tag\nFROM raw_tcp_streams{where_clause}\nORDER BY started_at DESC, id DESC\nLIMIT ? OFFSET ?"
             ))?;
             let mut rows = stmt.query(qrefs.as_slice())?;
             let mut list = Vec::new();
@@ -267,6 +334,7 @@ impl Traffic {
 fn scan_raw_tcp_stream(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTcpStream> {
     Ok(RawTcpStream {
         id: row_string(r, 0)?,
+        tag: row_string(r, 14)?,
         protocol: row_string(r, 1)?,
         host: row_string(r, 2)?,
         port: r.get(3)?,

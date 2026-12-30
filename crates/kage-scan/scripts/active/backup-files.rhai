@@ -24,7 +24,7 @@ fn check(ex) {
     let ext = fname.sub_string(dot + 1);
     let dir = path.sub_string(0, path.len() - fname.len());
     let t = kg_token();
-    let ctrl = kg_get(ex, dir + "kg" + t + "." + ext);
+    let ctrl = kg_get(ex, dir + t + "." + ext);
     let ctrl_same = ctrl.status >= 200 && ctrl.status < 300;
     let candidates = [
         fname + ".bak", fname + "~", fname + ".old", "." + fname + ".swp", fname + ".orig", fname + ".save",

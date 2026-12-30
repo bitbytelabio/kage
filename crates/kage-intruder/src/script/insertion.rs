@@ -77,8 +77,15 @@ enum XmlForm {
 /// One level's leaf kind under a nested point.
 #[derive(Clone, Copy, Debug)]
 enum Leaf {
-    Json { string: bool },
+    Json {
+        string: bool,
+    },
     Xml(XmlForm),
+    /// A GraphQL argument literal: a quoted string (span includes the quotes) or a bare
+    /// number/bool/enum token.
+    Graphql {
+        quoted: bool,
+    },
 }
 
 /// One level of nesting under a point's decoded value.
@@ -116,7 +123,7 @@ impl Point {
         match self.nest.last() {
             Some(n) => match n.leaf {
                 Leaf::Json { string } => Some(string),
-                Leaf::Xml(_) => None,
+                Leaf::Xml(_) | Leaf::Graphql { .. } => None,
             },
             None => match self.enc {
                 RootEnc::Json { string } => Some(string),
@@ -640,6 +647,417 @@ fn push_with_children(out: &mut Vec<Point>, p: Point) {
     out.extend(children);
 }
 
+/// Whether `text` looks like a GraphQL document (an operation or a shorthand selection set),
+/// not JSON or XML.
+fn looks_graphql(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('{') {
+        // Valid JSON wins; a GraphQL shorthand `{ field(id: "1") { ... } }` is not JSON.
+        if serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok() {
+            return false;
+        }
+        return regex::Regex::new(r"^\{\s*[A-Za-z_]").is_ok_and(|re| re.is_match(trimmed));
+    }
+    let first = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    matches!(first, "query" | "mutation" | "subscription")
+        && (trimmed.contains('{') || trimmed.contains('('))
+}
+
+struct GqlLeaf {
+    path: String,
+    start: usize,
+    end: usize,
+    quoted: bool,
+}
+
+struct GqlParser<'a> {
+    b: &'a [u8],
+    text: &'a str,
+    pos: usize,
+    out: Vec<GqlLeaf>,
+    counts: Vec<(String, usize)>,
+}
+
+fn graphql_leaves(text: &str) -> Option<Vec<GqlLeaf>> {
+    let mut p = GqlParser {
+        b: text.as_bytes(),
+        text,
+        pos: 0,
+        out: Vec::new(),
+        counts: Vec::new(),
+    };
+    p.document()?;
+    if p.out.is_empty() && !text.contains('{') {
+        return None;
+    }
+    Some(p.out)
+}
+
+impl GqlParser<'_> {
+    fn ws(&mut self) {
+        loop {
+            while self.pos < self.b.len() && self.b[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            if self.pos < self.b.len() && self.b[self.pos] == b'#' {
+                while self.pos < self.b.len() && self.b[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.ws();
+        self.b.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        if self.peek() == Some(c) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn name(&mut self) -> Option<String> {
+        self.ws();
+        let start = self.pos;
+        if !matches!(self.b.get(self.pos), Some(b) if b.is_ascii_alphabetic() || *b == b'_') {
+            return None;
+        }
+        while matches!(self.b.get(self.pos), Some(b) if b.is_ascii_alphanumeric() || *b == b'_') {
+            self.pos += 1;
+        }
+        Some(self.text[start..self.pos].to_owned())
+    }
+
+    fn document(&mut self) -> Option<()> {
+        self.ws();
+        if self.pos >= self.b.len() {
+            return None;
+        }
+        let mut any = false;
+        while self.pos < self.b.len() {
+            self.ws();
+            if self.pos >= self.b.len() {
+                break;
+            }
+            let save = self.pos;
+            match self.peek()? {
+                b'{' => {
+                    self.selection_set("")?;
+                    any = true;
+                }
+                b'"' => {
+                    // A bare SDL description string is not a program; stop.
+                    return None;
+                }
+                _ => {
+                    let name = self.name()?;
+                    if matches!(name.as_str(), "query" | "mutation" | "subscription") {
+                        self.ws();
+                        // Optional operation name.
+                        if matches!(self.b.get(self.pos), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
+                        {
+                            let _ = self.name();
+                        }
+                        self.skip_parens()?;
+                        self.skip_directives()?;
+                        self.selection_set("")?;
+                        any = true;
+                    } else if name == "fragment" {
+                        let _ = self.name();
+                        if self.peek() == Some(b'o') || self.peek().is_some() {
+                            let _ = self.name();
+                        }
+                        if !self.eat(b'o') {
+                            self.skip_word("on");
+                        }
+                        let _ = self.name();
+                        self.skip_directives()?;
+                        self.selection_set("")?;
+                        any = true;
+                    } else {
+                        self.pos = save;
+                        return None;
+                    }
+                }
+            }
+        }
+        if any { Some(()) } else { None }
+    }
+
+    fn skip_word(&mut self, word: &str) -> bool {
+        let save = self.pos;
+        if self.name().as_deref() == Some(word) {
+            true
+        } else {
+            self.pos = save;
+            false
+        }
+    }
+
+    fn skip_parens(&mut self) -> Option<()> {
+        if self.peek() != Some(b'(') {
+            return Some(());
+        }
+        let mut depth = 0usize;
+        while self.pos < self.b.len() {
+            match self.b[self.pos] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                }
+                b'"' => {
+                    let _ = self.string_token();
+                    continue;
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        None
+    }
+
+    fn skip_directives(&mut self) -> Option<()> {
+        loop {
+            self.ws();
+            if self.b.get(self.pos) != Some(&b'@') {
+                return Some(());
+            }
+            self.pos += 1;
+            let _ = self.name();
+            self.skip_parens()?;
+        }
+    }
+
+    fn selection_set(&mut self, path: &str) -> Option<()> {
+        if !self.eat(b'{') {
+            return None;
+        }
+        loop {
+            self.ws();
+            match self.peek()? {
+                b'}' => {
+                    self.pos += 1;
+                    return Some(());
+                }
+                b',' => {
+                    self.pos += 1;
+                }
+                b'.' => {
+                    // Fragment spread `...Name` or inline `... on Type { ... }`.
+                    while self.pos < self.b.len() && self.b[self.pos] == b'.' {
+                        self.pos += 1;
+                    }
+                    self.ws();
+                    if self.skip_word("on") {
+                        let _ = self.name();
+                        self.skip_directives()?;
+                        self.selection_set(path)?;
+                    } else {
+                        let _ = self.name();
+                        self.skip_directives()?;
+                    }
+                }
+                b'"' => {
+                    // A field cannot start with a string; skip description-like text.
+                    let _ = self.string_token()?;
+                }
+                _ => {
+                    let field = self.name()?;
+                    self.ws();
+                    // Alias `alias: field`.
+                    let field_name = if self.eat(b':') {
+                        self.name().unwrap_or(field)
+                    } else {
+                        field
+                    };
+                    let field_path = join_path(path, &field_name);
+                    self.arguments(&field_path)?;
+                    self.skip_directives()?;
+                    self.ws();
+                    if self.peek() == Some(b'{') {
+                        self.selection_set(&field_path)?;
+                    }
+                }
+            }
+        }
+    }
+
+    fn arguments(&mut self, field_path: &str) -> Option<()> {
+        if self.peek() != Some(b'(') {
+            return Some(());
+        }
+        self.pos += 1;
+        loop {
+            self.ws();
+            if self.eat(b')') {
+                return Some(());
+            }
+            if self.eat(b',') {
+                continue;
+            }
+            let name = self.name()?;
+            if !self.eat(b':') {
+                return None;
+            }
+            self.value(&join_path(field_path, &name))?;
+        }
+    }
+
+    fn value(&mut self, path: &str) -> Option<()> {
+        self.ws();
+        let c = self.peek()?;
+        match c {
+            b'"' => {
+                let (start, end) = self.string_token()?;
+                self.push_leaf(path, start, end, true);
+                Some(())
+            }
+            b'$' => {
+                self.pos += 1;
+                let _ = self.name();
+                Some(())
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut i = 0;
+                loop {
+                    self.ws();
+                    if self.eat(b']') {
+                        return Some(());
+                    }
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    self.value(&format!("{path}/{i}"))?;
+                    i += 1;
+                }
+            }
+            b'{' => {
+                self.pos += 1;
+                loop {
+                    self.ws();
+                    if self.eat(b'}') {
+                        return Some(());
+                    }
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    let name = self.name()?;
+                    if !self.eat(b':') {
+                        return None;
+                    }
+                    self.value(&join_path(path, &name))?;
+                }
+            }
+            _ => {
+                let start = self.pos;
+                if c.is_ascii_digit() || c == b'-' {
+                    while self.pos < self.b.len()
+                        && (self.b[self.pos].is_ascii_digit()
+                            || matches!(self.b[self.pos], b'.' | b'e' | b'E' | b'+' | b'-'))
+                    {
+                        self.pos += 1;
+                    }
+                    let end = self.pos;
+                    self.push_leaf(path, start, end, false);
+                    return Some(());
+                }
+                // Boolean, null or enum literal.
+                let name = self.name()?;
+                let end = self.pos;
+                let _ = name;
+                self.push_leaf(path, start, end, false);
+                Some(())
+            }
+        }
+    }
+
+    fn string_token(&mut self) -> Option<(usize, usize)> {
+        self.ws();
+        if self.b.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        let start = self.pos;
+        if self.b[self.pos..].starts_with(b"\"\"\"") {
+            self.pos += 3;
+            while self.pos + 2 < self.b.len() {
+                if self.b[self.pos] == b'\\' {
+                    self.pos += 2;
+                    continue;
+                }
+                if self.b[self.pos..].starts_with(b"\"\"\"") {
+                    let end = self.pos + 3;
+                    self.pos = end;
+                    return Some((start, end));
+                }
+                self.pos += 1;
+            }
+            return None;
+        }
+        self.pos += 1;
+        while self.pos < self.b.len() {
+            match self.b[self.pos] {
+                b'\\' => self.pos += 2,
+                b'"' => {
+                    self.pos += 1;
+                    return Some((start, self.pos));
+                }
+                _ => self.pos += 1,
+            }
+        }
+        None
+    }
+
+    fn push_leaf(&mut self, path: &str, start: usize, end: usize, quoted: bool) {
+        let k = match self.counts.iter_mut().find(|(p, _)| p == path) {
+            Some((_, k)) => {
+                *k += 1;
+                *k
+            }
+            None => {
+                self.counts.push((path.to_owned(), 1));
+                1
+            }
+        };
+        let path = if k <= 1 {
+            path.to_owned()
+        } else {
+            format!("{path}#{k}")
+        };
+        self.out.push(GqlLeaf {
+            path,
+            start,
+            end,
+            quoted,
+        });
+    }
+}
+
+fn join_path(base: &str, part: &str) -> String {
+    if base.is_empty() {
+        format!("/{part}")
+    } else {
+        format!("{base}/{part}")
+    }
+}
+
 /// A leaf of a JSON or XML document held in a value.
 struct DocLeaf {
     kind: &'static str,
@@ -666,6 +1084,25 @@ fn doc_leaves(text: &str) -> Option<Vec<DocLeaf>> {
                     leaf: Leaf::Json {
                         string: l.is_string,
                     },
+                })
+                .collect(),
+        );
+    }
+    if looks_graphql(text)
+        && let Some(leaves) = graphql_leaves(text)
+    {
+        if leaves.is_empty() {
+            return None;
+        }
+        return Some(
+            leaves
+                .into_iter()
+                .map(|l| DocLeaf {
+                    kind: "graphql",
+                    name: l.path,
+                    start: l.start,
+                    end: l.end,
+                    leaf: Leaf::Graphql { quoted: l.quoted },
                 })
                 .collect(),
         );
@@ -732,7 +1169,10 @@ fn nested(parent: &Point, depth: usize) -> Vec<Point> {
             ..parent.clone()
         };
         // Numbers, booleans and nulls hold no document.
-        let grandchildren = if matches!(leaf.leaf, Leaf::Json { string: false }) {
+        let grandchildren = if matches!(
+            leaf.leaf,
+            Leaf::Json { string: false } | Leaf::Graphql { .. }
+        ) {
             Vec::new()
         } else {
             nested(&child, depth + 1)
@@ -1036,6 +1476,13 @@ fn leaf_text(leaf: Leaf, token: &str) -> String {
         Leaf::Json { string } => leaf_value(token, string),
         Leaf::Xml(XmlForm::Cdata) => token.to_owned(),
         Leaf::Xml(_) => xml_unescape(token),
+        Leaf::Graphql { quoted } => {
+            if quoted {
+                leaf_value(token, true)
+            } else {
+                token.to_owned()
+            }
+        }
     }
 }
 
@@ -1044,6 +1491,13 @@ fn leaf_token(leaf: Leaf, value: &str) -> String {
     match leaf {
         Leaf::Json { .. } => json_string(value),
         Leaf::Xml(form) => xml_escape(form, value),
+        Leaf::Graphql { quoted } => {
+            if quoted {
+                json_string(value)
+            } else {
+                value.to_owned()
+            }
+        }
     }
 }
 
@@ -1915,5 +2369,71 @@ mod tests {
             }
         }
         assert!(saw_zip && saw_age && saw_path);
+    }
+}
+
+#[cfg(test)]
+mod graphql_tests {
+    use super::*;
+
+    fn ids(msg: &str) -> Vec<InsertionPoint> {
+        insertion_points(msg)
+    }
+
+    #[test]
+    fn graphql_document_in_json_and_query_has_argument_points() {
+        let body = r#"{"query":"query GetUser($id: ID!) { user(id: \"42\", role: ADMIN, input: { name: \"bob\" }) { orders(limit: 3) { id } } }","variables":{"id":"42"}}"#;
+        let req = format!(
+            "POST /graphql HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let ps = ids(&req);
+        let find = |id: &str| {
+            ps.iter().find(|p| p.id == id).unwrap_or_else(|| {
+                panic!("{id} in {:?}", ps.iter().map(|p| &p.id).collect::<Vec<_>>())
+            })
+        };
+        assert_eq!(find("json:/query>graphql:/user/id").value, "42");
+        assert_eq!(find("json:/query>graphql:/user/role").value, "ADMIN");
+        assert_eq!(find("json:/query>graphql:/user/input/name").value, "bob");
+        assert_eq!(find("json:/query>graphql:/user/orders/limit").value, "3");
+        assert_eq!(find("json:/variables/id").value, "42");
+
+        let out = insert_payload(&req, "json:/query>graphql:/user/id", "7", false).expect("insert");
+        assert!(out.contains("user(id: \\\"7\\\", role: ADMIN"), "{out}");
+        let raw = insert_payload(
+            &req,
+            "json:/query>graphql:/user/id",
+            "\"7' OR '1'='1\"",
+            true,
+        )
+        .expect("raw");
+        assert!(
+            raw.contains("user(id: \\\"7' OR '1'='1\\\", role: ADMIN"),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn graphql_document_in_query_form_is_not_confused_with_the_whole_document() {
+        let gql = "query { user(id: \"42\") { name } }";
+        let q = form_urlencoded::byte_serialize(gql.as_bytes()).collect::<String>();
+        let req = format!("GET /graphql?query={q} HTTP/1.1\r\nHost: t\r\n\r\n");
+        let ps = ids(&req);
+        let p = ps
+            .iter()
+            .find(|p| p.id == "query:query>graphql:/user/id")
+            .unwrap_or_else(|| {
+                panic!(
+                    "graphql point in {:?}",
+                    ps.iter().map(|p| &p.id).collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(p.value, "42");
+        let out = insert_payload(&req, &p.id, "9", false).expect("insert");
+        assert!(
+            out.contains("query=query+%7B+user%28id%3A+%229%22%29"),
+            "{out}"
+        );
     }
 }

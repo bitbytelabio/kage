@@ -31,6 +31,7 @@ fn check(ex) {
         return found;
     }
     let t = kg_token();
+    let extra = kg_token();
     for p in kg_points(ex, 30) {
         let raw = p.kind == "xml";
         // An attribute value breaks on a quote; its well-formed control is the entity.
@@ -58,8 +59,8 @@ fn check(ex) {
             continue;
         }
         let q = regex_replace_all("\\[[0-9]+\\]$", seg, "");
-        let m = scan.probe(ex.id, p.id, p.value + "kgmod", #{raw: true});
-        let a = scan.probe(ex.id, p.id, p.value + "</" + q + "><" + q + ">" + p.value + "kgmod", #{raw: true});
+        let m = scan.probe(ex.id, p.id, p.value + extra, #{raw: true});
+        let a = scan.probe(ex.id, p.id, p.value + "</" + q + "><" + q + ">" + p.value + extra, #{raw: true});
         if kg_similar(a, m) >= 0.98 && kg_similar(base, m) < 0.95 {
             found.push(kg_issue("xml-injection", "XML injection (element override)", "medium", "tentative", p, a,
                 "</" + q + "><" + q + ">… answered like the unmodified element",

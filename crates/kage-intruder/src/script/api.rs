@@ -69,6 +69,7 @@ pub(crate) struct TargetHandle {
     pub(crate) raw: Vec<u8>,
     pub(crate) endpoint: ImmutableString,
     pub(crate) base_input: ImmutableString,
+    pub(crate) exchange_id: ImmutableString,
     pub(crate) run_id: ImmutableString,
 }
 
@@ -1060,6 +1061,7 @@ fn register_values(engine: &mut Engine, shared: &Arc<RunShared>, extra: &[(Strin
         .register_get("raw_req", |t: &mut TargetHandle| -> Blob { t.raw.clone() })
         .register_get("endpoint", |t: &mut TargetHandle| t.endpoint.clone())
         .register_get("base_input", |t: &mut TargetHandle| t.base_input.clone())
+        .register_get("exchange_id", |t: &mut TargetHandle| t.exchange_id.clone())
         .register_get("run_id", |t: &mut TargetHandle| t.run_id.clone());
 
     engine

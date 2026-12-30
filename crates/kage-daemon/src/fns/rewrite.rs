@@ -104,6 +104,8 @@ fn hook_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HookDef> {
         version: r.get(7)?,
         note: r.get(8)?,
         source_sha256: String::new(),
+        tag_prefix: String::new(),
+        skip_tags: Vec::new(),
     })
 }
 

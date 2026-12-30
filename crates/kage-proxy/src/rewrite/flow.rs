@@ -149,6 +149,7 @@ pub(crate) fn ws_transform(
     from_client: bool,
     binary: bool,
     body: &[u8],
+    tag: &str,
 ) -> Option<WsChange> {
     let set = t.rewrite_rules().filter(|s| !s.is_empty(PHASE_WS_MESSAGE));
     let hooks = t.tamper_hooks().filter(|h| !h.is_empty(PHASE_WS_MESSAGE));
@@ -173,7 +174,7 @@ pub(crate) fn ws_transform(
     let hooked = hooks.and_then(|h| {
         let input = ruled.as_ref().map_or(body, |r| r.body.as_slice());
         match catch_unwind(AssertUnwindSafe(|| {
-            h.apply_ws(handshake, from_client, binary, input)
+            h.apply_ws_tagged(handshake, from_client, binary, input, Some(tag))
         })) {
             Ok(r) if r.changed => Some(r),
             Ok(_) => None,
@@ -658,6 +659,7 @@ impl Sink {
             return ApplyResult::default();
         }
         let host = shown_host(f).to_owned();
+        let tag = self.conn_tag(f);
         let res = catch_unwind(AssertUnwindSafe(|| {
             let mut r = match set {
                 Some(s) if set_len > 0 => s.apply(
@@ -680,7 +682,7 @@ impl Sink {
             if let Some(hs) = hooks
                 && hook_len > 0
             {
-                let h_res = hs.apply(
+                let h_res = hs.apply_tagged(
                     PHASE_RESPONSE,
                     Input {
                         request: input.request.clone(),
@@ -690,6 +692,7 @@ impl Sink {
                         in_scope: input.in_scope,
                     },
                     r.tainted.as_ref(),
+                    Some(tag.as_str()),
                 );
                 if h_res.changed {
                     r.changed = true;
@@ -721,6 +724,7 @@ impl Sink {
         in_scope: Option<bool>,
     ) -> Vec<TraceLine> {
         let host = uri_hostname(&f.request.url).to_owned();
+        let tag = self.conn_tag(f);
         let res = catch_unwind(AssertUnwindSafe(|| {
             let mut out = Vec::new();
             if let Some(s) = set
@@ -744,7 +748,7 @@ impl Sink {
                 && hs.len(PHASE_REQUEST) > 0
             {
                 out.extend(
-                    hs.apply(
+                    hs.apply_tagged(
                         PHASE_REQUEST,
                         Input {
                             request: req,
@@ -754,6 +758,7 @@ impl Sink {
                             in_scope,
                         },
                         None,
+                        Some(tag.as_str()),
                     )
                     .lines,
                 );
@@ -798,7 +803,9 @@ impl Sink {
         };
         let handshake = engine_request(&flow.request);
         let url = item_url(flow, InterceptPhase::Ws);
-        let Some(change) = ws_transform(&t, &handshake, &url, from_client, binary, &body) else {
+        let tag = self.conn_tag(flow);
+        let Some(change) = ws_transform(&t, &handshake, &url, from_client, binary, &body, &tag)
+        else {
             return;
         };
         if change.by.iter().any(|b| b.sensitive) {
@@ -1082,6 +1089,7 @@ impl Addon for Sink {
         }
 
         let host = uri_hostname(&flow.request.url).to_owned();
+        let tag = self.conn_tag(flow);
         let scope = in_scope(&t, || flow.request.url.to_string());
         let edits = flow.ext.get::<FlowEdits>();
         let mut secrets = edits.map(|e| e.known.clone()).unwrap_or_default();
@@ -1111,7 +1119,7 @@ impl Addon for Sink {
             if let Some(hs) = hooks.as_deref()
                 && hook_len > 0
             {
-                let h_res = hs.apply(
+                let h_res = hs.apply_tagged(
                     PHASE_REQUEST,
                     Input {
                         request: res.request.clone(),
@@ -1121,6 +1129,7 @@ impl Addon for Sink {
                         in_scope: scope,
                     },
                     res.tainted.as_ref(),
+                    Some(tag.as_str()),
                 );
                 if h_res.changed {
                     res.changed = true;

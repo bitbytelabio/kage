@@ -12,7 +12,7 @@ fn check(ex) {
         return found;
     }
     let t = kg_token();
-    let b = "----kg" + t;
+    let b = "----" + t;
     let body = "--" + b + "\r\nContent-Disposition: form-data; name=\"1\"\r\n\r\n{}\r\n--" + b
         + "\r\nContent-Disposition: form-data; name=\"0\"\r\n\r\n[\"$1:a:a\"]\r\n--" + b + "--\r\n";
     let r = scan.probe(ex.id, "", "", #{method: "POST", path: "/", body: body, content_type: "multipart/form-data; boundary=" + b, set_header: [

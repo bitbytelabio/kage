@@ -8,6 +8,14 @@ fn queue_requests(target, wordlists) {
         line.trim();
         if line == "" { continue; }
         if line == "list" { list_only = true; continue; }
+        if line.starts_with("preset=") {
+            let p = line.sub_string(7);
+            if p == "probe" { for x in ["'", "''", "\\", "{{7*7}}", "\"", "<"] { payloads.push(x); } }
+            else if p == "sql" { for x in ["' AND '1'='1", "' AND '1'='2", "'", "''", "1 AND 1=1", "1 AND 1=2"] { payloads.push(x); } }
+            else if p == "transform" { for x in ["'", "\"", "\\", "<", "{{7*7}}", "${7*7}", "%u0027"] { payloads.push(x); } }
+            else if p == "readers" { for x in ["../", "..%2f", "%2e%2e%2f", "....//", "/etc/hostname"] { payloads.push(x); } }
+            continue;
+        }
         if line.starts_with("only=") {
             for id in line.sub_string(5).split(",") {
                 let id = id;

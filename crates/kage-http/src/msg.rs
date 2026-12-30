@@ -320,7 +320,7 @@ pub fn snippet(text: &str, url: &str, kind: Snippet, update_length: bool) -> Str
             let mut out = String::from("import requests\n\n");
             if !extra_hosts.is_empty() {
                 out.push_str(&format!(
-                    "# kage: requests sends one Host header; the request also had: {}\n",
+                    "# note: requests sends one Host header; the request also had: {}\n",
                     json(&extra_hosts.join(", "))
                 ));
             }
@@ -1219,7 +1219,7 @@ mod tests {
         let out = py(&twice);
         assert!(
             out.starts_with(
-                "import requests\n\n# kage: requests sends one Host header; the request also had: \"target.com\"\n"
+                "import requests\n\n# note: requests sends one Host header; the request also had: \"target.com\"\n"
             ),
             "{out}"
         );

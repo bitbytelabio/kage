@@ -8,11 +8,13 @@ fn check(ex) {
     }
     let base = scan.probe(ex.id);
     let t = kg_token();
-    let q = "() { :;}; echo; echo " + t + "$((7*191))";
+    let n = "" + kg_rand(1000, 9999);
+    let answer = t + "_" + n;
+    let q = "() { :;}; echo; echo " + answer;
     let r = scan.probe(ex.id, "", "", #{set_header: ["User-Agent: " + q, "Referer: " + q]});
-    if r.body.contains(t + "1337") {
+    if r.body.contains(answer) {
         found.push(kg_req_issue("shellshock", "Shellshock (CVE-2014-6271)", "critical", "firm", r,
-            "payload " + q + " → " + kg_around(r.body, t + "1337"),
+            "payload " + q + " → " + kg_around(r.body, answer),
             "Bash executed the function definition sent in the User-Agent header and echoed the result, so remote code execution as the web server user follows.",
             "78", "Upgrade bash (4.3 patch 25 or later) and never pass request headers to a shell environment; drop unknown headers at the web server."));
         return found;

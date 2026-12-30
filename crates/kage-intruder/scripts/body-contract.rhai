@@ -246,7 +246,8 @@ fn queue_requests(target, wordlists) {
     last.label = if changed { "BASELINE_CHANGED" } else { "BASELINE" };
     table.add(last);
 
-    let verdict = `{"required":${json_encode(required)},"not_required":${json_encode(not_required)},"typed":${json_encode(typed)},"recognized":${json_encode(recognized)},"ignored":${json_encode(ignored)},"rejected":${json_encode(rejected)},"unclear":${json_encode(unclear)},"baseline_changed":${changed},"sent":${engine.state("sent")}}`;
+    let outcome = if changed { "open" } else if recognized.len() > 0 || not_required.len() > 0 || typed.len() > 0 { "confirmed" } else if unclear.len() > 0 { "open" } else { "not_shown" };
+    let verdict = `{"required":${json_encode(required)},"not_required":${json_encode(not_required)},"typed":${json_encode(typed)},"recognized":${json_encode(recognized)},"ignored":${json_encode(ignored)},"rejected":${json_encode(rejected)},"unclear":${json_encode(unclear)},"baseline_changed":${changed},"sent":${engine.state("sent")},"outcome":"${outcome}","unsent":[],"next":${json_encode(atk_next("bind-field", ""))}}`;
     print(verdict);
 }
 
@@ -262,7 +263,7 @@ fn send1(engine, req, label) {
 
 fn missing(what) { print("not checked: " + what); }
 
-fn word() { "zq" + randstr(10, false) }
+fn word() { atk_word(12) }
 
 fn number_value() {
     let s = regex_replace_all("[a-z]", randstr(6, true), "7");

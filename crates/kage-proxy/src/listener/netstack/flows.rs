@@ -31,6 +31,7 @@ use crate::listener::socks5::{
 };
 use crate::listener::transparent::{dial_governed, hinted_dialer};
 use crate::net::{BoxConn, ConnIo, direct_dialer};
+use crate::rewrite::flow::proxy_tag;
 
 const MAX_FLOWS: usize = 1024;
 /// UDP flow slots only DNS to the service address may take, so relayed flows cannot starve
@@ -277,6 +278,8 @@ pub(super) async fn handle_tcp(
             })
         })
     };
+    let connect_headers = tag_headers(&owner.tag);
+    let tag = proxy_tag(&connect_headers.get("Proxy-Authorization")).unwrap_or_default();
     let (open, dropped) = oneshot::channel();
     let tunnel = Tunnel {
         client: ClientIo {
@@ -286,7 +289,7 @@ pub(super) async fn handle_tcp(
         remote: src,
         traffic: host.traffic().clone(),
         authority: authority.clone(),
-        connect_headers: tag_headers(&owner.tag),
+        connect_headers,
         upstream,
         redial,
     };
@@ -303,6 +306,7 @@ pub(super) async fn handle_tcp(
         return;
     };
     let cap = RawTcpCapture {
+        tag,
         host: dst4.ip().to_string(),
         port: i32::from(dst4.port()),
         started_at: Some(started_at),

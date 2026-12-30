@@ -12,7 +12,23 @@ use crate::error::Result;
 use crate::store::agent::parse_cursor;
 use crate::store::query::escape_like;
 use crate::store::sqlite_pool::row_string;
+use crate::store::views::TagsOrHosts;
 use crate::store::{Traffic, unix_now};
+
+/// What [`Traffic::websocket_page_of`] selects.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WsPageQuery<'a> {
+    /// `ws` (also when empty), `sse` or `all`.
+    pub kind: &'a str,
+    /// Part of the URL, ASCII case ignored; empty matches every URL.
+    pub url: &'a str,
+    /// As [`PageQuery::tag_prefix`](crate::PageQuery::tag_prefix).
+    pub tag_prefix: &'a str,
+    /// Only exchanges without a source tag.
+    pub untagged: bool,
+    /// As [`PageQuery::any_of`](crate::PageQuery::any_of).
+    pub any_of: Option<&'a TagsOrHosts>,
+}
 
 /// A recorded WebSocket exchange ([`Traffic::websocket_page`]).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -162,6 +178,23 @@ impl Traffic {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<WsRow>, Option<String>)> {
+        let q = WsPageQuery {
+            kind,
+            url,
+            ..WsPageQuery::default()
+        };
+        self.websocket_page_of(&q, live_only_ids, cursor, limit)
+    }
+
+    /// [`Traffic::websocket_page`] of the exchanges `q` selects.
+    pub fn websocket_page_of(
+        &self,
+        q: &WsPageQuery<'_>,
+        live_only_ids: Option<&HashSet<String>>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<WsRow>, Option<String>)> {
+        let WsPageQuery { kind, url, .. } = *q;
         self.flush();
         let limit = limit.clamp(1, 500);
         const WS: &str = "(status = 101 AND content_type = 'websocket')";
@@ -178,6 +211,12 @@ impl Traffic {
         if !url.is_empty() {
             sql.push_str(" AND url LIKE ? ESCAPE '\\'");
             args.push(Box::new(format!("%{}%", escape_like(url))));
+        }
+        let (senders, sent) = self.senders_where(q.tag_prefix, q.untagged, q.any_of)?;
+        if !senders.is_empty() {
+            sql.push_str(" AND ");
+            sql.push_str(&senders);
+            args.extend(sent);
         }
         if let Some(ids) = live_only_ids {
             if ids.is_empty() {

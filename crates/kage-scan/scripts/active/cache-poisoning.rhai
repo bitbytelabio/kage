@@ -11,7 +11,7 @@ fn check(ex) {
         return found;
     }
     let t = kg_token();
-    let host = t + ".example";
+    let host = t + "." + kg_token() + ".com";
     let probes = [
         ["X-Forwarded-Host", host],
         ["X-Host", host],
@@ -25,7 +25,8 @@ fn check(ex) {
         let name = h[0];
         let value = h[1];
         let host_header = value.contains(host);
-        let buster = "kgcb=" + kg_token();
+        let bname = kg_token();
+        let buster = bname + "=" + kg_token();
         let path = kg_add_query(kg_target(ex), buster);
         let r1 = scan.probe(ex.id, "", "", #{path: path, set_header: [name + ": " + value]});
         let effect = if host_header {

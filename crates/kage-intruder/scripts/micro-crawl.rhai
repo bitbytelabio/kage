@@ -4,6 +4,7 @@ fn queue_requests(target, wordlists) {
     engine.set_state("seen", #{});
     engine.set_state("count", 0);
     engine.set_state("canary", randstr());
+    engine.set_state("pname", atk_word(5));
     let template = crawl_template(target.req);
     queue_path(engine, template, "/");
     for word in wordlists.crawl_seeds {
@@ -27,7 +28,7 @@ fn queue_path(engine, template, path) {
     engine.set_state("seen", seen);
     engine.set_state("count", count + 1);
     let sep = if path.contains("?") { "&" } else { "?" };
-    engine.queue(template, path + sep + "z=" + engine.state("canary"), #{ label: dedup });
+    engine.queue(template, path + sep + engine.state("pname") + "=" + engine.state("canary"), #{ label: dedup });
 }
 fn wants_links(head) {
     for line in head.split("\r\n") {

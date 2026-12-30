@@ -42,7 +42,7 @@ pub(crate) use versions::{Changes, OtherVersion};
 pub use versions::{EditedBy, Edits, Version};
 pub use views::{
     ExchangeEvent, ExchangeMeta, HostCount, PageQuery, ScopeFilter, SiteMap, SiteMapNode,
-    SiteMapQuery, clip_bytes, truncate_utf8,
+    SiteMapQuery, TagsOrHosts, clip_bytes, truncate_utf8,
 };
 pub(crate) use views::{
     RequestView, ResponseView, binary_tag, cut_to_length, opt_nonempty, valid_header_name,

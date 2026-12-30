@@ -69,9 +69,11 @@ pub mod examples;
 mod filter;
 mod handles;
 mod message;
+mod offline;
 mod program;
 pub mod protobuf;
 mod pubkey;
+pub mod recipes;
 mod rpc;
 mod stdlib;
 #[cfg(test)]

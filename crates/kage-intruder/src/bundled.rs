@@ -16,6 +16,37 @@ pub fn wordlist(name: &str) -> Option<&'static str> {
 /// `scripts/`, and each source starts with a `// <description>` line.
 pub const EXAMPLES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
 
+/// Up to `count` names closest to `wanted` by edit distance, ties by name.
+fn nearest_names(wanted: &str, names: &[&str], count: usize) -> Vec<String> {
+    let mut scored: Vec<(usize, &str)> = names
+        .iter()
+        .map(|&n| (edit_distance(wanted, n), n))
+        .collect();
+    scored.sort();
+    scored
+        .into_iter()
+        .take(count)
+        .map(|(_, n)| n.to_owned())
+        .collect()
+}
+
+/// Levenshtein distance between two names.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
 /// The source of the bundled example `name`.
 ///
 /// # Errors
@@ -28,7 +59,16 @@ pub fn example(name: &str) -> Result<&'static str, String> {
         .map(|&(_, source)| source)
         .ok_or_else(|| {
             let names: Vec<&str> = EXAMPLES.iter().map(|&(n, _)| n).collect();
-            format!("unknown example '{name}'; available: {}", names.join(", "))
+            let nearest = nearest_names(name, &names, 3);
+            if nearest.is_empty() {
+                format!("unknown example '{name}'; available: {}", names.join(", "))
+            } else {
+                format!(
+                    "unknown example '{name}'; nearest: {}; available: {}",
+                    nearest.join(", "),
+                    names.join(", ")
+                )
+            }
         })
 }
 
@@ -58,8 +98,9 @@ mod tests {
     fn unknown_example_lists_names() {
         let err = example("nope").unwrap_err();
         assert!(
-            err.starts_with("unknown example 'nope'; available: backslash-diff, "),
+            err.starts_with("unknown example 'nope'; nearest: "),
             "{err}"
         );
+        assert!(err.contains("available: auth-probe, "), "{err}");
     }
 }

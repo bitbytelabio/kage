@@ -23,12 +23,13 @@ use kage_proxy::{
     DEFAULT_MAX_REPLAY_BODY, DEFAULT_MAX_REPLAY_RESPONSE, DbError, DialError, DialFn,
     ExternalExchange, HarExportOptions, HarImportOptions, HookDef, InterceptConfig, InterceptEdit,
     InterceptError, InterceptItem, InterceptPhase, InvalidReplay, PaceGuard, Pacer, PageQuery,
-    REPLAY_NONCE_HEADER, RawExchange, RawTcpFilter, RawUdpFilter, ReplayError, ReplayHeader,
-    ReplayHttp, ReplayLimits, ReplayMode, ReplayRequest, SiteMapQuery, SnippetFormat, Socks5Config,
-    Socks5UdpError, SpecImportOptions, SqlitePool, TcpReverseConfig, Traffic, TrafficOptions,
-    TransparentTcpConfig, TransparentTcpError, Udp4ResolverFn, build_socks5_udp_packet,
-    compile_hooks, decode_body, dry_run_hook, index_body, is_self_redirect,
-    parse_original_dst_ipv4, parse_socks5_udp_header, validate_hook_def, validate_proxy_url,
+    REPLAY_NONCE_HEADER, RawExchange, RawTcpCapture, RawTcpFilter, RawUdpCapture, RawUdpFilter,
+    ReplayError, ReplayHeader, ReplayHttp, ReplayLimits, ReplayMode, ReplayRequest, SiteMapQuery,
+    SnippetFormat, Socks5Config, Socks5UdpError, SpecImportOptions, SqlitePool, TagsOrHosts,
+    TcpReverseConfig, Traffic, TrafficOptions, TransparentTcpConfig, TransparentTcpError,
+    Udp4ResolverFn, WsPageQuery, build_socks5_udp_packet, compile_hooks, decode_body, dry_run_hook,
+    index_body, is_self_redirect, parse_original_dst_ipv4, parse_socks5_udp_header,
+    validate_hook_def, validate_proxy_url,
 };
 use kage_rewrite::{
     ACTION_SET_HEADER, Action, Header as RwHeader, Input as RwInput, Matchers, Options,
@@ -717,6 +718,8 @@ fn tamper_hooks_fail_open_and_taint_masking() {
         source_sha256: String::new(),
         version: 1,
         note: String::new(),
+        tag_prefix: String::new(),
+        skip_tags: Vec::new(),
     };
     validate_hook_def(&good_def).expect("valid hook def");
 
@@ -739,6 +742,8 @@ fn tamper_hooks_fail_open_and_taint_masking() {
         source_sha256: String::new(),
         version: 1,
         note: String::new(),
+        tag_prefix: String::new(),
+        skip_tags: Vec::new(),
     };
 
     let (hs, load_errs) = compile_hooks(&[good_def.clone(), bad_def], b"trace-hmac-key");
@@ -1675,9 +1680,12 @@ async fn socks5_https_is_decrypted_and_recorded() {
         }
     });
     let mut s5 = TcpStream::connect(&s5_addr).await.expect("connect socks5");
-    s5.write_all(&[5, 1, 0]).await.expect("greet");
+    s5.write_all(&[5, 1, 2]).await.expect("greet");
     let mut g = [0u8; 2];
     s5.read_exact(&mut g).await.expect("greet resp");
+    s5.write_all(b"\x01\x04kage\x05t9-i2").await.expect("login");
+    s5.read_exact(&mut g).await.expect("login resp");
+    assert_eq!(g, [1, 0]);
     let mut connect = vec![5, 1, 0, 1, 127, 0, 0, 1];
     connect.extend_from_slice(&banner_addr.port().to_be_bytes());
     s5.write_all(&connect).await.expect("connect req");
@@ -1715,6 +1723,7 @@ async fn socks5_https_is_decrypted_and_recorded() {
         .expect("list raw tcp");
     assert_eq!(raw_total, 1, "only the server-first stream stays raw");
     assert_eq!(raw_rows[0].s2c_preview, b"220 ready\r\n");
+    assert_eq!(raw_rows[0].tag, "t9-i2", "the login names who sent it");
 
     // With MITM off the tunnel stays an opaque raw stream.
     let tmp_raw = TempDir::new("socks5-raw");
@@ -3998,6 +4007,224 @@ fn tag_prefix_selects_one_source() {
     tr.close().expect("close");
 }
 
+/// `any_of` and `untagged` select the same senders and hosts of exchanges, their map, streams and
+/// raw captures.
+#[test]
+fn senders_or_hosts_select_everything_recorded() {
+    let tmp = TempDir::new("tags-or-hosts");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let now = Some(std::time::SystemTime::now());
+    let mut sent = Vec::new();
+    for (host, tag) in [
+        ("Shared", "t1-i5"),
+        ("shared", "t2-i6"),
+        ("shared", "t12-i7"),
+        ("shared", ""),
+        ("other", "t1-i5"),
+        ("other", "t2-i6"),
+        ("other", ""),
+    ] {
+        let name = format!("{host} {tag}").to_lowercase();
+        let id = tr
+            .record_raw(RawExchange {
+                method: "GET".into(),
+                url: format!("https://{host}/events"),
+                status: 200,
+                tag: tag.into(),
+                response_headers: vec![("Content-Type".into(), "text/event-stream".into())],
+                response_body: b"data: hi\n\n".to_vec(),
+                ..RawExchange::default()
+            })
+            .expect("record");
+        let tcp = tr
+            .record_raw_tcp_stream(
+                RawTcpCapture {
+                    tag: tag.into(),
+                    host: host.into(),
+                    port: 25,
+                    started_at: now,
+                    ended_at: now,
+                    ..RawTcpCapture::default()
+                },
+                64,
+            )
+            .expect("record tcp");
+        let udp = tr
+            .record_raw_udp_datagram(
+                RawUdpCapture {
+                    tag: tag.into(),
+                    host: host.into(),
+                    direction: "c2s".into(),
+                    timestamp: now,
+                    ..RawUdpCapture::default()
+                },
+                64,
+            )
+            .expect("record udp");
+        sent.extend([(id, name.clone()), (tcp, name.clone()), (udp, name)]);
+    }
+    let names = |ids: Vec<String>| {
+        let mut out: Vec<&str> = ids
+            .iter()
+            .map(|id| {
+                let found = sent.iter().find(|(known, _)| known == id);
+                found.expect("a recorded id").1.as_str()
+            })
+            .collect();
+        out.sort_unstable();
+        out.join(", ")
+    };
+    let lists = |values: [&[&str]; 3]| {
+        let [tag_prefixes, hosts, not_tag_prefixes] =
+            values.map(|v| v.iter().map(|&s| s.to_owned()).collect());
+        Some(TagsOrHosts {
+            tag_prefixes,
+            hosts,
+            not_tag_prefixes,
+        })
+    };
+    let t1_t2: &[&str] = &["t1-", "t2-"];
+    for (any_of, untagged, tag_prefix, want) in [
+        // Its own requests anywhere, and those to its host but for another sender's.
+        (
+            lists([&["t1-"], &["SHARED"], &["t2-"]]),
+            false,
+            "",
+            "other t1-i5, shared , shared t1-i5, shared t12-i7",
+        ),
+        (
+            lists([t1_t2, &[], &[]]),
+            false,
+            "",
+            "other t1-i5, other t2-i6, shared t1-i5, shared t2-i6",
+        ),
+        (
+            lists([&[], &["shared"], t1_t2]),
+            false,
+            "",
+            "shared , shared t12-i7",
+        ),
+        (lists([&[], &["gone"], &[]]), false, "", ""),
+        (lists([&[], &[], &[]]), false, "", ""),
+        (lists([&["t1-"], &["shared"], &[]]), true, "", "shared "),
+        (
+            lists([&["t1-"], &["shared"], &[]]),
+            false,
+            "t2-",
+            "shared t2-i6",
+        ),
+        (None, true, "", "other , shared "),
+        (None, false, "t1-", "other t1-i5, shared t1-i5"),
+    ] {
+        let label = format!("{any_of:?} {untagged} {tag_prefix}");
+        let query = PageQuery {
+            tag_prefix: tag_prefix.into(),
+            untagged,
+            any_of: any_of.clone(),
+            ..PageQuery::default()
+        };
+        let (rows, total) = tr.page(&query, 0, 50).expect("page");
+        assert_eq!(total as usize, rows.len(), "{label}");
+        assert_eq!(
+            names(rows.into_iter().map(|m| m.id).collect()),
+            want,
+            "{label}"
+        );
+        let (rows, _) = tr.list_rows(&query, None, 50).expect("rows");
+        assert_eq!(
+            names(rows.into_iter().map(|m| m.id).collect()),
+            want,
+            "{label}"
+        );
+
+        let map = tr
+            .sitemap(&SiteMapQuery {
+                tag_prefix: tag_prefix.into(),
+                untagged,
+                any_of: any_of.clone(),
+                ..SiteMapQuery::default()
+            })
+            .expect("map");
+        let count: i64 = map
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "host")
+            .map(|n| n.count)
+            .sum();
+        assert_eq!(count, i64::from(total), "{label}");
+
+        let (rows, _) = tr
+            .websocket_page_of(
+                &WsPageQuery {
+                    kind: "sse",
+                    url: "",
+                    tag_prefix,
+                    untagged,
+                    any_of: any_of.as_ref(),
+                },
+                None,
+                None,
+                50,
+            )
+            .expect("streams");
+        assert_eq!(
+            names(rows.into_iter().map(|r| r.id).collect()),
+            want,
+            "{label}"
+        );
+
+        let (rows, n) = tr
+            .list_raw_tcp_streams(&RawTcpFilter {
+                tag_prefix: tag_prefix.into(),
+                untagged,
+                any_of: any_of.clone(),
+                ..RawTcpFilter::default()
+            })
+            .expect("tcp");
+        assert_eq!(n, total, "{label}");
+        assert_eq!(
+            names(rows.into_iter().map(|r| r.id).collect()),
+            want,
+            "{label}"
+        );
+
+        let (rows, n) = tr
+            .list_raw_udp_datagrams(&RawUdpFilter {
+                tag_prefix: tag_prefix.into(),
+                untagged,
+                any_of,
+                ..RawUdpFilter::default()
+            })
+            .expect("udp");
+        assert_eq!(n, total, "{label}");
+        assert_eq!(
+            names(rows.into_iter().map(|r| r.id).collect()),
+            want,
+            "{label}"
+        );
+    }
+    // An exact tag is not the start of a longer one.
+    let (rows, _) = tr
+        .list_raw_tcp_streams(&RawTcpFilter {
+            tag: "t1-i".into(),
+            ..RawTcpFilter::default()
+        })
+        .expect("tcp");
+    assert!(rows.is_empty(), "{rows:?}");
+    let (rows, _) = tr
+        .list_raw_udp_datagrams(&RawUdpFilter {
+            tag: "t1-i5".into(),
+            host: "other".into(),
+            ..RawUdpFilter::default()
+        })
+        .expect("udp");
+    assert_eq!(
+        names(rows.into_iter().map(|r| r.id).collect()),
+        "other t1-i5"
+    );
+    tr.close().expect("close");
+}
+
 #[test]
 fn page_filters_select_site_map_nodes() {
     let tmp = TempDir::new("sitemap-page");
@@ -5791,6 +6018,64 @@ async fn websocket_page_lists_recorded_sockets() {
         .expect("page");
     assert_eq!(second[0].id, a);
     assert!(last.is_none());
+    origin_task.abort();
+    tr.close().expect("close");
+}
+
+#[tokio::test]
+async fn a_blob_names_the_tags_that_store_it() {
+    let tmp = TempDir::new("blob-tags");
+    let tr = Traffic::open(tmp.path(), TrafficOptions::new("")).expect("open");
+    let (origin, origin_task) = ws_echo_origin().await;
+    // The message is longer than a row keeps; the socket's tag is `t1`.
+    let long = vec![b'x'; 300 * 1024];
+    let id = open_owned(&tr, format!("ws://{origin}/"), false).await;
+    tr.ws_send(&id, true, false, long.clone()).expect("send");
+    wait_messages(&tr, &id, |m| m.len() >= 2).await;
+    let (messages, _) = tr.stream_messages(&id, 0, 10).expect("messages");
+    let hash = messages
+        .into_iter()
+        .map(|m| m.blob)
+        .find(|hash| !hash.is_empty())
+        .expect("a message stored as a blob");
+    assert_eq!(tr.blob_tags(&hash).expect("tags"), ["t1"]);
+
+    // The same bytes, sent by others in other ways.
+    for tag in ["t2-i1", "t2-i1", ""] {
+        tr.record_raw(RawExchange {
+            method: "GET".into(),
+            url: "https://h/".into(),
+            tag: tag.into(),
+            response_body: long.clone(),
+            ..RawExchange::default()
+        })
+        .expect("record");
+    }
+    tr.record_raw_tcp_stream(
+        RawTcpCapture {
+            tag: "t3-i1".into(),
+            host: "h".into(),
+            c2s_data: long.clone(),
+            ..RawTcpCapture::default()
+        },
+        64,
+    )
+    .expect("record tcp");
+    tr.record_raw_udp_datagram(
+        RawUdpCapture {
+            tag: "t4-i1".into(),
+            host: "h".into(),
+            direction: "c2s".into(),
+            payload: long,
+            ..RawUdpCapture::default()
+        },
+        64,
+    )
+    .expect("record udp");
+    let mut tags = tr.blob_tags(&hash.to_uppercase()).expect("tags");
+    tags.sort_unstable();
+    assert_eq!(tags, ["", "t1", "t2-i1", "t3-i1", "t4-i1"]);
+    assert!(tr.blob_tags(&"0".repeat(64)).expect("tags").is_empty());
     origin_task.abort();
     tr.close().expect("close");
 }

@@ -1147,7 +1147,7 @@ async fn serve_entry_request(
                 .status(StatusCode::LOOP_DETECTED)
                 .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
                 .body(full_body(
-                    "kage: invisible request loops back to the proxy\n",
+                    "proxy: invisible request loops back to the proxy\n",
                 ))
                 // INFALLIBLE: static status and header.
                 .expect("loop 508 response");

@@ -12,7 +12,10 @@ use url::form_urlencoded;
 
 use super::Traffic;
 use super::agent::IN_SCOPE_SQL;
-use super::query::{HOST_IN_SQL, NOT_PROBE_SQL, TAG_PREFIX_SQL, escape_like, tag_prefix_args};
+use super::query::{
+    HOST_IN_SQL, NOT_PROBE_SQL, TAG_OR_HOST_SQL, TAG_PREFIX_SQL, UNTAGGED_SQL, escape_like,
+    tag_prefix_args,
+};
 use super::sqlite_pool::{DbError, row_string};
 use super::views::{ScopeFilter, SiteMap, SiteMapNode, SiteMapQuery};
 use crate::error::{Error, Result};
@@ -340,6 +343,16 @@ impl Traffic {
             base.push_str(" AND ");
             base.push_str(TAG_PREFIX_SQL);
             args.extend(tag_prefix_args(&q.tag_prefix));
+        }
+        if q.untagged {
+            base.push_str(" AND ");
+            base.push_str(UNTAGGED_SQL);
+        }
+        if let Some(any) = &q.any_of {
+            // Row by row: the map reads one host at a time, or all of it from the index.
+            base.push_str(" AND ");
+            base.push_str(TAG_OR_HOST_SQL);
+            args.extend(self.tag_or_host_args(any)?);
         }
         let scope = match q.scope {
             ScopeFilter::In if self.scope_active() => Some(IN_SCOPE_SQL.to_owned()),
@@ -839,6 +852,14 @@ mod tests {
             },
             SiteMapQuery {
                 host: "b.te".into(),
+                ..SiteMapQuery::default()
+            },
+            SiteMapQuery {
+                any_of: Some(crate::TagsOrHosts {
+                    tag_prefixes: vec!["t2-".into()],
+                    hosts: vec!["A.test".into(), "gone.test".into()],
+                    not_tag_prefixes: vec!["t1-".into()],
+                }),
                 ..SiteMapQuery::default()
             },
         ] {

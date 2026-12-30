@@ -14,7 +14,7 @@ use super::agent::{BodySide, IN_SCOPE_SQL};
 use super::schema::{MAX_INDEX_BODY, MIN_TRIGRAM};
 use super::versions::{EDITED_SQL, META_COLS, Version};
 use super::views::{
-    ExchangeMeta, HostCount, PageQuery, ScopeFilter, assemble_raw, scan_exchange_meta,
+    ExchangeMeta, HostCount, PageQuery, ScopeFilter, TagsOrHosts, assemble_raw, scan_exchange_meta,
 };
 use super::{Traffic, normalize_search_host};
 use crate::encoding::decode_body;
@@ -83,6 +83,21 @@ impl Traffic {
         let mut buf = Vec::with_capacity(n as usize);
         r.take(n as u64).read_to_end(&mut buf)?;
         Ok((buf, size))
+    }
+
+    /// The source tags, each once, of the exchanges (their bodies and stream messages) and raw
+    /// captures that store blob `hash`; empty for one without a tag.
+    pub fn blob_tags(&self, hash: &str) -> Result<Vec<String>> {
+        self.flush();
+        let hash = hash.trim().to_ascii_lowercase();
+        Ok(self.db.with_conn(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT x.tag FROM blob_refs b JOIN exchanges x ON x.id=b.exchange_id WHERE b.hash=?1 UNION SELECT x.tag FROM blob_refs b JOIN raw_tcp_streams x ON x.id=b.exchange_id WHERE b.hash=?1 UNION SELECT x.tag FROM blob_refs b JOIN raw_udp_datagrams x ON x.id=b.exchange_id WHERE b.hash=?1",
+            )?;
+            stmt.query_map([hash.as_str()], |r| row_string(r, 0))?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(DbError::from)
+        })?)
     }
 
     /// Returns paged exchange metadata (never bodies).
@@ -247,6 +262,29 @@ impl Traffic {
     }
 
     pub(crate) fn page_where(&self, f: &PageQuery) -> Result<(String, Vec<Box<dyn ToSql>>)> {
+        let few: bool = match &f.any_of {
+            Some(any) if !f.match_none => {
+                let picked = self.pick(any)?;
+                self.db.query_row(
+                    &format!(
+                        "SELECT COUNT(*)<{SORTED_ROWS} FROM ({} LIMIT {SORTED_ROWS})",
+                        tag_or_host_rows("exchanges", "rowid")
+                    ),
+                    refs(&picked.by_index()).as_slice(),
+                    |r| r.get(0),
+                )?
+            }
+            _ => true,
+        };
+        self.page_where_read(f, if few { Lookup::Index } else { Lookup::Newest })
+    }
+
+    /// [`Self::page_where`] with the way [`PageQuery::any_of`] is read.
+    fn page_where_read(
+        &self,
+        f: &PageQuery,
+        lookup: Lookup,
+    ) -> Result<(String, Vec<Box<dyn ToSql>>)> {
         let mut where_clause = String::new();
         let mut args: Vec<Box<dyn ToSql>> = Vec::new();
         let mut add = |cond: &str, vs: Vec<Box<dyn ToSql>>| {
@@ -325,6 +363,21 @@ impl Traffic {
         if !f.tag_prefix.is_empty() {
             add(TAG_PREFIX_SQL, tag_prefix_args(&f.tag_prefix));
         }
+        if f.untagged {
+            add(UNTAGGED_SQL, Vec::new());
+        }
+        if let Some(any) = &f.any_of
+            && !f.match_none
+        {
+            let picked = self.pick(any)?;
+            match lookup {
+                Lookup::Index => add(
+                    &format!("rowid IN ({})", tag_or_host_rows("exchanges", "rowid")),
+                    picked.by_index(),
+                ),
+                Lookup::Newest => add(TAG_OR_HOST_SQL, self.by_row(any, picked)?),
+            }
+        }
         if f.since > 0 {
             add("ts>=?", vec![Box::new(f.since)]);
         }
@@ -392,6 +445,105 @@ impl Traffic {
         Ok((where_clause, args))
     }
 
+    /// The condition of `tag_prefix`, `untagged` and `any_of`, each as [`PageQuery`] has it, on the
+    /// exchanges; it uses the indexes. Empty without any.
+    pub(crate) fn senders_where(
+        &self,
+        tag_prefix: &str,
+        untagged: bool,
+        any_of: Option<&TagsOrHosts>,
+    ) -> Result<(String, Vec<Box<dyn ToSql>>), DbError> {
+        let mut conds = Vec::new();
+        let mut args = Vec::new();
+        if !tag_prefix.is_empty() {
+            conds.push(TAG_PREFIX_SQL.to_owned());
+            args.extend(tag_prefix_args(tag_prefix));
+        }
+        if untagged {
+            conds.push(UNTAGGED_SQL.to_owned());
+        }
+        if let Some(any) = any_of {
+            conds.push(format!(
+                "rowid IN ({})",
+                tag_or_host_rows("exchanges", "rowid")
+            ));
+            args.extend(self.pick(any)?.by_index());
+        }
+        Ok((conds.join(" AND "), args))
+    }
+
+    /// What `any` selects by, of what is recorded.
+    fn pick(&self, any: &TagsOrHosts) -> Result<Picked, DbError> {
+        let named: HashSet<String> = any
+            .hosts
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect();
+        let hosts = if named.is_empty() {
+            Vec::new()
+        } else {
+            self.stored_hosts(|h| named.contains(&h.to_ascii_lowercase()))?
+        };
+        let hosts = serde_json::Value::from(hosts).to_string();
+        Ok(Picked {
+            not_tags: self.tags_at("exchanges", &hosts, &any.not_tag_prefixes)?,
+            tag_prefixes: serde_json::Value::from(any.tag_prefixes.clone()).to_string(),
+            hosts,
+        })
+    }
+
+    /// The arguments of [`TAG_OR_HOST_SQL`] for `any`.
+    pub(super) fn tag_or_host_args(
+        &self,
+        any: &TagsOrHosts,
+    ) -> Result<Vec<Box<dyn ToSql>>, DbError> {
+        let picked = self.pick(any)?;
+        self.by_row(any, picked)
+    }
+
+    fn by_row(&self, any: &TagsOrHosts, picked: Picked) -> Result<Vec<Box<dyn ToSql>>, DbError> {
+        let tags = self.stored_tags(&any.tag_prefixes)?;
+        Ok(vec![
+            Box::new(serde_json::Value::from(tags).to_string()),
+            Box::new(picked.hosts),
+            Box::new(picked.not_tags),
+        ])
+    }
+
+    /// The recorded source tags that start with one of `prefixes`. One index seek per tag, however
+    /// many exchanges each has.
+    fn stored_tags(&self, prefixes: &[String]) -> Result<Vec<String>, DbError> {
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.db.with_conn(|c| {
+            let mut stmt = c.prepare_cached(
+                "WITH RECURSIVE t(tag) AS (SELECT MIN(tag) FROM exchanges UNION ALL SELECT (SELECT MIN(e.tag) FROM exchanges e WHERE e.tag>t.tag) FROM t WHERE t.tag IS NOT NULL) SELECT tag FROM t WHERE tag IS NOT NULL",
+            )?;
+            tags_with(stmt.query([])?, prefixes)
+        })
+    }
+
+    /// The source tags of the rows of `table` to `hosts` (a JSON list) that start with one of
+    /// `prefixes`, as a JSON list.
+    pub(crate) fn tags_at(
+        &self,
+        table: &str,
+        hosts: &str,
+        prefixes: &[String],
+    ) -> Result<String, DbError> {
+        if prefixes.is_empty() {
+            return Ok("[]".to_owned());
+        }
+        let tags = self.db.with_conn(|c| {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT DISTINCT tag FROM {table} WHERE {HOST_IN_SQL}"
+            ))?;
+            tags_with(stmt.query([hosts])?, prefixes)
+        })?;
+        Ok(serde_json::Value::from(tags).to_string())
+    }
+
     /// The condition of the host filters of `f`, by the names of the recorded hosts that pass
     /// all of them; `None` without any.
     fn host_filter(&self, f: &PageQuery) -> Result<Option<HostFilter>> {
@@ -444,12 +596,14 @@ impl Traffic {
         }
         let size = if size <= 0 || size > 500 { 100 } else { size };
         let page = page.max(0);
-        let (where_clause, args) = self.page_where(f)?;
+        let (mut where_clause, mut args) = self.page_where_read(f, Lookup::Index)?;
         let count_sql = format!("SELECT COUNT(*) FROM exchanges{where_clause}");
-        let arg_refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
         let total: i32 = self
             .db
-            .query_row(&count_sql, arg_refs.as_slice(), |r| r.get(0))?;
+            .query_row(&count_sql, refs(&args).as_slice(), |r| r.get(0))?;
+        if f.any_of.is_some() && usize::try_from(total).is_ok_and(|n| n >= SORTED_ROWS) {
+            (where_clause, args) = self.page_where_read(f, Lookup::Newest)?;
+        }
 
         let col = match f.sort.trim().to_lowercase().as_str() {
             "status" => "status",
@@ -789,11 +943,72 @@ pub(super) fn clamp_blob_range(offset: i64, length: i64, size: i64) -> (i64, i64
 /// Leaves out the probes the site map does not show.
 pub(super) const NOT_PROBE_SQL: &str = "origin NOT IN ('intruder','authz','sequencer','scanner')";
 
+/// The `key` of the rows of `table` a [`TagsOrHosts`] selects: those of the tags from the tag index
+/// and those of the hosts from the host index, each for itself. One condition over both would read
+/// every row.
+pub(crate) fn tag_or_host_rows(table: &str, key: &str) -> String {
+    format!(
+        "SELECT e.{key} FROM json_each(?) p CROSS JOIN {table} e ON e.tag>=p.value AND e.tag<p.value||char(1114111) UNION ALL SELECT {key} FROM {table} WHERE {HOST_IN_SQL} AND tag NOT IN (SELECT value FROM json_each(?))"
+    )
+}
+
+/// The same as a test of one row (`+` keeps SQLite from an index), for a query that reads the
+/// history newest first or one host of it.
+pub(super) const TAG_OR_HOST_SQL: &str = "(+tag IN (SELECT value FROM json_each(?)) OR (+host IN (SELECT value FROM json_each(?)) AND +tag NOT IN (SELECT value FROM json_each(?))))";
+
+/// How the rows of a [`TagsOrHosts`] are found.
+#[derive(Clone, Copy)]
+enum Lookup {
+    /// By the indexes; a page then sorts them.
+    Index,
+    /// Newest first until the page is full, for more rows than are worth sorting.
+    Newest,
+}
+
+/// A [`TagsOrHosts`] as the JSON lists the conditions take.
+struct Picked {
+    tag_prefixes: String,
+    /// The recorded ones, as recorded.
+    hosts: String,
+    /// The tags of `hosts` that are left out.
+    not_tags: String,
+}
+
+impl Picked {
+    /// The arguments of [`tag_or_host_rows`].
+    fn by_index(self) -> Vec<Box<dyn ToSql>> {
+        vec![
+            Box::new(self.tag_prefixes),
+            Box::new(self.hosts),
+            Box::new(self.not_tags),
+        ]
+    }
+}
+
+fn refs(args: &[Box<dyn ToSql>]) -> Vec<&dyn ToSql> {
+    args.iter().map(Box::as_ref).collect()
+}
+
+/// Those of the tags `rows` gives that start with one of `prefixes`.
+fn tags_with(mut rows: rusqlite::Rows<'_>, prefixes: &[String]) -> Result<Vec<String>, DbError> {
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let tag = row_string(r, 0)?;
+        if prefixes.iter().any(|p| tag.starts_with(p.as_str())) {
+            out.push(tag);
+        }
+    }
+    Ok(out)
+}
+
+/// Exchanges without a source tag; `idx_ex_tag_ts` serves it.
+pub(crate) const UNTAGGED_SQL: &str = "tag=''";
+
 /// Tags starting with a prefix, as a range so that `idx_ex_tag_ts` serves it.
-pub(super) const TAG_PREFIX_SQL: &str = "(tag>=? AND tag<?)";
+pub(crate) const TAG_PREFIX_SQL: &str = "(tag>=? AND tag<?)";
 
 /// The arguments of [`TAG_PREFIX_SQL`].
-pub(super) fn tag_prefix_args(prefix: &str) -> Vec<Box<dyn ToSql>> {
+pub(crate) fn tag_prefix_args(prefix: &str) -> Vec<Box<dyn ToSql>> {
     vec![
         Box::new(prefix.to_owned()),
         Box::new(format!("{prefix}{}", char::MAX)),
@@ -874,6 +1089,65 @@ fn zstd_content_size(f: &mut File) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page of senders or hosts is read by the indexes until it holds more rows than are worth
+    /// sorting; then newest first. Neither sorts the whole history nor reads the table for it.
+    #[test]
+    fn senders_or_hosts_are_read_by_an_index() {
+        let dir = std::env::temp_dir().join(format!("kage-any-of-{}", uuid::Uuid::new_v4()));
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        for tag in ["t1-i1", "t2-i1", ""] {
+            tr.record_raw(crate::RawExchange {
+                method: "GET".into(),
+                url: "https://a.test/".into(),
+                tag: tag.into(),
+                ..crate::RawExchange::default()
+            })
+            .expect("record");
+        }
+        let q = PageQuery {
+            any_of: Some(TagsOrHosts {
+                tag_prefixes: vec!["t1-".into()],
+                hosts: vec!["a.test".into()],
+                not_tag_prefixes: vec!["t2-".into()],
+            }),
+            ..PageQuery::default()
+        };
+        for (lookup, order, wanted, unwanted) in [
+            (Lookup::Index, "", "idx_ex_tag_ts", "SCAN exchanges"),
+            (
+                Lookup::Index,
+                " ORDER BY ts DESC, id DESC LIMIT 50",
+                "SEARCH exchanges USING COVERING INDEX idx_ex_map (host=?)",
+                "SCAN exchanges",
+            ),
+            (
+                Lookup::Newest,
+                " ORDER BY ts DESC LIMIT 50",
+                "SCAN exchanges USING INDEX idx_ex_ts",
+                "TEMP B-TREE",
+            ),
+        ] {
+            let (cond, args) = tr.page_where_read(&q, lookup).expect("condition");
+            let plan: Vec<String> = tr
+                .db
+                .with_conn(|c| {
+                    let sql = format!(
+                        "EXPLAIN QUERY PLAN SELECT {META_COLS} FROM exchanges{cond}{order}"
+                    );
+                    let mut stmt = c.prepare(&sql)?;
+                    stmt.query_map(refs(&args).as_slice(), |r| r.get(3))?
+                        .collect::<rusqlite::Result<_>>()
+                        .map_err(DbError::from)
+                })
+                .expect("plan");
+            let plan = plan.join("\n");
+            assert!(plan.contains(wanted), "{order}: {plan}");
+            assert!(!plan.contains(unwanted), "{order}: {plan}");
+        }
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn response_containing_matches_past_8k_in_uncompressed_spilled_blob() {

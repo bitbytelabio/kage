@@ -83,7 +83,7 @@ fn check(ex) {
             }
         }
         // A control token is only accepted if this location does not check the token at all.
-        if accepted(base, send_tok(ex, loc, "kg" + t)) {
+        if accepted(base, send_tok(ex, loc, t)) {
             continue;
         }
         let parts = loc.tok.split(".");

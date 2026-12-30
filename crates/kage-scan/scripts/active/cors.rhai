@@ -61,7 +61,7 @@ fn check(ex) {
             bypassed = true;
             found.push(kg_req_issue("cors-origin-bypass", "CORS: origin matched by prefix", sev_of(rp), "firm", rp,
                 "Origin: " + prefix + " → Access-Control-Allow-Origin: " + prefix + (if cred_of(rp) { " (credentials)" } else { "" }),
-                "The server accepts origins that start with its own host name, so an attacker only needs a domain like " + host + "." + t + ".example.",
+                "The server accepts origins that start with its own host name, so an attacker only needs a domain like " + host + "." + t + ".com.",
                 "942", remediation));
             if cred_of(rp) {
                 return found;

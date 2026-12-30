@@ -7,6 +7,10 @@ fn queue_requests(target, wordlists) {
     let value = ();
     for p in http_insertion_points(target.req) { if p.id == point { value = p.value; } }
     if value == () { throw "verify-sqli: unknown insertion point " + point; }
+    if atk_whole_doc(value) {
+        print(`{"verdict":"inconclusive","outcome":"open","reason":"point is the whole GraphQL document; use an argument point from fuzz-params list","sent":0,"unsent":[],"next":${json_encode(atk_next("fuzz-params", "list"))}}`);
+        return;
+    }
 
     let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 1, max_retries_per_request: 0, timeout: 40 });
     engine.set_state("sent", 0);
@@ -60,7 +64,8 @@ fn pairs(value) {
 
 fn finish(engine, verdict, pair) {
     let shown = if pair == () { "null" } else { json_encode([pair.broken, pair.mended]) };
-    print(`{"verdict":"${verdict}","payloads":${shown},"db_error":${json_encode(engine.state("db_error"))},"sent":${engine.state("sent")}}`);
+    let outcome = if verdict == "confirmed" || verdict == "likely" { "confirmed" } else if verdict == "not_detected" { "not_shown" } else { "open" };
+    print(`{"verdict":"${verdict}","outcome":"${outcome}","payloads":${shown},"db_error":${json_encode(engine.state("db_error"))},"sent":${engine.state("sent")},"unsent":["time-based SLEEP pair","OAST callback pair"],"next":${json_encode(atk_next("oracle", "point=" + engine.state("point") + "\ntrue=' AND ({expr})\nfalse=' AND NOT ({expr})\nmode=exists\nexpr=1=1"))}}`);
 }
 
 fn probe(engine, payload, label) {
@@ -104,7 +109,7 @@ fn read(engine, base, kind, payload, r) {
 // Whether the application itself refuses with the page `r`, the answer to `payload`: a wrong but harmless value gets it too. Sends that value once.
 fn refuses(engine, r, payload) {
     let value = engine.state("value");
-    let wrong = if regex_is_match("^-?[0-9]+$", value) { "73519" } else { "kgwrong" };
+    let wrong = if regex_is_match("^-?[0-9]+$", value) { "" + atk_num(10000, 99999) } else { atk_word(10) };
     if engine.state("wrong") == () { engine.set_state("wrong", probe(engine, wrong, "wrong value")); }
     let control = engine.state("wrong");
     control.status == r.status

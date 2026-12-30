@@ -4,11 +4,12 @@
 fn check(ex) {
     let found = [];
     let t = kg_token();
+    let hname = "X-" + kg_token();
     for m in ["TRACE", "TRACK"] {
-        let r = scan.probe(ex.id, "", "", #{method: m, path: "/", body: "", del_header: ["Content-Type"], set_header: ["X-Kage-Trace: " + t]});
+        let r = scan.probe(ex.id, "", "", #{method: m, path: "/", body: "", del_header: ["Content-Type"], set_header: [hname + ": " + t]});
         if r.status == 200 && r.body.contains(t) {
             found.push(kg_req_issue("trace-enabled", "TRACE method enabled", "low", "certain", r,
-                r.status + " and the X-Kage-Trace header echoed in the body",
+                r.status + " and the " + hname + " header echoed in the body",
                 "The server answers TRACE by echoing the request, which older browsers let script read through XST.",
                 "693", "Disable TRACE and TRACK (TraceEnable off in Apache, allowMethods without TRACE)."));
             break;

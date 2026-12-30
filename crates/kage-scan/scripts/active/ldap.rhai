@@ -52,7 +52,8 @@ fn check(ex) {
         let t = kg_token();
         let rnd = scan.probe(ex.id, p.id, t + t);
         let t1 = scan.probe(ex.id, p.id, p.value + ")(objectClass=*");
-        let t2 = scan.probe(ex.id, p.id, p.value + ")(kgx" + t + "=1");
+        let attr = "a" + t;
+        let t2 = scan.probe(ex.id, p.id, p.value + ")(" + attr + "=1");
         if kg_similar(base, rnd) < 0.8 && kg_similar(base, t1) >= 0.95 && kg_similar(base, t2) < 0.8 {
             found.push(kg_issue("ldap-injection", "LDAP injection (boolean-based)", "high", "tentative", p, t1,
                 "a random value changed the response, closing the filter and adding objectClass=* did not",

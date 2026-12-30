@@ -120,6 +120,19 @@ pub struct HostCount {
     pub count: i32,
 }
 
+/// Exchanges by who sent them or where they went: those whose source tag starts with one of
+/// `tag_prefixes`, and those to one of `hosts` but for the ones whose tag starts with one of
+/// `not_tag_prefixes`. With all lists empty it selects nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagsOrHosts {
+    /// Literal prefixes, no wildcards.
+    pub tag_prefixes: Vec<String>,
+    /// Exact names, ignoring ASCII case.
+    pub hosts: Vec<String>,
+    /// Literal prefixes, no wildcards.
+    pub not_tag_prefixes: Vec<String>,
+}
+
 /// Host filter of [`Traffic::sitemap`](crate::Traffic::sitemap), as in `page`: `host` is a
 /// substring, `hosts` an exact list, and `match_none` matches nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -132,6 +145,10 @@ pub struct SiteMapQuery {
     pub scope: ScopeFilter,
     /// Literal source tag prefix (as [`PageQuery::tag_prefix`]); empty matches every tag.
     pub tag_prefix: String,
+    /// Only exchanges without a source tag.
+    pub untagged: bool,
+    /// As [`PageQuery::any_of`].
+    pub any_of: Option<TagsOrHosts>,
 }
 
 /// One node of the site map tree: a host, a directory (path prefix) or an endpoint
@@ -210,6 +227,10 @@ pub struct PageQuery {
     pub tag: String,
     /// Literal source tag prefix (no wildcards); empty matches every tag.
     pub tag_prefix: String,
+    /// Only exchanges without a source tag.
+    pub untagged: bool,
+    /// Only exchanges of these senders or to these hosts; `None` matches all.
+    pub any_of: Option<TagsOrHosts>,
     /// Only exchanges recorded at or after this unix second; `0` matches all.
     pub since: i64,
     /// Only exchanges recorded at or before this unix second; `0` = no bound.
@@ -277,6 +298,8 @@ impl Default for PageQuery {
             order: String::new(),
             tag: String::new(),
             tag_prefix: String::new(),
+            untagged: false,
+            any_of: None,
             since: 0,
             until: 0,
             scope: ScopeFilter::All,
