@@ -1,7 +1,7 @@
 // Economical true/false oracle reader: both controls, modes exists, count and value, resumable.
 // base_input: point=<id>, mode=exists|count|value, expr=<SQL expression>, optional true=<payload
-// with {expr}>, false=<payload with {expr}>, charset=<string>, max=10000, min=0, max-length=64,
-// state=<base64 checkpoint>, max-requests=24. Never sends OR-widening forms; refsuse writes.
+// with {expr}>, false=<payload with {expr}>, max=10000, min=0, max-length=64,
+// state=<base64 checkpoint>, max-requests=80. Never sends OR-widening forms; refuses writes.
 fn queue_requests(target, wordlists) {
     let lines = atk_lines(target.base_input);
     let req0 = atk_apply_hdrs(target.req, lines);
@@ -46,8 +46,7 @@ fn queue_requests(target, wordlists) {
 
     let st = atk_state(lines);
     let state = if st == () {
-        let charset = atk_opt(lines, "charset", "");
-        #{ mode: mode, expr: expr, charset: charset, max: parse_int(atk_opt(lines, "max", "10000")), min: parse_int(atk_opt(lines, "min", "0")), max_len: parse_int(atk_opt(lines, "max-length", "64")), lo: 0, hi: 0, pos: 0, value: "", total: 0, phase: "", done: false }
+        #{ mode: mode, expr: expr, max: parse_int(atk_opt(lines, "max", "10000")), min: parse_int(atk_opt(lines, "min", "0")), max_len: parse_int(atk_opt(lines, "max-length", "64")), lo: 0, hi: 0, pos: 0, value: "", total: 0, phase: "", done: false }
     } else { st };
     state.mode = mode;
     state.expr = expr;

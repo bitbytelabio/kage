@@ -1,5 +1,5 @@
 // Two readers of one path, host or header measured apart, and the form on which they differ.
-// base_input: point=<id>, kind=layer|path|host|header, a=<first reader value>, b=<second value>;
+// base_input: point=<id>, kind=layer|path|host|header (host: a header point, as header:X-Forwarded-Host), a=<first reader value>, b=<second value>;
 // optional depth=8, allow-write=1, hdr=Name: value. Verdict: confirmed, not_shown or open.
 fn queue_requests(target, wordlists) {
     let lines = atk_lines(target.base_input);

@@ -682,7 +682,13 @@ struct GqlParser<'a> {
     pos: usize,
     out: Vec<GqlLeaf>,
     counts: Vec<(String, usize)>,
+    /// How many selections, lists and objects are open.
+    depth: usize,
 }
+
+/// Deeper documents are not read: each level takes a part of the stack. The introspection query has
+/// about 15.
+const MAX_GQL_DEPTH: usize = 64;
 
 fn graphql_leaves(text: &str) -> Option<Vec<GqlLeaf>> {
     let mut p = GqlParser {
@@ -691,6 +697,7 @@ fn graphql_leaves(text: &str) -> Option<Vec<GqlLeaf>> {
         pos: 0,
         out: Vec::new(),
         counts: Vec::new(),
+        depth: 0,
     };
     p.document()?;
     if p.out.is_empty() && !text.contains('{') {
@@ -845,6 +852,17 @@ impl GqlParser<'_> {
         }
     }
 
+    /// Reads what `inner` does one level deeper; `None` when that is too deep.
+    fn nested(&mut self, inner: impl FnOnce(&mut Self) -> Option<()>) -> Option<()> {
+        if self.depth == MAX_GQL_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let read = inner(self);
+        self.depth -= 1;
+        read
+    }
+
     fn selection_set(&mut self, path: &str) -> Option<()> {
         if !self.eat(b'{') {
             return None;
@@ -868,7 +886,7 @@ impl GqlParser<'_> {
                     if self.skip_word("on") {
                         let _ = self.name();
                         self.skip_directives()?;
-                        self.selection_set(path)?;
+                        self.nested(|p| p.selection_set(path))?;
                     } else {
                         let _ = self.name();
                         self.skip_directives()?;
@@ -892,7 +910,7 @@ impl GqlParser<'_> {
                     self.skip_directives()?;
                     self.ws();
                     if self.peek() == Some(b'{') {
-                        self.selection_set(&field_path)?;
+                        self.nested(|p| p.selection_set(&field_path))?;
                     }
                 }
             }
@@ -945,7 +963,7 @@ impl GqlParser<'_> {
                     if self.eat(b',') {
                         continue;
                     }
-                    self.value(&format!("{path}/{i}"))?;
+                    self.nested(|p| p.value(&format!("{path}/{i}")))?;
                     i += 1;
                 }
             }
@@ -963,7 +981,7 @@ impl GqlParser<'_> {
                     if !self.eat(b':') {
                         return None;
                     }
-                    self.value(&join_path(path, &name))?;
+                    self.nested(|p| p.value(&join_path(path, &name)))?;
                 }
             }
             _ => {
@@ -1855,6 +1873,18 @@ mod tests {
 
     fn ids(msg: &str) -> Vec<String> {
         points(msg).into_iter().map(|p| p.id).collect()
+    }
+
+    /// Without a limit the parser ran out of stack, which ends the process.
+    #[test]
+    fn a_graphql_document_is_read_up_to_a_depth() {
+        let lists = |n: usize| format!("query {{ a(x: {}1{}) }}", "[".repeat(n), "]".repeat(n));
+        let fields = |n: usize| format!("query {}b(x: 1){}", "{ a ".repeat(n), "}".repeat(n));
+        for document in [lists, fields] as [fn(usize) -> String; 2] {
+            let leaves = graphql_leaves(&document(20)).expect("read");
+            assert_eq!(leaves.len(), 1);
+            assert!(graphql_leaves(&document(100_000)).is_none());
+        }
     }
 
     #[test]

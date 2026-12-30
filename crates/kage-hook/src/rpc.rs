@@ -119,7 +119,9 @@ fn call(method: &str, params: Option<&Dynamic>) -> Fallible<Dynamic> {
         );
     }
     let Some(cfg) = CONFIG.get() else {
-        return Err("local_rpc: disabled; it needs the daemon flag --hook-rpc unix:///path/to.sock".into());
+        return Err(
+            "local_rpc: disabled; it needs the daemon flag --hook-rpc unix:///path/to.sock".into(),
+        );
     };
     if method.is_empty() {
         return Err("local_rpc: method must not be empty".into());

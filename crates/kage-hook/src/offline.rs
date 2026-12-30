@@ -2,11 +2,11 @@
 //! rebinding hostnames, check/interpreter split forms, serialization fingerprints, SAML
 //! encoding/decoding and JWT forging. They send nothing and need no target.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 
 use base64::Engine as _;
 use flate2::Compression;
-use flate2::read::{DeflateDecoder, ZlibDecoder};
 use flate2::write::DeflateEncoder;
 use hmac::{Hmac, Mac};
 use regex::Regex;
@@ -632,19 +632,20 @@ type RegionSet = (
 );
 
 struct Region {
-    name: &'static str,
-    text: &'static str,
-    open: &'static str,
-    close: &'static str,
+    name: Cow<'static, str>,
+    text: Cow<'static, str>,
+    open: Cow<'static, str>,
+    close: Cow<'static, str>,
 }
 
 fn regions(lang: &str) -> Result<RegionSet, String> {
-    let r = |name, text, open, close| Region {
-        name,
-        text,
-        open,
-        close,
-    };
+    let r =
+        |name: &'static str, text: &'static str, open: &'static str, close: &'static str| Region {
+            name: name.into(),
+            text: text.into(),
+            open: open.into(),
+            close: close.into(),
+        };
     let out = match lang {
         "sql" => (
             vec![
@@ -913,6 +914,11 @@ fn word_forms(refused: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Most bytes of a text `border_forms` is given, and most regions beside those of the language:
+/// some forms change one letter each, and every region is put into every other one.
+const MAX_FORM_TEXT: usize = 1024;
+const MAX_REGIONS: usize = 32;
+
 fn border_forms(lang: &str, refused: &str, opts: &Map) -> Fallible<Dynamic> {
     let (mut rs, code_only, default_join, hosts) =
         regions(lang).map_err(Into::<Box<rhai::EvalAltResult>>::into)?;
@@ -922,6 +928,12 @@ fn border_forms(lang: &str, refused: &str, opts: &Map) -> Fallible<Dynamic> {
         .and_then(|v| v.clone().into_immutable_string().ok())
         .map(|s| s.to_string())
         .unwrap_or_else(|| default_join.to_owned());
+    if [refused, &inner, &join]
+        .iter()
+        .any(|text| text.len() > MAX_FORM_TEXT)
+    {
+        return Err(format!("border_forms: a text has more than {MAX_FORM_TEXT} bytes").into());
+    }
     if let Some(extra) = opts.get("region") {
         let specs: Vec<String> = match extra.clone().into_array() {
             Ok(a) => a
@@ -941,6 +953,12 @@ fn border_forms(lang: &str, refused: &str, opts: &Map) -> Fallible<Dynamic> {
                     .unwrap_or_default(),
             ],
         };
+        if specs.len() > MAX_REGIONS || specs.iter().any(|spec| spec.len() > MAX_FORM_TEXT) {
+            return Err(format!(
+                "border_forms: at most {MAX_REGIONS} regions of {MAX_FORM_TEXT} bytes each"
+            )
+            .into());
+        }
         for spec in specs {
             let spec = spec.replace("\\n", "\n");
             let Some((name, text)) = spec.split_once('=') else {
@@ -956,21 +974,17 @@ fn border_forms(lang: &str, refused: &str, opts: &Map) -> Fallible<Dynamic> {
                 .into());
             }
             let (open, close) = text.split_once('X').unwrap_or(("", ""));
-            let leaked_name: &'static str = Box::leak(name.to_owned().into_boxed_str());
-            let leaked_text: &'static str = Box::leak(text.to_owned().into_boxed_str());
-            let leaked_open: &'static str = Box::leak(open.to_owned().into_boxed_str());
-            let leaked_close: &'static str = Box::leak(close.to_owned().into_boxed_str());
             rs.push(Region {
-                name: leaked_name,
-                text: leaked_text,
-                open: leaked_open,
-                close: leaked_close,
+                name: name.to_owned().into(),
+                text: text.to_owned().into(),
+                open: open.to_owned().into(),
+                close: close.to_owned().into(),
             });
         }
     }
     let mut out: Vec<(String, String)> = Vec::new();
     for outer in &rs {
-        if code_only.contains(&outer.name) {
+        if code_only.contains(&&*outer.name) {
             continue;
         }
         for other in &rs {
@@ -979,17 +993,17 @@ fn border_forms(lang: &str, refused: &str, opts: &Map) -> Fallible<Dynamic> {
             }
             if outer.name != other.name
                 && !outer.close.is_empty()
-                && (other.open.contains(outer.close) || other.close.contains(outer.close))
+                && (other.open.contains(&*outer.close) || other.close.contains(&*outer.close))
             {
                 continue;
             }
-            let first = outer.text.replace('X', other.open);
-            let last = outer.text.replace('X', other.close);
+            let first = outer.text.replace('X', &other.open);
+            let last = outer.text.replace('X', &other.close);
             let family = format!("{}>{}", outer.name, other.name);
             if outer.name == other.name {
                 if other.open != other.close
                     && !outer.close.is_empty()
-                    && !other.open.contains(outer.close)
+                    && !other.open.contains(&*outer.close)
                 {
                     out.push((
                         format!("nested {}", outer.name),
@@ -1015,7 +1029,7 @@ fn border_forms(lang: &str, refused: &str, opts: &Map) -> Fallible<Dynamic> {
                 format!("{last}{join}{refused}{join}{first}"),
             ));
         }
-        if outer.close.chars().count() == 1 && "'\"`".contains(outer.close) {
+        if outer.close.chars().count() == 1 && "'\"`".contains(&*outer.close) {
             for escaped in [
                 "\\".to_owned(),
                 format!("\\{}", outer.close),
@@ -1056,7 +1070,7 @@ fn border_forms(lang: &str, refused: &str, opts: &Map) -> Fallible<Dynamic> {
                 if other.open.is_empty() {
                     continue;
                 }
-                for border in [other.open, other.close] {
+                for border in [&*other.open, &*other.close] {
                     if ["", "'", "\"", "\n"].contains(&border) {
                         continue;
                     }
@@ -1069,14 +1083,13 @@ fn border_forms(lang: &str, refused: &str, opts: &Map) -> Fallible<Dynamic> {
         }
     }
     out.extend(word_forms(refused));
-    let mut seen = vec![refused.to_owned()];
+    let mut seen = HashSet::from([refused.to_owned()]);
     let mut families: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut forms = Vec::new();
     for (family, form) in out {
-        if seen.contains(&form) {
+        if !seen.insert(form.clone()) {
             continue;
         }
-        seen.push(form.clone());
         let e = families.entry(family.clone()).or_insert((0, 0));
         e.0 += 1;
         e.1 += 1;
@@ -1302,17 +1315,14 @@ fn saml_to_xml(value: &str) -> Result<(Vec<u8>, &'static str), String> {
     {
         return Ok((raw, "post"));
     }
-    let mut dec = DeflateDecoder::new(&raw[..]);
-    let mut out = Vec::new();
-    if std::io::Read::read_to_end(&mut dec, &mut out).is_ok() {
-        return Ok((out, "redirect"));
-    }
-    let mut dec = ZlibDecoder::new(&raw[..]);
-    out.clear();
-    if std::io::Read::read_to_end(&mut dec, &mut out).is_ok() {
-        return Ok((out, "redirect"));
-    }
-    Err("saml_decode: decoded bytes are neither XML nor DEFLATE data".into())
+    crate::compress::deflate_decompress(&raw)
+        .or_else(|_| crate::compress::zlib_decompress(&raw))
+        .map(|xml| (xml, "redirect"))
+        .map_err(|e| {
+            format!(
+                "saml_decode: decoded bytes are neither XML nor DEFLATE data of a usable size: {e}"
+            )
+        })
 }
 
 fn saml_decode(value: &str) -> Fallible<Dynamic> {
@@ -1470,7 +1480,11 @@ fn jwt_forge(token: &str, mode: &str, opts: &Map) -> Fallible<Dynamic> {
             tokens.push(serde_json::json!({"label": "alg none + original signature", "token": format!("{}.{payload_seg}.{orig_sig}", enc(&h)?)}));
         }
         "strip" => {
-            tokens.push(serde_json::json!({"label": "empty signature", "token": format!("{}.{payload_seg}.", parts[0])}));
+            let header_seg = match opts.contains_key("header") {
+                true => enc(&header)?,
+                false => parts[0].to_owned(),
+            };
+            tokens.push(serde_json::json!({"label": "empty signature", "token": format!("{header_seg}.{payload_seg}.")}));
         }
         "hs" => {
             let alg = get_str(
@@ -1491,6 +1505,14 @@ fn jwt_forge(token: &str, mode: &str, opts: &Map) -> Fallible<Dynamic> {
                     None => return Err("jwt_forge: hs needs opts.key or opts.empty_key".into()),
                 }
             };
+            // The server verifies by what the header says; a patched one keeps what the caller wrote.
+            let is_patched = opts
+                .get("header")
+                .and_then(|v| v.read_lock::<Map>())
+                .is_some_and(|patch| patch.contains_key("alg"));
+            if !is_patched {
+                header.insert("alg".into(), alg.clone().into());
+            }
             let header_seg = enc(&header)?;
             let signing_input = format!("{header_seg}.{payload_seg}");
             let sig = match alg.to_ascii_uppercase().as_str() {
@@ -1569,6 +1591,61 @@ mod tests {
             text.contains("10.0.0.1") && text.contains("127.0.0.1"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn what_a_script_gives_has_a_limit() {
+        use std::io::Write as _;
+        let mut bomb = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        let chunk = vec![b'A'; 1 << 20];
+        for _ in 0..8 {
+            bomb.write_all(&chunk).expect("written");
+        }
+        let bomb = BASE64_STD_LENIENT.encode(bomb.finish().expect("bomb"));
+        assert!(saml_decode(&bomb).is_err(), "8 MiB");
+
+        assert!(border_forms("sql", &"a b ".repeat(256), &Map::new()).is_ok());
+        assert!(border_forms("sql", &"a b ".repeat(257), &Map::new()).is_err());
+        let regions = |n: usize| {
+            let specs: Vec<Dynamic> = (0..n).map(|i| format!("r{i}=<{i}X>").into()).collect();
+            Map::from_iter([("region".into(), Dynamic::from_array(specs))])
+        };
+        let forms = border_forms("none", "x", &regions(MAX_REGIONS)).expect("forms");
+        let forms: serde_json::Value = rhai::serde::from_dynamic(&forms).expect("JSON");
+        assert!(forms.to_string().contains("nested r31"), "{forms}");
+        assert!(border_forms("none", "x", &regions(MAX_REGIONS + 1)).is_err());
+    }
+
+    /// What the header says is what the token is signed or stripped with.
+    #[test]
+    fn a_forged_header_fits_the_signature() {
+        let part = |text: &str| BASE64_URL.encode(text);
+        let token = format!(
+            "{}.{}.sig",
+            part(r#"{"alg":"RS256","kid":"1"}"#),
+            part("{}")
+        );
+        let header = |mode: &str, opts: &[(&str, Dynamic)]| -> serde_json::Value {
+            let opts: Map = opts.iter().map(|(k, v)| ((*k).into(), v.clone())).collect();
+            let out = jwt_forge(&token, mode, &opts).expect("a token");
+            let out: serde_json::Value = rhai::serde::from_dynamic(&out).expect("JSON");
+            let first = out["token"].as_str().expect("token").split('.').next();
+            let json = BASE64_URL.decode(first.expect("header")).expect("base64");
+            serde_json::from_slice(&json).expect("JSON")
+        };
+        let key = || ("key", Dynamic::from("k"));
+        let patch = |alg: &str| {
+            let patch = Map::from_iter([("alg".into(), alg.into()), ("kid".into(), "2".into())]);
+            ("header", Dynamic::from_map(patch))
+        };
+        assert_eq!(
+            header("hs", &[key(), ("alg", "HS256".into())])["alg"],
+            "HS256"
+        );
+        let kept = header("hs", &[key(), ("alg", "HS256".into()), patch("RS256")]);
+        assert_eq!(kept["alg"], "RS256", "asked for");
+        assert_eq!(header("strip", &[])["kid"], "1");
+        assert_eq!(header("strip", &[patch("RS256")])["kid"], "2");
     }
 
     #[test]

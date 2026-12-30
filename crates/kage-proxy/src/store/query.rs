@@ -490,7 +490,7 @@ impl Traffic {
         };
         let hosts = serde_json::Value::from(hosts).to_string();
         Ok(Picked {
-            not_tags: self.tags_at("exchanges", &hosts, &any.not_tag_prefixes)?,
+            not_tag_prefixes: serde_json::Value::from(any.not_tag_prefixes.clone()).to_string(),
             tag_prefixes: serde_json::Value::from(any.tag_prefixes.clone()).to_string(),
             hosts,
         })
@@ -509,8 +509,9 @@ impl Traffic {
         let tags = self.stored_tags(&any.tag_prefixes)?;
         Ok(vec![
             Box::new(serde_json::Value::from(tags).to_string()),
+            Box::new(picked.hosts.clone()),
             Box::new(picked.hosts),
-            Box::new(picked.not_tags),
+            Box::new(picked.not_tag_prefixes),
         ])
     }
 
@@ -526,26 +527,6 @@ impl Traffic {
             )?;
             tags_with(stmt.query([])?, prefixes)
         })
-    }
-
-    /// The source tags of the rows of `table` to `hosts` (a JSON list) that start with one of
-    /// `prefixes`, as a JSON list.
-    pub(crate) fn tags_at(
-        &self,
-        table: &str,
-        hosts: &str,
-        prefixes: &[String],
-    ) -> Result<String, DbError> {
-        if prefixes.is_empty() {
-            return Ok("[]".to_owned());
-        }
-        let tags = self.db.with_conn(|c| {
-            let mut stmt = c.prepare_cached(&format!(
-                "SELECT DISTINCT tag FROM {table} WHERE {HOST_IN_SQL}"
-            ))?;
-            tags_with(stmt.query([hosts])?, prefixes)
-        })?;
-        Ok(serde_json::Value::from(tags).to_string())
     }
 
     /// The condition of the host filters of `f`, by the names of the recorded hosts that pass
@@ -950,15 +931,18 @@ pub(super) const NOT_PROBE_SQL: &str = "origin NOT IN ('intruder','authz','seque
 /// The `key` of the rows of `table` a [`TagsOrHosts`] selects: those of the tags from the tag index
 /// and those of the hosts from the host index, each for itself. One condition over both would read
 /// every row.
+///
+/// The tags that are left out are looked up in the statement itself, once: read before it, they
+/// would lack one whose first row came in between, and that row would be shown.
 pub(crate) fn tag_or_host_rows(table: &str, key: &str) -> String {
     format!(
-        "SELECT e.{key} FROM json_each(?) p CROSS JOIN {table} e ON e.tag>=p.value AND e.tag<p.value||char(1114111) UNION ALL SELECT {key} FROM {table} WHERE {HOST_IN_SQL} AND tag NOT IN (SELECT value FROM json_each(?))"
+        "SELECT e.{key} FROM json_each(?) p CROSS JOIN {table} e ON e.tag>=p.value AND e.tag<p.value||char(1114111) UNION ALL SELECT {key} FROM {table} WHERE {HOST_IN_SQL} AND tag NOT IN (SELECT t.tag FROM (SELECT DISTINCT tag FROM {table} WHERE {HOST_IN_SQL}) t JOIN json_each(?) n ON t.tag>=n.value AND t.tag<n.value||char(1114111))"
     )
 }
 
 /// The same as a test of one row (`+` keeps SQLite from an index), for a query that reads the
 /// history newest first or one host of it.
-pub(super) const TAG_OR_HOST_SQL: &str = "(+tag IN (SELECT value FROM json_each(?)) OR (+host IN (SELECT value FROM json_each(?)) AND +tag NOT IN (SELECT value FROM json_each(?))))";
+pub(super) const TAG_OR_HOST_SQL: &str = "(+tag IN (SELECT value FROM json_each(?)) OR (+host IN (SELECT value FROM json_each(?)) AND +tag NOT IN (SELECT t.tag FROM (SELECT DISTINCT tag FROM exchanges WHERE host IN (SELECT value FROM json_each(?))) t JOIN json_each(?) n ON t.tag>=n.value AND t.tag<n.value||char(1114111))))";
 
 /// How the rows of a [`TagsOrHosts`] are found.
 #[derive(Clone, Copy)]
@@ -974,8 +958,8 @@ struct Picked {
     tag_prefixes: String,
     /// The recorded ones, as recorded.
     hosts: String,
-    /// The tags of `hosts` that are left out.
-    not_tags: String,
+    /// The starts of the tags that are left out at `hosts`.
+    not_tag_prefixes: String,
 }
 
 impl Picked {
@@ -983,8 +967,9 @@ impl Picked {
     fn by_index(self) -> Vec<Box<dyn ToSql>> {
         vec![
             Box::new(self.tag_prefixes),
+            Box::new(self.hosts.clone()),
             Box::new(self.hosts),
-            Box::new(self.not_tags),
+            Box::new(self.not_tag_prefixes),
         ]
     }
 }
@@ -1094,6 +1079,54 @@ fn zstd_content_size(f: &mut File) -> Result<i64> {
 mod tests {
     use super::*;
 
+    /// A sender that is left out stays so when its first exchange comes in while a query is made.
+    #[test]
+    fn a_new_tag_that_is_left_out_is_not_shown() {
+        let dir = std::env::temp_dir().join(format!("kage-new-tag-{}", uuid::Uuid::new_v4()));
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let record = |tag: &str| {
+            tr.record_raw(crate::RawExchange {
+                method: "GET".into(),
+                url: "https://a.test/".into(),
+                tag: tag.into(),
+                ..crate::RawExchange::default()
+            })
+            .expect("record");
+            tr.flush();
+        };
+        for tag in ["t2-old", "t3-i1", ""] {
+            record(tag);
+        }
+        let any = TagsOrHosts {
+            tag_prefixes: vec!["t1-".into()],
+            hosts: vec!["a.test".into()],
+            not_tag_prefixes: vec!["t2-".into()],
+        };
+        let by_index = tr.senders_where("", false, Some(&any)).expect("condition");
+        let by_row = (
+            TAG_OR_HOST_SQL.to_owned(),
+            tr.tag_or_host_args(&any).expect("arguments"),
+        );
+        for tag in ["t2-new", "t3-i2"] {
+            record(tag);
+        }
+        for (cond, args) in [by_index, by_row] {
+            let tags: Vec<String> = tr
+                .db
+                .with_conn(|c| {
+                    let sql = format!("SELECT tag FROM exchanges WHERE {cond} ORDER BY tag");
+                    let mut stmt = c.prepare(&sql)?;
+                    stmt.query_map(refs(&args).as_slice(), |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()
+                        .map_err(DbError::from)
+                })
+                .expect("tags");
+            assert_eq!(tags, ["", "t3-i1", "t3-i2"], "{cond}");
+        }
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A page of senders or hosts is read by the indexes until it holds more rows than are worth
     /// sorting; then newest first. Neither sorts the whole history nor reads the table for it.
     #[test]
@@ -1129,7 +1162,7 @@ mod tests {
                 Lookup::Newest,
                 " ORDER BY ts DESC LIMIT 50",
                 "SCAN exchanges USING INDEX idx_ex_ts",
-                "TEMP B-TREE",
+                "TEMP B-TREE FOR ORDER BY",
             ),
         ] {
             let (cond, args) = tr.page_where_read(&q, lookup).expect("condition");

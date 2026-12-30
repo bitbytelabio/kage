@@ -639,6 +639,29 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_write_is_known_however_it_is_spelled() {
+        let mut engine = Engine::new();
+        engine.set_max_expr_depths(128, 64);
+        kage_hook::register_stdlib(&mut engine);
+        http::register(&mut engine);
+        let ast = compile_with_prelude(&engine, "").expect("compiles");
+        for (body, is_read) in [
+            (r#"{"query":"{ orders { id } }"}"#, true),
+            (r#"{"query":"query Q($f: String) { a(f: \"50%\") }"}"#, true),
+            ("query=%7B+orders+%7D", true),
+            (r#"{"query":"mutation { deleteAll }"}"#, false),
+            (r#"{"query":"\u006dutation { deleteAll }"}"#, false),
+            ("query=%6dutation+%7B+deleteAll+%7D", false),
+            (r#"{"name":"bob"}"#, false),
+        ] {
+            let request = format!("POST /graphql HTTP/1.1\r\nHost: t\r\n\r\n{body}");
+            let args = (request, rhai::Array::new());
+            let got = engine.call_fn::<bool>(&mut rhai::Scope::new(), &ast, "atk_read_ok", args);
+            assert_eq!(got.expect("runs"), is_read, "{body}");
+        }
+    }
+
     fn dummy_job() -> crate::engine::Job {
         crate::engine::Job {
             record: Arc::default(),

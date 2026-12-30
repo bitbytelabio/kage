@@ -231,19 +231,22 @@ pub fn render_recipe(
             let body_patch = if param_name.is_empty() {
                 String::new()
             } else {
-                let esc = regex_escape(&param_name);
-                let tpl = r#"    let body = req.body_text;
-    if body.contains("=") || body != "" {
-        let enc = url_encode(`${tok}`);
-        if regex_is_match("(^|&)@ESC@=[^&]*", body) {
-            req.body_text = regex_replace_all("(^|&)@ESC@=[^&]*", body, `$1@PARAM@` + enc);
-        } else {
-            let sep = if body == "" { "" } else { "&" };
-            req.body_text = body + sep + `@PARAM@=` + enc;
-        }
-    }
-"#;
-                tpl.replace("@ESC@", &esc).replace("@PARAM@", &param_name)
+                let field = lit(&format!("(^|&){}=[^&]*", regex_escape(&param_name)));
+                // `$` stands for a group in a replacement.
+                let kept = lit(&format!("${{1}}{}=", param_name.replace('$', "$$")));
+                let new = lit(&format!("{param_name}="));
+                format!(
+                    r#"    let body = req.body_text;
+    if body != "" {{
+        let enc = url_encode(`${{tok}}`);
+        if regex_is_match({field}, body) {{
+            req.body_text = regex_replace_all({field}, body, {kept} + enc);
+        }} else {{
+            req.body_text = body + "&" + {new} + enc;
+        }}
+    }}
+"#
+                )
             };
             format!(
                 "// CSRF token from cookie {cookie} into {header}\n{COOKIE_FN}fn on_request(req) {{\n    let tok = cookie_get(req, {});\n    if tok != () {{\n        req.set_header({}, `${{tok}}`);\n{body_patch}    }}\n}}\n",
@@ -354,7 +357,7 @@ pub fn render_recipe(
                 )
             };
             format!(
-                "// Re-encrypt body: {encoding}, {cipher}\nfn on_request(req) {{\n    let raw = {decode};\n    let plain = {dec};\n{edit}    let out = {enc};\n    req.body = {encode};\n    req.set_header(\"Content-Length\", `${{out.len()}}`);\n}}\n",
+                "// Re-encrypt body: {encoding}, {cipher}\nfn on_request(req) {{\n    let raw = {decode};\n    let plain = {dec};\n{edit}    let out = {enc};\n    let body = {encode};\n    req.body = body;\n    req.set_header(\"Content-Length\", `${{body.len()}}`);\n}}\n",
                 dec = crypt(&cipher, &key_expr(&key), &iv, "raw", true),
                 enc = crypt(&out_cipher, &key_expr(&out_key), &out_iv, "plain", false),
             )
@@ -598,6 +601,47 @@ mod tests {
             "plaintext edited before re-encrypting"
         );
         assert_eq!(r.headers.get("Content-Length"), Some(&vec!["3".to_owned()]));
+    }
+
+    #[test]
+    fn a_csrf_parameter_is_replaced_where_it_stands() {
+        for (param, body, want) in [
+            ("csrf", "a=1&csrf=old&b=2", "a=1&csrf=tok123&b=2"),
+            ("csrf", "csrf=old", "csrf=tok123"),
+            ("csrf", "xcsrf=1", "xcsrf=1&csrf=tok123"),
+            ("a.b", "axb=1&a.b=old", "axb=1&a.b=tok123"),
+            ("t[$1]", "t[$1]=old&b=2", "t[$1]=tok123&b=2"),
+            ("a`${b}\"", "b=2", "b=2&a`${b}\"=tok123"),
+            ("csrf", "", ""),
+        ] {
+            let (phase, source) =
+                render_recipe("csrf", &params(&[("param", param)])).expect("renders");
+            let prog = Program::compile(&phase, source.as_bytes())
+                .unwrap_or_else(|e| panic!("{param}: {e}\n{source}"));
+            let mut r = req();
+            r.body = body.as_bytes().to_vec();
+            prog.run_request(&mut r, None).expect("runs");
+            assert_eq!(String::from_utf8_lossy(&r.body), want, "{param}");
+        }
+    }
+
+    /// Also when the new body is the old one, whose length nobody corrects.
+    #[test]
+    fn a_reencrypted_body_has_its_own_length() {
+        for (encoding, body) in [("base64", "AQID"), ("hex", "010203")] {
+            let (phase, source) = render_recipe(
+                "reencrypt-body",
+                &params(&[("key", "k"), ("cipher", "xor"), ("encoding", encoding)]),
+            )
+            .expect("renders");
+            let prog = Program::compile(&phase, source.as_bytes()).expect("compiles");
+            let mut r = req();
+            r.body = body.as_bytes().to_vec();
+            prog.run_request(&mut r, None).expect("runs");
+            assert_eq!(r.body, body.as_bytes(), "{encoding}");
+            let length = r.headers.get("Content-Length").expect("a length");
+            assert_eq!(*length, [body.len().to_string()], "{encoding}");
+        }
     }
 
     fn xor_with(key: &str, data: &[u8]) -> Vec<u8> {

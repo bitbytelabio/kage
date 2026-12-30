@@ -134,13 +134,15 @@ impl Traffic {
                 .map(|h| h.trim().to_ascii_lowercase())
                 .collect();
             let hosts = serde_json::Value::from(hosts).to_string();
-            let not_tags = self.tags_at(table, &hosts, &any.not_tag_prefixes)?;
             conds.push(format!("id IN ({})", tag_or_host_rows(table, "id")));
             args.push(Box::new(
                 serde_json::Value::from(any.tag_prefixes.clone()).to_string(),
             ));
+            args.push(Box::new(hosts.clone()));
             args.push(Box::new(hosts));
-            args.push(Box::new(not_tags));
+            args.push(Box::new(
+                serde_json::Value::from(any.not_tag_prefixes.clone()).to_string(),
+            ));
         }
         Ok((conds.join(" AND "), args))
     }

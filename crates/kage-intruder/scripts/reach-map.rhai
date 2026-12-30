@@ -1,6 +1,6 @@
-// Where a server-side request reaches: scheme, port, redirect and echo, with refused and
+// Where a server-side request reaches: scheme and port, with refused and
 // baseline controls. base_input: point=<id> (the URL value), optional ports=80,443,8080,8000,
-// 3000,6379,9200,11211,27017, schemes=http,https,file, control-url=, echo-url=, internal-host=,
+// 3000,6379,9200,11211,27017, schemes=http,https,file, control-url=, internal-host=,
 // closed-port=1, max-requests=30, allow-write=1. Verdict: confirmed, not_shown or open.
 fn queue_requests(target, wordlists) {
     let lines = atk_lines(target.base_input);

@@ -94,7 +94,7 @@ fn deflate_compress(input: &[u8]) -> Fallible<Vec<u8>> {
     encode(enc, input, DeflateEncoder::finish, "deflate_compress")
 }
 
-fn deflate_decompress(input: &[u8]) -> Fallible<Vec<u8>> {
+pub(crate) fn deflate_decompress(input: &[u8]) -> Fallible<Vec<u8>> {
     read_bounded(DeflateDecoder::new(input), "deflate_decompress")
 }
 

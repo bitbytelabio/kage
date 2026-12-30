@@ -212,7 +212,11 @@ fn atk_read_ok(req, lines) {
         || regex_is_match("(?i)(^|[?&])query=", b)
         || regex_is_match("(?s)^\\s*(query|mutation|subscription)\\b", b);
     if !doc { return false; }
-    !regex_is_match("(?i)\\b(mutation|subscription)\\b", b)
+    // The word can be written with the escapes of JSON or of a form.
+    let texts = [b];
+    try { texts += url_decode(b); } catch { }
+    try { texts += json_encode(json_decode(b)); } catch { }
+    !texts.some(|text| regex_is_match("(?i)\\b(mutation|subscription)\\b", text))
 }
 
 
