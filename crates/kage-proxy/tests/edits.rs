@@ -2063,6 +2063,75 @@ async fn the_guard_rules_on_what_kage_sends_itself() {
     tr.close().unwrap();
 }
 
+/// Regression: a URL in the query of a request line was taken for where the request goes, so that a
+/// login with `?next=` was refused, and a request to a foreign host passed with a known one in it.
+#[tokio::test]
+async fn a_replay_is_judged_by_where_it_connects() {
+    let dir = TempDir::new("guard-origin-form");
+    let tr = proxy(&dir.0).await;
+    let (addr, seen) = origin().await;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&asked);
+    tr.set_request_guard(Some(Arc::new(move |r| {
+        noted.lock().unwrap().push(r.url.clone());
+        match r.url.starts_with("http://known.test") {
+            true => Ok(()),
+            false => Err("elsewhere".to_owned()),
+        }
+    })));
+    for (line, want) in [
+        (
+            "/login?next=http://known.test:80",
+            "/login?next=http://known.test:80",
+        ),
+        ("http://known.test/", "/"),
+        ("@known.test/", "/"),
+    ] {
+        let replay = ReplayRequest {
+            url: format!("http://{addr}/shown"),
+            raw: Some(format!("GET {line} HTTP/1.1\r\nHost: known.test\r\n\r\n").into_bytes()),
+            mode: ReplayMode::Raw,
+            tag: "t1".to_owned(),
+            ..ReplayRequest::default()
+        };
+        let refused = tr.replay(replay, None).await.expect_err("another host");
+        assert!(
+            matches!(refused, kage_proxy::ReplayError::Blocked { .. }),
+            "{refused}"
+        );
+        let judged = asked.lock().unwrap().pop();
+        assert_eq!(judged, Some(format!("http://{addr}{want}")), "{line}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+
+    // The connection is allowed, and what an absolute request line asks a proxy there for is not.
+    let there = format!("http://{addr}/");
+    tr.set_request_guard(Some(Arc::new(move |r| match r.url == there {
+        true => Ok(()),
+        false => Err(r.url.clone()),
+    })));
+    for start in [
+        "GET http://foreign.test/ HTTP/1.1",
+        "GET  http://foreign.test/ HTTP/1.1",
+        "GET\thttp://foreign.test/\tHTTP/1.1",
+    ] {
+        let replay = ReplayRequest {
+            url: format!("http://{addr}/"),
+            raw: Some(format!("{start}\r\nHost: foreign.test\r\n\r\n").into_bytes()),
+            mode: ReplayMode::Raw,
+            tag: "t1".to_owned(),
+            ..ReplayRequest::default()
+        };
+        let refused = tr.replay(replay, None).await.expect_err("a foreign host");
+        assert!(
+            matches!(&refused, kage_proxy::ReplayError::Blocked { reason } if reason == "http://foreign.test/"),
+            "{start:?}: {refused}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    tr.close().unwrap();
+}
+
 #[tokio::test]
 async fn a_typed_length_cuts_the_recorded_body_like_the_sent_one() {
     let dir = TempDir::new("typed-length");

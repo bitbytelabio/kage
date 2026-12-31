@@ -1505,16 +1505,32 @@ impl Traffic {
             for (name, value) in fields {
                 headers.add(&String::from_utf8_lossy(name), value.to_vec());
             }
-            // Where the request line says it goes, on the connection to `target`.
-            let path = start.split(|&b| b == b' ').nth(1).unwrap_or_default();
-            let path = String::from_utf8_lossy(path);
-            let url = if path.contains("://") {
-                path.into_owned()
-            } else {
-                format!("{scheme}://{authority}{path}")
-            };
+            // Where the connection goes, and what an absolute request line asks a proxy there for.
+            // Behind a `/` a `://` is data. Servers read past tabs and several spaces.
+            let start = String::from_utf8_lossy(start);
+            let words = start
+                .split(|c: char| c <= ' ')
+                .filter(|word| !word.is_empty());
+            let asked: Vec<&str> = words.skip(1).collect();
+            let path = asked
+                .first()
+                .filter(|path| path.starts_with('/'))
+                .unwrap_or(&"/");
             let body = &wire.bytes[wire.head_end..];
-            self.guard_direct(&req.tag, &wire.method, url, &headers, body)?;
+            let there = format!("{scheme}://{authority}{path}");
+            self.guard_direct(&req.tag, &wire.method, there, &headers, body)?;
+            for absolute in asked
+                .iter()
+                .filter(|word| !word.starts_with('/') && word.contains("://"))
+            {
+                self.guard_direct(
+                    &req.tag,
+                    &wire.method,
+                    (*absolute).to_owned(),
+                    &headers,
+                    body,
+                )?;
+            }
         }
         let fail = |source: ReplayFailure| ReplayError::Failed {
             method: wire.method.clone(),
