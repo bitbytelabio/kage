@@ -1,13 +1,16 @@
-//! Background full-text index writer (`ex_fts_pending` -> `ex_fts`).
+//! Background full-text index writer (`ex_fts_pending` -> `ex_fts`, and `ex_fts_body_pending` ->
+//! `ex_fts_body` with the first exchange that has the body, or on its own after a restart).
 
 use std::collections::VecDeque;
+use std::slice;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rusqlite::params;
+use rusqlite::{Row, params};
 use tracing::{error, info, warn};
 
+use crate::store::body_index::{index_bodies_of, index_body};
 use crate::store::sqlite_pool::{DbError, SqlitePool, row_string};
 
 /// Pending FTS queue table (crash-safe: unindexed entries are resumed on next `Open`).
@@ -22,11 +25,20 @@ const MAX_BATCH_BYTES: usize = 512 << 10;
 /// many entries costs a fraction of one for each.
 const LINGER: Duration = Duration::from_millis(100);
 
+/// What a job moves into the index.
+#[derive(Debug, Clone)]
+pub(crate) enum FtsEntry {
+    /// The entry of an exchange, and those of its bodies that still wait.
+    Exchange { rowid: i64, id: String },
+    /// The entry of a body that was left waiting, whichever exchanges have it by now.
+    Body(i64),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct FtsJob {
-    pub rowid: i64,
-    pub id: String,
-    /// Bytes of text to index.
+    pub entry: FtsEntry,
+    /// Bytes of text to index, as far as known when the job is made: a body counts for the
+    /// exchange that brought it, and another one indexes it if that is gone.
     pub len: usize,
 }
 
@@ -78,19 +90,36 @@ impl FtsQueue {
         q
     }
 
-    /// Re-queues any rows committed to `ex_fts_pending` before a previous shutdown/crash.
+    /// Re-queues what a previous shutdown/crash left in `ex_fts_pending` and
+    /// `ex_fts_body_pending`.
     pub(crate) fn resume(&self) {
         let jobs = self.db.with_conn(|c| {
+            // The bodies on their own: an older version indexes the exchanges and leaves them.
+            let mut stmt = c.prepare(
+                "SELECT body, octet_length(content) FROM ex_fts_body_pending ORDER BY body",
+            )?;
+            let mut out: Vec<FtsJob> = stmt
+                .query_map([], |r| {
+                    Ok(FtsJob {
+                        entry: FtsEntry::Body(r.get(0)?),
+                        len: text_len(r, 1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
             let mut stmt = c.prepare(
                 "SELECT rowid, id, octet_length(content) FROM ex_fts_pending ORDER BY rowid",
             )?;
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::new();
-            while let Some(r) = rows.next()? {
-                let rowid: i64 = r.get(0)?;
-                let id = row_string(r, 1)?;
-                let len = usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
-                out.push(FtsJob { rowid, id, len });
+            let exchanges = stmt.query_map([], |r| {
+                Ok(FtsJob {
+                    entry: FtsEntry::Exchange {
+                        rowid: r.get(0)?,
+                        id: row_string(r, 1)?,
+                    },
+                    len: text_len(r, 2)?,
+                })
+            })?;
+            for job in exchanges {
+                out.push(job?);
             }
             Ok(out)
         });
@@ -99,7 +128,7 @@ impl FtsQueue {
                 if !list.is_empty() {
                     info!(
                         count = list.len(),
-                        "[traffic] indexing exchanges left unindexed by the last run"
+                        "[traffic] indexing exchanges and bodies left unindexed by the last run"
                     );
                 }
                 for j in list {
@@ -150,7 +179,7 @@ impl FtsQueue {
         }
     }
 
-    /// Stops the worker after the batch it is writing.
+    /// Stops the worker after the transaction it is writing.
     pub(crate) fn close(&self) {
         {
             let (lock, cvar) = &*self.state;
@@ -181,27 +210,48 @@ impl FtsQueue {
                 g.next_batch()
             };
 
-            // One entry that cannot be indexed must not hold back the others.
-            if self.index(&batch).is_err() {
-                for job in &batch {
-                    if let Err(err) = self.index(std::slice::from_ref(job)) {
-                        error!(exchange = %job.id, err = %err, "[traffic] failed to write full-text index");
+            let mut left = batch.as_slice();
+            while !left.is_empty() {
+                let taken = self.index(left).unwrap_or_else(|_| {
+                    // One entry that cannot be indexed must not hold back the others.
+                    for job in left {
+                        if let Err(err) = self.index(slice::from_ref(job)) {
+                            error!(entry = ?job.entry, err = %err, "[traffic] failed to write full-text index");
+                        }
                     }
+                    left.len()
+                });
+                left = &left[taken..];
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.done += taken as i64;
+                cvar.notify_all();
+                if g.closed {
+                    return;
                 }
             }
-
-            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            g.done += batch.len() as i64;
-            cvar.notify_all();
         }
     }
 
-    /// Moves the pending text of `jobs` into the index in one transaction.
-    fn index(&self, jobs: &[FtsJob]) -> Result<(), DbError> {
+    /// Moves the pending text of the first of `jobs` into the index in one transaction, up to
+    /// [`MAX_BATCH_BYTES`] by what it turns out to be; how many jobs those were.
+    fn index(&self, jobs: &[FtsJob]) -> Result<usize, DbError> {
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
         let mut tx = self.db.begin()?;
+        let mut taken = 0;
+        let mut bytes = 0;
         for job in jobs {
-            let entry = params![job.rowid, job.id];
+            if bytes >= MAX_BATCH_BYTES {
+                break;
+            }
+            taken += 1;
+            let (rowid, id) = match &job.entry {
+                FtsEntry::Exchange { rowid, id } => (*rowid, id.as_str()),
+                FtsEntry::Body(body) => {
+                    bytes += index_body(tx.conn_ref(), *body)?;
+                    continue;
+                }
+            };
+            let entry = params![rowid, id];
             tx.exec(
                 "INSERT INTO ex_fts(rowid,content)\nSELECT p.rowid, p.content FROM ex_fts_pending p JOIN exchanges e ON e.rowid=p.rowid AND e.id=p.id\nWHERE p.rowid=? AND p.id=?",
                 entry,
@@ -211,9 +261,15 @@ impl FtsQueue {
                 entry,
             )?;
             tx.exec("DELETE FROM ex_fts_pending WHERE rowid=? AND id=?", entry)?;
+            bytes += job.len.max(index_bodies_of(tx.conn_ref(), rowid, id)?);
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(taken)
     }
+}
+
+fn text_len(r: &Row<'_>, column: usize) -> rusqlite::Result<usize> {
+    Ok(usize::try_from(r.get::<_, i64>(column)?).unwrap_or(0))
 }
 
 impl QueueState {
@@ -235,5 +291,121 @@ impl QueueState {
         }
         self.bytes -= bytes;
         batch
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::{RawExchange, Traffic, TrafficOptions};
+
+    /// A store that indexes only what a test tells `queue` to.
+    struct Fixture {
+        dir: PathBuf,
+        tr: Arc<Traffic>,
+        queue: Arc<FtsQueue>,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("kage-queue-{name}-{}", uuid::Uuid::new_v4()));
+            let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+            tr.ftsq.as_ref().expect("index").close();
+            let queue = FtsQueue::new(tr.db().clone(), Arc::clone(&tr.wmu));
+            queue.close();
+            Self { dir, tr, queue }
+        }
+
+        /// Records an exchange with `body`; its id and the job it leaves without new text.
+        fn record(&self, body: &str) -> (String, FtsJob) {
+            let id = self
+                .tr
+                .record_raw(RawExchange {
+                    method: "GET".into(),
+                    url: "https://app.test/".into(),
+                    status: 200,
+                    response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                    response_body: body.as_bytes().to_vec(),
+                    ..RawExchange::default()
+                })
+                .expect("record");
+            let (rowid, len) = self
+                .tr
+                .db()
+                .query_row(
+                    "SELECT rowid, octet_length(content) FROM ex_fts_pending WHERE id=?",
+                    [&id],
+                    |r| Ok((r.get(0)?, text_len(r, 1)?)),
+                )
+                .expect("pending");
+            let entry = FtsEntry::Exchange {
+                rowid,
+                id: id.clone(),
+            };
+            (id, FtsJob { entry, len })
+        }
+
+        fn count(&self, table: &str) -> i64 {
+            self.tr
+                .db()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .expect("count")
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.tr.close();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The jobs of exchanges that share their bodies tell of little text. With the exchanges
+    /// that brought the bodies gone they index them all the same, no more than fit at once.
+    #[test]
+    fn a_transaction_is_bounded_by_the_bodies_it_indexes() {
+        let fx = Fixture::new("bytes");
+        let (mut brought, mut jobs) = (Vec::new(), Vec::new());
+        for i in 0..5 {
+            let body = format!("body {i} ").repeat(MAX_BATCH_BYTES / 2 / 7 + 1);
+            assert!((MAX_BATCH_BYTES / 2..MAX_BATCH_BYTES).contains(&body.len()));
+            brought.push(fx.record(&body).0);
+            jobs.push(fx.record(&body).1);
+        }
+        assert!(jobs.iter().map(|j| j.len).sum::<usize>() < MAX_BATCH_BYTES / 10);
+        fx.tr.delete_ids(&brought).expect("delete");
+        for (from, taken) in [(0, 2), (2, 2), (4, 1)] {
+            assert_eq!(fx.queue.index(&jobs[from..]).expect("index"), taken);
+            let done = (from + taken) as i64;
+            assert_eq!(fx.count("ex_fts_body_docsize"), done);
+            assert_eq!(fx.count("ex_fts_body_pending"), 5 - done);
+            assert_eq!(fx.count("ex_fts_pending"), 5 - done);
+        }
+    }
+
+    #[test]
+    fn a_job_leaves_the_exchange_that_took_over_its_row_id() {
+        let fx = Fixture::new("reuse");
+        let (gone, old) = fx.record("first body");
+        fx.tr.delete_ids(&[gone]).expect("delete");
+        let (_, new) = fx.record("second body");
+        let rowid = |job: &FtsJob| match job.entry {
+            FtsEntry::Exchange { rowid, .. } => rowid,
+            FtsEntry::Body(_) => panic!("the job of an exchange"),
+        };
+        assert_eq!(rowid(&old), rowid(&new), "the row id is used again");
+        for (job, indexed) in [(old, 0), (new, 1)] {
+            assert_eq!(fx.queue.index(&[job]).expect("index"), 1);
+            for table in ["ex_fts_docsize", "ex_fts_body_docsize"] {
+                assert_eq!(fx.count(table), indexed, "{table}");
+            }
+            for table in ["ex_fts_pending", "ex_fts_body_pending"] {
+                assert_eq!(fx.count(table), 1 - indexed, "{table}");
+            }
+        }
     }
 }

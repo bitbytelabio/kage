@@ -16,7 +16,7 @@ use tracing::{error, info, warn};
 use crate::error::{BoxError, CleanupError, Error, Result};
 use crate::export::archive::unique_archive_hosts;
 use crate::store::sqlite_pool::{DbError, PooledConn, SqlitePool, TxGuard, row_string};
-use crate::store::text_index::delete_entries;
+use crate::store::text_index::{OPTIMIZE_SQL, delete_entries};
 use crate::store::{
     AUTO_VACUUM_INCREMENTAL, BLOB_REF_RE, RECLAIM_BUDGET, RECLAIM_CHUNK_PAGES, RECLAIM_MAX_STEPS,
     RECLAIM_MERGE_PAGES, RECLAIM_MERGE_STEPS, Traffic, create_dir_0700,
@@ -987,7 +987,7 @@ impl Traffic {
     pub(crate) fn compact_index(&self) -> Result<()> {
         let conn = self.db.conn()?;
         if self.fts {
-            conn.exec_batch("INSERT INTO ex_fts(ex_fts) VALUES('optimize'); INSERT INTO ex_fts_cred(ex_fts_cred) VALUES('optimize');")
+            conn.exec_batch(OPTIMIZE_SQL)
                 .map_err(|source| CleanupError::MergeFullText { source })?;
         }
         conn.exec_batch("PRAGMA auto_vacuum=incremental;")?;
@@ -1174,6 +1174,7 @@ fn reclaim_chunk(conn: &PooledConn, fts: bool, inc_vac: bool, merges: &mut i32) 
         for sql in [
             "INSERT INTO ex_fts(ex_fts, rank) VALUES('merge', ?)",
             "INSERT INTO ex_fts_cred(ex_fts_cred, rank) VALUES('merge', ?)",
+            "INSERT INTO ex_fts_body(ex_fts_body, rank) VALUES('merge', ?)",
         ] {
             conn.exec(sql, params![-RECLAIM_MERGE_PAGES])
                 .map_err(|source| CleanupError::MergeFullText { source })?;

@@ -254,9 +254,9 @@ impl Traffic {
         if let Some(q) = &self.ftsq {
             q.wait();
         }
-        // Credential lines as recorded are indexed apart (`text_index`).
+        // Credential lines as recorded (`text_index`) and bodies (`body_index`) are indexed apart.
         Some((
-            "rowid IN (WITH q(term) AS (SELECT ?) SELECT f.rowid FROM q JOIN ex_fts f ON f.content MATCH q.term UNION ALL SELECT c.rowid FROM q JOIN ex_fts_cred c ON c.content MATCH q.term)",
+            "rowid IN (WITH q(term) AS (SELECT ?) SELECT f.rowid FROM q JOIN ex_fts f ON f.content MATCH q.term UNION ALL SELECT c.rowid FROM q JOIN ex_fts_cred c ON c.content MATCH q.term UNION ALL SELECT r.exchange FROM q JOIN ex_fts_body b ON b.content MATCH q.term CROSS JOIN ex_fts_body_refs r ON r.body=b.rowid)",
             fts_quote(term),
         ))
     }

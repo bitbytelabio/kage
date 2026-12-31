@@ -1,6 +1,7 @@
 //! Portable task archive export of selected hosts and idempotent restore (v1 & v2 with
 //! rewrite provenance).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
@@ -530,7 +531,13 @@ impl Traffic {
                 )?;
                 let req = self.archived_text(&item.req_head, &item.req_body, &item.req_blob)?;
                 let resp = self.archived_text(&item.resp_head, &item.resp_body, &item.resp_blob)?;
-                let index = IndexText::new(&item.url, &item.req_head, &req, &item.resp_head, &resp);
+                let index = IndexText::new(
+                    &item.url,
+                    &item.req_head,
+                    Cow::Owned(req),
+                    &item.resp_head,
+                    Cow::Owned(resp),
+                );
                 index.insert(&tx, rowid)?;
                 tx.exec(
                     "UPDATE exchanges SET fts_rev=? WHERE rowid=?",

@@ -1,12 +1,14 @@
 //! What the full-text index holds of an exchange, and how a scan of heads and bodies uses it to
 //! skip rows a regex cannot match.
 //!
-//! `ex_fts` holds an exchange as a search without `reveal` reads it: URL, heads with their
-//! credential headers redacted, decoded bodies. The credential lines as recorded are in
-//! `ex_fts_cred`, so a search that redacts them never queries an index that knows them: neither
-//! its results nor its duration depend on what they hide.
+//! `ex_fts` holds the URL and heads of an exchange as a search without `reveal` reads them, with
+//! their credential headers redacted; the decoded bodies are in an index of their own, each once
+//! (`body_index`). The credential lines as recorded are in `ex_fts_cred`, so a search that
+//! redacts them never queries an index that knows them: neither its results nor its duration
+//! depend on what they hide.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 
@@ -17,6 +19,8 @@ use tracing::{info, warn};
 
 use super::Traffic;
 use super::agent::{coded_reader, head_header, head_headers_joined, range_slice};
+use super::body_index::{self, IndexedBody};
+use super::fts_queue::{FtsEntry, FtsJob};
 use super::query::fts_quote;
 use super::schema::{MAX_INDEX_BODY, MIN_TRIGRAM};
 use super::sqlite_pool::{DbError, TextBytes, TxGuard, exec_drain, row_string};
@@ -28,7 +32,12 @@ use super::views::{ExchangeMeta, clip_bytes};
 ///
 /// `-FTS_REV` marks a row that is indexed but has to be read all the same, and 0 one without an
 /// entry of this format: a row from an older version, which leaves the column out.
-const FTS_REV: i64 = 1;
+const FTS_REV: i64 = 2;
+/// The revision before bodies had an index of their own: the same text, all of it in `ex_fts`.
+const BODIES_WITHIN_REV: i64 = 1;
+
+/// Merges the segments of the full-text indexes, which drops what deleted entries left in them.
+pub(super) const OPTIMIZE_SQL: &str = "INSERT INTO ex_fts(ex_fts) VALUES('optimize'); INSERT INTO ex_fts_cred(ex_fts_cred) VALUES('optimize'); INSERT INTO ex_fts_body(ex_fts_body) VALUES('optimize');";
 
 /// Literal groups of a regex looked up; the best ones narrow about as well as all of them.
 const MAX_GROUPS: usize = 3;
@@ -40,6 +49,11 @@ const ENTRIES_PER_ROW: usize = 20;
 const MIN_ENTRIES: usize = if cfg!(test) { 0 } else { 1000 };
 /// Characters of a masked value looked up.
 const HIDDEN_PREFIX: usize = 32;
+/// Ranges of body entries one lookup goes through at most, and how far apart two bodies are for
+/// a range each: a page can have new bodies and some first seen long ago, with the entries of
+/// other pages between them.
+const MAX_SPANS: usize = 16;
+const SPAN_GAP: i64 = 64;
 
 /// The text a search reads of one body: its first `MAX_INDEX_BODY` decoded bytes in its
 /// charset, empty when they are binary.
@@ -138,23 +152,25 @@ fn body_text(content_type: &str, data: &[u8]) -> String {
 
 /// The index entry of one exchange.
 #[derive(Debug, Clone)]
-pub(crate) struct IndexText {
-    /// `ex_fts`: URL, heads as redacted and body texts.
-    pub shown: String,
+pub(crate) struct IndexText<'t> {
+    /// `ex_fts`: URL and heads as redacted.
+    shown: String,
     /// `ex_fts_cred`: the credential header lines as recorded.
-    pub credentials: String,
+    credentials: String,
+    /// `ex_fts_body`: the texts of the request and response bodies.
+    bodies: [Option<IndexedBody<'t>>; 2],
     /// `exchanges.fts_rev`: [`FTS_REV`], or its negative when the row has to be read all the
     /// same.
     pub rev: i64,
 }
 
-impl IndexText {
+impl<'t> IndexText<'t> {
     pub(crate) fn new(
         url: &str,
         req_head: &str,
-        req: &BodyText,
+        req: Cow<'t, BodyText>,
         resp_head: &str,
-        resp: &BodyText,
+        resp: Cow<'t, BodyText>,
     ) -> Self {
         let mut credentials = String::new();
         let [req_shown, resp_shown] = [req_head, resp_head].map(|head| {
@@ -167,21 +183,35 @@ impl IndexText {
             }
             shown
         });
-        let shown = [url, &req_shown, &req.text, &resp_shown, &resp.text].join("\n");
-        let whole = req.exact
-            && resp.exact
-            && ![&shown, &credentials]
+        let shown = [url, &req_shown, &resp_shown].join("\n");
+        let exact = req.exact && resp.exact;
+        let bodies = [(req_head, req), (resp_head, resp)].map(|(head, body)| {
+            let text = match body {
+                Cow::Borrowed(b) => Cow::Borrowed(b.text.as_str()),
+                Cow::Owned(b) => Cow::Owned(b.text),
+            };
+            IndexedBody::new(head, text)
+        });
+        let whole = exact
+            && ![shown.as_str(), &credentials]
                 .into_iter()
+                .chain(bodies.iter().flatten().map(IndexedBody::text))
                 .any(|t| !t.is_ascii() && t.chars().any(misfolded));
         Self {
             shown,
             credentials,
+            bodies,
             rev: if whole { FTS_REV } else { -FTS_REV },
         }
     }
 
     /// Indexes the exchange with row id `rowid` now.
     pub(crate) fn insert(&self, tx: &TxGuard, rowid: i64) -> Result<(), DbError> {
+        for body in self.bodies.iter().flatten() {
+            let (body, _) = body.refer(tx.conn_ref(), rowid)?;
+            // Also one another exchange left for the index writer.
+            body_index::index_body(tx.conn_ref(), body)?;
+        }
         tx.exec(
             "INSERT INTO ex_fts(rowid,content) VALUES(?,?)",
             params![rowid, TextBytes(self.shown.as_bytes())],
@@ -195,8 +225,14 @@ impl IndexText {
         Ok(())
     }
 
-    /// Leaves the exchange `id` for the index writer (`FtsQueue`).
-    pub(crate) fn queue(&self, tx: &TxGuard, rowid: i64, id: &str) -> Result<(), DbError> {
+    /// Leaves the exchange `id` for the index writer (`FtsQueue`), which gets the job once `tx`
+    /// is committed.
+    pub(crate) fn queue(&self, tx: &TxGuard, rowid: i64, id: &str) -> Result<FtsJob, DbError> {
+        let mut len = self.shown.len() + self.credentials.len();
+        for body in self.bodies.iter().flatten() {
+            let (_, new_text) = body.refer(tx.conn_ref(), rowid)?;
+            len += new_text;
+        }
         tx.exec(
             "INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content,credentials) VALUES(?,?,?,?)",
             params![
@@ -206,32 +242,44 @@ impl IndexText {
                 TextBytes(self.credentials.as_bytes())
             ],
         )?;
-        Ok(())
+        Ok(FtsJob {
+            entry: FtsEntry::Exchange {
+                rowid,
+                id: id.to_owned(),
+            },
+            len,
+        })
     }
 }
 
-/// Removes the index entries of the exchanges `where_clause` selects.
+/// Removes the index entries of the exchanges `where_clause` selects, and the bodies only they
+/// have.
 pub(crate) fn delete_entries(
     tx: &TxGuard,
     where_clause: &str,
     args: &[&dyn ToSql],
 ) -> Result<(), DbError> {
+    let exchanges = format!("SELECT rowid FROM exchanges WHERE {where_clause}");
     for table in ["ex_fts", "ex_fts_cred", "ex_fts_pending"] {
         exec_drain(
             tx.conn_ref(),
-            &format!(
-                "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM exchanges WHERE {where_clause})"
-            ),
+            &format!("DELETE FROM {table} WHERE rowid IN ({exchanges})"),
             args,
         )?;
     }
-    Ok(())
+    body_index::release(tx.conn_ref(), &exchanges, args)
+}
+
+/// Removes what older versions left in the tables they do not know.
+pub(super) fn drop_stale_entries(c: &Connection) -> Result<(), DbError> {
+    drop_stale_credentials(c)?;
+    body_index::release_stale(c, FTS_REV)
 }
 
 /// Removes the credential lines of exchanges that are gone or have no entry of this format: a
 /// version from before `ex_fts_cred` deletes exchanges without them, and SQLite gives their row
 /// ids to other exchanges.
-pub(super) fn drop_stale_credentials(c: &Connection) -> Result<(), DbError> {
+fn drop_stale_credentials(c: &Connection) -> Result<(), DbError> {
     let stale: Vec<i64> = c
         .prepare(
             "SELECT c.rowid FROM ex_fts_cred c LEFT JOIN exchanges e ON e.rowid=c.rowid WHERE e.fts_rev IS NULL OR e.fts_rev=0",
@@ -289,7 +337,7 @@ impl Traffic {
         if groups.is_empty() {
             return None;
         }
-        groups.sort_by_key(|g| std::cmp::Reverse(g.iter().map(String::len).min()));
+        groups.sort_by_key(|g| Reverse(g.iter().map(String::len).min()));
         groups.truncate(MAX_GROUPS);
         Some(Narrowing {
             groups: groups.iter().map(|g| any_of(g)).collect(),
@@ -325,9 +373,9 @@ impl Traffic {
         let c = tx.conn_ref();
         let mut indexed: HashMap<i64, String> = {
             let mut stmt = c.prepare_cached(
-                "SELECT e.rowid,e.id FROM json_each(?) j JOIN exchanges e ON e.id=j.value\nWHERE e.fts_rev=? AND NOT EXISTS(SELECT 1 FROM ex_fts_pending p WHERE p.rowid=e.rowid)",
+                "SELECT e.rowid,e.id FROM json_each(?) j JOIN exchanges e ON e.id=j.value\nWHERE e.fts_rev IN (?,?) AND NOT EXISTS(SELECT 1 FROM ex_fts_pending p WHERE p.rowid=e.rowid)\nAND NOT EXISTS(SELECT 1 FROM ex_fts_body_refs r CROSS JOIN ex_fts_body_pending p ON p.body=r.body WHERE r.exchange=e.rowid)",
             )?;
-            stmt.query_map(params![ids, FTS_REV], |r| {
+            stmt.query_map(params![ids, FTS_REV, BODIES_WITHIN_REV], |r| {
                 Ok((r.get(0)?, row_string(r, 1)?))
             })?
             .collect::<rusqlite::Result<_>>()?
@@ -335,6 +383,16 @@ impl Traffic {
         let (Some(&lo), Some(&hi)) = (indexed.keys().min(), indexed.keys().max()) else {
             return Ok(Vec::new());
         };
+        // Row id and body, for each body of a row.
+        let bodies: Vec<(i64, i64)> = {
+            let rowids = serde_json::Value::from_iter(indexed.keys().copied()).to_string();
+            let mut stmt = c.prepare_cached(
+                "SELECT r.exchange,r.body FROM json_each(?) j CROSS JOIN ex_fts_body_refs r ON r.exchange=j.value",
+            )?;
+            stmt.query_map([rowids], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let spans = spans(bodies.iter().map(|&(_, body)| body).collect());
         // The rows of one host can lie anywhere in the history: to go through all entries of a
         // common word between the first and the last takes far longer than to read those rows.
         // `MIN_ENTRIES` is 0 under `cfg(test)`.
@@ -359,6 +417,22 @@ impl Traffic {
                     &mut found,
                 )?;
             }
+            // A body counts once here, however many exchanges have it.
+            let mut found_bodies = HashSet::new();
+            for &(lo, hi) in &spans {
+                whole = whole
+                    && lookup(
+                        c,
+                        "SELECT rowid FROM ex_fts_body WHERE ex_fts_body MATCH ? AND rowid BETWEEN ? AND ?",
+                        (expr, lo, hi),
+                        most,
+                        &mut found_bodies,
+                    )?;
+            }
+            let with_body = bodies
+                .iter()
+                .filter(|(_, body)| found_bodies.contains(body));
+            found.extend(with_body.map(|&(rowid, _)| rowid));
             Ok(whole.then_some(found))
         };
         let hidden = match &n.hidden {
@@ -377,6 +451,32 @@ impl Traffic {
         });
         Ok(indexed.into_values().collect())
     }
+}
+
+/// Ranges that together hold all of `ids`: apart where the widest gaps are, [`MAX_SPANS`] at
+/// most.
+fn spans(mut ids: Vec<i64>) -> Vec<(i64, i64)> {
+    ids.sort_unstable();
+    ids.dedup();
+    let gap = |i: usize| ids[i] - ids[i - 1];
+    let mut starts: Vec<usize> = (1..ids.len()).filter(|&i| gap(i) > SPAN_GAP).collect();
+    if starts.len() >= MAX_SPANS {
+        starts.sort_unstable_by_key(|&i| Reverse(gap(i)));
+        starts.truncate(MAX_SPANS - 1);
+        starts.sort_unstable();
+    }
+    let mut out = Vec::with_capacity(starts.len() + 1);
+    let mut rest = ids.as_slice();
+    let mut taken = 0;
+    for start in starts.into_iter().chain([ids.len()]) {
+        let (span, after) = rest.split_at(start - taken);
+        if let (Some(&lo), Some(&hi)) = (span.first(), span.last()) {
+            out.push((lo, hi));
+        }
+        rest = after;
+        taken = start;
+    }
+    out
 }
 
 /// Adds the rows `sql` gives to `found`; whether that is all of them, and not more than `most`
@@ -831,20 +931,40 @@ mod tests {
         );
     }
 
-    /// Two rows with a hundred others between them: a word most of those hold rules nothing out,
-    /// a rare one does.
+    #[test]
+    fn spans_split_at_the_widest_gaps() {
+        assert!(spans(Vec::new()).is_empty());
+        assert_eq!(spans(vec![7]), [(7, 7)]);
+        assert_eq!(
+            spans(vec![900, 1, 3, 3, 902, 1000]),
+            [(1, 3), (900, 902), (1000, 1000)]
+        );
+        // One wide gap among more than there can be ranges.
+        let mut ids: Vec<i64> = (0..100).map(|i| i * 100).collect();
+        ids.push(1_000_000);
+        let ranges = spans(ids.clone());
+        assert_eq!(ranges.len(), MAX_SPANS);
+        assert_eq!(ranges.last(), Some(&(1_000_000, 1_000_000)));
+        for id in ids {
+            let holding = ranges.iter().filter(|(lo, hi)| (*lo..=*hi).contains(&id));
+            assert_eq!(holding.count(), 1, "{id}");
+        }
+    }
+
+    /// Two rows with a hundred others between them: a word the heads of most of those hold rules
+    /// nothing out, a rare one does, and so does one of their bodies, which are looked up apart.
     #[test]
     fn a_common_word_is_not_looked_up_for_scattered_rows() {
         let fx = Fixture::new("scattered");
-        let record = |host: &str, body: &str| {
-            let url = format!("https://{host}/");
+        let record = |url: &str, body: &str| {
+            let url = format!("https://{url}");
             fx.record(&url, "text/plain", "", body.as_bytes().to_vec())
         };
-        let first = record("rare.test", "common and special");
-        for _ in 0..100 {
-            record("busy.test", "common");
+        let first = record("rare.test/common", "frequent and special");
+        for i in 0..100 {
+            record("busy.test/common", &format!("frequent {i}"));
         }
-        let last = record("rare.test", "neither");
+        let last = record("rare.test/", "neither");
         fx.tr.ftsq.as_ref().expect("index").wait();
         let rows: Vec<ExchangeMeta> = [&first, &last]
             .into_iter()
@@ -856,6 +976,7 @@ mod tests {
             fx.tr.candidates(&narrowing.expect("a literal"), &rows)
         };
         assert_eq!(read("special"), HashSet::from([first.clone()]));
+        assert_eq!(read("frequent"), HashSet::from([first.clone()]));
         assert_eq!(read("common"), HashSet::from([first, last]));
     }
 

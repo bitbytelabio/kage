@@ -12,6 +12,7 @@
 //! its host: whoever selects exchanges by host to export or delete them has
 //! [`Traffic::upgrade_hosts`] convert those first.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use kage_engine::uri_hostname;
@@ -28,7 +29,7 @@ use tracing::{info, warn};
 
 use super::agent::{BodySide, head_header};
 use super::sqlite_pool::{DbError, TextBytes, TxGuard, row_bytes, row_opt_string, row_string};
-use super::text_index::{BodyText, IndexText, delete_entries};
+use super::text_index::{BodyText, IndexText, OPTIMIZE_SQL, delete_entries};
 use super::versions::{Marks, OtherVersion, write_other};
 use super::views::{RequestView, ResponseView, opt_nonempty};
 use super::write::{StoredBody, sha256_hex};
@@ -466,9 +467,7 @@ impl Traffic {
             info!("[traffic] masked the values of sensitive rules in {masked} exchanges");
             if self.fts {
                 // Deleted entries stay in the index until its segments merge.
-                self.db.conn()?.exec_batch(
-                    "INSERT INTO ex_fts(ex_fts) VALUES('optimize'); INSERT INTO ex_fts_cred(ex_fts_cred) VALUES('optimize');",
-                )?;
+                self.db.conn()?.exec_batch(OPTIMIZE_SQL)?;
             }
             self.gc_blobs()?;
             self.reclaim();
@@ -555,7 +554,13 @@ impl Traffic {
                     self.stored_text(&v.head, &x.req)
                 };
                 let resp = self.stored_text(&x.resp_head, &x.resp);
-                let index = IndexText::new(&url, &v.head, &req, &x.resp_head, &resp);
+                let index = IndexText::new(
+                    &url,
+                    &v.head,
+                    Cow::Owned(req),
+                    &x.resp_head,
+                    Cow::Owned(resp),
+                );
                 delete_entries(&tx, "id=?", &[&id])?;
                 index.insert(&tx, x.rowid)?;
                 tx.exec(
@@ -726,7 +731,13 @@ impl Traffic {
                         self.stored_text(&x.resp_head, &x.resp),
                     )
                 };
-                Some(IndexText::new(url, head, &req, resp_head, &resp))
+                Some(IndexText::new(
+                    url,
+                    head,
+                    Cow::Owned(req),
+                    resp_head,
+                    Cow::Owned(resp),
+                ))
             }
             _ => None,
         };

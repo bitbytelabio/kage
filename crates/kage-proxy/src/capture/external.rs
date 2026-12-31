@@ -1,6 +1,7 @@
 //! Ingests externally captured exchanges through the same
 //! spill/blob/index/FTS path as proxy traffic.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -202,9 +203,9 @@ impl Traffic {
             IndexText::new(
                 &raw_url,
                 &req_head,
-                &BodyText::of(&req_head, &e.request_body),
+                Cow::Owned(BodyText::of(&req_head, &e.request_body)),
                 &resp_head,
-                &BodyText::of(&resp_head, &e.response_body),
+                Cow::Owned(BodyText::of(&resp_head, &e.response_body)),
             )
         });
 

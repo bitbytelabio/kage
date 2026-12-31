@@ -1,5 +1,7 @@
 //! HAR import: decodes a HAR document and records its entries as exchanges.
 
+use std::borrow::Cow;
+
 use base64::Engine as _;
 use http::Uri;
 use http::uri::Authority;
@@ -209,9 +211,9 @@ impl Traffic {
             IndexText::new(
                 &ex.raw_url,
                 &ex.req_head,
-                &BodyText::of(&ex.req_head, &ex.req_body),
+                Cow::Owned(BodyText::of(&ex.req_head, &ex.req_body)),
                 &ex.resp_head,
-                &BodyText::of(&ex.resp_head, &ex.resp_body),
+                Cow::Owned(BodyText::of(&ex.resp_head, &ex.resp_body)),
             )
         });
 

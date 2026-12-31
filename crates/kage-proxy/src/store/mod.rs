@@ -2,6 +2,7 @@
 //! address helpers.
 
 pub(crate) mod agent;
+mod body_index;
 pub(crate) mod cleanup;
 pub(crate) mod evidence;
 pub(crate) mod fts_queue;

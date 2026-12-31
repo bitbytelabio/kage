@@ -6,9 +6,10 @@ use kage_query::url::{path_query, template_path};
 use rusqlite::params;
 use tracing::{info, warn};
 
+use crate::store::body_index::BODY_SCHEMA;
 use crate::store::fts_queue::FTS_PENDING_SCHEMA;
 use crate::store::sqlite_pool::{DbError, PooledConn, SqlitePool, row_opt_string, row_string};
-use crate::store::text_index::drop_stale_credentials;
+use crate::store::text_index::drop_stale_entries;
 
 pub(super) const INDEX_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS exchanges (
@@ -171,7 +172,8 @@ CREATE INDEX IF NOT EXISTS idx_raw_udp_host  ON raw_udp_datagrams(host);
 CREATE INDEX IF NOT EXISTS idx_raw_udp_ts    ON raw_udp_datagrams(ts DESC, id DESC);
 "#;
 
-/// The full-text index: what each table holds is told in `text_index`.
+/// The full-text index of exchanges: what each table holds is told in `text_index`. That of
+/// bodies is [`BODY_SCHEMA`].
 pub(super) const FTS_SCHEMA: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS ex_fts USING fts5(\n  content, tokenize='trigram', content='', contentless_delete=1\n);\nCREATE VIRTUAL TABLE IF NOT EXISTS ex_fts_cred USING fts5(\n  content, tokenize='trigram', content='', contentless_delete=1\n);";
 
 pub(super) const MAX_INLINE_BODY: usize = 256 * 1024;
@@ -219,18 +221,25 @@ pub(super) fn init_index(db: &SqlitePool) -> Result<(bool, bool), DbError> {
     ensure_exchanges_meta_columns(&conn)?;
     ensure_raw_tag_columns(&conn)?;
     backfill_url_templates(&conn)?;
-    if let Err(err) = conn.exec_batch(FTS_SCHEMA) {
-        warn!(err = %err, "[traffic] full-text index unavailable; body search will be disabled");
-        conn.exec_batch(super::agent::AGENT_SCHEMA)?;
-        super::agent::ensure_issue_columns(&conn)?;
-        return Ok((false, inc_vac));
-    }
-    conn.exec_batch(FTS_PENDING_SCHEMA)?;
-    ensure_pending_credentials_column(&conn)?;
-    drop_stale_credentials(conn.conn_ref())?;
+    let fts = match init_fts(&conn) {
+        Ok(()) => true,
+        Err(err) => {
+            warn!(err = %err, "[traffic] full-text index unavailable; body search will be disabled");
+            false
+        }
+    };
     conn.exec_batch(super::agent::AGENT_SCHEMA)?;
     super::agent::ensure_issue_columns(&conn)?;
-    Ok((true, inc_vac))
+    Ok((fts, inc_vac))
+}
+
+/// Creates what the full-text index lacks and removes what older versions left in it.
+fn init_fts(conn: &PooledConn) -> Result<(), DbError> {
+    for schema in [FTS_SCHEMA, FTS_PENDING_SCHEMA, BODY_SCHEMA] {
+        conn.exec_batch(schema)?;
+    }
+    ensure_pending_credentials_column(conn)?;
+    drop_stale_entries(conn.conn_ref())
 }
 
 /// Recomputes `exchanges.url_template` with the current [`template_path`] once per index
@@ -477,4 +486,43 @@ fn ensure_fingerprint_quic_columns(conn: &PooledConn) -> Result<(), DbError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use rusqlite::Connection;
+
+    use crate::{PageQuery, RawExchange, Traffic, TrafficOptions};
+
+    /// Recording and reading go on without the index when a part of it cannot be created.
+    #[test]
+    fn a_store_opens_without_search_when_the_index_of_bodies_cannot_be_made() {
+        let dir = std::env::temp_dir().join(format!("kage-no-bodies-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("_index")).expect("index dir");
+        Connection::open(dir.join("_index/index.sqlite"))
+            .expect("open index")
+            .execute_batch("CREATE TABLE ex_fts_body_refs(other)")
+            .expect("a table in the way");
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        assert!(!tr.fts);
+        let id = tr
+            .record_raw(RawExchange {
+                method: "GET".into(),
+                url: "https://app.test/kept".into(),
+                status: 200,
+                response_body: b"text".to_vec(),
+                ..RawExchange::default()
+            })
+            .expect("record");
+        let by_url = PageQuery {
+            query: "app.test/kept".into(),
+            ..PageQuery::default()
+        };
+        assert_eq!(tr.page(&by_url, 0, 10).expect("page").1, 1);
+        assert_eq!(tr.delete_ids(&[id]).expect("delete"), 1);
+        tr.close().expect("close");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

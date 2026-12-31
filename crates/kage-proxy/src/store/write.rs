@@ -407,7 +407,7 @@ impl Traffic {
                 job.resp_text.as_ref(),
                 job.resp_spool.as_ref(),
             );
-            IndexText::new(&url, &rq.head, &req_text, &rs.head, &resp_text)
+            IndexText::new(&url, &rq.head, req_text, &rs.head, resp_text)
         });
         ReadyJob {
             url,
@@ -576,12 +576,8 @@ impl Traffic {
         };
         index
             .queue(tx, rowid, e.id)
-            .map_err(RecordError::at(RecordStep::QueueFullText))?;
-        Ok(Some(FtsJob {
-            rowid,
-            id: e.id.to_owned(),
-            len: index.shown.len() + index.credentials.len(),
-        }))
+            .map(Some)
+            .map_err(RecordError::at(RecordStep::QueueFullText))
     }
 
     /// Hands a committed exchange to the index writer.
@@ -827,7 +823,7 @@ pub(crate) struct NewExchange<'e> {
     pub proto: &'e str,
     pub meta: &'e RecordMeta,
     /// `None` when the index is unavailable.
-    pub index: Option<&'e IndexText>,
+    pub index: Option<&'e IndexText<'e>>,
     pub marks: Marks,
 }
 
@@ -839,7 +835,7 @@ struct ReadyJob<'j> {
     trace: Vec<PreparedBody<'j>>,
     /// The bodies of `Changes::others`; `None` when it is the main version's.
     others: Vec<Option<PreparedBody<'j>>>,
-    index: Option<IndexText>,
+    index: Option<IndexText<'j>>,
 }
 
 /// The index text of one side of a job recorded under `head`: read when it was queued, teed to

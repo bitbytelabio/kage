@@ -1,6 +1,7 @@
 //! WebSocket and SSE stream recording using `kage-engine`'s
 //! public `Mutex` (zero reflection / zero `unsafe`), limits + `'meta'` row, and pagination.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -574,8 +575,13 @@ impl Traffic {
         let others = self.prepare_others(changes, &rq.body, &[]);
         // The messages are stored apart: the response has no body.
         let index = self.fts.then(|| {
-            let req_text = BodyText::of(req_head, &rq.body);
-            IndexText::new(&display, req_head, &req_text, &resp_head, &BodyText::none())
+            IndexText::new(
+                &display,
+                req_head,
+                Cow::Owned(BodyText::of(req_head, &rq.body)),
+                &resp_head,
+                Cow::Owned(BodyText::none()),
+            )
         });
 
         let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
