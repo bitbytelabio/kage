@@ -791,7 +791,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use crate::{RunConfig, TableRow, run};
+    use crate::{LogSink, RunConfig, TableRow, run};
     use kage_http::hpack;
     use kage_wire::bytes::find;
     use kage_wire::frame;
@@ -804,6 +804,8 @@ mod tests {
         /// Nothing is kept; a request left over that starts with `HEAD ` is answered inside
         /// the response body.
         Tunnel,
+        /// A page that quotes an HTTP/1 status line in every response body.
+        Quote,
     }
 
     type Fields = Vec<(Vec<u8>, Vec<u8>)>;
@@ -841,7 +843,7 @@ mod tests {
         let mut left = leftover.lock().unwrap();
         let mut data = match backend {
             Backend::Shared => std::mem::take(&mut *left),
-            Backend::Tunnel => Vec::new(),
+            Backend::Tunnel | Backend::Quote => Vec::new(),
         };
         data.extend_from_slice(request);
         let head_len = find(&data, b"\r\n\r\n").map_or(data.len(), |i| i + 4);
@@ -871,8 +873,12 @@ mod tests {
             (head_len + length).min(data.len())
         };
         let path = lines[0].split(|&b| b == b' ').nth(1).unwrap_or_default();
-        let mut body = if path == b"/robots.txt" {
+        let mut body = if path == b"/robots.txt" || path.starts_with(b"/fjn") {
             b"Disallow: /smuggled\n".to_vec()
+        } else if path == b"/admin" {
+            b"admin area\n".to_vec()
+        } else if path == b"/reflect" {
+            b"reflected request\n".to_vec()
         } else {
             b"home".to_vec()
         };
@@ -880,9 +886,15 @@ mod tests {
         match backend {
             Backend::Shared => *left = rest.to_vec(),
             Backend::Tunnel => {
-                if rest.starts_with(b"HEAD ") {
+                if rest.starts_with(b"HEAD ")
+                    || rest.starts_with(b"GET ")
+                    || rest.starts_with(b"POST ")
+                {
                     body.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n");
                 }
+            }
+            Backend::Quote => {
+                body = b"page quotes HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n".to_vec();
             }
         }
         body
@@ -1047,12 +1059,21 @@ mod tests {
         format!("http://{addr}")
     }
 
-    async fn run_example(name: &str, request: &str, backend: Backend) -> Vec<TableRow> {
-        let endpoint = downgrading_server(backend).await;
+    async fn run_at(
+        endpoint: String,
+        name: &str,
+        request: &str,
+        base_input: &str,
+    ) -> (Vec<TableRow>, Vec<String>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let log: LogSink = Arc::new(move |s| sink.lock().expect("log").push(s.to_owned()));
         let cfg = RunConfig {
             script: crate::example(name).unwrap().to_owned(),
             request: request.as_bytes().to_vec(),
             endpoint,
+            base_input: base_input.to_owned(),
+            log: Some(log),
             ..RunConfig::default()
         };
         let rt = tokio::runtime::Handle::current();
@@ -1062,7 +1083,70 @@ mod tests {
             .expect("run");
         assert_eq!(out.script_error, None);
         assert_eq!(out.callback_errors, 0);
-        out.rows
+        let lines = lines.lock().expect("log").clone();
+        (out.rows, lines)
+    }
+
+    async fn run_example(
+        name: &str,
+        request: &str,
+        backend: Backend,
+    ) -> (String, Vec<TableRow>, Vec<String>) {
+        let endpoint = downgrading_server(backend).await;
+        let (rows, lines) = run_at(endpoint.clone(), name, request, "").await;
+        (endpoint, rows, lines)
+    }
+
+    fn verdict(lines: &[String]) -> serde_json::Value {
+        let last = lines
+            .iter()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .expect("a verdict line");
+        serde_json::from_str(last).unwrap_or_else(|e| panic!("verdict {last:?}: {e}"))
+    }
+
+    async fn run_printed_calls(backend: Backend, lines: &[String]) {
+        let v = verdict(lines);
+        let mut calls: Vec<(serde_json::Value, String)> = Vec::new();
+        if let Some(n) = v.get("next")
+            && !n.is_null()
+        {
+            calls.push((n.clone(), "next".to_owned()));
+        }
+        if let Some(arr) = v.get("uses").and_then(|x| x.as_array()) {
+            for u in arr {
+                if let Some(c) = u.get("intruder") {
+                    calls.push((
+                        c.clone(),
+                        format!("use {}", u["name"].as_str().unwrap_or("")),
+                    ));
+                }
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (c, kind) in calls {
+            let ex = c["example"].as_str().expect("example");
+            let req = c["request"].as_str().expect("request");
+            let bi = c.get("base_input").and_then(|x| x.as_str()).unwrap_or("");
+            if !seen.insert(format!("{ex}\0{req}\0{bi}")) {
+                continue;
+            }
+            let target = downgrading_server(backend).await;
+            let (rows, lines2) = run_at(target, ex, req, bi).await;
+            if kind == "use reflect" {
+                assert!(
+                    req.contains("\r\n\r\n"),
+                    "reflect call lacks a blank header line: {c}"
+                );
+            }
+            let v2 = verdict(&lines2);
+            assert_eq!(
+                v2["verdict"], "confirmed",
+                "printed {kind} call {c} did not confirm: {v2}"
+            );
+            assert!(!rows.is_empty());
+        }
     }
 
     fn response(row: &TableRow) -> &str {
@@ -1081,13 +1165,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn smuggle_h2_cl_example() {
         let req = "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n";
-        assert_smuggled(&run_example("smuggle-h2-cl", req, Backend::Shared).await);
+        let (_, rows, lines) = run_example("smuggle-h2-cl", req, Backend::Shared).await;
+        assert_smuggled(&rows);
+        assert_eq!(verdict(&lines)["verdict"], "confirmed");
+        run_printed_calls(Backend::Shared, &lines).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn smuggle_h2_te_example() {
         let req = "POST / HTTP/1.1\r\nhost: t\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n";
-        assert_smuggled(&run_example("smuggle-h2-te", req, Backend::Shared).await);
+        let (_, rows, lines) = run_example("smuggle-h2-te", req, Backend::Shared).await;
+        assert_smuggled(&rows);
+        assert_eq!(verdict(&lines)["verdict"], "confirmed");
+        run_printed_calls(Backend::Shared, &lines).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1097,13 +1187,23 @@ mod tests {
             // The tunnel needs the transfer-encoding header ^~ injects to reach the back-end.
             "POST / HTTP/1.1\r\nhost: t\r\nfoo: b^~transfer-encoding: chunked\r\n\r\n0\r\n\r\nFOO BAR AAH\r\n\r\n",
         ] {
-            let rows = run_example("smuggle-h2-tunnel", req, Backend::Tunnel).await;
-            assert_eq!(rows.len(), 5, "{rows:?}");
+            let (_, rows, lines) = run_example("smuggle-h2-tunnel", req, Backend::Tunnel).await;
+            assert!(rows.len() >= 2, "{rows:?}");
             assert!(
                 rows.iter().all(|r| response(r).contains("HTTP/1.1 200 OK")),
                 "{rows:?}"
             );
+            assert_eq!(verdict(&lines)["verdict"], "confirmed");
+            run_printed_calls(Backend::Tunnel, &lines).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn smuggle_h2_tunnel_quote_never_confirms() {
+        let req = "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\nFOO BAR AAH\r\n\r\n";
+        let (_, rows, lines) = run_example("smuggle-h2-tunnel", req, Backend::Quote).await;
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(verdict(&lines)["verdict"], "open");
     }
 
     fn test_h2_core(

@@ -1222,6 +1222,14 @@ enum Desync {
     Cl0,
     /// One server that answers a request whose body is late without waiting for it.
     Pause,
+    /// The front-end ends a chunk-size line at a bare LF in a chunk extension; the back-end is strict CRLF.
+    ChunkExt,
+    /// CL.TE whose answers alternate 429 and 503 with a normal answer.
+    ClTeRateLimit,
+    /// CL.TE whose page length changes on every answer.
+    ClTeChanging,
+    /// CL.TE with one 503 during the attack/victim rounds only.
+    ClTeNoise,
 }
 
 /// What a chunked body parse found.
@@ -1230,6 +1238,43 @@ enum Chunked {
     Done(usize),
     Short,
     Bad,
+}
+
+fn parse_chunked_lf(data: &[u8]) -> Chunked {
+    let mut at = 0;
+    loop {
+        let crlf = find(&data[at..], b"\r\n").map(|i| at + i);
+        let lf = find(&data[at..], b"\n").map(|i| at + i);
+        let (eol, next_at) = match (lf, crlf) {
+            (Some(l), Some(c)) if l < c => (l, l + 1),
+            (_, Some(c)) => (c, c + 2),
+            (Some(l), None) => (l, l + 1),
+            (None, None) => return Chunked::Short,
+        };
+        let line = data[at..eol].strip_suffix(b"\r").unwrap_or(&data[at..eol]);
+        let size = std::str::from_utf8(line)
+            .ok()
+            .and_then(|s| s.split(';').next())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|s| usize::from_str_radix(s, 16).ok());
+        let Some(size) = size else {
+            return Chunked::Bad;
+        };
+        at = next_at;
+        let end = at + size + if size == 0 { 0 } else { 2 };
+        if size == 0 {
+            return match data.get(at..at + 2) {
+                None => Chunked::Short,
+                Some(b"\r\n") => Chunked::Done(at + 2),
+                Some(_) => Chunked::Bad,
+            };
+        }
+        match data.get(end - 2..end) {
+            None => return Chunked::Short,
+            Some(b"\r\n") => at = end,
+            Some(_) => return Chunked::Bad,
+        }
+    }
 }
 
 fn parse_chunked(data: &[u8]) -> Chunked {
@@ -1289,6 +1334,16 @@ fn chunked_payload(data: &[u8]) -> Vec<u8> {
     out
 }
 
+fn has_content_length(head: &[u8]) -> bool {
+    String::from_utf8_lossy(head)
+        .split("\r\n")
+        .skip(1)
+        .any(|l| {
+            l.split_once(':')
+                .is_some_and(|(n, _)| n.trim().eq_ignore_ascii_case("content-length"))
+        })
+}
+
 /// Whether the head has the exact line `Transfer-Encoding: chunked`, and its Content-Length.
 fn framing(head: &[u8]) -> (bool, usize) {
     let text = String::from_utf8_lossy(head);
@@ -1308,15 +1363,41 @@ fn framing(head: &[u8]) -> (bool, usize) {
 }
 
 /// A 200 response chosen by the path of `request`'s request line.
-fn desync_reply(request: &[u8]) -> Vec<u8> {
+fn desync_reply(request: &[u8], mode: Desync) -> Vec<u8> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
     let line = &request[..find(request, b"\r\n").unwrap_or(request.len())];
     let target =
         String::from_utf8_lossy(line.split(|&b| b == b' ').nth(1).unwrap_or_default()).into_owned();
-    let (headers, body) = match target.split('?').next().unwrap_or_default() {
-        "/robots.txt" => ("", "User-agent: *\nDisallow: /smuggled\n"),
-        "/favicon.ico" => ("Content-Type: image/x-icon\r\n", "icon"),
-        _ => ("", "home"),
+    let clean = target.split('?').next().unwrap_or_default();
+    let (headers, mut body) = match clean {
+        "/robots.txt" => ("", "User-agent: *\nDisallow: /smuggled\n".to_owned()),
+        p if p.starts_with("/fjn") => ("", "User-agent: *\nDisallow: /smuggled\n".to_owned()),
+        "/favicon.ico" => ("Content-Type: image/x-icon\r\n", "icon".to_owned()),
+        "/admin" => ("", "admin area\n".to_owned()),
+        "/reflect" => ("", "reflected request\n".to_owned()),
+        _ => ("", "home".to_owned()),
     };
+    static NOISE: AtomicUsize = AtomicUsize::new(0);
+    if mode == Desync::ClTeNoise {
+        let k = NOISE.fetch_add(1, Ordering::Relaxed);
+        if k == 8 {
+            return b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec();
+        }
+    }
+    if mode == Desync::ClTeRateLimit && n % 2 == 1 {
+        let code = if n % 4 == 1 { 429 } else { 503 };
+        let status = if code == 429 {
+            "Too Many Requests"
+        } else {
+            "Service Unavailable"
+        };
+        return format!("HTTP/1.1 {code} {status}\r\nContent-Length: 0\r\n\r\n").into_bytes();
+    }
+    if mode == Desync::ClTeChanging {
+        body.push_str(&"x".repeat(n % 9 + 1));
+    }
     format!(
         "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\n\r\n{body}",
         body.len()
@@ -1349,7 +1430,13 @@ fn backend_parse(data: &mut Vec<u8>, mode: Desync) -> Backend {
         return Backend::Bad;
     }
     let (te, cl) = framing(&data[..head_len]);
-    let body = if mode == Desync::ClTe && te {
+    let chunk_ext = mode == Desync::ChunkExt && !has_content_length(&data[..head_len]);
+    let body = if (matches!(
+        mode,
+        Desync::ClTe | Desync::ClTeRateLimit | Desync::ClTeChanging | Desync::ClTeNoise
+    ) && te)
+        || (chunk_ext && te)
+    {
         parse_chunked(&data[head_len..])
     } else if mode == Desync::Cl0 {
         Chunked::Done(0)
@@ -1361,7 +1448,7 @@ fn backend_parse(data: &mut Vec<u8>, mode: Desync) -> Backend {
     match body {
         Chunked::Done(n) => {
             let request: Vec<u8> = data.drain(..head_len + n).collect();
-            Backend::Reply(desync_reply(&request))
+            Backend::Reply(desync_reply(&request, mode))
         }
         Chunked::Short => {
             data.clear();
@@ -1415,14 +1502,20 @@ async fn desync_connection(mut tcp: TcpStream, mode: Desync, leftover: Arc<Mutex
                 head_len
             };
             let request: Vec<u8> = buf.drain(..take).collect();
-            if tcp.write_all(&desync_reply(&request)).await.is_err() {
+            if tcp.write_all(&desync_reply(&request, mode)).await.is_err() {
                 return;
             }
             continue;
         }
-        let body_len = if mode == Desync::TeCl && te {
+        let front_chunk = mode == Desync::ChunkExt && !has_content_length(&buf[..head_len]);
+        let body_len = if (mode == Desync::TeCl && te) || (front_chunk && te) {
             loop {
-                match parse_chunked(&buf[head_len..]) {
+                let parsed = if front_chunk {
+                    parse_chunked_lf(&buf[head_len..])
+                } else {
+                    parse_chunked(&buf[head_len..])
+                };
+                match parsed {
                     Chunked::Done(n) => break n,
                     Chunked::Bad => {
                         let _ = tcp.write_all(BAD_REQUEST).await;
@@ -1995,29 +2088,37 @@ const TIMED_OUT: Option<&str> = Some("timed out reading the response");
 #[tokio::test(flavor = "multi_thread")]
 async fn smuggle_detect_cl_te() {
     let endpoint = serve_desync(Desync::ClTe).await;
-    let (out, _) = run_example_at(endpoint, "smuggle-detect", DETECT_REQ, "1").await;
+    let (out, lines) = run_example_at(endpoint.clone(), "smuggle-detect", DETECT_REQ, "1").await;
     let rows = &out.rows;
     assert_eq!(labels(rows), ["CL.TE control", "CL.TE"]);
     assert_eq!(rows[0].status, 400);
     assert_eq!(rows[1].error.as_deref(), TIMED_OUT);
     assert!(rows[1].words[0].contains("Transfer-Encoding: chunked"));
+    let v = verdict(&lines);
+    assert_eq!(v["verdict"], "open");
+    assert_eq!(v["next_calls"].as_array().unwrap().len(), 1);
+    assert!(v["unsent"].to_string().contains("smuggle-cl0"));
+    assert!(v["unsent"].to_string().contains("smuggle-h2-tunnel"));
+    assert!(v["unsent"].to_string().contains("smuggle-pause"));
+    run_printed_calls(Desync::ClTe, &lines, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn smuggle_detect_te_cl() {
     let endpoint = serve_desync(Desync::TeCl).await;
-    let (out, _) = run_example_at(endpoint, "smuggle-detect", DETECT_REQ, "1").await;
+    let (out, lines) = run_example_at(endpoint.clone(), "smuggle-detect", DETECT_REQ, "1").await;
     let rows = &out.rows;
     assert_eq!(labels(rows), ["TE.CL control", "TE.CL"]);
     assert_eq!(rows[0].status, 200);
     assert_eq!(rows[1].error.as_deref(), TIMED_OUT);
+    run_printed_calls(Desync::TeCl, &lines, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn smuggle_cl_te() {
     let endpoint = serve_desync(Desync::ClTe).await;
-    let (out, _) = run_example_at(endpoint, "smuggle-cl-te", CHUNKED_REQ, "").await;
-    assert_eq!(out.rows.len(), 5, "{:?}", out.rows);
+    let (out, lines) = run_example_at(endpoint.clone(), "smuggle-cl-te", CHUNKED_REQ, "").await;
+    assert!(out.rows.len() >= 2, "{:?}", out.rows);
     assert!(
         out.rows
             .iter()
@@ -2025,12 +2126,14 @@ async fn smuggle_cl_te() {
         "{:?}",
         out.rows
     );
+    assert_eq!(verdict(&lines)["verdict"], "confirmed");
+    run_printed_calls(Desync::ClTe, &lines, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn smuggle_te_cl() {
     let endpoint = serve_desync(Desync::TeCl).await;
-    let (out, _) = run_example_at(endpoint, "smuggle-te-cl", CHUNKED_REQ, "").await;
+    let (out, lines) = run_example_at(endpoint.clone(), "smuggle-te-cl", CHUNKED_REQ, "").await;
     assert!(
         out.rows.iter().all(|r| r.label == "victim"),
         "{:?}",
@@ -2042,13 +2145,15 @@ async fn smuggle_te_cl() {
         .filter(|r| response(r).contains("Disallow: /smuggled"))
         .count();
     assert_eq!(smuggled, 5, "{:?}", out.rows);
+    assert_eq!(verdict(&lines)["verdict"], "confirmed");
+    run_printed_calls(Desync::TeCl, &lines, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn smuggle_cl0() {
     let endpoint = serve_desync(Desync::Cl0).await;
-    let (out, _) = run_example_at(endpoint, "smuggle-cl0", EMPTY_POST, "").await;
-    assert_eq!(out.rows.len(), 9, "{:?}", out.rows);
+    let (out, lines) = run_example_at(endpoint.clone(), "smuggle-cl0", EMPTY_POST, "").await;
+    assert!(out.rows.len() >= 2, "{:?}", out.rows);
     assert!(
         out.rows
             .iter()
@@ -2056,18 +2161,86 @@ async fn smuggle_cl0() {
         "{:?}",
         out.rows
     );
+    assert_eq!(verdict(&lines)["verdict"], "confirmed");
+    run_printed_calls(Desync::Cl0, &lines, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smuggle_detect_chunk_ext() {
+    let endpoint = serve_desync(Desync::ChunkExt).await;
+    let (out, lines) = run_example_at(endpoint.clone(), "smuggle-detect", DETECT_REQ, "1").await;
+    let rows = &out.rows;
+    assert_eq!(labels(rows), ["TERM.EXT control", "TERM.EXT"]);
+    assert_eq!(rows[0].status, 200);
+    assert_eq!(rows[1].error.as_deref(), TIMED_OUT);
+    run_printed_calls(Desync::ChunkExt, &lines, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smuggle_chunk_ext() {
+    let endpoint = serve_desync(Desync::ChunkExt).await;
+    let req = "POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let (out, lines) = run_example_at(endpoint.clone(), "smuggle-chunk-ext", req, "").await;
+    assert!(!out.rows.is_empty(), "{:?}", out.rows);
+    assert!(
+        out.rows
+            .iter()
+            .all(|r| r.label == "victim" && response(r).contains("Disallow: /smuggled")),
+        "{:?}",
+        out.rows
+    );
+    assert_eq!(verdict(&lines)["verdict"], "confirmed");
+    run_printed_calls(Desync::ChunkExt, &lines, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn smuggle_pause() {
     let endpoint = serve_desync(Desync::Pause).await;
-    let (out, _) = run_example_at(endpoint, "smuggle-pause", EMPTY_POST, "").await;
-    assert_eq!(
-        labels(&out.rows),
-        ["Pause-based desync - expected-response"]
+    let (out, lines) = run_example_at(endpoint.clone(), "smuggle-pause", EMPTY_POST, "").await;
+    assert!(out.rows.len() >= 2, "{:?}", out.rows);
+    assert!(
+        out.rows.iter().all(|r| r.label == "victim"),
+        "{:?}",
+        out.rows
+    );
+    assert_eq!(verdict(&lines)["verdict"], "confirmed");
+    run_printed_calls(Desync::Pause, &lines, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smuggle_cl_te_rate_limit_never_confirms() {
+    let endpoint = serve_desync(Desync::ClTeRateLimit).await;
+    let (out, lines) = run_example_at(endpoint, "smuggle-cl-te", CHUNKED_REQ, "").await;
+    assert!(out.rows.is_empty(), "{:?}", out.rows);
+    let v = verdict(&lines);
+    assert_eq!(v["verdict"], "open", "{v}");
+    assert!(
+        v["reason"].as_str().unwrap().contains("429")
+            || v["reason"].as_str().unwrap().contains("503")
+            || v["reason"].as_str().unwrap().contains("baseline"),
+        "{v}"
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn smuggle_cl_te_one_attack_503_still_confirms() {
+    let endpoint = serve_desync(Desync::ClTeNoise).await;
+    let (out, lines) = run_example_at(endpoint, "smuggle-cl-te", CHUNKED_REQ, "").await;
+    assert!(out.rows.len() >= 2, "{:?}", out.rows);
+    assert_eq!(verdict(&lines)["verdict"], "confirmed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smuggle_cl_te_changing_page_never_confirms() {
+    let endpoint = serve_desync(Desync::ClTeChanging).await;
+    let (out, lines) = run_example_at(endpoint, "smuggle-cl-te", CHUNKED_REQ, "").await;
+    assert!(out.rows.is_empty(), "{:?}", out.rows);
+    let v = verdict(&lines);
+    assert_eq!(v["verdict"], "open", "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("baseline"), "{v}");
+}
+
+/// A verdict line printed by a script run. The first `{` line is the script's own verdict.
 fn verdict(lines: &[String]) -> serde_json::Value {
     let last = lines
         .iter()
@@ -2075,6 +2248,70 @@ fn verdict(lines: &[String]) -> serde_json::Value {
         .find(|l| l.starts_with('{'))
         .expect("a verdict line");
     serde_json::from_str(last).unwrap_or_else(|e| panic!("verdict {last:?}: {e}"))
+}
+
+/// Runs every call a verdict prints (next, next_calls, uses[].intruder) as printed; next calls must confirm.
+async fn run_printed_calls(mode: Desync, lines: &[String], next_must_confirm: bool) {
+    let v = verdict(lines);
+    let mut calls: Vec<(serde_json::Value, String)> = Vec::new();
+    if let Some(n) = v.get("next")
+        && !n.is_null()
+    {
+        calls.push((n.clone(), "next".to_owned()));
+    }
+    if let Some(arr) = v.get("next_calls").and_then(|x| x.as_array()) {
+        for c in arr {
+            calls.push((c.clone(), "next_calls".to_owned()));
+        }
+    }
+    if let Some(arr) = v.get("uses").and_then(|x| x.as_array()) {
+        for u in arr {
+            if let Some(c) = u.get("intruder") {
+                calls.push((
+                    c.clone(),
+                    format!("use {}", u["name"].as_str().unwrap_or("")),
+                ));
+            }
+        }
+    }
+    assert!(
+        !calls.is_empty() || v["verdict"] != "confirmed",
+        "confirmed without printed calls: {v}"
+    );
+    let mut seen = BTreeSet::new();
+    for (c, kind) in calls {
+        let ex = c["example"]
+            .as_str()
+            .unwrap_or_else(|| panic!("printed call without example: {c}"));
+        let req = c["request"]
+            .as_str()
+            .unwrap_or_else(|| panic!("printed call without request: {c}"));
+        let bi = c.get("base_input").and_then(|x| x.as_str()).unwrap_or("");
+        if !seen.insert(format!("{ex}\x00{req}\x00{bi}")) {
+            continue;
+        }
+        let target = serve_desync(mode).await;
+        let (out2, lines2) = run_example_at(target, ex, req, bi).await;
+        let v2 = verdict(&lines2);
+        if next_must_confirm {
+            if kind == "use reflect" {
+                assert!(
+                    req.contains("\r\n\r\n"),
+                    "reflect call lacks a blank header line: {c}"
+                );
+            }
+            assert_eq!(
+                v2["verdict"], "confirmed",
+                "printed {kind} call {c} did not confirm: {v2}"
+            );
+            assert!(!out2.rows.is_empty(), "no rows for printed {kind} call {c}");
+        } else {
+            assert_eq!(
+                v2["verdict"], "open",
+                "printed {kind} call on a stable odd page must be open: {c} {v2}"
+            );
+        }
+    }
 }
 
 fn names(value: &serde_json::Value) -> Vec<&str> {
