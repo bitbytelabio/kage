@@ -28,6 +28,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::client;
+use crate::output::{self, Fmt};
 
 #[derive(clap::Subcommand)]
 pub(crate) enum PlanCmd {
@@ -269,9 +270,9 @@ fn step_key(base: Option<&str>, step: usize) -> String {
 /// Validates a plan file without connecting to kaged or creating a data directory.
 pub(crate) fn check(file: &Path) -> Result<u8, RpcError> {
     let l = load(file)?;
-    println!(
-        "{}",
-        json!({"ok": true, "calls": l.calls.iter().map(|c| c.func).collect::<Vec<_>>()})
+    output::value(
+        Fmt::Json,
+        &json!({"ok": true, "calls": l.calls.iter().map(|c| c.func).collect::<Vec<_>>()}),
     );
     Ok(exit::OK)
 }
@@ -366,9 +367,9 @@ pub(crate) async fn run(data: &Path, session: String, cmd: PlanCmd) -> Result<u8
     if !plan.report {
         report = Value::Null;
     }
-    println!(
-        "{}",
-        json!({"jobs": jobs, "report": report, "failed": failed})
+    output::value(
+        Fmt::Json,
+        &json!({"jobs": jobs, "report": report, "failed": failed}),
     );
     Ok(if failed { exit::RUNTIME } else { exit::OK })
 }

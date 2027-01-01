@@ -20,7 +20,25 @@ use super::approve::{self, Gate};
 use super::{Inner, KageMcp};
 use crate::client::connect;
 
-/// Namespaces (and bare functions) typed by default.
+/// Functions typed by default (`--tools lean`).
+pub(super) const LEAN: &[&str] = &[
+    "history.ls",
+    "history.show",
+    "history.search",
+    "http.send",
+    "job.start",
+    "job.wait",
+    "job.rows",
+    "job.cancel",
+    "issue.add",
+    "issue.ls",
+    "scope.check",
+    "scope.add",
+    "oast.new",
+    "oast.poll",
+];
+
+/// Namespaces (and bare functions) selected by `--tools core`.
 pub(super) const CORE: &[&str] = &[
     "history", "http", "issue", "job", "scan", "scope", "oast", "export", "import", "audit", "ws",
     "icpt", "diff", "codec", "rewrite", "hook", "persona", "out",
@@ -105,7 +123,7 @@ fn generic_tools() -> Vec<Tool> {
             "Run Rhai",
             "Run Rhai against kage's domain API (history, http.send, job, oast, mail, account, passkey, browser, issue…). Variables and fns persist per session. Use `ref` to find functions.",
             schema(
-                json!({"code": {"type": "string"}, "session": {"type": "string"}, "timeout": {"type": "integer", "description": "seconds, ≤ 120"}, "max_ops": {"type": "integer"}}),
+                json!({"code": {"type": "string", "description": "Rhai source; its last expression is the result"}, "session": {"type": "string"}, "timeout": {"type": "integer", "description": "seconds, ≤ 120"}, "max_ops": {"type": "integer"}}),
                 &["code"],
             ),
             hints("Run Rhai")
@@ -129,7 +147,7 @@ fn generic_tools() -> Vec<Tool> {
             "Call a function",
             "Call one registry function by name with JSON arguments (as `kage call`).",
             schema(
-                json!({"func": {"type": "string"}, "args": {"type": "object"}, "session": {"type": "string"}, "idempotency_key": {"type": "string", "description": "retry-safe: a repeat with the same key and arguments returns the first result"}}),
+                json!({"func": {"type": "string", "description": "function name, e.g. authz.matrix"}, "args": {"type": "object", "description": "its parameters and options by name"}, "session": {"type": "string"}, "idempotency_key": {"type": "string", "description": "retry-safe: a repeat with the same key and arguments returns the first result"}}),
                 &["func"],
             ),
             hints("Call a function")
@@ -143,7 +161,7 @@ fn generic_tools() -> Vec<Tool> {
 
 /// Refuses a `--tools` list naming something that is not a registry namespace.
 pub(super) fn check_tools(sel: &str) -> Result<(), RpcError> {
-    if matches!(sel.trim(), "none" | "" | "core" | "all") {
+    if matches!(sel.trim(), "none" | "" | "lean" | "core" | "all") {
         return Ok(());
     }
     let mut known: Vec<&str> = kage_daemon::functions()
@@ -159,7 +177,7 @@ pub(super) fn check_tools(sel: &str) -> Result<(), RpcError> {
                 format!("--tools: unknown namespace {n:?}"),
                 kage_rpc::exit::USAGE,
             )
-            .with_hint(format!("core, all, none or: {}", known.join(", "))));
+            .with_hint(format!("lean, core, all, none or: {}", known.join(", "))));
         }
     }
     Ok(())
@@ -169,6 +187,14 @@ pub(super) fn check_tools(sel: &str) -> Result<(), RpcError> {
 pub(super) fn typed_tools(sel: &str) -> HashMap<String, &'static FnDesc> {
     let want: Vec<&str> = match sel.trim() {
         "none" | "" => return HashMap::new(),
+        "lean" => {
+            return kage_daemon::functions()
+                .iter()
+                .filter(|d| LEAN.contains(&d.name.as_str()))
+                .map(|d| (d.name.replace('.', "_"), d))
+                .filter(|(n, _)| !GENERIC.contains(&n.as_str()))
+                .collect();
+        }
         "core" => CORE.to_vec(),
         "all" => Vec::new(),
         s => s
@@ -238,9 +264,14 @@ fn text(t: impl Into<String>, error: bool) -> CallToolResult {
     }
 }
 
-/// A function's result: pretty JSON text, and the value itself when it is an object.
+/// A function's result: plain text for `{"text": ...}` objects, compact JSON otherwise, with
+/// the object itself attached as `structured_content`.
 fn value(v: Value) -> CallToolResult {
-    let mut r = text(serde_json::to_string_pretty(&v).unwrap_or_default(), false);
+    let body = match (v.get("text").and_then(Value::as_str), v.as_object()) {
+        (Some(t), Some(o)) if o.len() == 1 => t.to_owned(),
+        _ => v.to_string(),
+    };
+    let mut r = text(body, false);
     if v.is_object() {
         r.structured_content = Some(v);
     }
@@ -365,6 +396,37 @@ fn session_effect(sh: &Inner, session: &str, effect: Effect) -> Effect {
     }
 }
 
+/// The string argument `name` of a generic tool. Without it the daemon would run an empty
+/// script or look for a function with no name.
+fn required<'a>(a: &'a Value, name: &str, what: &str) -> Result<&'a str, RpcError> {
+    a[name].as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+        RpcError::new(
+            "usage",
+            format!("missing argument `{name}`: {what}"),
+            kage_rpc::exit::USAGE,
+        )
+    })
+}
+
+/// The `args` of the `call` tool: an object, or one some clients send as JSON text.
+fn call_args(a: &Value) -> Result<Value, RpcError> {
+    let args = match &a["args"] {
+        Value::Null => return Ok(json!({})),
+        Value::String(s) if s.trim().is_empty() => return Ok(json!({})),
+        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+        v => v.clone(),
+    };
+    if args.is_object() {
+        Ok(args)
+    } else {
+        Err(RpcError::new(
+            "usage",
+            "`args` must be a JSON object",
+            kage_rpc::exit::USAGE,
+        ))
+    }
+}
+
 /// What a call needs approved: its prompt text, effect, and whether it acts as another
 /// client's session; `None` for tools that only read their own session.
 fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect, bool)> {
@@ -385,11 +447,8 @@ fn approval_of(sh: &Inner, name: &str, a: &Value) -> Option<(String, Effect, boo
     match name {
         "call" => {
             let func = a["func"].as_str().unwrap_or_default();
-            let args = if a["args"].is_object() {
-                a["args"].clone()
-            } else {
-                json!({})
-            };
+            // Malformed arguments are shown as given; the call then refuses them.
+            let args = call_args(a).unwrap_or_else(|_| a["args"].clone());
             // A function this build does not know (a newer daemon) counts as sending.
             let eff = session_effect(sh, session, effect_of(func, &args).unwrap_or(Effect::Sends));
             Some((
@@ -579,17 +638,13 @@ async fn run(
             Ok(text(json!({"closed": r.closed}).to_string(), !r.closed))
         }
         "call" => {
-            let func = a["func"].as_str().unwrap_or_default();
-            let args = if a["args"].is_object() {
-                a["args"].clone()
-            } else {
-                json!({})
-            };
+            let func = required(a, "func", "a function name, e.g. history.ls")?;
+            let args = call_args(a)?;
             let v = call_fn(sh, session, func, args, a["idempotency_key"].as_str()).await?;
             Ok(value(v))
         }
         "exec" => {
-            let code = a["code"].as_str().unwrap_or_default().to_owned();
+            let code = required(a, "code", "the Rhai source")?.to_owned();
             tokio::select! {
                 r = exec(sh, session, code, a) => r,
                 () = ctx.ct.cancelled() => Ok(text("cancelled", true)),
@@ -740,16 +795,79 @@ mod tests {
         let desc = schema["properties"]["session"]["description"]
             .as_str()
             .unwrap_or_default();
-        assert!(desc.contains("session id, or all"), "{desc}");
+        assert!(desc.contains("session id or \"all\""), "{desc}");
+    }
+
+    #[test]
+    fn call_reads_arguments_sent_as_text_and_drops_none() {
+        let want = json!({"limit": 1});
+        assert_eq!(call_args(&json!({"args": {"limit": 1}})).unwrap(), want);
+        assert_eq!(call_args(&json!({"args": "{\"limit\":1}"})).unwrap(), want);
+        for none in [json!({}), json!({"args": null}), json!({"args": ""})] {
+            assert_eq!(call_args(&none).unwrap(), json!({}));
+        }
+        for bad in [json!({"args": [1]}), json!({"args": "limit=1"})] {
+            assert_eq!(call_args(&bad).unwrap_err().code, "usage", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_generic_tool_names_its_missing_argument() {
+        let e = required(&json!({"script": "1"}), "code", "the Rhai source").unwrap_err();
+        assert!(e.message.contains("`code`"), "{e:?}");
+        assert_eq!(required(&json!({"code": "1"}), "code", "").unwrap(), "1");
     }
 
     #[test]
     fn tools_selection_is_checked() {
         assert!(check_tools("history,nope").is_err());
-        for ok in ["core", "all", "history,diff"] {
+        for ok in ["lean", "core", "all", "history,diff"] {
             assert!(check_tools(ok).is_ok(), "{ok}");
         }
         assert!(typed_tools("core").contains_key("rewrite_test"));
+    }
+
+    #[test]
+    fn lean_tools_and_compact_results() {
+        let lean = typed_tools("lean");
+        assert_eq!(lean.len(), LEAN.len(), "every lean function exists");
+        for name in [
+            "history_ls",
+            "history_show",
+            "history_search",
+            "http_send",
+            "job_start",
+            "job_wait",
+            "job_rows",
+            "job_cancel",
+            "issue_add",
+            "issue_ls",
+            "scope_check",
+            "scope_add",
+            "oast_new",
+            "oast_poll",
+        ] {
+            assert!(lean.contains_key(name), "missing {name}");
+        }
+        assert!(!lean.contains_key("rewrite_test"));
+
+        let compact = value(json!({"items": [{"a": 1, "b": 2}]}));
+        let txt = compact.content[0].as_text().expect("text content");
+        assert!(
+            !txt.text.contains('\n'),
+            "expected compact JSON: {}",
+            txt.text
+        );
+
+        let plain = value(json!({"text": "hello\nworld"}));
+        assert_eq!(
+            plain.content[0].as_text().expect("text content").text,
+            "hello\nworld"
+        );
+        assert_eq!(
+            plain.structured_content,
+            Some(json!({"text": "hello\nworld"}))
+        );
     }
 
     #[test]

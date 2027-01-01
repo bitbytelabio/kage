@@ -172,3 +172,119 @@ fn oast_listen_help_exits_zero_and_conflicts_text_json() {
     let out = kage(&t.0, &["--text", "oast", "listen", "--json"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+#[test]
+fn send_data_and_unknown_flags_stay_clean_and_never_create_dirs() {
+    let t = Tmp::new("send-data");
+    let out = kage(&t.0, &["send", "ID", "--method", "POST", "--data", "u=1"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--body"), "{stderr}");
+    assert!(!t.0.join("u=1").exists(), "must not create ./u=1");
+    assert!(
+        !t.0.join("kage-data").exists(),
+        "must not create ./kage-data"
+    );
+
+    let out = kage(&t.0, &["ls", "--hots", "x"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("kage: error[usage]:") && stderr.lines().count() == 1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("--host"), "{stderr}");
+
+    let out = kage(&t.0, &["lst"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("`kage ls`"),
+        "{out:?}"
+    );
+
+    // Explicit trailing --json without --text emits JSON error on stdout even on globals/clap errors.
+    for args in [
+        &["send", "ID", "--json", "--data", "u=1"][..],
+        &["send", "ID", "--data", "u=1", "--json"][..],
+        &["account", "ls", "--json", "--data"][..],
+        &["oast", "listen", "--json", "--bogus"][..],
+    ] {
+        let out = kage(&t.0, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        let v: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("JSON error on stdout");
+        assert_eq!(v["error"]["code"], "usage", "{args:?}: {v}");
+    }
+
+    // Combining --json and --text suppresses the JSON error line on stdout.
+    let out = kage(&t.0, &["--json", "--text", "ls"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let out = kage(&t.0, &["--json", "send", "ID", "--data", "u=1", "--text"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn explicit_json_wraps_text_answers() {
+    let t = Tmp::new("json-text");
+    for (args, key) in [
+        (&["ref", "send", "--json"][..], "text"),
+        (&["--json", "ca"][..], "cert"),
+        (&["skill", "show", "--json"][..], "text"),
+    ] {
+        let out = kage(&t.0, args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
+        assert!(v[key].is_string(), "{args:?}: {v}");
+    }
+}
+
+#[test]
+fn project_show_ls_and_forget_never_create_or_delete_files() {
+    let t = Tmp::new("project");
+    let out = kage(&t.0, &["project", "show"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("project show JSON");
+    assert_eq!(v["source"], "new", "{v}");
+    assert_eq!(v["exists"], false, "{v}");
+    assert!(
+        !t.0.join("kage-data").exists(),
+        "project show must not create data dir"
+    );
+
+    let proj = t.0.join("shop");
+    let data = proj.join("kage-data");
+    std::fs::create_dir_all(data.join("_kaged")).expect("create project");
+    let canon = data.canonicalize().expect("canonical project data");
+    let list = kage_rpc::projects::Projects::at(t.0.join("state/kage"));
+    list.remember(&canon, 1234).expect("remember project");
+
+    let out = kage(&t.0, &["project", "ls"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("NDJSON line"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["name"], "shop", "{lines:?}");
+    assert_eq!(lines[0]["opened"], 1234, "{lines:?}");
+    assert_eq!(lines[0]["running"], false, "{lines:?}");
+    assert_eq!(lines[0]["proxy"], serde_json::Value::Null, "{lines:?}");
+    assert_eq!(lines[0]["gui"], false, "{lines:?}");
+    assert_eq!(lines[1]["meta"]["total"], 1, "{lines:?}");
+
+    let out = kage(&t.0, &["--data", "@shop", "project", "show"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("project show JSON");
+    assert_eq!(v["source"], "flag", "{v}");
+    assert_eq!(v["exists"], true, "{v}");
+    assert_eq!(v["name"], "shop", "{v}");
+
+    let out = kage(&t.0, &["project", "forget", "@shop"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(data.is_dir(), "forgetting must keep project files");
+    assert!(list.list().expect("list").is_empty());
+}

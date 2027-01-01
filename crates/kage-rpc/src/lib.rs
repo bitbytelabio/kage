@@ -6,7 +6,8 @@
 //! - [`paths`]: the per-data-directory registry layout (`_kaged/`), socket paths and the
 //!   per-user daemon index.
 //! - [`projects`]: the user's projects, shared by the CLI and the desktop app.
-//! - [`uds`]: the Unix-socket channel; [`tcp`]: a control port's channel (`--control-tcp`).
+//! - [`uds`]: the Unix-socket channel; [`tcp`]: a control port's channel (`--control-tcp`) and its
+//!   token.
 //! - [`spawn`]: locating, starting and probing `kaged`.
 //! - [`RpcError`]: kage error codes, hints and exit codes carried in gRPC metadata.
 

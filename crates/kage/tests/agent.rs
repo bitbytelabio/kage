@@ -208,6 +208,39 @@ fn repeater_diffs_and_correlates_oast_hits() {
 }
 
 #[test]
+fn a_send_that_gets_no_answer_says_why() {
+    let p = Project::new("no-answer");
+    let app = Target::start(|r| {
+        if r.line.starts_with("GET /gone ") {
+            return (502, "text/plain", String::new());
+        }
+        (200, "text/plain", "ok".into())
+    });
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap();
+    let plain = app.url("/").replacen("http://", "https://", 1);
+    for (url, why, next) in [
+        (format!("http://{closed}/"), "refused", closed.to_string()),
+        (format!("https://{closed}/"), "refused", closed.to_string()),
+        ("http://a.invalid/".into(), "lookup", "a.invalid".into()),
+        ("https://a.invalid/".into(), "lookup", "a.invalid".into()),
+        (plain, "tls", "http://".into()),
+    ] {
+        let out = p.kage("t", &["send", "--url", &url]);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{url}: {err}");
+        let (said, hint) = err.split_once("(hint: ").unwrap_or((&err, ""));
+        assert!(said.contains("error[runtime]"), "{url}: {err}");
+        assert!(said.contains(why) && hint.contains(&next), "{url}: {err}");
+    }
+    let answer = p.json("t", &["send", "--url", &app.url("/gone")]);
+    assert_eq!(answer["s"], 502, "{answer}");
+    assert!(answer["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(answer.get("note").is_none(), "{answer}");
+}
+
+#[test]
 fn repeater_follows_redirects() {
     let p = Project::new("redirects");
     let app = Target::start_full(|r| {
@@ -376,6 +409,32 @@ fn jobs_issues_and_the_authz_matrix() {
             .any(|i| i["sev"] == "high" && i["title"].as_str().unwrap_or_default().contains("bob")),
         "{authz:?}"
     );
+    // Alice, as whom it was recorded, gets her own item: no finding.
+    p.ok(
+        "t",
+        &["persona", "set", "alice", "--headers", "Cookie: sid=alice"],
+    );
+    let m = p.json(
+        "t",
+        &[
+            "authz",
+            "matrix",
+            "--from",
+            &owner,
+            "--personas",
+            "alice,bob",
+        ],
+    );
+    assert_eq!(m["result"]["recorded_as"], json!(["alice"]), "{m}");
+    let noted = |who: &str| {
+        let rows = m["matrix"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["identity"] == who).unwrap();
+        (row["verdict"].clone(), row["note"].is_string())
+    };
+    assert_eq!(noted("alice"), (json!("same"), true), "{m}");
+    assert_eq!(noted("bob"), (json!("same"), false), "{m}");
+    let authz = p.ok("t", &["issue", "ls", "--source", "authz"]);
+    assert!(!authz.contains("alice"), "{authz}");
     let bob_req = app
         .requests()
         .into_iter()
@@ -604,6 +663,27 @@ fn mcp_adapter_speaks_the_ida_shape() {
     assert_eq!(r["result"]["isError"], true);
     drop(stdin);
     let _ = child.wait();
+}
+
+#[test]
+fn watch_ends_with_its_reader_and_stays_json() {
+    let p = Project::new("watch-pipe");
+    p.ok("t", &["ls"]);
+    let mut child = p
+        .cmd("t", None)
+        .args(["watch", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let ready: Value = serde_json::from_str(&line).expect("the first line is JSON too");
+    assert_eq!(ready["kind"], "ready", "{ready}");
+    // `kage watch | grep -m1 …`: no further event comes, the command still ends.
+    drop(out);
+    let status = eventually(10, || child.try_wait().unwrap());
+    assert_eq!(status.code(), Some(0));
 }
 
 #[test]

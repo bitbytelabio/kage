@@ -15,7 +15,7 @@ const REFERENCES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/referenc
 
 #[derive(clap::Subcommand)]
 pub(crate) enum SkillCmd {
-    /// Write skills/kage/{SKILL.md, references/*.md}.
+    /// Write kage/{SKILL.md, references/*.md} into the agent's skills directory.
     Install {
         /// omp (~/.omp/agent/skills), claude (~/.claude/skills) or agents (~/.agents/skills).
         #[arg(long, value_enum, default_value_t = Target::Omp)]
@@ -42,14 +42,14 @@ fn io(e: std::io::Error) -> RpcError {
     RpcError::new("io", e.to_string(), exit::RUNTIME)
 }
 
-pub(crate) fn run(fmt: Fmt, cmd: SkillCmd) -> Result<u8, RpcError> {
+pub(crate) fn run(fmt: Fmt, explicit_json: bool, cmd: SkillCmd) -> Result<u8, RpcError> {
     match cmd {
         SkillCmd::Show { reference } => {
             let text = REFERENCES
                 .iter()
                 .find(|(name, _)| Some(*name) == reference.as_deref())
                 .map_or(SKILL_MD, |(_, text)| text);
-            output::text(text);
+            output::text_or_json(explicit_json, text);
             Ok(exit::OK)
         }
         SkillCmd::Install { target, dir } => {

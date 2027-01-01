@@ -9,6 +9,7 @@ use std::path::Path;
 
 use clap::builder::PossibleValuesParser;
 use clap::{Arg, ArgAction, Command};
+use kage_rpc::projects::{self, Projects};
 use kage_rpc::{RpcError, exit};
 use kage_script::FnDesc;
 use serde_json::{Map, Value};
@@ -78,17 +79,60 @@ fn group_help(group: &str) -> String {
             s.push_str(&format!("  {verb:<16} = kage {target}\n"));
         }
     }
+    if let Some(start) = job_start_of(group) {
+        s.push_str(&format!("\nTo run one: {start}\n"));
+    }
     s.push_str(&format!(
         "\nkage {group} <verb> --help for arguments; kage ref <words> to search all functions.\n"
     ));
     s
 }
 
+/// How to start the job a group is named after; the group itself only has its helpers.
+fn job_start_of(group: &str) -> Option<&'static str> {
+    Some(match group {
+        "intruder" => "kage job start intruder --from ID --marker TEXT --payloads @list.txt",
+        "scan" => "kage job start scan --from ID (or --host H)",
+        "seq" => "kage job start sequencer --from ID --cookie NAME",
+        _ => return None,
+    })
+}
+
+/// The command for a word people try first, where a similarly spelled verb would mislead.
+fn other_name(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "replay" | "repeater" | "repeat" | "resend" | "request" => {
+            "kage send ID replays a recorded request, kage send --url URL sends a new one"
+        }
+        "get" | "fetch" | "curl" => {
+            "kage send --url URL sends a request, kage show ID prints a recorded one"
+        }
+        "view" | "cat" => "kage show ID",
+        "list" | "requests" | "log" | "logs" | "traffic" | "flows" => "kage ls",
+        "fuzz" | "brute" | "bruteforce" => return job_start_of("intruder"),
+        "crawl" | "spider" => "kage job start crawl --url URL",
+        "status" | "info" => "kage daemon status",
+        "start" | "init" | "setup" => {
+            "kaged starts on demand; eval \"$(kage env)\" puts this shell's traffic through it"
+        }
+        "stop" => "kage daemon stop",
+        "version" => "kage --version",
+        "encode" | "decode" | "decoder" => {
+            "kage codec decode TEXT, kage codec bake TEXT '[\"base64_encode\"]'"
+        }
+        "report" | "findings" => "kage issue ls, kage issue report --format md --out FILE",
+        "user" | "users" | "login" => "kage persona --help, kage account --help",
+        _ => return None,
+    })
+}
+
 /// `kage --help`'s footer: the registry groups (minus those a built-in command `shadowed`),
 /// exit codes and CI.
 pub(crate) fn after_help(shadowed: &[&str]) -> String {
     format!(
-        "Registry verbs (kage <group> --help): send, diff, {}. \
+        "First time: `kage skill show` prints the guide; eval \"$(kage env)\" puts this shell's \
+         traffic through Kage.\n\n\
+         Registry verbs (kage <group> --help): send, diff, {}. \
          Exit codes: 0 ok, 1 runtime, 2 usage, 3 not found, 4 daemon, 5 pending (wait again), \
          6 script error, 7 budget, 8 cancelled, 9 vault sealed. \
          CI: kage plan run ci.yaml.",
@@ -212,44 +256,258 @@ pub(crate) fn verb_commands(shadowed: &[String], globals: &[String]) -> Vec<Comm
     out
 }
 
+const VALUES_FOOTER: &str =
+    "Values: @FILE|@-|@b64:FILE; arrays: a,b|[..]|@FILE|repeat; maps: k=v|{..}; bools: --no-NAME.";
+
+fn cli_example(d: &FnDesc, verb: &str, kind: Option<&str>) -> Option<String> {
+    if d.name == "http.send" && verb == "send" {
+        return Some(
+            "kage send ID --method POST --set-header 'Content-Type: application/json' --body '{\"a\":1}'"
+                .to_owned(),
+        );
+    }
+    if d.name == "job.start" {
+        return Some(match kind {
+            Some("intruder") => {
+                "kage job start intruder --from ID --marker TEXT --payloads a,b".to_owned()
+            }
+            Some("ws_intruder") => {
+                "kage job start ws_intruder --url wss://app.t/ws --message '{\"x\":\"§\"}' --marker § --payloads a,b"
+                    .to_owned()
+            }
+            Some("scan") => "kage job start scan --host app.t --strength low".to_owned(),
+            Some("crawl") => "kage job start crawl --url https://app.t/".to_owned(),
+            Some("authz") => {
+                "kage job start authz --host app.t --personas alice,bob".to_owned()
+            }
+            Some("authz_live") => {
+                "kage job start authz_live --personas alice,bob --host app.t".to_owned()
+            }
+            Some("sequencer") => {
+                "kage job start sequencer --from ID --cookie sid".to_owned()
+            }
+            Some("script") => "kage job start script --source 'print(\"hi\")'".to_owned(),
+            _ => "kage job start intruder --help".to_owned(),
+        });
+    }
+    // What the required arguments alone do not show.
+    if let Some(ex) = match d.name.as_str() {
+        "authz.matrix" => Some("kage authz matrix --from ID --personas bob"),
+        "persona.set" => Some("kage persona set bob --headers 'Cookie: sid=…'"),
+        "issue.add" => {
+            Some("kage issue add 'IDOR on orders' --severity high --exchange ID --cwe 639")
+        }
+        "issue.report" => Some("kage issue report --format md --out report.md"),
+        "job.rows" => Some("kage job rows N --sort anomaly --limit 20"),
+        _ => None,
+    } {
+        return Some(ex.to_owned());
+    }
+    let mut parts = vec![format!("kage {verb}")];
+    for p in d.params.iter().filter(|p| !p.flatten && p.required) {
+        parts.push(format!("<{}>", p.name));
+    }
+    Some(parts.join(" "))
+}
+
+/// The options of `job.start` that `kind` takes: what its line of the doc (`- KIND: … (a, b|c; …)`)
+/// and the `Common options:` line name. `None` without such a line.
+fn kind_options(doc: &'static str, kind: &str) -> Option<HashSet<&'static str>> {
+    let own = doc.lines().find_map(|l| {
+        let (_, list) = l
+            .strip_prefix("- ")?
+            .strip_prefix(kind)?
+            .strip_prefix(':')?
+            .split_once('(')?;
+        Some(list)
+    })?;
+    let common = doc
+        .lines()
+        .find_map(|l| l.strip_prefix("Common options:"))
+        .unwrap_or_default();
+    Some(
+        [own, common]
+            .into_iter()
+            .flat_map(|list| list.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+            .filter(|w| !w.is_empty())
+            .collect(),
+    )
+}
+
 fn fn_help(d: &FnDesc, verb: &str) -> String {
+    fn_help_for(d, verb, None)
+}
+
+fn fn_help_for(d: &FnDesc, verb: &str, kind: Option<&str>) -> String {
     let mut s = format!("kage {verb}");
     // `kage send [ID]`: the positional is the exchange (--from), not http.send's `req`.
     let send = verb == "send";
     if send {
         s.push_str(" [ID]");
+    } else if let Some(k) = kind {
+        s.push_str(&format!(" {k}"));
+    } else {
+        for p in d.params.iter().filter(|p| !p.flatten) {
+            s.push_str(&if p.required {
+                format!(" <{}>", p.name)
+            } else {
+                format!(" [{}]", p.name)
+            });
+        }
     }
-    for p in d.params.iter().filter(|p| !p.flatten && !send) {
-        s.push_str(&if p.required {
-            format!(" <{}>", p.name)
-        } else {
-            format!(" [{}]", p.name)
-        });
+    if let Some(k) = kind {
+        s.push_str(&format!("\n\n{} (kind: {k}).\n", first_sentence(d)));
+    } else {
+        s.push_str(&format!("\n\n{}\n", d.doc));
     }
-    s.push_str(&format!("\n\n{}\n", d.doc));
     let pos: Vec<_> = d.params.iter().filter(|p| !p.flatten && !send).collect();
     if send {
         s.push_str("\nArguments:\n  ID = --from (an exchange id or handle)\n");
-    }
-    if !pos.is_empty() {
+    } else if kind.is_none() && !pos.is_empty() {
         s.push_str("\nArguments:\n");
         for p in pos {
             s.push_str(&format!("  {:<18} {} {}\n", p.name, p.ty, p.doc));
         }
     }
+    let of_kind = kind.and_then(|k| kind_options(d.doc, k));
     if !d.options.is_empty() {
         s.push_str("\nOptions:\n");
         for (k, ty, doc) in &d.options {
+            if of_kind.as_ref().is_some_and(|names| !names.contains(k)) {
+                continue;
+            }
             s.push_str(&format!("  --{:<16} {ty} {doc}\n", k.replace('_', "-")));
         }
     }
-    s.push_str(
-        "\nValues: @FILE reads a file, @- stdin, @b64:FILE a file as base64. Arrays: JSON [..] (wrap objects: [{..}]), @FILE one item per line, a,b a plain word list, or repeat the flag; headers are never split. Maps: JSON {..} or k=v,k=v. Bools: --NAME, --NAME true|false, --no-NAME.\n",
-    );
-    if !d.example.is_empty() {
-        s.push_str(&format!("\nExample (Rhai): {}\n", d.example));
+    s.push_str(&format!("\n{VALUES_FOOTER}\n"));
+    if let Some(ex) = cli_example(d, verb, kind) {
+        s.push_str(&format!("Example (CLI): {ex}\n"));
+    }
+    if !d.example.is_empty() && kind.is_none_or(|k| d.example.contains(&format!("\"{k}\""))) {
+        s.push_str(&format!("Example (Rhai): {}\n", d.example));
     }
     s
+}
+
+/// First positional word in `args` (before `--`, skipping option values) when `d` is `job.start`
+/// and it names a valid kind.
+fn help_job_kind<'a>(d: &FnDesc, args: &'a [String]) -> Option<&'a str> {
+    if d.name != "job.start" {
+        return None;
+    }
+    let kinds = d
+        .enums
+        .iter()
+        .find(|(name, _)| *name == "kind")
+        .map(|(_, vs)| *vs)?;
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        if w == "--" {
+            break;
+        }
+        if let Some(v) = w.strip_prefix("--kind=") {
+            return kinds.contains(&v).then_some(v);
+        }
+        if w == "--kind" {
+            return args
+                .get(i + 1)
+                .and_then(|v| kinds.contains(&v.as_str()).then_some(v.as_str()));
+        }
+        if let Some(flag) = w.strip_prefix("--").filter(|f| !f.is_empty()) {
+            let (takes_val, takes_bool) = option_takes_value(d, flag);
+            let bool_val = takes_bool && args.get(i + 1).is_some_and(|n| is_bool_word(n));
+            i += if takes_val || bool_val { 2 } else { 1 };
+            continue;
+        }
+        if !w.starts_with('-') {
+            return kinds.contains(&w.as_str()).then_some(w.as_str());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether a trailing `--data VALUE` looks like a curl-style request body instead of a project
+/// directory. Refused only on `send`, `http send` and `job start intruder`, and only when VALUE is
+/// neither an existing directory nor a project (`@gui`, `@NAME`).
+fn refuses_trailing_data(d: &FnDesc, args: &[String], data: Option<&Path>) -> bool {
+    if data.is_some_and(|p| p.is_dir() || names_project(p, Projects::of_user().as_ref())) {
+        return false;
+    }
+    match d.name.as_str() {
+        "http.send" => true,
+        "job.start" => help_job_kind(d, args) == Some("intruder"),
+        _ => false,
+    }
+}
+
+/// Whether `data` is `@gui` or the `@NAME` of a listed project (not curl's `--data @FILE`).
+fn names_project(data: &Path, projects: Option<&Projects>) -> bool {
+    data.to_str()
+        .and_then(|s| s.strip_prefix('@'))
+        .is_some_and(|name| {
+            name == projects::FRONT
+                || projects.is_some_and(|l| {
+                    l.find(name)
+                        .map_or_else(|e| e.code == "ambiguous", |_| true)
+                })
+        })
+}
+
+fn data_flag_for_body_fn(verb: &str) -> RpcError {
+    usage("--data names the project directory").with_hint(format!(
+        "the request body is --body; put --data DIR before `{verb}` (e.g. `kage --data DIR {verb}`) to pick a project"
+    ))
+}
+
+/// Refuses short-flag tokens like `-H`, `-d`, `-X` before `--` (negative numbers and bare `-`
+/// stay positional values).
+fn unknown_short_flag(d: &FnDesc, w: &str) -> Option<RpcError> {
+    let rest = w.strip_prefix('-')?;
+    let first = rest.chars().next()?;
+    if first == '-' || !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let hint = match first {
+        'H' if d.declares("set_header") => "did you mean --set-header?".to_owned(),
+        'H' if d.declares("headers") => "did you mean --headers?".to_owned(),
+        'd' if d.declares("body") => "did you mean --body?".to_owned(),
+        'X' if d.declares("method") => "did you mean --method?".to_owned(),
+        _ => format!(
+            "use --long flags (kage {} --help), or put -- before a value starting with '-'",
+            d.name.replace('.', " ")
+        ),
+    };
+    let flag = if rest.len() == 1 {
+        w
+    } else if matches!(first, 'H' | 'd' | 'X') {
+        &w[..2]
+    } else {
+        w
+    };
+    Some(usage(format!("unknown short flag {flag}")).with_hint(hint))
+}
+
+fn option_alias_hint(d: &FnDesc, name: &str) -> Option<String> {
+    match name {
+        "header" | "headers" if d.declares("set_header") => {
+            Some("did you mean --set-header?".to_owned())
+        }
+        "header" if d.declares("headers") => Some("did you mean --headers?".to_owned()),
+        "body" if d.declares("data") && !d.declares("body") => {
+            Some("did you mean --data?".to_owned())
+        }
+        "cookie" | "cookies" if d.declares("set_header") => {
+            Some("--set-header 'Cookie: …', or --persona NAME".to_owned())
+        }
+        "wordlist" if d.declares("payloads") => {
+            Some("--payloads @FILE, or --sets wordlist:NAME (kage intruder wordlists)".to_owned())
+        }
+        "description" if d.declares("detail") => Some("did you mean --detail?".to_owned()),
+        "username" if d.declares("user") => Some("did you mean --user?".to_owned()),
+        _ => None,
+    }
 }
 
 fn read_at(v: &str) -> Result<String, RpcError> {
@@ -480,7 +738,7 @@ fn wants_help(d: &FnDesc, args: &[String]) -> bool {
 }
 
 /// Binds CLI words (after the verb) to a call's argument object.
-pub(crate) fn bind(d: &FnDesc, words: &[String]) -> Result<Value, RpcError> {
+fn bind(d: &FnDesc, verb: &str, words: &[String]) -> Result<Value, RpcError> {
     let ty_of = |k: &str| -> Option<&'static str> {
         d.params
             .iter()
@@ -505,11 +763,23 @@ pub(crate) fn bind(d: &FnDesc, words: &[String]) -> Result<Value, RpcError> {
             i += 1;
             continue;
         }
+        if !end_of_opts && let Some(err) = unknown_short_flag(d, w) {
+            return Err(err);
+        }
         if !end_of_opts && let Some(flag) = w.strip_prefix("--").filter(|f| !f.is_empty()) {
             let (name, inline) = match flag.split_once('=') {
                 Some((n, v)) => (n.replace('-', "_"), Some(v.to_owned())),
                 None => (flag.replace('-', "_"), None),
             };
+            if name == "data" {
+                let val = inline
+                    .as_deref()
+                    .or_else(|| words.get(i + 1).map(String::as_str))
+                    .map(Path::new);
+                if refuses_trailing_data(d, words, val) {
+                    return Err(data_flag_for_body_fn(verb));
+                }
+            }
             let (name, negated) = match name.strip_prefix("no_") {
                 Some(n) if ty_of(n) == Some("bool") => (n.to_owned(), true),
                 _ => (name, false),
@@ -520,18 +790,13 @@ pub(crate) fn bind(d: &FnDesc, words: &[String]) -> Result<Value, RpcError> {
                     .iter()
                     .map(|(k, _, _)| k.replace('_', "-"))
                     .collect();
-                let hint = kage_script::registry::suggest(
-                    &name.replace('_', "-"),
-                    known.iter().map(String::as_str),
-                )
-                .map(|s| format!("did you mean --{s}?"))
-                .unwrap_or_default();
-                return Err(usage(format!(
-                    "{} has no option --{}",
-                    d.name,
-                    name.replace('_', "-")
-                ))
-                .with_hint(hint));
+                let dashed = name.replace('_', "-");
+                let hint =
+                    kage_script::registry::suggest(&dashed, known.iter().map(String::as_str))
+                        .map(|s| format!("did you mean --{s}?"))
+                        .or_else(|| option_alias_hint(d, &name))
+                        .unwrap_or_else(|| format!("kage {verb} --help"));
+                return Err(usage(format!("{} has no option --{dashed}", d.name)).with_hint(hint));
             };
             let raw = if negated {
                 "false".to_owned()
@@ -560,7 +825,15 @@ pub(crate) fn bind(d: &FnDesc, words: &[String]) -> Result<Value, RpcError> {
             let p = positional
                 .by_ref()
                 .find(|p| !out.contains_key(p.name))
-                .ok_or_else(|| usage(format!("{} takes no more arguments (got {w:?})", d.name)))?;
+                .ok_or_else(|| {
+                    usage(format!("{} takes no more arguments (got {w:?})", d.name)).with_hint(
+                        if d.declares("from") {
+                            "an exchange goes to --from ID".to_owned()
+                        } else {
+                            format!("kage {verb} --help")
+                        },
+                    )
+                })?;
             out.insert(p.name.to_owned(), coerce(p.name, p.ty, w)?);
         }
         i += 1;
@@ -617,7 +890,15 @@ pub(crate) fn print(fmt: Fmt, v: &Value) -> u8 {
 
 /// Resolves `words` (`[group, sub…, args…]`) to a function and its bound arguments; `Ok(None)`
 /// means help was printed.
+#[cfg(test)]
 pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value)>, RpcError> {
+    resolve_with(words, &[])
+}
+
+fn resolve_with(
+    words: &[String],
+    builtins: &[&str],
+) -> Result<Option<(&'static FnDesc, Value)>, RpcError> {
     let Some(group) = words.first().map(String::as_str) else {
         return Err(usage("missing verb").with_hint("kage --help"));
     };
@@ -646,6 +927,9 @@ pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value
                     }
                     break;
                 }
+                if let Some(err) = unknown_short_flag(d, w) {
+                    return Err(err);
+                }
                 if let Some(flag) = w.strip_prefix("--").filter(|f| !f.is_empty()) {
                     let (takes_val, takes_bool) = option_takes_value(d, flag);
                     let bool_value = takes_bool && rest.get(i + 1).is_some_and(|n| is_bool_word(n));
@@ -653,17 +937,35 @@ pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value
                     continue;
                 }
                 let id = rest.remove(i);
+                // `send URL` and `send GET URL`, as curl and httpie take them.
+                if let Some(url) = [Some(&id), rest.get(i)]
+                    .into_iter()
+                    .flatten()
+                    .find(|w| w.starts_with("http://") || w.starts_with("https://"))
+                {
+                    return Err(usage("kage send takes an exchange id; a URL goes to --url")
+                        .with_hint(format!("kage send --url {url} [--method POST]")));
+                }
                 rest.splice(0..0, ["--from".to_owned(), id]);
                 break;
             }
-            return Ok(Some((d, bind(d, &rest)?)));
+            return Ok(Some((d, bind(d, group, &rest)?)));
         }
-        return Ok(Some((d, bind(d, rest)?)));
+        return Ok(Some((d, bind(d, group, rest)?)));
     }
     if !groups().contains(&group) {
         let gs = groups();
-        let hint = kage_script::registry::suggest(group, gs.iter().copied())
-            .map(|s| format!("did you mean `kage {s}`?"))
+        let candidates = gs
+            .iter()
+            .copied()
+            .chain(builtins.iter().copied())
+            .chain(["send", "diff"]);
+        let hint = other_name(group)
+            .map(str::to_owned)
+            .or_else(|| {
+                kage_script::registry::suggest(group, candidates)
+                    .map(|s| format!("did you mean `kage {s}`?"))
+            })
             .unwrap_or_else(|| "kage --help".to_owned());
         return Err(usage(format!("unknown verb {group:?}")).with_hint(hint));
     }
@@ -689,21 +991,19 @@ pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value
         );
         if let Some(d) = find(&name) {
             let args = &rest[n..];
+            let verb = format!(
+                "{group} {}",
+                subs[..n]
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
             if wants_help(d, args) {
-                output::text(&fn_help(
-                    d,
-                    &format!(
-                        "{group} {}",
-                        subs[..n]
-                            .iter()
-                            .map(|s| s.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ),
-                ));
+                output::text(&fn_help_for(d, &verb, help_job_kind(d, args)));
                 return Ok(None);
             }
-            return Ok(Some((d, bind(d, args)?)));
+            return Ok(Some((d, bind(d, &verb, args)?)));
         }
     }
     let verbs: Vec<String> = descs()
@@ -715,19 +1015,19 @@ pub(crate) fn resolve(words: &[String]) -> Result<Option<(&'static FnDesc, Value
         })
         .collect();
     let hint = kage_script::registry::suggest(&rest[0], verbs.iter().map(String::as_str))
-        .map_or_else(
-            || format!("kage {group} --help"),
-            |s| format!("did you mean `kage {group} {s}`?"),
-        );
+        .map(|s| format!("did you mean `kage {group} {s}`?"))
+        .or_else(|| job_start_of(group).map(str::to_owned))
+        .unwrap_or_else(|| format!("kage {group} --help"));
     Err(usage(format!("unknown verb `{group} {}`", rest[0])).with_hint(hint))
 }
 
-/// The function `words` name (as [`resolve`] finds it), without binding or printing.
-fn lookup(words: &[String]) -> Option<&'static FnDesc> {
+/// The function `words` name (as [`resolve`] finds it), the number of verb words, and the verb
+/// text shown in errors, without binding or printing.
+fn lookup_verb(words: &[String]) -> Option<(&'static FnDesc, usize, String)> {
     let group = words.first()?.as_str();
     match group {
-        "send" => return find("http.send"),
-        "diff" => return find("diff"),
+        "send" => return find("http.send").map(|d| (d, 1, "send".to_owned())),
+        "diff" => return find("diff").map(|d| (d, 1, "diff".to_owned())),
         _ => {}
     }
     let subs: Vec<&str> = words[1..]
@@ -736,9 +1036,10 @@ fn lookup(words: &[String]) -> Option<&'static FnDesc> {
         .take(3)
         .map(String::as_str)
         .collect();
-    (1..=subs.len())
-        .rev()
-        .find_map(|n| find(&format!("{group}.{}", subs[..n].join("_"))))
+    (1..=subs.len()).rev().find_map(|n| {
+        find(&format!("{group}.{}", subs[..n].join("_")))
+            .map(|d| (d, 1 + n, format!("{group} {}", subs[..n].join(" "))))
+    })
 }
 
 /// Global flags written after an external verb (`kage account ls --json`).
@@ -761,12 +1062,23 @@ enum Slot<'a> {
 }
 
 /// Splits global flags out of an external verb's words.
+#[cfg(test)]
 pub(crate) fn globals(words: Vec<String>) -> Result<(Vec<String>, Globals), RpcError> {
+    let mut g = Globals::default();
+    let out = globals_into(words, &mut g)?;
+    Ok((out, g))
+}
+
+/// Splits global flags out of an external verb's words into `g`, so flags parsed before an error
+/// (notably `--json` and `--text`) remain visible to the caller.
+pub(crate) fn globals_into(words: Vec<String>, g: &mut Globals) -> Result<Vec<String>, RpcError> {
     // A function with its own option (e.g. `kage codec decode --data X`, `kage send --body --json`)
     // keeps those flags and their values; `--` ends option scanning so everything after stays verbatim.
-    let desc = lookup(&words);
+    let (desc, verb_len, verb) = match lookup_verb(&words) {
+        Some((d, len, v)) => (Some(d), len, v),
+        None => (None, 0, String::new()),
+    };
     let is_share = words.len() >= 2 && words[0] == "account" && words[1] == "share";
-    let mut g = Globals::default();
     let mut out = Vec::with_capacity(words.len());
     let mut it = words.into_iter().peekable();
     while let Some(w) = it.next() {
@@ -845,7 +1157,12 @@ pub(crate) fn globals(words: Vec<String>) -> Result<(Vec<String>, Globals), RpcE
             }
         }
     }
-    Ok((out, g))
+    if let (Some(d), Some(data)) = (desc, g.data.as_deref())
+        && refuses_trailing_data(d, out.get(verb_len..).unwrap_or(&[]), Some(data))
+    {
+        return Err(data_flag_for_body_fn(&verb));
+    }
+    Ok(out)
 }
 
 /// `kage account share NAME --to LINK [--include-secrets --passphrase P]`: a one-account pack
@@ -938,11 +1255,12 @@ pub(crate) async fn run(
     data_flag: Option<&Path>,
     key: String,
     words: Vec<String>,
+    builtins: &[&str],
 ) -> Result<u8, RpcError> {
     if words.len() >= 2 && words[0] == "account" && words[1] == "share" {
         return share(fmt, data_flag, key, &words[2..]).await;
     }
-    let Some((d, args)) = resolve(&words)? else {
+    let Some((d, args)) = resolve_with(&words, builtins)? else {
         return Ok(exit::OK);
     };
     let data = crate::data_dir(data_flag)?;
@@ -970,6 +1288,30 @@ mod tests {
         let (out, g) = globals(w("audit ls --session=all --json")).unwrap();
         assert_eq!(out, w("audit ls --session=all"));
         assert!(g.json && g.session.is_none());
+    }
+
+    #[test]
+    fn errors_name_the_command_that_was_meant() {
+        for (words, hint) in [
+            ("send http://a.t/x", "kage send --url http://a.t/x"),
+            ("send GET https://a.t/x", "kage send --url https://a.t/x"),
+            ("replay X1", "kage send ID"),
+            ("stop", "kage daemon stop"),
+            ("scan run", "kage job start scan"),
+            ("intruder start", "kage job start intruder"),
+            ("persona set p --name q", "kage persona set --help"),
+            ("send X1 --cookie a=b", "--set-header"),
+            ("job start intruder X1", "--from"),
+        ] {
+            let e = resolve(&w(words)).unwrap_err();
+            assert!(e.hint.contains(hint), "{words}: {e:?}");
+        }
+        // Still a replay of a recorded request against another URL.
+        let (_, v) = resolve(&w("send X1 --url http://a.t/x")).unwrap().unwrap();
+        assert_eq!(
+            (v["from"].as_str(), v["url"].as_str()),
+            (Some("X1"), Some("http://a.t/x"))
+        );
     }
 
     #[test]
@@ -1365,5 +1707,174 @@ mod tests {
         let help = after_help(&["session"]);
         assert!(help.contains("ws"));
         assert!(!help.contains(" session,"), "{help}");
+    }
+
+    #[test]
+    fn send_refuses_trailing_data_and_curl_short_flags() {
+        for (args, verb) in [
+            ("send ID --method POST --data u=1", "send"),
+            ("send ID --data=u=1", "send"),
+            ("http send ID --data u=1", "http send"),
+            ("job start intruder --data u=1", "job start"),
+            ("job start --kind=intruder --data u=1", "job start"),
+            ("job start --data u=1 intruder", "job start"),
+        ] {
+            let err = globals(w(args)).err().expect(args);
+            assert_eq!(err.code, "usage", "{args}: {err:?}");
+            assert!(err.hint.contains("--body"), "{args}: {err:?}");
+            assert!(
+                err.hint.contains(&format!("kage --data DIR {verb}")),
+                "{args}: {err:?}"
+            );
+        }
+        // Direct `resolve` enforces the same refusal, and does not mis-hint other verbs.
+        let err = resolve(&w("send ID --data u=1")).unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert!(err.hint.contains("--body"), "{err:?}");
+        let err = resolve(&w("history ls --data /tmp/proj")).unwrap_err();
+        assert!(!err.hint.contains("--body"), "{err:?}");
+
+        // Trailing --data DIR stays valid on other body-declaring verbs and non-intruder jobs.
+        for args in [
+            "history ls --data /tmp/proj",
+            "job start scan --host app.t --data /tmp/proj",
+            "job start script --source 1 --data /tmp/proj",
+            "oast new --data /tmp/proj",
+            "icpt fwd 1 --data /tmp/proj",
+            "persona login alice --from 1 --data /tmp/proj",
+            "scan probe 1 --data /tmp/proj",
+        ] {
+            let (_, g) = globals(w(args)).expect(args);
+            assert_eq!(g.data.as_deref(), Some(Path::new("/tmp/proj")), "{args}");
+        }
+
+        // An existing directory is accepted even on send, http send and job start intruder.
+        let dir = std::env::temp_dir().join(format!("kage-dom-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ds = dir.to_str().unwrap();
+        for prefix in ["send ID", "http send ID", "job start intruder"] {
+            let (_, g) = globals(w(&format!("{prefix} --data {ds}"))).expect(prefix);
+            assert_eq!(g.data.as_deref(), Some(dir.as_path()), "{prefix}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // `@gui` and a listed `@NAME` are projects; any other `@…` is curl's body file.
+        let root = std::env::temp_dir().join(format!("kage-dom-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shop = root.join("shop").join(projects::DATA_DIR);
+        std::fs::create_dir_all(shop.join("_kaged")).unwrap();
+        let list = Projects::at(root.join("state"));
+        list.remember(&shop, 1).unwrap();
+        for (data, project) in [
+            ("@gui", true),
+            ("@shop", true),
+            ("@b.json", false),
+            ("u=1", false),
+        ] {
+            assert_eq!(
+                names_project(Path::new(data), Some(&list)),
+                project,
+                "{data}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Trailing --json stays visible in Globals even when globals_into returns an error.
+        let mut g = Globals::default();
+        let err = globals_into(w("send ID --data u=1 --json"), &mut g).unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert!(g.json && !g.text);
+
+        // Curl-style short flags are rejected before `--` with the matching long flag.
+        let err = resolve(&w("send -H X-A:b --url http://a.test/")).unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert!(err.hint.contains("--set-header"), "{err:?}");
+        let err = resolve(&w("send ID -d a=1")).unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert!(err.hint.contains("--body"), "{err:?}");
+        let err = resolve(&w("send ID -X POST")).unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert!(err.hint.contains("--method"), "{err:?}");
+        let err = resolve(&w("send ID --header X-A:b")).unwrap_err();
+        assert_eq!(err.code, "usage");
+        assert!(err.hint.contains("--set-header"), "{err:?}");
+    }
+
+    #[test]
+    fn unknown_top_level_verbs_suggest_builtins() {
+        let builtins = ["ls", "show", "search", "project"];
+        let err = resolve_with(&w("lst"), &builtins).unwrap_err();
+        assert!(err.hint.contains("`kage ls`"), "{}", err.hint);
+        let err = resolve_with(&w("shwo"), &builtins).unwrap_err();
+        assert!(err.hint.contains("`kage show`"), "{}", err.hint);
+    }
+
+    #[test]
+    fn job_start_kind_help_filters_options_and_stays_short() {
+        let d = find("job.start").unwrap();
+        let script = fn_help_for(d, "job start", Some("script"));
+        assert!(script.contains("--source"), "{script}");
+        assert!(script.contains("--timeout"), "{script}");
+        assert!(!script.contains("--payloads"), "{script}");
+        assert!(!script.contains("--cookie"), "{script}");
+        assert!(script.contains("Example (CLI):"), "{script}");
+        assert!(
+            script.len() < 1500,
+            "script help too long: {}",
+            script.len()
+        );
+
+        let ws = fn_help_for(d, "job start", Some("ws_intruder"));
+        assert!(ws.contains("--message") && ws.contains("--marker"), "{ws}");
+        assert!(!ws.contains("--checks"), "{ws}");
+
+        let scan = fn_help_for(d, "job start", Some("scan"));
+        assert!(
+            scan.contains("--builtin") && scan.contains("--host"),
+            "{scan}"
+        );
+        assert!(!scan.contains("--payloads"), "{scan}");
+        assert!(!scan.contains("Example (Rhai)"), "{scan}");
+
+        let intruder = fn_help_for(d, "job start", Some("intruder"));
+        assert!(
+            intruder.contains("--marker") && !intruder.contains("--host"),
+            "{intruder}"
+        );
+        assert!(!intruder.contains("--cookie"), "{intruder}");
+        assert!(
+            intruder.contains("--concurrency") && intruder.contains("Example (Rhai)"),
+            "{intruder}"
+        );
+
+        // The doc lists every option under a kind, so none is missing from all kinds' help.
+        let kinds = d.enums.iter().find(|(n, _)| *n == "kind").unwrap().1;
+        let listed: HashSet<&str> = kinds
+            .iter()
+            .flat_map(|k| kind_options(d.doc, k).expect(k))
+            .collect();
+        for (name, _, _) in &d.options {
+            assert!(listed.contains(name), "no kind lists {name}");
+        }
+
+        let full = fn_help(d, "job start");
+        assert!(full.contains(VALUES_FOOTER), "{full}");
+    }
+
+    #[test]
+    fn browser_start_and_set_window_flags_bind() {
+        let (d, v) = resolve(&w("browser start alice --headless --restart"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.name, "browser.start");
+        assert_eq!(v["name"], "alice");
+        assert_eq!(v["headless"], true);
+        assert_eq!(v["restart"], true);
+
+        let (d, v) = resolve(&w("browser set alice --headed")).unwrap().unwrap();
+        assert_eq!(d.name, "browser.set");
+        assert_eq!(v["name"], "alice");
+        assert_eq!(v["headed"], true);
     }
 }

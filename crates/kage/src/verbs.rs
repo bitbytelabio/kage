@@ -1,6 +1,6 @@
 //! Verbs that talk to `kaged`. Most are thin aliases over registry functions (`Call`).
 
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -44,6 +44,78 @@ const LS_COLUMNS: &[(&str, &str)] = &[
     ("hl", "HL"),
     ("note", "NOTE"),
 ];
+
+const SEARCH_COLUMNS: &[(&str, &str)] = &[
+    ("id", "ID"),
+    ("m", "METHOD"),
+    ("s", "STATUS"),
+    ("url", "URL"),
+    ("snip", "SNIPPET"),
+];
+
+const DEFAULT_LS_DROP: &[&str] = &["proto", "ip"];
+
+fn parse_fields(raw: Option<Vec<String>>) -> Result<Option<Vec<String>>, RpcError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let fields: Vec<String> = raw
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if fields.is_empty() {
+        return Err(usage("--fields needs at least one field name"));
+    }
+    Ok(Some(fields))
+}
+
+fn shape_rows(v: &mut Value, fields: Option<&[String]>, drop_default: &[&str]) {
+    let Some(items) = v.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for it in items {
+        let Some(obj) = it.as_object_mut() else {
+            continue;
+        };
+        if let Some(keep) = fields {
+            obj.retain(|k, _| keep.iter().any(|f| f == k));
+        } else {
+            for k in drop_default {
+                obj.remove(*k);
+            }
+        }
+    }
+}
+
+fn print_rows(
+    fmt: Fmt,
+    mut v: Value,
+    fields: Option<&[String]>,
+    drop_default: &[&str],
+    defaults: &[(&str, &str)],
+) {
+    shape_rows(&mut v, fields, drop_default);
+    if let Some(keep) = fields {
+        let heads: Vec<String> = keep
+            .iter()
+            .map(|f| {
+                defaults
+                    .iter()
+                    .find(|(k, _)| *k == f.as_str())
+                    .map_or_else(|| f.to_ascii_uppercase(), |(_, h)| (*h).to_owned())
+            })
+            .collect();
+        let cols: Vec<(&str, &str)> = keep
+            .iter()
+            .map(String::as_str)
+            .zip(heads.iter().map(String::as_str))
+            .collect();
+        output::page(fmt, &v, &cols);
+    } else {
+        output::page(fmt, &v, defaults);
+    }
+}
 
 #[derive(clap::Subcommand)]
 pub(crate) enum SessionCmd {
@@ -144,17 +216,19 @@ pub(crate) enum Shell {
 
 #[derive(clap::Args)]
 pub(crate) struct LsArgs {
+    /// Substring of host or host:port; several with commas.
     #[arg(long)]
     host: Option<String>,
+    /// HTTP method; several with commas.
     #[arg(long)]
     method: Option<String>,
-    /// 200 or 2xx.
+    /// 200, 2xx, >=400 or 400-403.
     #[arg(long)]
     status: Option<String>,
-    /// URL template substring.
+    /// URL path substring.
     #[arg(long)]
     path: Option<String>,
-    /// proxy, repeater, intruder, authz, macro, import, api.
+    /// proxy, repeater, intruder, authz, sequencer, scanner, spider, macro, import, api or dns.
     #[arg(long)]
     origin: Option<String>,
     /// Exact source tag (agent-<session>, profile-<name>).
@@ -176,8 +250,12 @@ pub(crate) struct LsArgs {
     /// content type or body via the unredacted FTS index). `--text` is the output format flag.
     #[arg(long)]
     query: Option<String>,
-    #[arg(long, visible_alias = "size", default_value_t = 20)]
+    #[arg(short = 'n', long, visible_alias = "size", default_value_t = 20)]
     limit: i64,
+    /// Only keep these row fields (comma-separated): id, t, m (method), url, s (status), ct, len,
+    /// o (origin), tag, parent, hl, note, …
+    #[arg(long, value_delimiter = ',')]
+    fields: Option<Vec<String>>,
     /// meta.next of the previous page.
     #[arg(long)]
     cursor: Option<String>,
@@ -276,8 +354,11 @@ pub(crate) struct SearchArgs {
     /// At least 3 characters (optional with --regex).
     #[arg(value_name = "TEXT")]
     needle: Option<String>,
+    /// Host substring.
+    #[arg(long)]
+    host: Option<String>,
     /// req, resp or any.
-    #[arg(long = "in")]
+    #[arg(long = "in", alias = "part")]
     side: Option<String>,
     /// Rust regex over URL, headers and decoded bodies.
     #[arg(long)]
@@ -288,7 +369,7 @@ pub(crate) struct SearchArgs {
     /// Upper time bound: unix seconds or an age like 10m.
     #[arg(long)]
     until: Option<String>,
-    #[arg(long, default_value_t = 20)]
+    #[arg(short = 'n', long, default_value_t = 20)]
     limit: i64,
     #[arg(long)]
     cursor: Option<String>,
@@ -297,14 +378,20 @@ pub(crate) struct SearchArgs {
     /// Search unredacted credential headers (audited).
     #[arg(long)]
     reveal: bool,
+    /// Only keep these row fields (comma-separated, e.g. id,m,url,s,snip).
+    #[arg(long, value_delimiter = ',')]
+    fields: Option<Vec<String>>,
 }
 
 #[derive(clap::Args)]
 pub(crate) struct MapArgs {
+    /// Host substring.
     #[arg(long)]
     host: Option<String>,
+    /// Path prefix.
     #[arg(long)]
     prefix: Option<String>,
+    /// in (default view), out or all.
     #[arg(long)]
     scope: Option<String>,
 }
@@ -407,7 +494,7 @@ pub(crate) fn proxy(data: Option<&Path>, args: ProxyArgs) -> Result<u8, RpcError
 }
 
 /// `kage ref`: local, no daemon needed.
-pub(crate) fn reference(fmt: Fmt, a: RefArgs) -> Result<u8, RpcError> {
+pub(crate) fn reference(fmt: Fmt, explicit_json: bool, a: RefArgs) -> Result<u8, RpcError> {
     if let Some(dir) = a.defs {
         std::fs::create_dir_all(&dir)
             .map_err(|e| RpcError::new("io", e.to_string(), exit::RUNTIME))?;
@@ -418,7 +505,7 @@ pub(crate) fn reference(fmt: Fmt, a: RefArgs) -> Result<u8, RpcError> {
         return Ok(exit::OK);
     }
     if a.dump {
-        output::text(&kage_daemon::api_dump());
+        output::text_or_json(explicit_json, &kage_daemon::api_dump());
         return Ok(exit::OK);
     }
     if a.schema {
@@ -436,9 +523,14 @@ pub(crate) fn reference(fmt: Fmt, a: RefArgs) -> Result<u8, RpcError> {
         return Ok(exit::OK);
     }
     if a.query.is_empty() {
-        return Err(usage("kage ref <query> (or --dump)"));
+        return Err(usage("kage ref <query> (or --dump)").with_hint(
+            "say what you want to do: kage ref \"replay as another user\"; kage skill show prints the guide",
+        ));
     }
-    output::text(&kage_daemon::reference(&a.query.join(" "), a.limit));
+    output::text_or_json(
+        explicit_json,
+        &kage_daemon::reference(&a.query.join(" "), a.limit),
+    );
     Ok(exit::OK)
 }
 
@@ -447,7 +539,7 @@ fn read_source(a: &ExecArgs) -> Result<String, RpcError> {
         return Ok(c.clone());
     }
     match a.file.as_deref() {
-        None => Err(usage("kage exec -e CODE | FILE | -")),
+        None => Err(usage("kage exec -e CODE | FILE | - (stdin)")),
         Some(p) if p == Path::new("-") => {
             let mut s = String::new();
             std::io::stdin()
@@ -455,9 +547,11 @@ fn read_source(a: &ExecArgs) -> Result<String, RpcError> {
                 .map_err(|e| RpcError::new("io", format!("read stdin: {e}"), exit::RUNTIME))?;
             Ok(s)
         }
-        Some(p) => {
-            std::fs::read_to_string(p).map_err(|e| usage(format!("read {}: {e}", p.display())))
-        }
+        Some(p) => std::fs::read_to_string(p).map_err(|e| {
+            usage(format!("read {}: {e}", p.display())).with_hint(
+                "the argument is a file name, without @; code goes to kage exec -e 'CODE', or to kage exec - on stdin",
+            )
+        }),
     }
 }
 
@@ -467,17 +561,26 @@ fn parse_kv(kv: &str) -> Result<(String, String), RpcError> {
 }
 
 /// Runs a daemon verb.
-pub(crate) async fn run(fmt: Fmt, data: &Path, key: String, cmd: Cmd) -> Result<u8, RpcError> {
+pub(crate) async fn run(
+    fmt: Fmt,
+    explicit_json: bool,
+    data: &Path,
+    key: String,
+    cmd: Cmd,
+) -> Result<u8, RpcError> {
     if let Cmd::Daemon(d) = &cmd {
         return daemon(fmt, data, key, d).await;
     }
     if let Cmd::Watch(w) = cmd {
-        return watch(fmt, data, key, w).await;
+        return tokio::select! {
+            r = watch(fmt, explicit_json, data, key, w) => r,
+            () = output::stdout_closed() => Ok(exit::OK),
+        };
     }
     let mut c = connect(data, key, true).await?;
     match cmd {
         Cmd::Session(s) => session(fmt, &mut c, s).await,
-        Cmd::Exec(a) => exec(fmt, &mut c, a).await,
+        Cmd::Exec(a) => exec(fmt, explicit_json, &mut c, a).await,
         Cmd::Call { func, args } => {
             let args: Value = match args.as_deref() {
                 None | Some("") => json!({}),
@@ -488,7 +591,7 @@ pub(crate) async fn run(fmt: Fmt, data: &Path, key: String, cmd: Cmd) -> Result<
             output::value(fmt, &v);
             Ok(pending_code(&v))
         }
-        Cmd::Env { shell } => env(&mut c, shell).await,
+        Cmd::Env { shell } => env(explicit_json, &mut c, shell).await,
         Cmd::Ls(a) => {
             let a = *a;
             let mut m = Map::new();
@@ -526,15 +629,18 @@ pub(crate) async fn run(fmt: Fmt, data: &Path, key: String, cmd: Cmd) -> Result<
             if a.reveal {
                 m.insert("reveal".into(), true.into());
             }
+            let fields = parse_fields(a.fields)?;
             m.insert("limit".into(), a.limit.into());
             let v = c.call("history.ls", Value::Object(m)).await?;
-            output::page(fmt, &v, LS_COLUMNS);
+            print_rows(fmt, v, fields.as_deref(), DEFAULT_LS_DROP, LS_COLUMNS);
             Ok(exit::OK)
         }
-        Cmd::Show(a) => show(fmt, &mut c, a).await,
+        Cmd::Show(a) => show(fmt, explicit_json, &mut c, a).await,
         Cmd::Search(a) => {
+            let fields = parse_fields(a.fields)?;
             let mut m = Map::new();
             put(&mut m, "text", a.needle);
+            put(&mut m, "host", a.host);
             put(&mut m, "in", a.side);
             put(&mut m, "regex", a.regex);
             put(&mut m, "since", a.since);
@@ -546,17 +652,7 @@ pub(crate) async fn run(fmt: Fmt, data: &Path, key: String, cmd: Cmd) -> Result<
             }
             m.insert("limit".into(), a.limit.into());
             let v = c.call("history.search", Value::Object(m)).await?;
-            output::page(
-                fmt,
-                &v,
-                &[
-                    ("id", "ID"),
-                    ("m", "METHOD"),
-                    ("s", "STATUS"),
-                    ("url", "URL"),
-                    ("snip", "SNIPPET"),
-                ],
-            );
+            print_rows(fmt, v, fields.as_deref(), &[], SEARCH_COLUMNS);
             Ok(exit::OK)
         }
         Cmd::Map(a) => {
@@ -724,7 +820,7 @@ async fn session(fmt: Fmt, c: &mut Conn, s: SessionCmd) -> Result<u8, RpcError> 
     Ok(exit::OK)
 }
 
-async fn exec(fmt: Fmt, c: &mut Conn, a: ExecArgs) -> Result<u8, RpcError> {
+async fn exec(fmt: Fmt, explicit_json: bool, c: &mut Conn, a: ExecArgs) -> Result<u8, RpcError> {
     let source = read_source(&a)?;
     let mut stream = c
         .api
@@ -740,7 +836,13 @@ async fn exec(fmt: Fmt, c: &mut Conn, a: ExecArgs) -> Result<u8, RpcError> {
         .into_inner();
     while let Some(ev) = stream.next().await {
         match ev.map_err(rpc)?.ev {
-            Some(exec_event::Ev::Print(line)) => output::text(&line),
+            Some(exec_event::Ev::Print(line)) => {
+                if explicit_json {
+                    output::value(Fmt::Json, &json!({"print": line}));
+                } else {
+                    output::text(&line);
+                }
+            }
             Some(exec_event::Ev::ResultJson(j)) => {
                 let v: Value = serde_json::from_str(&j).unwrap_or(Value::String(j));
                 output::value(fmt, &v);
@@ -768,7 +870,21 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-async fn env(c: &mut Conn, shell: Shell) -> Result<u8, RpcError> {
+/// Says which hosts go around the proxy `kage env` sets: their traffic is missing from the
+/// history without any error.
+fn no_proxy_note() -> Option<String> {
+    let hosts = ["no_proxy", "NO_PROXY"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))?;
+    Some(format!(
+        "NO_PROXY is set: requests to {hosts} go around Kage and are not recorded (unset NO_PROXY no_proxy)"
+    ))
+}
+
+async fn env(explicit_json: bool, c: &mut Conn, shell: Shell) -> Result<u8, RpcError> {
+    if let Some(note) = no_proxy_note() {
+        eprintln!("kage: {note}");
+    }
     let sess = c
         .open_session(OpenSessionReq {
             key: c.session.clone(),
@@ -794,6 +910,14 @@ async fn env(c: &mut Conn, shell: Shell) -> Result<u8, RpcError> {
         ("REQUESTS_CA_BUNDLE", ca.clone()),
         ("NODE_EXTRA_CA_CERTS", ca),
     ];
+    if explicit_json {
+        let vars: Map<String, Value> = vars
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.into()))
+            .collect();
+        output::value(Fmt::Json, &Value::Object(vars));
+        return Ok(exit::OK);
+    }
     let mut s = String::new();
     for (k, v) in vars {
         match shell {
@@ -805,7 +929,108 @@ async fn env(c: &mut Conn, shell: Shell) -> Result<u8, RpcError> {
     Ok(exit::OK)
 }
 
-async fn show(fmt: Fmt, c: &mut Conn, mut a: ShowArgs) -> Result<u8, RpcError> {
+fn out_range_arg(a: &ShowArgs) -> Result<Option<String>, RpcError> {
+    let unsupported = [
+        (a.part.is_some(), "--part"),
+        (a.headers.is_some(), "--headers"),
+        (a.original, "--original"),
+        (a.edited, "--edited"),
+        (a.reveal, "--reveal"),
+        (a.encoded, "--encoded"),
+        (a.plain, "--plain"),
+        (a.proto.is_some(), "--proto"),
+        (a.message.is_some(), "--message"),
+        (a.local, "--local"),
+    ];
+    for (set, flag) in unsupported {
+        if set {
+            return Err(
+                usage(format!("kage show kage://out/ does not support {flag}")).with_hint(
+                    "supported: --raw [--out FILE], --max N, --range A:B, --grep REGEX [-C N]",
+                ),
+            );
+        }
+    }
+    if a.raw && a.grep.is_some() {
+        return Err(usage("--raw cannot be combined with --grep"));
+    }
+    if a.context.is_some() && a.grep.is_none() {
+        return Err(usage("--context requires --grep"));
+    }
+    if let Some(c) = a.context
+        && c < 0
+    {
+        return Err(usage("--context must be >= 0"));
+    }
+    if a.range.is_some() && a.max.is_some() {
+        return Err(usage("--range cannot be combined with --max"));
+    }
+    if let Some(max) = a.max {
+        if max <= 0 {
+            return Err(usage("--max must be positive"));
+        }
+        return Ok(Some(format!("0:{max}")));
+    }
+    if let Some(r) = &a.range {
+        return Ok(Some(r.clone()));
+    }
+    if a.raw || a.grep.is_some() {
+        return Ok(Some("0:".to_owned()));
+    }
+    Ok(None)
+}
+
+async fn show_out(
+    explicit_json: bool,
+    c: &mut Conn,
+    h: Handle,
+    a: ShowArgs,
+) -> Result<u8, RpcError> {
+    let range = out_range_arg(&a)?;
+    let mut m = Map::new();
+    m.insert("id".into(), h.to_string().into());
+    put(&mut m, "range", range);
+    let v = c.call("out.read", Value::Object(m)).await?;
+    let text = v.get("text").and_then(Value::as_str).unwrap_or_default();
+    if a.raw {
+        let mut sink: Box<dyn std::io::Write> = match &a.out {
+            Some(p) => Box::new(std::fs::File::create(p).map_err(|e| {
+                RpcError::new("io", format!("{}: {e}", p.display()), exit::RUNTIME)
+            })?),
+            None => Box::new(std::io::stdout().lock()),
+        };
+        output::raw_bytes(&mut *sink, text.as_bytes())?;
+        return Ok(exit::OK);
+    }
+    if let Some(pattern) = a.grep.as_deref() {
+        let re =
+            regex::Regex::new(pattern).map_err(|e| usage(format!("invalid --grep regex: {e}")))?;
+        let ctx = usize::try_from(a.context.unwrap_or(2)).unwrap_or(2);
+        let pretty = kage_view::pretty_for_grep(text, &re);
+        let hay = pretty.as_deref().unwrap_or(text);
+        let (hits, _) = kage_view::grep_lines(hay, &re, ctx);
+        output::text_or_json(explicit_json, &hits);
+        return Ok(exit::OK);
+    }
+    output::text_or_json(explicit_json, text);
+    let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let off = v.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    if off + text.len() as u64 > 0 && off + (text.len() as u64) < total {
+        eprintln!(
+            "kage: {}/{total} bytes shown; next: --range {}:",
+            text.len(),
+            off + text.len() as u64
+        );
+    }
+    Ok(exit::OK)
+}
+
+async fn show(
+    fmt: Fmt,
+    explicit_json: bool,
+    c: &mut Conn,
+    mut a: ShowArgs,
+) -> Result<u8, RpcError> {
     // `kage://@proj/ex/…`: the linked project's kaged serves it, read-only.
     if let Ok(mut h) = Handle::id_of(&a.id, Kind::Exchange)
         && let Some(p) = h.project.take()
@@ -814,27 +1039,12 @@ async fn show(fmt: Fmt, c: &mut Conn, mut a: ShowArgs) -> Result<u8, RpcError> {
         crate::client::set_read_only();
         let mut other = connect(&data, format!("link:{p}"), true).await?;
         a.id = h.to_string();
-        return Box::pin(show(fmt, &mut other, a)).await;
+        return Box::pin(show(fmt, explicit_json, &mut other, a)).await;
     }
     if let Ok(h) = Handle::id_of(&a.id, Kind::Output)
         && a.id.starts_with("kage://out/")
     {
-        let mut m = Map::new();
-        m.insert("id".into(), h.to_string().into());
-        put(&mut m, "range", a.range);
-        let v = c.call("out.read", Value::Object(m)).await?;
-        let text = v.get("text").and_then(Value::as_str).unwrap_or_default();
-        output::text(text);
-        let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
-        let off = v.get("offset").and_then(Value::as_u64).unwrap_or(0);
-        if off + text.len() as u64 > 0 && off + (text.len() as u64) < total {
-            eprintln!(
-                "kage: {}/{total} bytes shown; next: --range {}:",
-                text.len(),
-                off + text.len() as u64
-            );
-        }
-        return Ok(exit::OK);
+        return show_out(explicit_json, c, h, a).await;
     }
     let version = match (a.original, a.edited) {
         (true, _) => Some("original"),
@@ -872,7 +1082,8 @@ async fn show(fmt: Fmt, c: &mut Conn, mut a: ShowArgs) -> Result<u8, RpcError> {
     put(&mut m, "message", a.message);
     let v = c.call("history.show", Value::Object(m)).await?;
     let _ = fmt;
-    output::text(v.get("text").and_then(Value::as_str).unwrap_or_default());
+    let text = v.get("text").and_then(Value::as_str).unwrap_or_default();
+    output::text_or_json(explicit_json, text);
     Ok(exit::OK)
 }
 
@@ -902,21 +1113,41 @@ async fn show_raw(c: &mut Conn, a: ShowArgs) -> Result<u8, RpcError> {
         ),
         None => Box::new(std::io::stdout().lock()),
     };
-    let io = |e: std::io::Error| RpcError::new("io", e.to_string(), exit::RUNTIME);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(rpc)?;
         if let Some(r) = chunk.r#ref {
-            let data = crate::client_blob::read_local(&r).map_err(io)?;
-            sink.write_all(&data).map_err(io)?;
-            continue;
+            let data = crate::client_blob::read_local(&r)
+                .map_err(|e| RpcError::new("io", e.to_string(), exit::RUNTIME))?;
+            if !output::raw_bytes(&mut *sink, &data)? {
+                break;
+            }
+        } else if !output::raw_bytes(&mut *sink, &chunk.data)? {
+            break;
         }
-        sink.write_all(&chunk.data).map_err(io)?;
     }
-    sink.flush().map_err(io)?;
     Ok(exit::OK)
 }
 
-async fn watch(fmt: Fmt, data: &Path, key: String, w: WatchArgs) -> Result<u8, RpcError> {
+/// A line of `kage watch` itself; JSON like the events when `json`.
+fn watch_note(json: bool, kind: &str, line: &str, data: Value) {
+    if json {
+        output::value(
+            Fmt::Json,
+            &json!({"seq": 0, "kind": kind, "line": line, "data": data}),
+        );
+    } else {
+        output::text(line);
+    }
+}
+
+async fn watch(
+    fmt: Fmt,
+    explicit_json: bool,
+    data: &Path,
+    key: String,
+    w: WatchArgs,
+) -> Result<u8, RpcError> {
+    let json_notes = explicit_json && !w.lines;
     let mut since = w.since;
     let mut first = true;
     let remote = crate::client::remote().is_some();
@@ -962,16 +1193,23 @@ async fn watch(fmt: Fmt, data: &Path, key: String, w: WatchArgs) -> Result<u8, R
         };
         backoff = Duration::from_millis(500);
         if first {
-            output::text(&format!(
-                "KAGE-READY pid={} proxy={}",
-                c.hello.pid, c.hello.proxy_addr
-            ));
+            watch_note(
+                json_notes,
+                "ready",
+                &format!(
+                    "KAGE-READY pid={} proxy={}",
+                    c.hello.pid, c.hello.proxy_addr
+                ),
+                json!({"pid": c.hello.pid, "proxy": c.hello.proxy_addr}),
+            );
             first = false;
         } else {
-            output::text(&format!(
-                "KAGE-EVENT daemon-back pid={} since={since}",
-                c.hello.pid
-            ));
+            watch_note(
+                json_notes,
+                "daemon-back",
+                &format!("KAGE-EVENT daemon-back pid={} since={since}", c.hello.pid),
+                json!({"pid": c.hello.pid, "since": since}),
+            );
         }
         while let Some(ev) = stream.next().await {
             let Ok(ev) = ev else { break };
@@ -988,9 +1226,14 @@ async fn watch(fmt: Fmt, data: &Path, key: String, w: WatchArgs) -> Result<u8, R
                 );
             }
         }
-        output::text(&format!(
-            "KAGE-EVENT daemon-exit since={since} (waiting for kaged; any other kage verb restarts it)"
-        ));
+        watch_note(
+            json_notes,
+            "daemon-exit",
+            &format!(
+                "KAGE-EVENT daemon-exit since={since} (waiting for kaged; any other kage verb restarts it)"
+            ),
+            json!({"since": since}),
+        );
         if remote {
             continue;
         }
@@ -1081,6 +1324,114 @@ async fn daemon(fmt: Fmt, data: &Path, key: String, d: &DaemonCmd) -> Result<u8,
             }
             output::value(fmt, &json!({"stopped": r.accepted, "pid": c.hello.pid}));
             Ok(exit::OK)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    fn show_args(args: &[&str]) -> ShowArgs {
+        let mut full = vec!["kage", "show"];
+        full.extend_from_slice(args);
+        crate::Cli::try_parse_from(full)
+            .map(|c| match c.cmd {
+                Cmd::Show(a) => a,
+                _ => panic!("expected Show"),
+            })
+            .expect("parse ShowArgs")
+    }
+
+    #[test]
+    fn shape_rows_drops_noise_and_respects_fields() {
+        let mut v = json!({
+            "items": [
+                {"id": "1-1", "m": "GET", "url": "http://a/", "s": 200, "len": 5, "proto": "HTTP/1.1", "ip": "1.2.3.4"}
+            ],
+            "meta": {"total": 1}
+        });
+        shape_rows(&mut v, None, DEFAULT_LS_DROP);
+        assert!(v["items"][0].get("proto").is_none());
+        assert!(v["items"][0].get("ip").is_none());
+        assert_eq!(v["items"][0]["id"], "1-1");
+
+        let mut v2 = json!({
+            "items": [
+                {"id": "1-1", "m": "GET", "proto": "HTTP/2", "ip": "1.2.3.4", "s": 200}
+            ]
+        });
+        let keep = vec!["id".to_owned(), "proto".to_owned()];
+        shape_rows(&mut v2, Some(&keep), DEFAULT_LS_DROP);
+        assert_eq!(v2["items"][0], json!({"id": "1-1", "proto": "HTTP/2"}));
+        assert_eq!(
+            parse_fields(Some(vec![" ".to_owned()])).unwrap_err().code,
+            "usage"
+        );
+    }
+
+    #[test]
+    fn show_out_validates_flags_and_picks_ranges() {
+        assert_eq!(out_range_arg(&show_args(&["kage://out/1"])).unwrap(), None);
+        assert_eq!(
+            out_range_arg(&show_args(&["kage://out/1", "--raw"])).unwrap(),
+            Some("0:".to_owned())
+        );
+        assert_eq!(
+            out_range_arg(&show_args(&["kage://out/1", "--grep", "2999"])).unwrap(),
+            Some("0:".to_owned())
+        );
+        assert_eq!(
+            out_range_arg(&show_args(&["kage://out/1", "--max", "400"])).unwrap(),
+            Some("0:400".to_owned())
+        );
+        for bad in [
+            &["kage://out/1", "--part", "resp"][..],
+            &["kage://out/1", "--headers", "all"][..],
+            &["kage://out/1", "--original"][..],
+            &["kage://out/1", "--reveal"][..],
+            &["kage://out/1", "--raw", "--grep", "x"][..],
+            &["kage://out/1", "--context", "1"][..],
+            &["kage://out/1", "--max", "0"][..],
+            &["kage://out/1", "--range", "0:10", "--max", "10"][..],
+        ] {
+            assert_eq!(
+                out_range_arg(&show_args(bad)).unwrap_err().code,
+                "usage",
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_and_ls_aliases_parse() {
+        let cli = crate::Cli::try_parse_from([
+            "kage", "search", "tok", "--host", "a.t", "--part", "resp", "-n", "5", "--fields",
+            "id,snip",
+        ])
+        .expect("search aliases parse");
+        match cli.cmd {
+            Cmd::Search(a) => {
+                assert_eq!(a.host.as_deref(), Some("a.t"));
+                assert_eq!(a.side.as_deref(), Some("resp"));
+                assert_eq!(a.limit, 5);
+                assert_eq!(a.fields, Some(vec!["id".to_owned(), "snip".to_owned()]));
+            }
+            _ => panic!("expected Search"),
+        }
+        let cli = crate::Cli::try_parse_from(["kage", "ls", "-n", "7", "--fields", "id,m,url"])
+            .expect("ls aliases parse");
+        match cli.cmd {
+            Cmd::Ls(a) => {
+                assert_eq!(a.limit, 7);
+                assert_eq!(
+                    a.fields,
+                    Some(vec!["id".to_owned(), "m".to_owned(), "url".to_owned()])
+                );
+            }
+            _ => panic!("expected Ls"),
         }
     }
 }

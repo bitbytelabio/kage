@@ -55,15 +55,17 @@ pub fn lock_held(paths: &DaemonPaths) -> bool {
 /// Whether the daemon for `paths` holds its lock, published a valid record (matching
 /// `expected_pid` when given), and accepts connections on its control socket.
 async fn daemon_ready(paths: &DaemonPaths, expected_pid: Option<u32>) -> bool {
-    if !lock_held(paths) {
-        return false;
-    }
+    // The record first: `lock_held` takes the lock for a moment, and a kaged that finds it taken
+    // while it starts exits. Once it wrote its record it has the lock.
     let Ok(rec) = Record::read(&paths.record) else {
         return false;
     };
     if let Some(pid) = expected_pid
         && rec.pid != pid
     {
+        return false;
+    }
+    if !lock_held(paths) {
         return false;
     }
     tokio::net::UnixStream::connect(&rec.socket).await.is_ok()
@@ -188,9 +190,17 @@ mod tests {
     use super::*;
 
     fn test_paths(name: &str) -> DaemonPaths {
-        let data = std::env::temp_dir().join(format!("kage-spawn-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&data);
-        let paths = DaemonPaths::new(&data);
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        // Keep the socket short enough for sun_path, and never chmod or bind in the
+        // caller's XDG_RUNTIME_DIR (even when TMPDIR is very long).
+        let data = PathBuf::from(format!("/tmp/kage-spawn-{}-{name}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data)
+            .expect("fixture");
+        let mut paths = DaemonPaths::new(&data);
+        paths.socket = data.join("test.sock");
         paths.ensure_dirs().expect("dirs");
         paths
     }

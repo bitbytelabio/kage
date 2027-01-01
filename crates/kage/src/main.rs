@@ -16,6 +16,7 @@ mod mcp;
 mod oast;
 mod output;
 mod plan;
+mod project;
 mod skill;
 mod verbs;
 
@@ -35,8 +36,9 @@ use output::Fmt;
              `kage ref <topic>` documents the API, `kage exec` runs Rhai against it."
 )]
 pub(crate) struct Cli {
-    /// Project data directory (default: KAGE_DATA, else the nearest kage-data/ above the
-    /// working directory, else ./kage-data).
+    /// Project data directory, @NAME of a listed project (kage project ls) or @gui for the one
+    /// the desktop app shows (default: KAGE_DATA, else the nearest kage-data/ above the working
+    /// directory, else ./kage-data).
     #[arg(long, global = true)]
     data: Option<PathBuf>,
     /// Session handle or key (default: KAGE_SESSION, else omp:$PI_SESSION_ID, else tty:<ppid>).
@@ -101,7 +103,10 @@ pub(crate) enum Cmd {
     /// Project links: other projects read with --project NAME or kage://@NAME/… handles.
     #[command(subcommand)]
     Link(links::LinkCmd),
-    /// Install the bundled agent skill.
+    /// Projects shared with the desktop app: list, show, open or forget.
+    #[command(subcommand)]
+    Project(project::ProjectCmd),
+    /// The guide for agents: `show` prints it, `install` writes it where an agent loads skills.
     #[command(subcommand)]
     Skill(skill::SkillCmd),
     /// Print a shell completion script: bash, zsh, fish, elvish, powershell, nushell
@@ -198,13 +203,20 @@ fn main() -> ExitCode {
         .collect();
     let builtins: Vec<&str> = builtins.iter().map(String::as_str).collect();
     let help = domain::after_help(&builtins);
-    let matches = cmd.after_help(help).get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let matches = match cmd.after_help(help).try_get_matches() {
+        Ok(m) => m,
+        Err(e) => return exit_clap(e),
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => return exit_clap(e),
+    };
     // Before any runtime thread exists: unshare(CLONE_NEWUSER) refuses a multithreaded process.
     if let Cmd::NetnsRun(a) = &cli.cmd {
         return ExitCode::from(local::netns_main(a));
     }
     let mut fmt = Fmt::pick(cli.json, cli.text);
+    let mut explicit_json = cli.json;
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -215,10 +227,99 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rt.block_on(run(cli, &mut fmt)) {
+    match rt.block_on(run(cli, &mut fmt, &mut explicit_json, &builtins)) {
         Ok(code) => ExitCode::from(code),
-        Err(err) => ExitCode::from(output::error(fmt, &err)),
+        Err(err) => ExitCode::from(output::error(explicit_json, &err)),
     }
+}
+
+fn explicit_json_in_iter<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut json = false;
+    for arg in args {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--text" {
+            return false;
+        }
+        if arg == "--json" {
+            json = true;
+        }
+    }
+    json
+}
+
+fn explicit_json_in_args() -> bool {
+    explicit_json_in_iter(std::env::args_os().skip(1))
+}
+
+/// A clap error as one line: the message with what it lists below it (the missing arguments,
+/// the possible values), and its first tip as the hint, else the command's `--help`.
+fn clap_error(e: clap::Error) -> RpcError {
+    let text = e.to_string();
+    let mut msg = String::new();
+    let mut hint = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(usage) = line.strip_prefix("Usage:") {
+            let verb: Vec<&str> = usage
+                .split_whitespace()
+                .take_while(|w| !w.starts_with(['[', '<', '-']))
+                .collect();
+            if hint.is_empty() && !verb.is_empty() {
+                hint = format!("{} --help", verb.join(" "));
+            }
+            break;
+        }
+        if line.starts_with("For more information") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("tip:") {
+            // "to pass '--x' as a value, use '-- --x'" is never what a wrong option meant.
+            if hint.is_empty() && !rest.trim_start().starts_with("to pass ") {
+                hint = rest.trim().to_owned();
+            }
+            continue;
+        }
+        let line = line.strip_prefix("error:").map_or(line, str::trim);
+        if !line.is_empty() {
+            if !msg.is_empty() {
+                msg.push(' ');
+            }
+            msg.push_str(line);
+        }
+    }
+    if msg.is_empty() {
+        msg = text.replace('\n', " ");
+    }
+    RpcError::new("usage", msg, exit::USAGE).with_hint(hint)
+}
+
+fn exit_clap(e: clap::Error) -> ExitCode {
+    use clap::error::ErrorKind;
+    if matches!(
+        e.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    ) {
+        e.exit();
+    }
+    let unknown_verb = e.kind() == ErrorKind::InvalidSubcommand;
+    let mut err = clap_error(e);
+    // `kage help` knows the built-in commands only.
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(("help", verb)) = words.split_first().map(|(w, v)| (w.as_str(), v))
+        && unknown_verb
+    {
+        err.hint = format!("kage {} --help", verb.join(" "));
+    }
+    ExitCode::from(output::error(explicit_json_in_args(), &err))
 }
 
 pub(crate) type CliResult = Result<(), Box<dyn std::error::Error>>;
@@ -241,6 +342,7 @@ fn local_only(cli: &Cli) -> Option<&'static str> {
         #[cfg(feature = "browser-fingerprint")]
         Cmd::Fp(_) => Some("fp"),
         Cmd::Link(_) => Some("link"),
+        Cmd::Project(_) => Some("project"),
         Cmd::Env { .. } => Some("env"),
         Cmd::Daemon(DaemonCmd::Ls) => Some("daemon ls"),
         Cmd::Daemon(DaemonCmd::Stop { .. }) => Some("daemon stop"),
@@ -349,7 +451,7 @@ fn parse_oast_listen(
         {
             return Ok(OastListenParse::Display(e.to_string()));
         }
-        Err(e) => return Err(RpcError::new("usage", e.to_string(), exit::USAGE)),
+        Err(e) => return Err(clap_error(e)),
     };
     if cli_text && l.args.json {
         return Err(usage("--json and --text cannot be combined"));
@@ -440,7 +542,12 @@ fn resolve_project_data(data_flag: Option<&Path>, link: &str) -> Result<PathBuf,
     links::resolve(&here, link)
 }
 
-async fn run(cli: Cli, fmt: &mut Fmt) -> Result<u8, RpcError> {
+async fn run(
+    cli: Cli,
+    fmt: &mut Fmt,
+    explicit_json: &mut bool,
+    builtins: &[&str],
+) -> Result<u8, RpcError> {
     let env_idem = std::env::var("KAGE_IDEMPOTENCY_KEY").ok();
     if let Cmd::External(words) = cli.cmd {
         if words.first().map(String::as_str) == Some("oast")
@@ -455,25 +562,48 @@ async fn run(cli: Cli, fmt: &mut Fmt) -> Result<u8, RpcError> {
             if let Some(p) = cli.project.as_deref().filter(|p| !p.is_empty()) {
                 return Err(read_only_refused(p));
             }
-            return match parse_oast_listen(&words, cli.json, cli.text)? {
+            let parsed = match parse_oast_listen(&words, cli.json, cli.text) {
+                Ok(p) => p,
+                Err(err) => {
+                    if !cli.text && explicit_json_in_iter(&words[1..]) {
+                        *explicit_json = true;
+                    }
+                    return Err(err);
+                }
+            };
+            return match parsed {
                 OastListenParse::Display(text) => {
-                    print!("{text}");
+                    output::raw_line(&text);
                     Ok(exit::OK)
                 }
                 OastListenParse::Run(args) => {
                     if args.json {
                         *fmt = Fmt::Json;
+                        *explicit_json = true;
                     }
                     legacy(oast::run(args).await)
                 }
             };
         }
-        let (words, g) = domain::globals(words)?;
+        let mut g = domain::Globals::default();
+        let words = match domain::globals_into(words, &mut g) {
+            Ok(words) => words,
+            Err(err) => {
+                if g.text {
+                    *explicit_json = false;
+                } else if g.json && !cli.text {
+                    *explicit_json = true;
+                }
+                return Err(err);
+            }
+        };
         if (cli.json || g.json) && (cli.text || g.text) {
+            *explicit_json = false;
             return Err(usage("--json and --text cannot be combined"));
         }
         if g.json {
             *fmt = Fmt::Json;
+            *explicit_json = true;
         } else if g.text {
             *fmt = Fmt::Text;
         }
@@ -504,7 +634,7 @@ async fn run(cli: Cli, fmt: &mut Fmt) -> Result<u8, RpcError> {
             client::set_read_only();
         }
         let key = client::session_key(g.session.as_deref().or(cli.session.as_deref()));
-        return domain::run(*fmt, data_flag.as_deref(), key, words).await;
+        return domain::run(*fmt, data_flag.as_deref(), key, words, builtins).await;
     }
     // No daemon, remote token or project needed.
     if let Cmd::Completions { shell } = cli.cmd {
@@ -531,11 +661,11 @@ async fn run(cli: Cli, fmt: &mut Fmt) -> Result<u8, RpcError> {
         client::set_read_only();
     }
     match cli.cmd {
-        Cmd::Ca { cmd } => ca(cmd.as_ref()),
+        Cmd::Ca { cmd } => ca(*explicit_json, cmd.as_ref()),
         #[cfg(feature = "browser-fingerprint")]
         Cmd::Fp(args) => legacy(fp::run(args).await),
-        Cmd::Ref(args) => verbs::reference(*fmt, args),
-        Cmd::Skill(cmd) => skill::run(*fmt, cmd),
+        Cmd::Ref(args) => verbs::reference(*fmt, *explicit_json, args),
+        Cmd::Skill(cmd) => skill::run(*fmt, *explicit_json, cmd),
         Cmd::Mcp(args) => {
             let data = data_dir(data_flag.as_deref())?;
             mcp::serve(data, args).await
@@ -544,6 +674,7 @@ async fn run(cli: Cli, fmt: &mut Fmt) -> Result<u8, RpcError> {
             let data = client::resolve_data(data_flag.as_deref())?;
             links::run(*fmt, &data, cmd)
         }
+        Cmd::Project(cmd) => project::run(*fmt, data_flag.as_deref(), cmd),
         Cmd::Proxy(args) => verbs::proxy(data_flag.as_deref(), args),
         Cmd::Run(args) => local::run(data_flag.as_deref(), cli.session.as_deref(), args).await,
         Cmd::NetnsRun(_) => unreachable!("handled before the runtime starts"),
@@ -564,13 +695,13 @@ async fn run(cli: Cli, fmt: &mut Fmt) -> Result<u8, RpcError> {
                 }
             };
             let key = client::session_key(cli.session.as_deref());
-            verbs::run(*fmt, &data, key, Cmd::Daemon(d)).await
+            verbs::run(*fmt, *explicit_json, &data, key, Cmd::Daemon(d)).await
         }
         Cmd::External(_) | Cmd::Completions { .. } => unreachable!("handled above"),
         cmd => {
             let data = data_dir(data_flag.as_deref())?;
             let key = client::session_key(cli.session.as_deref());
-            verbs::run(*fmt, &data, key, cmd).await
+            verbs::run(*fmt, *explicit_json, &data, key, cmd).await
         }
     }
 }
@@ -601,7 +732,7 @@ fn read_only_ok(cmd: &Cmd) -> bool {
 }
 
 /// `kage ca [status|trust|untrust]`: the per-user CA, no data directory.
-fn ca(cmd: Option<&CaCmd>) -> Result<u8, RpcError> {
+fn ca(explicit_json: bool, cmd: Option<&CaCmd>) -> Result<u8, RpcError> {
     if let Some(CaCmd::Trust { keychain, system } | CaCmd::Untrust { keychain, system }) = cmd {
         let macos = cfg!(target_os = "macos");
         let usage = if *system && !cfg!(target_os = "linux") {
@@ -621,15 +752,18 @@ fn ca(cmd: Option<&CaCmd>) -> Result<u8, RpcError> {
             return Err(RpcError::new("usage", msg, exit::USAGE));
         }
     }
-    legacy(ca_run(cmd))
+    legacy(ca_run(explicit_json, cmd))
 }
 
-fn ca_run(cmd: Option<&CaCmd>) -> CliResult {
+fn ca_run(explicit_json: bool, cmd: Option<&CaCmd>) -> CliResult {
     use kage_daemon::ca;
     let user_ca = ca::ensure()?;
     let nss_db = || ca::nss_db_default().ok_or("HOME is not set: no NSS DB");
     match cmd {
-        None => println!("{}", user_ca.cert.display()),
+        None if explicit_json => {
+            output::value(Fmt::Json, &serde_json::json!({"cert": user_ca.cert}))
+        }
+        None => output::raw_line(&user_ca.cert.display().to_string()),
         Some(CaCmd::Status) => println!(
             "{}",
             serde_json::json!({"cert": user_ca.cert, "sha256": user_ca.sha256, "store": ca::status(&user_ca), "system": ca::system_status(&user_ca)})
@@ -713,6 +847,51 @@ mod tests {
     }
 
     #[test]
+    fn clap_errors_collapse_to_one_line_with_hint() {
+        let cmd = <Cli as clap::CommandFactory>::command();
+        let e = cmd
+            .try_get_matches_from(["kage", "ls", "--hots", "x"])
+            .unwrap_err();
+        let rpc = super::clap_error(e);
+        assert_eq!(rpc.code, "usage");
+        assert_eq!(rpc.exit, super::exit::USAGE);
+        assert!(!rpc.message.contains('\n'), "{}", rpc.message);
+        assert!(rpc.hint.contains("--host"), "{}", rpc.hint);
+
+        // Without a similar name the hint is the command's own help.
+        for (args, hint) in [
+            (&["kage", "show", "ID", "--full"][..], "kage show --help"),
+            (&["kage", "show"][..], "kage show --help"),
+            (&["kage", "scope", "ls"][..], "kage scope --help"),
+        ] {
+            let e = <Cli as clap::CommandFactory>::command()
+                .try_get_matches_from(args)
+                .unwrap_err();
+            assert_eq!(super::clap_error(e).hint, hint, "{args:?}");
+        }
+
+        // What clap lists on the lines below the message stays: it names the fix.
+        for (args, listed) in [
+            (&["kage", "link", "add", "x"][..], "--as <NAME>"),
+            (&["kage", "env", "--shell", "zsh"][..], "sh, fish"),
+            (&["kage", "session"][..], "open"),
+        ] {
+            let e = <Cli as clap::CommandFactory>::command()
+                .try_get_matches_from(args)
+                .unwrap_err();
+            if e.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+                continue;
+            }
+            let rpc = super::clap_error(e);
+            assert!(
+                rpc.message.contains(listed) && !rpc.message.contains("Usage"),
+                "{args:?}: {}",
+                rpc.message
+            );
+        }
+    }
+
+    #[test]
     fn oast_listen_is_local_only() {
         let cli = Cli::try_parse_from(["kage", "--remote", "127.0.0.1:9", "oast", "listen"])
             .expect("parses");
@@ -778,6 +957,17 @@ mod tests {
             .err()
             .expect("conflict");
         assert_eq!(err.code, "usage");
+    }
+
+    #[test]
+    fn explicit_json_scan_honors_text_and_end_of_opts() {
+        assert!(super::explicit_json_in_iter(["ls", "--json", "--bogus"]));
+        assert!(!super::explicit_json_in_iter(["--json", "--text", "ls"]));
+        assert!(!super::explicit_json_in_iter(["--text", "--json", "ls"]));
+        assert!(!super::explicit_json_in_iter(["ls", "--", "--json"]));
+        assert!(super::explicit_json_in_iter([
+            "ls", "--json", "--", "--text"
+        ]));
     }
 
     #[test]

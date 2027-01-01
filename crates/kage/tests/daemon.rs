@@ -400,9 +400,60 @@ fn history_message_reveal_needs_a_writing_session() {
     let denied = p.kage("r", &["--session", &ro, "call", "history.message", &args]);
     assert!(!denied.status.success(), "{denied:?}");
     assert!(
-        String::from_utf8_lossy(&denied.stdout).contains("\"read_only\""),
+        denied.stdout.is_empty(),
+        "errors go to stderr without explicit --json: {denied:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("read_only"),
         "{denied:?}"
     );
     // Without reveal the read-only session reads it.
     p.ok("r", &["--session", &ro, "call", "history.message", &plain]);
+}
+
+#[test]
+fn project_serve_starts_finds_and_creates() {
+    let p = Project::new("serve");
+    let home = std::fs::canonicalize(&p.root).unwrap();
+    let serve = |args: &[&str]| {
+        p.cmd("s", Some(&home))
+            .env("HOME", &home)
+            .args(["--json", "project", "serve"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let served = |args: &[&str]| -> kage_rpc::projects::Served {
+        let out = serve(args);
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out.stderr)))
+    };
+    // Quoted on its way through ssh, `~/` reaches kage as it is.
+    let first = served(&["--", "~/proj"]);
+    assert_eq!(first.name, "proj");
+    assert_eq!(first.data, p.data);
+    assert_eq!(first.protocol, kage_rpc::PROTOCOL);
+    assert!(first.socket.exists(), "{first:?}");
+    assert_eq!(u64::from(first.pid), p.pid());
+    assert_eq!(served(&["@proj"]), first, "the running daemon is found");
+
+    let none = serve(&["~/new"]);
+    assert_eq!(none.status.code(), Some(3), "{none:?}");
+    assert!(!home.join("new").exists(), "only --create makes a project");
+    let bare = serve(&["--create"]);
+    assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+    let made = serve(&["--create", "--", "~/new"]);
+    let data = home.join("new/kage-data");
+    let stopped = p
+        .cmd("s", Some(&home))
+        .arg("--data")
+        .arg(&data)
+        .args(["daemon", "stop", "--force"])
+        .output()
+        .unwrap();
+    let made: kage_rpc::projects::Served = serde_json::from_slice(&made.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&made.stderr)));
+    assert_eq!(made.data, data);
+    assert_ne!(made.pid, first.pid);
+    assert!(stopped.status.success(), "{stopped:?}");
 }

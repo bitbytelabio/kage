@@ -85,19 +85,16 @@ pub(crate) fn run(fmt: Fmt, data: &Path, cmd: LinkCmd) -> Result<u8, RpcError> {
                     exit::USAGE,
                 ));
             }
-            let mut p = std::fs::canonicalize(&path).map_err(|e| {
+            let raw = std::fs::canonicalize(&path).map_err(|e| {
                 RpcError::new("usage", format!("{}: {e}", path.display()), exit::USAGE)
             })?;
-            if p.join("kage-data").is_dir() {
-                p = p.join("kage-data");
-            }
-            if !p.join("_index").is_dir() && !p.join("_kaged").is_dir() {
-                return Err(RpcError::new(
+            let p = kage_rpc::projects::data_dir_in(&raw).ok_or_else(|| {
+                RpcError::new(
                     "usage",
-                    format!("{} is not a kage data directory", p.display()),
+                    format!("{} is not a kage data directory", raw.display()),
                     exit::USAGE,
-                ));
-            }
+                )
+            })?;
             if std::fs::canonicalize(data).ok().as_deref() == Some(p.as_path()) {
                 return Err(RpcError::new("usage", "that is this project", exit::USAGE));
             }

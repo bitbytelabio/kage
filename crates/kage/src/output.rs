@@ -67,7 +67,17 @@ pub(crate) fn value(fmt: Fmt, v: &Value) {
     raw_line(&render(fmt, v));
 }
 
-fn raw_line(s: &str) {
+/// Prints text (wrapped), or `{"text": …}` under an explicit `--json`.
+pub(crate) fn text_or_json(explicit_json: bool, s: &str) {
+    if explicit_json {
+        value(Fmt::Json, &json!({"text": s}));
+    } else {
+        text(s);
+    }
+}
+
+/// Prints one line as is. Unlike `println!`, a reader that is gone is not a panic.
+pub(crate) fn raw_line(s: &str) {
     let mut o = std::io::stdout().lock();
     let _ = o.write_all(s.as_bytes());
     if !s.ends_with('\n') {
@@ -153,15 +163,47 @@ fn page_text(items: &[Value], meta: &Value, columns: &[(&str, &str)]) -> String 
     s
 }
 
-/// Prints an error (stderr line, plus the JSON error line on stdout in JSON mode) and returns
-/// its exit code.
-pub(crate) fn error(fmt: Fmt, e: &RpcError) -> u8 {
+/// Writes raw bytes to stdout or a file; `false` when the reader stopped early
+/// (`kage show ID --raw | head -c 100`), which is not an error.
+pub(crate) fn raw_bytes(sink: &mut dyn std::io::Write, data: &[u8]) -> Result<bool, RpcError> {
+    match sink.write_all(data).and_then(|()| sink.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(RpcError::new("io", e.to_string(), kage_rpc::exit::RUNTIME)),
+    }
+}
+
+/// Resolves once the reader of stdout is gone, so a command that runs until stopped ends with
+/// its pipeline (`kage watch --lines | grep -m1 oast`), not only at its next line. Never
+/// resolves for a file.
+pub(crate) async fn stdout_closed() {
+    use std::os::fd::AsFd as _;
+    use tokio::io::Interest;
+    // A duplicate to watch, never written to: stdout itself stays in blocking mode.
+    let watched = std::io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(tokio::net::unix::pipe::Sender::from_owned_fd_unchecked);
+    if let Ok(out) = watched {
+        while let Ok(ready) = out.ready(Interest::WRITABLE).await {
+            if ready.is_write_closed() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+    std::future::pending().await
+}
+
+/// Prints an error on stderr, plus the JSON error line on stdout only when `--json` was
+/// explicitly passed, and returns its exit code.
+pub(crate) fn error(explicit_json: bool, e: &RpcError) -> u8 {
     let mut line = format!("kage: error[{}]: {}", e.code, e.message.replace('\n', " "));
     if !e.hint.is_empty() {
         line.push_str(&format!(" (hint: {})", e.hint));
     }
     eprintln!("{}", clip_str(&line, 2000));
-    if fmt == Fmt::Json {
+    if explicit_json {
         raw_line(
             &json!({"error": {"code": e.code, "message": e.message, "hint": e.hint}}).to_string(),
         );

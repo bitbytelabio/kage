@@ -704,7 +704,11 @@ fn read_only_oast_poll_files_nothing() {
     let denied = p.kage("t", &["--session", &ro, "oast", "poll"]);
     assert_eq!(denied.status.code(), Some(4), "{denied:?}");
     assert!(
-        String::from_utf8_lossy(&denied.stdout).contains("\"read_only\""),
+        denied.stdout.is_empty(),
+        "errors go to stderr without explicit --json: {denied:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("read_only"),
         "{denied:?}"
     );
     p.ok("t", &["--session", &ro, "oast", "poll", "--cached"]);
@@ -769,52 +773,50 @@ fn blind_checks_without_oast_still_file_their_findings() {
 }
 
 #[test]
-fn scope_enforce_checks_the_final_request_bytes() {
+fn scope_enforce_judges_where_a_request_goes() {
     let p = Project::new("enforce-wire");
     let app = Target::start(|_| (200, "text/plain", "ok".to_owned()));
     p.ok("t", &["scope", "add", "127.0.0.1"]);
     p.ok("t", &["session", "set", "scope.enforce=on"]);
     p.ok("t", &["send", "--url", &app.url("/in")]);
-    // In-scope Host testing stays possible.
-    let host = format!("Host: 127.0.0.1:{}", app.port);
+    // A spoofed Host and a request in a body are tests of the in-scope server.
     p.ok(
         "t",
-        &["send", "--url", &app.url("/host-ok"), "--set-header", &host],
+        &[
+            "send",
+            "--url",
+            &app.url("/spoofed"),
+            "--set-header",
+            "Host: other.test",
+        ],
     );
-    let refused = |args: &[&str]| {
-        let out = p.kage("t", args);
-        assert!(!out.status.success(), "{args:?} was sent");
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(err.contains("scope"), "{args:?}: {err}");
-    };
-    // A caller Host naming an out-of-scope host (non-raw direct mode).
-    refused(&[
-        "send",
-        "--url",
-        &app.url("/evil-host"),
-        "--set-header",
-        "Host: evil.test",
-    ]);
-    // A caller Content-Length framing a pipelined out-of-scope request in the body.
-    refused(&[
-        "send",
-        "--url",
-        &app.url("/smuggle"),
-        "--method",
-        "POST",
-        "--set-header",
-        "Content-Length: 0",
-        "--body",
-        "GET /x HTTP/1.1\r\nHost: evil.test\r\n\r\n",
-    ]);
+    p.ok(
+        "t",
+        &[
+            "send",
+            "--url",
+            &app.url("/smuggle"),
+            "--method",
+            "POST",
+            "--set-header",
+            "Content-Length: 0",
+            "--body",
+            "GET /x HTTP/1.1\r\nHost: other.test\r\n\r\n",
+        ],
+    );
+    let raw =
+        "POST /raw HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 6\r\n\r\n0\r\n\r\nG";
+    p.ok("t", &["send", "--url", &app.url("/"), "--raw", raw]);
     let seen: Vec<String> = app.requests().into_iter().map(|r| r.line).collect();
-    assert!(seen.iter().any(|l| l.contains("/host-ok")), "{seen:?}");
-    assert!(
-        !seen
-            .iter()
-            .any(|l| l.contains("/evil-host") || l.contains("/smuggle")),
-        "{seen:?}"
-    );
+    for path in ["/spoofed", "/smuggle", "/raw"] {
+        assert!(seen.iter().any(|l| l.contains(path)), "{path}: {seen:?}");
+    }
+    let port = app.port;
+    let elsewhere = format!("http://127.0.0.2:{port}/in");
+    let out = p.kage("t", &["send", "--url", &elsewhere]);
+    assert!(!out.status.success(), "sent to another host");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("out of scope"), "{err}");
 }
 
 #[test]

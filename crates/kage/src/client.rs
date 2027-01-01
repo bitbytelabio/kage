@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kage_rpc::paths::{DaemonPaths, Record};
+use kage_rpc::projects::{self, DATA_DIR, Projects};
 use kage_rpc::spawn::{lock_held, spawn_daemon};
 use kage_rpc::v0::bootstrap_client::BootstrapClient;
 use kage_rpc::v0::{HelloReq, HelloResp, ShutdownReq};
@@ -20,23 +21,92 @@ use tonic::transport::Channel;
 /// How long `kage` waits for a spawned daemon.
 const SPAWN_WAIT: Duration = Duration::from_secs(10);
 
-fn explicit_data(flag: Option<&Path>) -> Option<PathBuf> {
-    flag.map(Path::to_path_buf).or_else(|| {
-        std::env::var_os("KAGE_DATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    })
+/// Where a resolved project data directory came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataSource {
+    Flag,
+    Env,
+    FoundAbove,
+    New,
 }
 
-fn walk_data(cwd: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+impl DataSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            DataSource::Flag => "flag",
+            DataSource::Env => "environment",
+            DataSource::FoundAbove => "found above",
+            DataSource::New => "new",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedData {
+    pub(crate) data: PathBuf,
+    pub(crate) source: DataSource,
+}
+
+fn explicit_data(flag: Option<&Path>) -> Option<(PathBuf, DataSource)> {
+    if let Some(p) = flag {
+        return Some((p.to_path_buf(), DataSource::Flag));
+    }
+    std::env::var_os("KAGE_DATA")
+        .filter(|v| !v.is_empty())
+        .map(|v| (PathBuf::from(v), DataSource::Env))
+}
+
+/// Resolves an `@NAME` or `@gui` reference against `projects`.
+pub(crate) fn resolve_project_ref(
+    name: &str,
+    projects: Option<&Projects>,
+) -> Result<PathBuf, RpcError> {
+    if name.is_empty() {
+        return Err(
+            RpcError::new("usage", "empty project name after @", exit::USAGE)
+                .with_hint("give @NAME, @gui, or ./@name for a directory starting with @"),
+        );
+    }
+    let projects = projects.ok_or_else(|| {
+        RpcError::new(
+            "runtime",
+            "cannot find the project list: HOME is not set",
+            exit::RUNTIME,
+        )
+    })?;
+    projects.find(name)
+}
+
+/// Picks `dir/kage-data` when `dir` holds a `kage-data/` directory (even if not yet populated),
+/// otherwise `dir` itself (supporting flat desktop projects). An unrelated `_index/` does not
+/// override an empty `kage-data/`.
+fn pick_data_dir(dir: &Path) -> PathBuf {
+    let nested = dir.join(DATA_DIR);
+    if projects::is_data_dir(&nested) {
+        return nested;
+    }
+    if dir.join("_kaged").is_dir() {
+        return dir.to_path_buf();
+    }
+    if nested.is_dir() {
+        nested
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+fn walk_data_from(cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let home_canon = home.and_then(|h| fs::canonicalize(h).ok());
     let mut dir = Some(cwd);
     while let Some(d) = dir {
-        let cand = d.join("kage-data");
-        if cand.join("_kaged").is_dir() || cand.join("_index").is_dir() {
-            return Some(cand);
+        let nested = d.join(DATA_DIR);
+        if projects::is_data_dir(&nested) {
+            return Some(nested);
         }
-        if home.as_deref() == Some(d) {
+        if d.join("_kaged").is_dir() {
+            return Some(d.to_path_buf());
+        }
+        if home == Some(d) || home_canon.as_deref() == Some(d) {
             break;
         }
         dir = d.parent();
@@ -44,26 +114,95 @@ fn walk_data(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Finds an existing project data directory without creating any directory: `--data`, `KAGE_DATA`,
-/// or the nearest `kage-data/` above cwd holding `_kaged/` or `_index/` (stopping at `$HOME`).
-/// Returns `Ok(None)` when none exists yet.
+fn walk_data(cwd: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    walk_data_from(cwd, home.as_deref())
+}
+
+fn resolve_explicit_path(
+    spec: &Path,
+    source: DataSource,
+    projects: Option<&Projects>,
+) -> Result<ResolvedData, RpcError> {
+    if let Some(name) = spec.to_str().and_then(|s| s.strip_prefix('@')) {
+        return resolve_project_ref(name, projects).map(|data| ResolvedData { data, source });
+    }
+    Ok(ResolvedData {
+        data: pick_data_dir(spec),
+        source,
+    })
+}
+
+fn inspect_with(
+    explicit: Option<(PathBuf, DataSource)>,
+    cwd: &Path,
+    home: Option<&Path>,
+    projects: Option<&Projects>,
+) -> Result<ResolvedData, RpcError> {
+    if let Some((spec, source)) = explicit {
+        let mut r = resolve_explicit_path(&spec, source, projects)?;
+        if r.data.exists() {
+            r.data = fs::canonicalize(&r.data).map_err(|e| data_io(&r.data, e))?;
+        } else if r.data.is_relative() {
+            r.data = cwd.join(&r.data);
+        }
+        return Ok(r);
+    }
+    if let Some(cand) = walk_data_from(cwd, home) {
+        return Ok(ResolvedData {
+            data: fs::canonicalize(&cand).map_err(|e| data_io(&cand, e))?,
+            source: DataSource::FoundAbove,
+        });
+    }
+    Ok(ResolvedData {
+        data: cwd.join(DATA_DIR),
+        source: DataSource::New,
+    })
+}
+
+fn data_io(p: &Path, e: std::io::Error) -> RpcError {
+    RpcError::new(
+        "io",
+        format!("data dir {}: {e}", p.display()),
+        exit::RUNTIME,
+    )
+}
+
+/// Resolves the project data directory and its source without creating any directory.
+pub(crate) fn inspect_data(flag: Option<&Path>) -> Result<ResolvedData, RpcError> {
+    let explicit = explicit_data(flag);
+    let need_projects = explicit
+        .as_ref()
+        .is_some_and(|(p, _)| p.to_str().is_some_and(|s| s.starts_with('@')));
+    let projects = need_projects.then(Projects::of_user).flatten();
+    let cwd = std::env::current_dir().map_err(|e| data_io(Path::new("."), e))?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    inspect_with(explicit, &cwd, home.as_deref(), projects.as_ref())
+}
+
+/// Finds an existing project data directory without creating any directory: `--data`, `KAGE_DATA`
+/// (accepting `@NAME` and `@gui`), or the nearest `kage-data/` or flat data dir above cwd
+/// (stopping at `$HOME`). Returns `Ok(None)` when none exists yet.
 pub(crate) fn find_data(flag: Option<&Path>) -> Result<Option<PathBuf>, RpcError> {
-    let io = |p: &Path, e: std::io::Error| {
-        RpcError::new(
-            "io",
-            format!("data dir {}: {e}", p.display()),
-            exit::RUNTIME,
-        )
-    };
-    if let Some(p) = explicit_data(flag) {
-        if !p.exists() {
+    if let Some((spec, source)) = explicit_data(flag) {
+        let is_ref = spec.to_str().is_some_and(|s| s.starts_with('@'));
+        let projects = is_ref.then(Projects::of_user).flatten();
+        let r = resolve_explicit_path(&spec, source, projects.as_ref())?;
+        if is_ref {
+            return Ok(Some(r.data));
+        }
+        if !r.data.exists() {
             return Ok(None);
         }
-        return fs::canonicalize(&p).map(Some).map_err(|e| io(&p, e));
+        return fs::canonicalize(&r.data)
+            .map(Some)
+            .map_err(|e| data_io(&r.data, e));
     }
-    let cwd = std::env::current_dir().map_err(|e| io(Path::new("."), e))?;
+    let cwd = std::env::current_dir().map_err(|e| data_io(Path::new("."), e))?;
     match walk_data(&cwd) {
-        Some(cand) => fs::canonicalize(&cand).map(Some).map_err(|e| io(&cand, e)),
+        Some(cand) => fs::canonicalize(&cand)
+            .map(Some)
+            .map_err(|e| data_io(&cand, e)),
         None => Ok(None),
     }
 }
@@ -71,36 +210,53 @@ pub(crate) fn find_data(flag: Option<&Path>) -> Result<Option<PathBuf>, RpcError
 /// Error returned when a non-spawning probe (`daemon status`/`stop`) finds no data directory.
 pub(crate) fn no_daemon_err(flag: Option<&Path>) -> RpcError {
     let label = explicit_data(flag)
-        .or_else(|| std::env::current_dir().ok().map(|d| d.join("kage-data")))
-        .unwrap_or_else(|| PathBuf::from("./kage-data"));
+        .map(|(p, _)| p)
+        .or_else(|| std::env::current_dir().ok().map(|d| d.join(DATA_DIR)))
+        .unwrap_or_else(|| PathBuf::from(format!("./{DATA_DIR}")));
     daemon_err(format!("no kaged serves {}", label.display()))
         .with_hint("any other kage verb starts one")
 }
 
-/// The project data directory: `--data`, `KAGE_DATA`, the nearest `kage-data/` above the
-/// working directory that holds `_kaged/` or `_index/` (stopping at `$HOME`), else a new
-/// `./kage-data`. Always canonical.
+/// The project data directory: `--data`, `KAGE_DATA` (accepting `@NAME` and `@gui`; a project
+/// directory containing `kage-data/` uses that), the nearest `kage-data/` or flat data dir above
+/// the working directory (stopping at `$HOME`), else a new `./kage-data`. Always canonical.
 pub(crate) fn resolve_data(flag: Option<&Path>) -> Result<PathBuf, RpcError> {
-    let io = |p: &Path, e: std::io::Error| {
-        RpcError::new(
-            "io",
-            format!("data dir {}: {e}", p.display()),
-            exit::RUNTIME,
-        )
-    };
-    if let Some(p) = explicit_data(flag) {
-        kage_rpc::paths::create_dir_0700(&p).map_err(|e| io(&p, e))?;
-        return fs::canonicalize(&p).map_err(|e| io(&p, e));
+    if let Some((spec, source)) = explicit_data(flag) {
+        let is_ref = spec.to_str().is_some_and(|s| s.starts_with('@'));
+        let projects = is_ref.then(Projects::of_user).flatten();
+        let r = resolve_explicit_path(&spec, source, projects.as_ref())?;
+        if is_ref {
+            return Ok(r.data);
+        }
+        if !projects::is_data_dir(&r.data) {
+            kage_rpc::paths::create_dir_0700(&r.data).map_err(|e| data_io(&r.data, e))?;
+        }
+        return fs::canonicalize(&r.data).map_err(|e| data_io(&r.data, e));
     }
-    let cwd = std::env::current_dir().map_err(|e| io(Path::new("."), e))?;
+    let cwd = std::env::current_dir().map_err(|e| data_io(Path::new("."), e))?;
     if let Some(cand) = walk_data(&cwd) {
-        return fs::canonicalize(&cand).map_err(|e| io(&cand, e));
+        return fs::canonicalize(&cand).map_err(|e| data_io(&cand, e));
     }
-    let p = cwd.join("kage-data");
-    kage_rpc::paths::create_dir_0700(&p).map_err(|e| io(&p, e))?;
-    let p = fs::canonicalize(&p).map_err(|e| io(&p, e))?;
+    let p = cwd.join(DATA_DIR);
+    kage_rpc::paths::create_dir_0700(&p).map_err(|e| data_io(&p, e))?;
+    let p = fs::canonicalize(&p).map_err(|e| data_io(&p, e))?;
     eprintln!("kage: created new project data dir {}", p.display());
+    if let Some(msg) = gui_project_notice(&p, Projects::of_user().as_ref()) {
+        eprintln!("{msg}");
+    }
     Ok(p)
+}
+
+/// Notice printed when creating a new `./kage-data` while the desktop app shows another project.
+fn gui_project_notice(created: &Path, projects: Option<&Projects>) -> Option<String> {
+    let front = projects?.front()?;
+    (front != created).then(|| {
+        format!(
+            "kage: the desktop app shows {} ({}); use --data @gui to talk to it",
+            projects::name(&front),
+            front.display()
+        )
+    })
 }
 
 /// The session key: `--session`, `KAGE_SESSION`, `omp:$PI_SESSION_ID`, else `tty:<ppid>`.
@@ -477,5 +633,162 @@ mod tests {
             "connect(spawn=false) must not create _kaged/"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolution_order_at_refs_flat_layout_and_nested_data_dir() {
+        let root = std::env::temp_dir().join(format!("kage-client-res-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let state = root.join("state");
+        let list = Projects::at(state);
+
+        // Nested project (shop/kage-data) and flat legacy project (legacy/_kaged).
+        let shop = root.join("home/shop");
+        let shop_data = shop.join(DATA_DIR);
+        fs::create_dir_all(shop_data.join("_kaged")).unwrap();
+        fs::create_dir_all(shop.join("sub")).unwrap();
+
+        let legacy = root.join("home/legacy");
+        fs::create_dir_all(legacy.join("_kaged")).unwrap();
+        fs::create_dir_all(legacy.join("sub")).unwrap();
+
+        // A directory whose name literally starts with `@`.
+        let at_dir = root.join("home/@local");
+        fs::create_dir_all(at_dir.join("_kaged")).unwrap();
+
+        // Directory with both kage-data/ and flat _kaged/: kage-data/ wins.
+        let both = root.join("home/both");
+        fs::create_dir_all(both.join("_kaged")).unwrap();
+        fs::create_dir_all(both.join(DATA_DIR).join("_kaged")).unwrap();
+
+        // Empty folder outside projects: resolves to New without creating anything.
+        let empty = root.join("home/empty");
+        fs::create_dir_all(&empty).unwrap();
+
+        let home = root.join("home");
+        list.remember(&shop_data, 10).unwrap();
+        list.remember(&legacy, 20).unwrap();
+
+        // 1. Flag beats env and cwd discovery; project dir with kage-data/ descends into it.
+        let r = inspect_with(
+            Some((shop.clone(), DataSource::Flag)),
+            &legacy,
+            Some(&home),
+            Some(&list),
+        )
+        .unwrap();
+        assert_eq!((r.data, r.source), (shop_data.clone(), DataSource::Flag));
+
+        // 2. `@NAME` resolves via Projects::find.
+        let r = inspect_with(
+            Some((PathBuf::from("@shop"), DataSource::Env)),
+            &empty,
+            Some(&home),
+            Some(&list),
+        )
+        .unwrap();
+        assert_eq!((r.data, r.source), (shop_data.clone(), DataSource::Env));
+
+        // 3. `@gui` resolves only while desktop's project daemon holds its lock.
+        list.set_front(Some(&shop_data)).unwrap();
+        assert_eq!(
+            inspect_with(
+                Some((PathBuf::from("@gui"), DataSource::Flag)),
+                &empty,
+                Some(&home),
+                Some(&list),
+            )
+            .unwrap_err()
+            .code,
+            "not_found"
+        );
+        let lock = kage_rpc::paths::open_lock(&DaemonPaths::new(&shop_data).lock).unwrap();
+        lock.lock().unwrap();
+        let r = inspect_with(
+            Some((PathBuf::from("@gui"), DataSource::Flag)),
+            &empty,
+            Some(&home),
+            Some(&list),
+        )
+        .unwrap();
+        assert_eq!((r.data, r.source), (shop_data.clone(), DataSource::Flag));
+
+        // Notice fires when creating a new dir while GUI shows another project.
+        let notice = gui_project_notice(&empty.join(DATA_DIR), Some(&list)).expect("notice");
+        assert!(
+            notice.contains("shop") && notice.contains("--data @gui"),
+            "{notice}"
+        );
+        assert!(gui_project_notice(&shop_data, Some(&list)).is_none());
+
+        // 4. `./@local` reaches the real directory whose name starts with `@`.
+        let r = inspect_with(
+            Some((PathBuf::from("./@local"), DataSource::Flag)),
+            &home,
+            Some(&home),
+            Some(&list),
+        )
+        .unwrap();
+        assert_eq!((r.data, r.source), (at_dir, DataSource::Flag));
+
+        // 5. Empty `@` is a usage error.
+        assert_eq!(
+            resolve_project_ref("", Some(&list)).unwrap_err().code,
+            "usage"
+        );
+
+        // 6. Discovery finds nested kage-data/, flat layout, and prefers kage-data/ at each level.
+        let r = inspect_with(None, &shop.join("sub"), Some(&home), Some(&list)).unwrap();
+        assert_eq!(
+            (r.data, r.source),
+            (shop_data.clone(), DataSource::FoundAbove)
+        );
+
+        let r = inspect_with(None, &legacy.join("sub"), Some(&home), Some(&list)).unwrap();
+        assert_eq!((r.data, r.source), (legacy, DataSource::FoundAbove));
+
+        let r = inspect_with(None, &both, Some(&home), Some(&list)).unwrap();
+        assert_eq!(
+            (r.data, r.source),
+            (both.join(DATA_DIR), DataSource::FoundAbove)
+        );
+
+        // 7. Empty directory yields New and creates nothing.
+        let r = inspect_with(None, &empty, Some(&home), Some(&list)).unwrap();
+        assert_eq!((r.data, r.source), (empty.join(DATA_DIR), DataSource::New));
+        assert!(!empty.join(DATA_DIR).exists());
+
+        // 8. Project dir with an empty kage-data/ still picks kage-data/ instead of the parent.
+        let fresh = root.join("home/fresh");
+        fs::create_dir_all(fresh.join(DATA_DIR)).unwrap();
+        assert_eq!(pick_data_dir(&fresh), fresh.join(DATA_DIR));
+
+        // 9. An unrelated _index/ without _kaged/ is not claimed by ancestor discovery and does
+        //    not override an empty kage-data/ in pick_data_dir.
+        let unrelated = root.join("home/site");
+        fs::create_dir_all(unrelated.join("_index")).unwrap();
+        fs::create_dir_all(unrelated.join("pages")).unwrap();
+        let r = inspect_with(None, &unrelated.join("pages"), Some(&home), Some(&list)).unwrap();
+        assert_eq!(
+            (r.data, r.source),
+            (unrelated.join("pages").join(DATA_DIR), DataSource::New)
+        );
+        fs::create_dir_all(unrelated.join(DATA_DIR)).unwrap();
+        assert_eq!(pick_data_dir(&unrelated), unrelated.join(DATA_DIR));
+
+        // 10. A symlinked $HOME still stops walk_data_from before escaping above $HOME.
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(root.join(DATA_DIR).join("_kaged")).unwrap();
+            let home_link = root.join("home-link");
+            std::os::unix::fs::symlink(&home, &home_link).unwrap();
+            assert_eq!(walk_data_from(&empty, Some(&home_link)), None);
+        }
+
+        drop(lock);
+        let _ = fs::remove_dir_all(&root);
     }
 }

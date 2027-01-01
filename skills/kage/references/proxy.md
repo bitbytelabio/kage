@@ -20,13 +20,13 @@ fix it with `kage config set proxy.listen 127.0.0.1:8080` (applies when kaged re
 | Android emulator | device proxy `10.0.2.2:PORT` (the host's loopback) |
 | Phone, IoT or VM on the network | WireGuard (below): captures apps that ignore the proxy setting too |
 
-WireGuard, TUN and transparent mode as root are start flags of kaged, so the running one has to stop first
-(refused while other sessions have work):
 ```bash
-kage daemon stop
-kage proxy --wireguard 0.0.0.0:51820 --wireguard-endpoint <LAN-IP>   # foreground: run as a background service, ready at ^KAGED-READY
+kage listen add wireguard 0.0.0.0:51820 --public   # --target <LAN-IP> if the device must dial another address
+kage listen devices --reveal                       # items[0].conf: the config to import on the device
 ```
-It prints a client config to import on the device. The device's rows, DNS lookups too, carry its peer name as source tag. `--tun NAME` and `--transparent ADDR` print the routes or pf rules still to add.
+The device's rows, DNS lookups too, carry its name as source tag. TUN and transparent mode as root are start flags of
+kaged, so the running one has to stop first (`kage daemon stop`, refused while other sessions have work): `kage proxy
+--tun NAME` and `--transparent ADDR` print the routes or pf rules still to add.
 A listener on a non-loopback address is open to that network: ask the user first (`listen add` needs `--public`).
 
 ## 2. CA trust
@@ -43,6 +43,7 @@ A listener on a non-loopback address is open to that network: ask the user first
 
 ## 3. Nothing shows up
 1. `curl -s http://kage/api/status` fails → that shell is not using the proxy: re-run `eval "$(kage env)"`, check `NO_PROXY`.
+   It answers and only some hosts are missing → `NO_PROXY` names them (often `127.0.0.1`): `unset NO_PROXY no_proxy`.
 2. `kage ls --scope all --since 5m`: rows appear → they were only out of scope.
 3. `kage config show`: `proxy.capture` is false → nothing is recorded; set it to true.
 4. `kage net show`: the host is under passthrough, or an intercept-only list leaves it out.
@@ -52,7 +53,7 @@ A listener on a non-loopback address is open to that network: ask the user first
 ## 4. Listeners and network
 | Task | Command |
 |---|---|
-| network | `kage net show`, `net verify true`, `net ca add ca.pem`, `net cert add '*.api.t' c.pem --key k.pem`, `net pass add '*.apple.com' [--only]`, `net route add '*.corp' socks5h://h:1080\|wireguard://us\|direct`, `net invisible true`; `kaged --reverse 127.0.0.1:9443=https://t.com`, `kaged --dns 127.0.0.1:5353` (DNS queries recorded as `QUERY dns://name/?type=A`); at runtime without a kaged restart: `kage listen add reverse\|tcp_reverse\|quic_reverse\|transparent\|transparent_udp\|dns\|socks5 IP:PORT [--target U] [--public] [--persist false]`, `kage listen ls`, `kage listen rm ID` |
+| network | `kage net show`, `net verify true`, `net ca add ca.pem`, `net cert add '*.api.t' c.pem --key k.pem`, `net pass add '*.apple.com' [--only]`, `net route add '*.corp' socks5h://h:1080\|wireguard://us\|direct`, `net invisible true`; `kaged --reverse 127.0.0.1:9443=https://t.com`, `kaged --dns 127.0.0.1:5353` (DNS queries recorded as `QUERY dns://name/?type=A`); at runtime without a kaged restart: `kage listen add reverse\|tcp_reverse\|quic_reverse\|transparent\|transparent_udp\|dns\|socks5\|wireguard IP:PORT [--target U] [--public] [--persist false]`, `kage listen ls`, `kage listen rm ID` |
 | exit through a VPN | `kage net wg add us @wg0.conf` (wg-quick file, shared by every project), then `kage config set net.upstream wireguard://us` or `net route add HOST wireguard://us`; `wireguard://us,jp` takes the next tunnel while one is down, `wireguard://us,jp?mode=rotate` spreads hosts over them; `net wg ls` (state, error), `net wg rm us` |
 
 - **WireGuard upstreams** carry TCP, UDP and HTTP/3. Requests answer 502 while no named tunnel works: read `error` in

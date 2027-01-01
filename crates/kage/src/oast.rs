@@ -8,6 +8,8 @@ use kage_oast::{
     UploadFile, check_server, detect_lengths, is_known_public_server,
 };
 
+use crate::output::{raw_line, stdout_closed};
+
 #[derive(clap::Args)]
 pub(crate) struct OastArgs {
     /// Interactsh server: host (https implied) or http(s)://host[:port]. Without it,
@@ -195,13 +197,13 @@ pub(crate) async fn run(args: OastArgs) -> CliResult {
     }
     for probe in &probes {
         if args.json {
-            println!(
-                "{}",
-                serde_json::json!({"event": "registered", "domain": probe.domain,
+            raw_line(
+                &serde_json::json!({"event": "registered", "domain": probe.domain,
                     "correlation_id": session.correlation_id()})
+                .to_string(),
             );
         } else {
-            println!("{}", probe.domain);
+            raw_line(&probe.domain);
         }
     }
 
@@ -244,9 +246,8 @@ pub(crate) async fn run(args: OastArgs) -> CliResult {
             let url = file.url("http", probe);
             let ftp_url = file.ftp_url(probe);
             if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
+                raw_line(
+                    &serde_json::json!({
                         "event": "hosted",
                         "name": file.name,
                         "size": file.size,
@@ -254,9 +255,10 @@ pub(crate) async fn run(args: OastArgs) -> CliResult {
                         "url": url,
                         "ftp_url": ftp_url,
                     })
+                    .to_string(),
                 );
             } else {
-                println!("{url}");
+                raw_line(&url);
             }
         }
     }
@@ -280,11 +282,13 @@ pub(crate) async fn run(args: OastArgs) -> CliResult {
         Some(secs) => tokio::select! {
             r = watch => r,
             r = tokio::signal::ctrl_c() => r.map_err(Into::into),
+            () = stdout_closed() => Ok(()),
             () = tokio::time::sleep(Duration::from_secs(secs)) => Ok(()),
         },
         None => tokio::select! {
             r = watch => r,
             r = tokio::signal::ctrl_c() => r.map_err(Into::into),
+            () = stdout_closed() => Ok(()),
         },
     };
     // Interactions that arrived after the last tick are still worth printing.
@@ -397,7 +401,7 @@ impl Printer {
                 continue;
             }
             if self.json {
-                println!("{}", serde_json::to_string(it)?);
+                raw_line(&serde_json::to_string(it)?);
             } else {
                 let when = it.timestamp.map(|t| t.to_string()).unwrap_or_default();
                 let qtype = if it.q_type.is_empty() {
@@ -410,12 +414,12 @@ impl Printer {
                     Source::Shared => " [shared]",
                     Source::Wildcard => " [wildcard]",
                 };
-                println!(
+                raw_line(&format!(
                     "[{when}] {}{qtype} {} from {}{source}",
                     it.protocol.to_uppercase(),
                     it.full_id,
                     it.remote_address
-                );
+                ));
             }
         }
         Ok(())
