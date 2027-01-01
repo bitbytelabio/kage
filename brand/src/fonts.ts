@@ -10,7 +10,7 @@ const gochi = loadGochiHand("normal", { weights: ["400"], subsets: ["latin"] });
 /** Brush CJK name 影. */
 const yuji = loadYujiBoku("normal", { weights: ["400"], ignoreTooManyRequestsWarning: true });
 /** Captured traffic rows. */
-const mono = loadJetBrainsMono("normal", { weights: ["400"], subsets: ["latin"] });
+const mono = loadJetBrainsMono("normal", { weights: ["400", "600", "700"], subsets: ["latin"] });
 
 export const wordFont = marker.fontFamily;
 export const tagFont = gochi.fontFamily;

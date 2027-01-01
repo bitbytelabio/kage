@@ -46,11 +46,58 @@ export type SceneState = {
 
 export const SCENE_FINAL: SceneState = { art: ART_FINAL, ground: 1, splat: 1, word: 1, title: 1, traffic: 1, scroll: 0 };
 
+/** Renders scrolling monospace traffic rows from `ROWS` at configurable coordinates and font size. */
+export function TrafficRows(props: {
+  x: number;
+  y: number;
+  lead?: number;
+  count?: number;
+  scroll?: number;
+  fontSize?: number;
+  colOffsets?: [number, number, number];
+  rows?: readonly (readonly [string, string, string, string])[];
+  opacity?: number;
+  clipPath?: string;
+  mask?: string;
+}) {
+  const lead = props.lead ?? ROW_LEAD;
+  const count = props.count ?? ROW_COUNT;
+  const scroll = props.scroll ?? 0;
+  const fontSize = props.fontSize ?? 14;
+  const [mOff, sOff, uOff] = props.colOffsets ?? [180, 250, 292];
+  const rows = props.rows ?? ROWS;
+  const first = Math.floor(scroll / lead);
+
+  return (
+    <g opacity={props.opacity ?? 0.85} clipPath={props.clipPath} mask={props.mask}>
+      {Array.from({ length: count }, (_, i) => {
+        const [id, method, status, url] = rows[(first + i) % rows.length];
+        const rowY = props.y + i * lead - (scroll % lead);
+        return (
+          <text key={first + i} y={rowY} fontFamily={monoFont} fontSize={fontSize}>
+            <tspan x={props.x} fill={PALETTE.dim}>
+              {id}
+            </tspan>
+            <tspan x={props.x + mOff} fill={PALETTE.chalk}>
+              {method}
+            </tspan>
+            <tspan x={props.x + sOff} fill={Number(status) >= 400 ? PALETTE.blood : PALETTE.muted}>
+              {status}
+            </tspan>
+            <tspan x={props.x + uOff} fill={PALETTE.muted}>
+              {url}
+            </tspan>
+          </text>
+        );
+      })}
+    </g>
+  );
+}
+
 /** Ink ninja on red paper on the left; brush "Kage", 影 and tagline on the right over scrolling traffic. */
 /** `grain: false` skips the paper grain (it re-dithers every GIF frame and bloats the file). */
 export function Scene(props: { s: SceneState; grain?: boolean }) {
   const s = props.s;
-  const first = Math.floor(s.scroll / ROW_LEAD);
   return (
     <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} width="100%" height="100%" style={{ position: "absolute", inset: 0 }}>
       <Defs />
@@ -99,28 +146,7 @@ export function Scene(props: { s: SceneState; grain?: boolean }) {
 
       <Wordmark cx={1060} baseline={420} size={250} width={540} rotate={-4} slam={s.word} />
 
-      <g opacity={0.85 * s.traffic} clipPath="url(#kage-rows-clip)" mask="url(#kage-rows-mask)">
-        {Array.from({ length: ROW_COUNT }, (_, i) => {
-          const [id, method, status, url] = ROWS[(first + i) % ROWS.length];
-          const y = 618 + i * ROW_LEAD - (s.scroll % ROW_LEAD);
-          return (
-            <text key={first + i} y={y} fontFamily={monoFont} fontSize={14}>
-              <tspan x={800} fill={PALETTE.dim}>
-                {id}
-              </tspan>
-              <tspan x={980} fill={PALETTE.chalk}>
-                {method}
-              </tspan>
-              <tspan x={1050} fill={Number(status) >= 400 ? PALETTE.blood : PALETTE.muted}>
-                {status}
-              </tspan>
-              <tspan x={1092} fill={PALETTE.muted}>
-                {url}
-              </tspan>
-            </text>
-          );
-        })}
-      </g>
+      <TrafficRows x={800} y={618} scroll={s.scroll} opacity={0.85 * s.traffic} clipPath="url(#kage-rows-clip)" mask="url(#kage-rows-mask)" />
 
       {props.grain === false ? null : <Grain width={WIDTH} height={HEIGHT} />}
     </svg>
