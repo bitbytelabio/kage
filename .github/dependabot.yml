@@ -14,7 +14,6 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
-        update-types: [minor, patch]
   - package-ecosystem: bun
     directory: /brand
     schedule:
@@ -22,4 +21,3 @@ updates:
     groups:
       web:
         patterns: ["*"]
-        update-types: [minor, patch]

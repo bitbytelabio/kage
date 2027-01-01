@@ -44,9 +44,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Read toolchain channel
+        id: toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n1)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.100.0
+          toolchain: ${{ steps.toolchain.outputs.channel }}
 
       - name: Compute next version
         id: version
@@ -167,135 +175,8 @@ jobs:
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
           gh release create "v$NEW" --verify-tag --generate-notes --title "v$NEW" "${flags[@]}"
 
-  cli:
-    needs: release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
-    env:
-      TAG: ${{ needs.release.outputs.tag }}
-      VERSION: ${{ needs.release.outputs.version }}
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.release.outputs.tag }}
-          persist-credentials: false
-          submodules: true
-
-      - name: Install BoringSSL build deps
-        run: command -v cmake || brew install cmake
-
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: 1.100.0
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
-
-      - name: Build
-        run: cargo build --release --locked -p kage -p kage-daemon --features kage/browser-fingerprint,kage-daemon/browser-fingerprint --target "$TARGET"
-
-      - name: Smoke test
-        run: |
-          set -euo pipefail
-          "target/$TARGET/release/kage" --version | grep -Fx "kage $VERSION"
-          test -n "$("target/$TARGET/release/kage" fp profiles)"
-          test -x "target/$TARGET/release/kaged"
-
-      - name: Package
-        run: |
-          set -euo pipefail
-          name="kage-$VERSION-$TARGET.tar.gz"
-          tar -czf "$name" -C "target/$TARGET/release" kage kaged
-          shasum -a 256 "$name" > "$name.sha256"
-          echo "ASSET=$name" >> "$GITHUB_ENV"
-
-      - name: Upload to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
-
-  # Linux CLI tarballs, built in ubuntu:22.04 so they run on glibc 2.35 and newer. They reach the
-  # release only through linux-publish, after linux-compat installed them on each supported distro.
-  cli-linux:
-    needs: release
-    defaults:
-      run:
-        shell: bash # the container's default sh (dash) has no pipefail
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
-    container: ubuntu:22.04
-    permissions:
-      contents: read
-    env:
-      TAG: ${{ needs.release.outputs.tag }}
-      VERSION: ${{ needs.release.outputs.version }}
-      TARGET: ${{ matrix.target }}
-    steps:
-      # Before checkout, so checkout finds git for the submodules. BoringSSL needs CMake >= 3.22.
-      - name: Install build deps
-        run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential cmake clang libclang-dev pkg-config
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.release.outputs.tag }}
-          persist-credentials: false
-          submodules: true
-
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: 1.100.0
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: jammy-${{ matrix.target }}
-
-      - name: Build
-        run: cargo build --release --locked -p kage -p kage-daemon --features kage/browser-fingerprint,kage-daemon/browser-fingerprint --target "$TARGET"
-
-      - name: Smoke test
-        run: |
-          set -euo pipefail
-          "target/$TARGET/release/kage" --version | grep -Fx "kage $VERSION"
-          test -n "$("target/$TARGET/release/kage" fp profiles)"
-          test -x "target/$TARGET/release/kaged"
-
-      - name: Package
-        run: |
-          set -euo pipefail
-          name="kage-$VERSION-$TARGET.tar.gz"
-          tar -czf "$name" -C "target/$TARGET/release" kage kaged
-          sha256sum "$name" > "$name.sha256"
-          echo "ASSET=$name" >> "$GITHUB_ENV"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-cli-${{ matrix.target }}
-          path: |
-            ${{ env.ASSET }}
-            ${{ env.ASSET }}.sha256
-          if-no-files-found: error
-
-  # Builds Kage.app (kage-desktop + kaged + kage) and packs Kage-<version>-aarch64-apple-darwin.dmg.
+  # Builds kage, kaged and kage-desktop once for macOS, packing both the CLI tarball
+  # (kage-<version>-aarch64-apple-darwin.tar.gz) and Kage.app (Kage-<version>-aarch64-apple-darwin.dmg).
   # Signs with Developer ID and notarizes when APPLE_CERT_P12 / APPLE_CERT_PASSWORD (base64 .p12 of a
   # "Developer ID Application" identity) and APPLE_API_KEY / APPLE_API_KEY_ID / APPLE_API_ISSUER
   # (App Store Connect API key, .p8 contents) are set; otherwise signs ad-hoc and warns.
@@ -318,9 +199,17 @@ jobs:
       - name: Install BoringSSL build deps
         run: command -v cmake || brew install cmake
 
+      - name: Read toolchain channel
+        id: toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n1)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.100.0
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -335,8 +224,51 @@ jobs:
           set -euo pipefail
           "target/$TARGET/release/kage-desktop" --version | grep -Fx "Kage Proxy $VERSION"
           "target/$TARGET/release/kage" --version | grep -Fx "kage $VERSION"
+          "target/$TARGET/release/kaged" --version | grep -Fx "kaged $VERSION"
           test -n "$("target/$TARGET/release/kage" fp profiles)"
-          test -x "target/$TARGET/release/kaged"
+
+      - name: Package CLI
+        run: |
+          set -euo pipefail
+          name="kage-$VERSION-$TARGET.tar.gz"
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp "target/$TARGET/release/kage" "target/$TARGET/release/kaged" "$stage/"
+          chmod 0755 "$stage/kage" "$stage/kaged"
+          docs=(kage kaged)
+          for f in LICENSE NOTICE assets/fonts/Inter-OFL.txt; do
+            if [ -f "$f" ]; then
+              base=$(basename "$f")
+              cp "$f" "$stage/$base"
+              chmod 0644 "$stage/$base"
+              docs+=("$base")
+            fi
+          done
+          licenses=(
+            crates/kage-intruder/NOTICE
+            crates/kage-engine/NOTICE
+            crates/kage-shardx/LICENSE
+            crates/kage-charset/LICENSE-MIT
+            crates/kage-intruder/wordlists/LICENSE-SecLists
+            crates/kage-mime/LICENSE-MIT
+            crates/kage-mime/LICENSE-APACHE
+          )
+          for f in "${licenses[@]}"; do
+            if [ -f "$f" ]; then
+              mkdir -p "$stage/licenses/$(dirname "$f")"
+              cp "$f" "$stage/licenses/$f"
+              chmod 0644 "$stage/licenses/$f"
+            elif [ -f NOTICE ] && grep -Fq "$f" NOTICE; then
+              echo "::error::NOTICE names $f, but it is missing"
+              exit 1
+            fi
+          done
+          if [ -d "$stage/licenses" ]; then
+            docs+=(licenses)
+          fi
+          COPYFILE_DISABLE=1 tar -czf "$name" -C "$stage" "${docs[@]}"
+          shasum -a 256 "$name" > "$name.sha256"
+          echo "CLI_ASSET=$name" >> "$GITHUB_ENV"
 
       - name: Import the Developer ID identity
         env:
@@ -368,7 +300,7 @@ jobs:
           fi
           echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
 
-      - name: Package
+      - name: Package app
         run: |
           set -euo pipefail
           name="Kage-$VERSION-$TARGET.dmg"
@@ -412,14 +344,15 @@ jobs:
       - name: Upload to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
+        run: gh release upload "$TAG" "$CLI_ASSET" "$CLI_ASSET.sha256" "$ASSET" "$ASSET.sha256" --clobber
 
       - name: Remove the signing keychain
         if: always()
         run: if [ -n "${SIGN_KEYCHAIN:-}" ]; then security delete-keychain "$SIGN_KEYCHAIN"; fi
 
-  # Packs kage-desktop-<version>-<target>.tar.gz: bin/{kage-desktop,kaged,kage}, a .desktop file and the
-  # icon (.github/scripts/package-linux-desktop.sh). X11 and Wayland.
+  # Builds kage, kaged and kage-desktop once per Linux arch in ubuntu:22.04 so they run on glibc 2.35
+  # and newer, packing both the CLI tarball and the desktop tarball (.github/scripts/package-linux-desktop.sh).
+  # They reach the release only through linux-publish, after linux-compat installed them on the oldest and newest images.
   desktop-linux:
     needs: release
     defaults:
@@ -442,7 +375,7 @@ jobs:
       VERSION: ${{ needs.release.outputs.version }}
       TARGET: ${{ matrix.target }}
     steps:
-      # Before checkout, so checkout finds git for the submodules.
+      # Before checkout, so checkout finds git for the submodules. BoringSSL needs CMake >= 3.22.
       - name: Install build deps
         run: |
           apt-get update
@@ -454,9 +387,17 @@ jobs:
           persist-credentials: false
           submodules: true
 
+      - name: Read toolchain channel
+        id: toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n1)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.100.0
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -471,32 +412,76 @@ jobs:
         run: |
           set -euo pipefail
           "target/$TARGET/release/kage-desktop" --version | grep -Fx "Kage Proxy $VERSION"
+          "target/$TARGET/release/kage" --version | grep -Fx "kage $VERSION"
+          "target/$TARGET/release/kaged" --version | grep -Fx "kaged $VERSION"
           test -n "$("target/$TARGET/release/kage" fp profiles)"
-          test -x "target/$TARGET/release/kaged"
 
       - name: Package
         run: |
           set -euo pipefail
-          name="kage-desktop-$VERSION-$TARGET.tar.gz"
-          .github/scripts/package-linux-desktop.sh "$VERSION" "$TARGET" "target/$TARGET/release" "$name"
-          sha256sum "$name" > "$name.sha256"
-          echo "ASSET=$name" >> "$GITHUB_ENV"
+          cli_name="kage-$VERSION-$TARGET.tar.gz"
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp "target/$TARGET/release/kage" "target/$TARGET/release/kaged" "$stage/"
+          chmod 0755 "$stage/kage" "$stage/kaged"
+          docs=(kage kaged)
+          for f in LICENSE NOTICE assets/fonts/Inter-OFL.txt; do
+            if [ -f "$f" ]; then
+              base=$(basename "$f")
+              cp "$f" "$stage/$base"
+              chmod 0644 "$stage/$base"
+              docs+=("$base")
+            fi
+          done
+          licenses=(
+            crates/kage-intruder/NOTICE
+            crates/kage-engine/NOTICE
+            crates/kage-shardx/LICENSE
+            crates/kage-charset/LICENSE-MIT
+            crates/kage-intruder/wordlists/LICENSE-SecLists
+            crates/kage-mime/LICENSE-MIT
+            crates/kage-mime/LICENSE-APACHE
+          )
+          for f in "${licenses[@]}"; do
+            if [ -f "$f" ]; then
+              mkdir -p "$stage/licenses/$(dirname "$f")"
+              cp "$f" "$stage/licenses/$f"
+              chmod 0644 "$stage/licenses/$f"
+            elif [ -f NOTICE ] && grep -Fq "$f" NOTICE; then
+              echo "::error::NOTICE names $f, but it is missing"
+              exit 1
+            fi
+          done
+          if [ -d "$stage/licenses" ]; then
+            docs+=(licenses)
+          fi
+          tar -czf "$cli_name" -C "$stage" "${docs[@]}"
+          sha256sum "$cli_name" > "$cli_name.sha256"
+
+          desktop_name="kage-desktop-$VERSION-$TARGET.tar.gz"
+          .github/scripts/package-linux-desktop.sh "$VERSION" "$TARGET" "target/$TARGET/release" "$desktop_name"
+          sha256sum "$desktop_name" > "$desktop_name.sha256"
+
+          echo "CLI_ASSET=$cli_name" >> "$GITHUB_ENV"
+          echo "DESKTOP_ASSET=$desktop_name" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-desktop-${{ matrix.target }}
+          name: linux-${{ matrix.target }}
           path: |
-            ${{ env.ASSET }}
-            ${{ env.ASSET }}.sha256
+            ${{ env.CLI_ASSET }}
+            ${{ env.CLI_ASSET }}.sha256
+            ${{ env.DESKTOP_ASSET }}
+            ${{ env.DESKTOP_ASSET }}.sha256
           if-no-files-found: error
 
-  # Installs the Linux CLI and desktop tarballs with install.sh on each supported distro and runs them.
+  # Installs the Linux CLI and desktop tarballs with install.sh on the oldest and newest supported images and runs them.
   linux-compat:
-    needs: [release, cli-linux, desktop-linux]
+    needs: [release, desktop-linux]
     strategy:
       fail-fast: false
       matrix:
-        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12", "debian:13"]
+        image: ["ubuntu:22.04", "debian:13"]
         arch:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -523,8 +508,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: linux-*-${{ matrix.arch.target }}
-          merge-multiple: true
+          name: linux-${{ matrix.arch.target }}
           path: dist
 
       - name: Install and run
@@ -554,7 +538,7 @@ jobs:
   # the private half of a write deploy key on that repo; without it the jobs warn and skip. Prereleases
   # never move the stable formula or cask.
   homebrew:
-    needs: [release, cli, linux-publish]
+    needs: [release, desktop, linux-publish]
     if: needs.release.outputs.prerelease != 'true'
     runs-on: ubuntu-latest
     env:

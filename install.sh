@@ -178,11 +178,22 @@ put() {
   run mv -f "$2.new.$$" "$2"
 }
 
+# put_tree SRC DST: copies regular files under SRC into DST preserving subpaths, mode 0644.
+put_tree() {
+  [ -d "$1" ] || return 0
+  (cd "$1" && find . -type f) > "$tmp/docs.list"
+  while IFS= read -r rel; do
+    rel=${rel#./}
+    put "$1/$rel" "$2/$rel" 0644
+  done < "$tmp/docs.list"
+}
+
 if [ "$mode" = ui ]; then
   src=$tmp/x/kage-desktop-$version-$target
   for exe in kage-desktop kaged kage; do
     put "$src/bin/$exe" "$prefix/bin/$exe" 0755
   done
+  put_tree "$src/share/doc/kage" "$prefix/share/doc/kage"
   put "$src/share/icons/hicolor/512x512/apps/kage.png" "$prefix/share/icons/hicolor/512x512/apps/kage.png" 0644
   # Desktop sessions often lack ~/.local/bin on PATH.
   sed "s|^Exec=kage-desktop|Exec=$prefix/bin/kage-desktop|" "$src/share/applications/kage.desktop" > "$tmp/kage.desktop"
@@ -197,6 +208,12 @@ else
   for exe in kage kaged; do
     put "$tmp/x/$exe" "$prefix/bin/$exe" 0755
   done
+  for doc in LICENSE NOTICE Inter-OFL.txt; do
+    if [ -f "$tmp/x/$doc" ]; then
+      put "$tmp/x/$doc" "$prefix/share/doc/kage/$doc" 0644
+    fi
+  done
+  put_tree "$tmp/x/licenses" "$prefix/share/doc/kage/licenses"
 fi
 
 installed="$prefix/bin/kage, $prefix/bin/kaged"

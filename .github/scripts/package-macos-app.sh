@@ -5,7 +5,8 @@
 #   SIGN_IDENTITY="Developer ID Application: …" .github/scripts/package-macos-app.sh <version> <bin-dir> <dmg-path>
 #
 # Contents/MacOS holds kage-desktop (the bundle executable), kaged and kage; kage-desktop finds kaged as
-# its sibling. SIGN_IDENTITY defaults to `-` (ad-hoc): the app is signed but the DMG is not, and neither
+# its sibling. Contents/Resources holds kage.icns, LICENSE, NOTICE, Inter-OFL.txt and licenses/.
+# SIGN_IDENTITY defaults to `-` (ad-hoc): the app is signed but the DMG is not, and neither
 # gets a secure timestamp. Notarization happens in the workflow, on the finished DMG.
 set -eu
 
@@ -33,6 +34,21 @@ app="$stage/Kage.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin/kage-desktop" "$bin/kaged" "$bin/kage" "$app/Contents/MacOS/"
 cp "$root/assets/brand/icons/kage.icns" "$app/Contents/Resources/kage.icns"
+cp "$root/LICENSE" "$root/NOTICE" "$root/assets/fonts/Inter-OFL.txt" "$app/Contents/Resources/"
+chmod 0644 "$app/Contents/Resources/LICENSE" "$app/Contents/Resources/NOTICE" "$app/Contents/Resources/Inter-OFL.txt"
+for f in \
+  crates/kage-intruder/NOTICE \
+  crates/kage-engine/NOTICE \
+  crates/kage-shardx/LICENSE \
+  crates/kage-charset/LICENSE-MIT \
+  crates/kage-intruder/wordlists/LICENSE-SecLists \
+  crates/kage-mime/LICENSE-MIT \
+  crates/kage-mime/LICENSE-APACHE
+do
+  mkdir -p "$app/Contents/Resources/licenses/$(dirname "$f")"
+  cp "$root/$f" "$app/Contents/Resources/licenses/$f"
+  chmod 0644 "$app/Contents/Resources/licenses/$f"
+done
 
 # Apple wants purely numeric bundle versions: 4.0.0-beta.4 -> 4.0.0.
 short=${version%%-*}

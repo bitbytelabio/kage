@@ -1,10 +1,11 @@
 #!/bin/sh
 # Packs the Linux desktop release binaries into a tarball laid out like a prefix. The release workflow's
-# desktop-linux job runs it after `cargo build --release -p kage -p kage-daemon -p kage-desktop --target <target>`:
+# desktop-linux job runs it after `cargo build --release -p kage -p kage-daemon -p kage-desktop --features kage/browser-fingerprint,kage-daemon/browser-fingerprint --target <target>`:
 #
 #   .github/scripts/package-linux-desktop.sh <version> <target> <bin-dir> <out.tar.gz>
 #
-# bin/ holds kage-desktop, kaged and kage; kage-desktop finds kaged as its sibling. Install per user with
+# bin/ holds kage-desktop, kaged and kage; kage-desktop finds kaged as its sibling.
+# share/doc/kage/ holds LICENSE, NOTICE, Inter-OFL.txt and licenses/. Install per user with
 #
 #   tar -xzf kage-desktop-<version>-<target>.tar.gz --strip-components=1 -C ~/.local
 #
@@ -33,10 +34,25 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 name="kage-desktop-$version-$target"
 dir="$stage/$name"
-mkdir -p "$dir/bin" "$dir/share/applications" "$dir/share/icons/hicolor/512x512/apps"
+mkdir -p "$dir/bin" "$dir/share/applications" "$dir/share/doc/kage" "$dir/share/icons/hicolor/512x512/apps"
 for exe in kage-desktop kaged kage; do
   cp "$bin/$exe" "$dir/bin/$exe"
   chmod 0755 "$dir/bin/$exe"
+done
+cp "$root/LICENSE" "$root/NOTICE" "$root/assets/fonts/Inter-OFL.txt" "$dir/share/doc/kage/"
+chmod 0644 "$dir/share/doc/kage/LICENSE" "$dir/share/doc/kage/NOTICE" "$dir/share/doc/kage/Inter-OFL.txt"
+for f in \
+  crates/kage-intruder/NOTICE \
+  crates/kage-engine/NOTICE \
+  crates/kage-shardx/LICENSE \
+  crates/kage-charset/LICENSE-MIT \
+  crates/kage-intruder/wordlists/LICENSE-SecLists \
+  crates/kage-mime/LICENSE-MIT \
+  crates/kage-mime/LICENSE-APACHE
+do
+  mkdir -p "$dir/share/doc/kage/licenses/$(dirname "$f")"
+  cp "$root/$f" "$dir/share/doc/kage/licenses/$f"
+  chmod 0644 "$dir/share/doc/kage/licenses/$f"
 done
 cp "$root/assets/brand/icons/kage-icon-512.png" "$dir/share/icons/hicolor/512x512/apps/kage.png"
 cat > "$dir/share/applications/kage.desktop" <<EOF
