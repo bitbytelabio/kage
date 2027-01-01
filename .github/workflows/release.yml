@@ -44,6 +44,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Checked before anything is tagged: Gatekeeper blocks a DMG that is not signed and notarized.
+      - name: Check the Apple signing secrets
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in APPLE_CERT_P12 APPLE_CERT_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [ -z "${!name}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::not set: ${missing[*]}; the macOS app must be signed and notarized"
+            exit 1
+          fi
+
       - name: Read toolchain channel
         id: toolchain
         run: |
@@ -177,9 +196,9 @@ jobs:
 
   # Builds kage, kaged and kage-desktop once for macOS, packing both the CLI tarball
   # (kage-<version>-aarch64-apple-darwin.tar.gz) and Kage.app (Kage-<version>-aarch64-apple-darwin.dmg).
-  # Signs with Developer ID and notarizes when APPLE_CERT_P12 / APPLE_CERT_PASSWORD (base64 .p12 of a
-  # "Developer ID Application" identity) and APPLE_API_KEY / APPLE_API_KEY_ID / APPLE_API_ISSUER
-  # (App Store Connect API key, .p8 contents) are set; otherwise signs ad-hoc and warns.
+  # Both are signed with Developer ID (APPLE_CERT_P12 / APPLE_CERT_PASSWORD: base64 .p12 of a
+  # "Developer ID Application" identity) and notarized (APPLE_API_KEY / APPLE_API_KEY_ID /
+  # APPLE_API_ISSUER: App Store Connect API key, .p8 contents).
   desktop:
     needs: release
     runs-on: macos-latest
@@ -227,6 +246,31 @@ jobs:
           "target/$TARGET/release/kaged" --version | grep -Fx "kaged $VERSION"
           test -n "$("target/$TARGET/release/kage" fp profiles)"
 
+      - name: Import the Developer ID identity
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpass=$(openssl rand -hex 16)
+          security create-keychain -p "$kcpass" "$kc"
+          echo "SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          (umask 077; printf '%s' "$APPLE_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12")
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" > /dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$kc" | awk -F'"' '/Developer ID Application/ {print $2; exit}')
+          if [ -z "$identity" ]; then
+            echo "::error::APPLE_CERT_P12 holds no Developer ID Application identity"
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
       - name: Package CLI
         run: |
           set -euo pipefail
@@ -235,6 +279,8 @@ jobs:
           trap 'rm -rf "$stage"' EXIT
           cp "target/$TARGET/release/kage" "target/$TARGET/release/kaged" "$stage/"
           chmod 0755 "$stage/kage" "$stage/kaged"
+          # Same flags as package-macos-app.sh: the code hashes match, so notarizing the DMG covers these copies.
+          codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$stage/kage" "$stage/kaged"
           docs=(kage kaged)
           for f in LICENSE NOTICE assets/fonts/Inter-OFL.txt; do
             if [ -f "$f" ]; then
@@ -270,36 +316,6 @@ jobs:
           shasum -a 256 "$name" > "$name.sha256"
           echo "CLI_ASSET=$name" >> "$GITHUB_ENV"
 
-      - name: Import the Developer ID identity
-        env:
-          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
-          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [ -z "$APPLE_CERT_P12" ]; then
-            echo "::warning::APPLE_CERT_P12 is not set; Kage.app is signed ad-hoc (Gatekeeper will block it until the user clears quarantine)"
-            echo "SIGN_IDENTITY=-" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          kc="$RUNNER_TEMP/signing.keychain-db"
-          kcpass=$(openssl rand -hex 16)
-          security create-keychain -p "$kcpass" "$kc"
-          echo "SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
-          security set-keychain-settings -lut 21600 "$kc"
-          security unlock-keychain -p "$kcpass" "$kc"
-          (umask 077; printf '%s' "$APPLE_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12")
-          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
-          rm -f "$RUNNER_TEMP/cert.p12"
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" > /dev/null
-          # shellcheck disable=SC2046
-          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
-          identity=$(security find-identity -v -p codesigning "$kc" | awk -F'"' '/Developer ID Application/ {print $2; exit}')
-          if [ -z "$identity" ]; then
-            echo "::error::APPLE_CERT_P12 holds no Developer ID Application identity"
-            exit 1
-          fi
-          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
-
       - name: Package app
         run: |
           set -euo pipefail
@@ -307,20 +323,13 @@ jobs:
           .github/scripts/package-macos-app.sh "$VERSION" "target/$TARGET/release" "$name"
           echo "ASSET=$name" >> "$GITHUB_ENV"
 
-      # A Developer ID signature without notarization is still blocked by Gatekeeper, but the signed DMG
-      # stays useful, so missing API secrets only warn.
       - name: Notarize
-        if: env.SIGN_IDENTITY != '-'
         env:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           set -euo pipefail
-          if [ -z "$APPLE_API_KEY" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER" ]; then
-            echo "::warning::APPLE_API_KEY / APPLE_API_KEY_ID / APPLE_API_ISSUER are not all set; the DMG is signed but not notarized"
-            exit 0
-          fi
           key="$RUNNER_TEMP/AuthKey.p8"
           (umask 077; printf '%s\n' "$APPLE_API_KEY" > "$key")
           auth=(--key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
@@ -337,6 +346,9 @@ jobs:
           xcrun stapler validate "$ASSET"
           spctl -a -vvv -t install "$ASSET"
           rm -f "$key"
+          cli=$(mktemp -d)
+          tar -xzf "$CLI_ASSET" -C "$cli" kage kaged
+          codesign --verify --strict --check-notarization -R=notarized "$cli/kage" "$cli/kaged"
 
       - name: Checksum
         run: shasum -a 256 "$ASSET" > "$ASSET.sha256"

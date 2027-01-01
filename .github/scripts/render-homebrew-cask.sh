@@ -6,7 +6,7 @@
 #   .github/scripts/render-homebrew-cask.sh <version> <sha-dmg>
 #
 # Kage.app holds kage-desktop, kaged and kage (Contents/MacOS); the cask links kage and kaged into bin
-# and generates kage's shell completions. The DMG is signed ad-hoc, so postflight clears quarantine.
+# and generates kage's shell completions.
 set -eu
 
 if [ "$#" -ne 2 ]; then
@@ -37,11 +37,6 @@ cask "kage-desktop" do
   binary "#{appdir}/Kage.app/Contents/MacOS/kaged"
   generate_completions_from_executable "Kage.app/Contents/MacOS/kage", "completions",
                                        base_name: "kage"
-
-  # Ad-hoc signed (no Developer ID): Gatekeeper rejects a quarantined copy.
-  postflight_steps do
-    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Kage.app"]
-  end
 
   uninstall quit: "io.bitbytelab.kage"
 
