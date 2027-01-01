@@ -6,15 +6,15 @@
 """Captures browser fingerprint profiles (TCP + QUIC) with `kage fp serve` and real browsers.
 
 Local (macOS): Chrome, Firefox and Safari from /Applications.
-Remote (--remote HOST, a WSL2 host in mirrored networking mode, reachable over ssh): syncs kage
-there, builds it, runs the oracle in WSL and drives the Windows Chrome, Edge and Firefox through
-WSL interop.
+Remote (--remote HOST, a Windows host reachable over ssh into cmd.exe): runs the oracle on this
+Mac and launches Windows Chrome, Edge and Firefox over ssh with PowerShell -EncodedCommand in the
+user's interactive desktop session (schtasks /IT), pointing them at this Mac over the network.
 Mobile (local only): Chrome on an Android device or AVD over adb (--android SERIAL), and Safari
 in a vphone iOS VM (--vphone NAME; trust the kage CA there once with --vphone-install-ca).
 
 Usage:
   uv run scripts/fp-capture.py --kage target/release/kage [--browsers chrome,firefox,safari]
-  uv run scripts/fp-capture.py --remote pc-wsl --browsers chrome,edge,firefox
+  uv run scripts/fp-capture.py --remote WINDOWS_HOST --browsers chrome,edge,firefox
   uv run scripts/fp-capture.py --browsers "" --android emulator-5554 --vphone myphone
 
 The refresh procedure (versions, devices, registering profiles) is docs/browser-profiles.md.
@@ -48,12 +48,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 MAC_FIREFOX = "/Applications/Firefox.app/Contents/MacOS/firefox"
-WIN_CHROME = "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"
-WIN_EDGE = "/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
-WIN_FIREFOX = "/mnt/c/Program Files/Mozilla Firefox/firefox.exe"
+WIN_CHROME_PATHS = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
+]
+WIN_EDGE_PATHS = [
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+]
+WIN_FIREFOX_PATHS = [
+    r"C:\Program Files\Mozilla Firefox\firefox.exe",
+    r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
+]
 # NSS certutil (brew nss / libnss3-tools); macOS ships an unrelated `certutil` elsewhere.
 NSS_CERTUTIL = shutil.which("certutil")
-POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 ANDROID_CHROME = "com.android.chrome"
 ANDROID_CMDLINE = "/data/local/tmp/chrome-command-line"
 IOS_SAFARI = "com.apple.mobilesafari"
@@ -147,9 +156,9 @@ class Oracle:
             self.seen.append(self.lines.get())
 
 
-def firefox_prefs(port: int, quic: bool, ipv4_only: bool = False) -> str:
+def firefox_prefs(port: int, quic: bool, host: str = "localhost", ipv4_only: bool = False) -> str:
     # The test mapping makes Firefox go straight to HTTP/3; without it the load stays on TCP.
-    mapping = f"localhost;h3=:{port}" if quic else ""
+    mapping = f"{host};h3=:{port}" if quic else ""
     return "\n".join(
         [
             *(['user_pref("network.dns.disableIPv6", true);'] if ipv4_only else []),
@@ -175,14 +184,13 @@ def nss_trust(profile: Path, ca: Path) -> None:
     )
 
 
-def force_quic(port: int) -> list[str]:
-    return [f"--origin-to-force-quic-on=localhost:{port}"]
+def force_quic(port: int, host: str = "localhost") -> list[str]:
+    return [f"--origin-to-force-quic-on={host}:{port}"]
 
 
-def chromium_flags(profile: str, spki: str, ipv4_localhost: bool = False) -> list[str]:
-    # Windows reaches the WSL oracle (mirrored networking) over IPv4 loopback only; pinning
-    # localhost keeps the SNI "localhost".
-    pin = ["--host-resolver-rules=MAP localhost 127.0.0.1"] if ipv4_localhost else []
+def chromium_flags(profile: str, spki: str, host_map: tuple[str, str] | None = None) -> list[str]:
+    # Mapping a hostname keeps SNI on that name while routing straight to the oracle IP.
+    pin = [f"--host-resolver-rules=MAP {host_map[0]} {host_map[1]}"] if host_map else []
     return [
         f"--user-data-dir={profile}",
         "--no-first-run",
@@ -206,16 +214,20 @@ def capture(oracle: Oracle, name: str, launch, url: str, os: str | None = None) 
     # A retry (iOS on the next host address) must not take an earlier attempt's event.
     since = len(oracle.seen)
     stop = launch(url, False)
-    got = oracle.wait_event(("tcp", "done"), name, 30, os, since)
-    stop()
+    try:
+        got = oracle.wait_event(("tcp", "done"), name, 30, os, since)
+    finally:
+        stop()
     if got is None:
         print(f"!! {name}: no TCP capture in 30 s", flush=True)
         return
     if oracle.done(name, os):
         return
     stop = launch(url, True)
-    got = oracle.wait_event(("done",), name, 60, os, since)
-    stop()
+    try:
+        got = oracle.wait_event(("done",), name, 60, os, since)
+    finally:
+        stop()
     if got is None:
         print(f"!! {name}: no QUIC capture in 60 s", flush=True)
 
@@ -488,7 +500,14 @@ def run_local(args: argparse.Namespace) -> Path:
                 profile = tempfile.mkdtemp(prefix="kage-fp-chrome-")
                 extra = force_quic(args.port) if quic else []
                 p = subprocess.Popen(
-                    [MAC_CHROME, *chromium_flags(profile, oracle.spki), *extra, target],
+                    [
+                        args.chrome_bin,
+                        *chromium_flags(profile, oracle.spki),
+                        "--use-mock-keychain",
+                        "--password-store=basic",
+                        *extra,
+                        target,
+                    ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -572,136 +591,182 @@ def run_local(args: argparse.Namespace) -> Path:
     return captures
 
 
-# Non-interactive ssh sessions into WSL lack WSL_INTEROP, so Windows executables fail with
-# "Invalid argument"; point it at the live interop socket.
-INTEROP = 'export WSL_INTEROP="$(ls -t /run/WSL/*_interop 2>/dev/null | head -1)"; '
+def ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
 
 
-def ssh(host: str, script: str, **kw) -> subprocess.CompletedProcess:
-    return subprocess.run(["ssh", host, "bash -lc " + shlex.quote(INTEROP + script)], **kw)
+def win_quote(arg: str) -> str:
+    return f'"{arg}"' if (" " in arg or "\t" in arg) else arg
 
 
 def powershell(host: str, script: str, **kw) -> subprocess.CompletedProcess:
-    """Runs a Windows PowerShell script on the WSL host; -EncodedCommand avoids quoting."""
+    """Runs a PowerShell script on a Windows ssh host; -EncodedCommand avoids cmd.exe quoting."""
     script = "$ProgressPreference = 'SilentlyContinue'; " + script
     encoded = base64.b64encode(script.encode("utf-16-le")).decode()
-    return ssh(host, f"{POWERSHELL} -NoProfile -NonInteractive -EncodedCommand {encoded}", **kw)
+    return subprocess.run(
+        ["ssh", host, f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"], **kw
+    )
+
+
+def remote_host_ip(host: str, override: str | None) -> str:
+    """This machine's IPv4 address on the route to `host`."""
+    if override:
+        return override
+    cfg = subprocess.run(["ssh", "-G", host], capture_output=True, text=True, check=True).stdout
+    target = next(
+        (line.split(None, 1)[1] for line in cfg.splitlines() if line.startswith("hostname ")),
+        host,
+    )
+    info = socket.getaddrinfo(target, None, socket.AF_INET)
+    if not info:
+        sys.exit(f"could not resolve IPv4 address for {host} ({target}); pass --remote-host-ip")
+    dest = info[0][4][0]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect((dest, 9))
+        return s.getsockname()[0]
+
+
+def win_browser_path(host: str, candidates: list[str], label: str) -> str:
+    items = ", ".join(ps_quote(c) for c in candidates)
+    ps = (
+        f"foreach ($p in @({items})) {{ "
+        "$e = [Environment]::ExpandEnvironmentVariables($p); "
+        "if (Test-Path -LiteralPath $e) { Write-Output $e; break } }"
+    )
+    res = powershell(host, ps, capture_output=True, text=True, check=True)
+    path = res.stdout.strip().splitlines()[0] if res.stdout.strip() else ""
+    if not path:
+        sys.exit(f"{label} not found on {host}")
+    return path
+
+
+def launch_win_interactive(host: str, exe: str, args: list[str], marker: str) -> str:
+    """Runs `exe args...` inside the logged-in Windows desktop session via `schtasks /IT`.
+
+    Unlike `--headless=new` (which adds `HeadlessChrome/` to Chromium's User-Agent) or a direct
+    SSH child (killed when the SSH session exits), the scheduled task captures the real desktop
+    browser identity and stays alive until `cleanup_win_browser` stops it.
+    """
+    cmdline = f'start "" "{exe}" ' + " ".join(win_quote(a) for a in args)
+    bat = f"@echo off\r\n{cmdline}\r\n"
+    bat_b64 = base64.b64encode(bat.encode("ascii")).decode()
+    task = f"kage-fp-{marker}"
+    ps = (
+        f"$bat = Join-Path $env:TEMP {ps_quote(marker + '.cmd')}; "
+        f"[IO.File]::WriteAllBytes($bat, [Convert]::FromBase64String({ps_quote(bat_b64)})); "
+        f"schtasks /Create /F /SC ONCE /ST 23:59 /TN {ps_quote(task)} "
+        "/TR ('\"' + $bat + '\"') /IT | Out-Null; "
+        "if ($LASTEXITCODE -ne 0) { throw 'schtasks /Create failed (is a user logged in on the desktop?)' }; "
+        f"schtasks /Run /TN {ps_quote(task)} | Out-Null; "
+        "if ($LASTEXITCODE -ne 0) { throw 'schtasks /Run failed' }"
+    )
+    powershell(host, ps, check=True)
+    return task
+
+
+def cleanup_win_browser(host: str, exe_name: str, marker: str, task: str | None) -> None:
+    """Stops only the browser instance using `marker` and removes its temp files and task."""
+    proc_filter = ps_quote(f"name='{exe_name}'")
+    like_pat = ps_quote(f"*{marker}*")
+    ps = (
+        f"Get-CimInstance Win32_Process -Filter {proc_filter} | "
+        f"Where-Object {{ $_.CommandLine -like {like_pat} }} | "
+        "ForEach-Object { taskkill /PID $_.ProcessId /T /F 2>$null | Out-Null }; "
+        "Start-Sleep -Milliseconds 500; "
+        f"Remove-Item -Recurse -Force (Join-Path $env:TEMP {ps_quote(marker)}) -ErrorAction SilentlyContinue; "
+        f"Remove-Item -Force (Join-Path $env:TEMP {ps_quote(marker + '.cmd')}) -ErrorAction SilentlyContinue"
+    )
+    if task:
+        ps += f"; schtasks /Delete /F /TN {ps_quote(task)} 2>$null | Out-Null"
+    powershell(host, ps, check=False)
 
 
 def run_remote(args: argparse.Namespace) -> Path:
     host = args.remote
-    print(f"== syncing kage to {host}", flush=True)
-    subprocess.run(
-        [
-            "rsync",
-            "-az",
-            "--delete",
-            "--exclude",
-            "target",
-            "--exclude",
-            "data",
-            "--exclude",
-            ".git",
-            f"{ROOT}/",
-            f"{host}:kage-fp/",
-        ],
-        check=True,
-    )
-    print(f"== building kage on {host}", flush=True)
-    ssh(
-        host,
-        "cd ~/kage-fp && cargo build --release -p kage --features browser-fingerprint",
-        check=True,
-    )
+    host_ip = remote_host_ip(host, args.remote_host_ip)
+    tmp = Path(tempfile.mkdtemp(prefix="kage-fp-"))
+    captures = tmp / "captures"
     oracle = Oracle(
         [
-            "ssh",
-            host,
-            "bash -lc "
-            + shlex.quote(
-                # A previous run's oracle may still hold the port if its ssh session died.
-                'pkill -f "^[.]/target/release/kage --data $HOME/kage-fp-data fp serve"; '
-                "rm -rf ~/kage-fp-captures ~/kage-fp-data && cd ~/kage-fp && exec "
-                f"./target/release/kage --data ~/kage-fp-data fp serve --listen '[::]:{args.port}' "
-                "--out ~/kage-fp-captures"
-            ),
+            args.kage,
+            "--data",
+            str(tmp / "data"),
+            "fp",
+            "serve",
+            "--listen",
+            f"[::]:{args.port}",
+            "--out",
+            str(captures),
         ]
     )
-    winuser = powershell(host, "$env:USERNAME", capture_output=True, text=True).stdout.strip()
-    tempdir = f"/mnt/c/Users/{winuser}/AppData/Local/Temp"
-    url = f"https://localhost:{args.port}/"
-    browsers = args.browsers.split(",")
+    ca = Path(oracle.ca)
+    browsers = [b for b in args.browsers.split(",") if b]
+    print(f"== remote {host} -> oracle {host_ip}:{args.port}", flush=True)
     try:
-        # Firefox trusts the CA through an NSS store built here and copied into its profile:
-        # adding it to the Windows store would pop up a confirmation dialog.
-        local_ca = Path(tempfile.mkdtemp(prefix="kage-fp-ca-")) / "ca.pem"
-        subprocess.run(["scp", "-q", f"{host}:{oracle.ca}", str(local_ca)], check=True)
+        win_temp = powershell(host, "$env:TEMP", capture_output=True, text=True, check=True).stdout.strip()
+        if not win_temp:
+            sys.exit(f"could not read %TEMP% on {host}")
 
-        def kill(exe: str, marker: str) -> None:
-            # Only the instance with our profile directory, never the user's own windows.
-            ps = (
-                f"Get-CimInstance Win32_Process -Filter \"name='{exe}'\" | "
-                f"Where-Object {{ $_.CommandLine -like '*{marker}*' }} | "
-                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-            )
-            powershell(host, ps, check=False)
+        def chromium(name: str, candidates: list[str], exe_name: str):
+            exe = win_browser_path(host, candidates, f"{name} ({exe_name})")
+            url = f"https://{FP_HOST}:{args.port}/"
 
-        def chromium(name: str, exe_path: str, exe: str):
             def launch(target: str, quic: bool):
-                extra = force_quic(args.port) if quic else []
-                marker = f"kage-fp-{name}-{int(time.time())}"
-                profile = ssh(
-                    host,
-                    f"wslpath -w {shlex.quote(tempdir)}",
-                    capture_output=True,
-                    text=True,
-                ).stdout.strip() + "\\" + marker
-                flags = " ".join(shlex.quote(f) for f in [*chromium_flags(profile, oracle.spki, True), *extra, target])
-                ssh(host, f"nohup {shlex.quote(exe_path)} {flags} >/dev/null 2>&1 &", check=False)
+                marker = f"kage-fp-{name}-{time.time_ns()}"
+                profile = f"{win_temp}\\{marker}"
+                extra = force_quic(args.port, FP_HOST) if quic else []
+                flags = [*chromium_flags(profile, oracle.spki, (FP_HOST, host_ip)), *extra, target]
+                task = launch_win_interactive(host, exe, flags, marker)
+                return lambda: cleanup_win_browser(host, exe_name, marker, task)
 
-                def stop() -> None:
-                    kill(exe, marker)
-
-                return stop
-
-            return launch
+            return launch, url
 
         if "chrome" in browsers:
-            capture(oracle, "chrome", chromium("chrome", WIN_CHROME, "chrome.exe"), url)
+            launch, url = chromium("chrome", WIN_CHROME_PATHS, "chrome.exe")
+            capture(oracle, "chrome", launch, url)
         if "edge" in browsers:
-            capture(oracle, "edge", chromium("edge", WIN_EDGE, "msedge.exe"), url)
+            launch, url = chromium("edge", WIN_EDGE_PATHS, "msedge.exe")
+            capture(oracle, "edge", launch, url)
         if "firefox" in browsers:
+            exe = win_browser_path(host, WIN_FIREFOX_PATHS, "firefox (firefox.exe)")
+            # sslip.io gives real SNI without editing Windows's hosts file; a fresh label keeps
+            # Alt-Svc empty on the TCP pass.
+            ff_host = f"kage-{time.time_ns()}.{host_ip.replace('.', '-')}.sslip.io"
+            url = f"https://{ff_host}:{args.port}/"
 
             def launch_firefox(target: str, quic: bool):
-                marker = f"kage-fp-firefox-{int(time.time())}"
-                wsl_profile = f"{tempdir}/{marker}"
+                marker = f"kage-fp-firefox-{time.time_ns()}"
+                win_profile = f"{win_temp}\\{marker}"
                 staged = Path(tempfile.mkdtemp(prefix="kage-fp-firefox-"))
-                (staged / "user.js").write_text(firefox_prefs(args.port, quic, ipv4_only=True))
-                if NSS_CERTUTIL and not args.no_trust:
-                    nss_trust(staged, local_ca)
-                subprocess.run(
-                    ["rsync", "-a", f"{staged}/", f"{host}:{wsl_profile}/"], check=True
-                )
-                shutil.rmtree(staged, ignore_errors=True)
-                ssh(
-                    host,
-                    f"nohup {shlex.quote(WIN_FIREFOX)} -no-remote -profile "
-                    f'"$(wslpath -w {shlex.quote(wsl_profile)})" {target} >/dev/null 2>&1 &',
-                    check=False,
-                )
-
-                def stop() -> None:
-                    kill("firefox.exe", marker)
-
-                return stop
+                task = None
+                try:
+                    (staged / "user.js").write_text(
+                        firefox_prefs(args.port, quic, host=ff_host, ipv4_only=True)
+                    )
+                    if NSS_CERTUTIL and not args.no_trust:
+                        nss_trust(staged, ca)
+                    powershell(
+                        host,
+                        f"New-Item -ItemType Directory -Force -Path {ps_quote(win_profile)} | Out-Null",
+                        check=True,
+                    )
+                    remote_dir = win_profile.replace("\\", "/")
+                    files = [str(f) for f in staged.iterdir() if f.is_file()]
+                    subprocess.run(["scp", "-q", *files, f"{host}:{remote_dir}/"], check=True)
+                    task = launch_win_interactive(
+                        host, exe, ["-no-remote", "-profile", win_profile, target], marker
+                    )
+                except BaseException:
+                    cleanup_win_browser(host, "firefox.exe", marker, task)
+                    raise
+                finally:
+                    shutil.rmtree(staged, ignore_errors=True)
+                return lambda: cleanup_win_browser(host, "firefox.exe", marker, task)
 
             capture(oracle, "firefox", launch_firefox, url)
     finally:
         oracle.stop()
-    shutil.rmtree(local_ca.parent, ignore_errors=True)
-    local = Path(tempfile.mkdtemp(prefix="kage-fp-remote-"))
-    subprocess.run(["rsync", "-az", f"{host}:kage-fp-captures/", f"{local}/"], check=False)
-    return local
+    return captures
 
 
 def ja4(msg: bytes, transport: str) -> str:
@@ -783,7 +848,9 @@ def main() -> int:
     ap.add_argument("--kage", default=str(ROOT / "target/release/kage"))
     ap.add_argument("--out", default=str(ROOT / "crates/kage-engine/profiles"))
     ap.add_argument("--browsers", default="chrome,firefox,safari")
-    ap.add_argument("--remote")
+    ap.add_argument("--chrome-bin", default=MAC_CHROME, help="macOS Chrome binary path")
+    ap.add_argument("--remote", help="Windows ssh host (cmd.exe); oracle stays on this Mac")
+    ap.add_argument("--remote-host-ip", help="this Mac's IPv4 address as the Windows host sees it")
     ap.add_argument("--port", type=int, default=4433)
     ap.add_argument("--no-trust", action="store_true")
     ap.add_argument("--android", metavar="SERIAL", help="adb serial of an Android device, e.g. emulator-5554")
@@ -808,7 +875,7 @@ def main() -> int:
     for f in sorted(captures.glob("*.json")):
         shutil.copy(f, out / f.name)
         ids.append(f.stem)
-    shutil.rmtree(captures.parent if not args.remote else captures, ignore_errors=True)
+    shutil.rmtree(captures.parent, ignore_errors=True)
     if args.vphone_install_ca:
         return 0
     if not ids:

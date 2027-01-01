@@ -21,26 +21,42 @@ One row per target (`chrome/macos`, `chrome/windows`, `chrome/android`, `edge/wi
 `missing` need work; the exit status is 1 while any row is `stale`, `missing` or `error`.
 `safari/macos` reports the Safari installed on this Mac (the one a capture gets);
 `safari/ios` reports the iOS major of the vphone VM named by `--vphone`, and `manual` without it.
+For Chrome, `fp-versions.py` counts a major as stable only once an actively serving release of it
+reaches at least 50% rollout (`fraction >= 0.5`); smaller early-stable rollouts are shown as
+informational notes (e.g. `ok (next: 160 at 0.5% rollout)`) rather than `stale`. Chrome 160 GA is
+expected on `2027-01-05`.
 
 ## 2. Prerequisites
 
-- `cargo build --release -p kage --features browser-fingerprint`.
-- Host browsers updated: Chrome and Firefox through their About dialog; Safari through a macOS
-  update (**user**).
-- Windows profiles: the WSL2 host `pc-wsl` online (see `scripts/fp-capture.py --help`).
-- Agent rules: never `sudo`. Keychain trust for macOS Safari (the script asks for the password),
-  Play Store sign-in and Host Setup in vphone-launchpad are **user** steps.
-- If the macOS firewall asks, allow incoming connections for `target/release/kage`: the iOS VM
-  reaches the oracle over `en0` or `bridge100`.
+- `cargo build --release -p kage --features browser-fingerprint`, or pass an already-built binary
+  with `--kage /opt/homebrew/bin/kage`.
+- Host browsers: keep the installed versions untouched when capturing a different release by
+  unpacking the vendor's official stable build into a temporary directory and running it with a
+  fresh profile; remove it afterwards. Safari updates come with macOS updates (**user**).
+- macOS captures run on a second Mac over ssh (send `bash -s` a script on stdin, whatever its login shell is).
+  Launch Chrome on macOS with `--use-mock-keychain --password-store=basic` so no keychain prompt
+  appears.
+- Windows profiles: a Windows 11 host over ssh (no WSL needed; ssh lands in `cmd.exe`)
+  online with a logged-in desktop session. The oracle runs on this Mac and Windows browsers
+  connect to it over the network (`--remote-host-ip` overrides the auto-detected IPv4 address).
+  If Windows Firewall or the VPN blocks TCP or UDP on `--port`, report it; change no firewall rule.
+- Agent rules: never `sudo`. Never touch a user's running browser. Keychain trust for macOS Safari
+  (the script asks for the password), Play Store sign-in and Host Setup in vphone-launchpad are
+  **user** steps.
+- If the macOS firewall asks, allow incoming connections for the oracle binary: the Windows host
+  and the iOS VM reach it over the LAN, VPN or `bridge100`.
 
 ## 3. Desktop
 
 ```sh
-uv run scripts/fp-capture.py --browsers chrome,firefox,safari                   # macOS
-uv run scripts/fp-capture.py --remote pc-wsl --browsers chrome,edge,firefox     # Windows
+uv run scripts/fp-capture.py --kage /opt/homebrew/bin/kage --browsers chrome,firefox,safari          # macOS
+uv run scripts/fp-capture.py --kage /opt/homebrew/bin/kage --remote WINDOWS_HOST --browsers chrome,edge,firefox  # Windows
 ```
 
-Pass only the browsers whose rows need work.
+Pass only the browsers whose rows need work. `--remote` starts Windows browsers over SSH with
+PowerShell `-EncodedCommand` and `schtasks /IT` so they run in the logged-in desktop session
+(a direct SSH child is killed when the session closes, and `--headless=new` injects
+`HeadlessChrome/` into Chromium's `User-Agent`).
 
 ## 4. Android Chrome
 
@@ -141,9 +157,10 @@ Steps 4 and 5 can run together: `--android emulator-5554 --vphone myphone`.
    ```
 
    Old majors stay embedded, so pins only break when a file is deleted. Known pins: the README
-   examples, `crates/kage-engine/src/fingerprint/public.rs` (`chrome-<v>-windows`) and the
-   `chrome-<v>-macos` check in `alias_picks_newest_major`. The User-Agent strings in the `oracle.rs`
-   tests are independent and stay.
+   examples, `crates/kage-engine/src/fingerprint/public.rs` (`chrome-<v>-windows`), and
+   `crates/kage-engine/src/stealth.rs` (`PROFILE_ID`, `USER_AGENT`, `SEC_CH_UA`). The
+   `chrome-158-macos` check in `alias_picks_newest_major` intentionally tests that an older major
+   stays selectable. The User-Agent strings in the `oracle.rs` tests are independent and stay.
 
 ## 7. Verify
 
