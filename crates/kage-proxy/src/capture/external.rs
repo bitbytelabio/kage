@@ -23,8 +23,8 @@ use crate::store::evidence::Release;
 use crate::store::fts_queue::FtsJob;
 use crate::store::text_index::{BodyText, IndexText};
 use crate::store::{
-    Changes, ExchangeEvent, NewExchange, PreparedBody, RecordMeta, RecordTiming, StoredBody,
-    StoredFp, Traffic, unix_now, valid_header_name,
+    Changes, ExchangeEvent, NewExchange, PreparedBody, RecordMeta, RecordTiming, RequestView,
+    ResponseView, StoredBody, StoredFp, Traffic, head_header, unix_now, valid_header_name,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -90,6 +90,113 @@ fn with_target(head: &str, target: &str) -> String {
     format!("{method} {target} {proto}\n{fields}")
 }
 
+/// The two messages of `e` as they are stored, without the values of sensitive rules, what was
+/// changed in them and where they come from.
+fn raw_record(
+    mut e: RawExchange,
+    fp: Option<StoredFp>,
+) -> Result<(RequestView, ResponseView, Changes, RecordMeta)> {
+    // Kept byte for byte like a proxied target (`http::Uri`), not normalized.
+    let mut u = match e.url.parse::<Uri>() {
+        Ok(u) if !uri_hostname(&u).is_empty() => u,
+        _ => return Err(Error::InvalidUrl { url: e.url }),
+    };
+    // A raw replay records what was sent and received, malformed or not.
+    let raw = e.request_head_raw.is_some();
+    let trimmed_method = e.method.trim();
+    let method = if trimmed_method.is_empty() {
+        if !raw {
+            return Err(Error::EmptyMethod { url: e.url });
+        }
+        head_safe(&e.method).into_owned()
+    } else {
+        trimmed_method.to_uppercase()
+    };
+    if !raw {
+        if !valid_header_name(&method) {
+            return Err(Error::InvalidMethod { method: e.method });
+        }
+        validate_external_headers(&e.request_headers)?;
+        validate_external_headers(&e.response_headers)?;
+    }
+    let status = if e.status == 0 && !raw { 200 } else { e.status };
+    let mut req_head = match e.request_head_raw.take() {
+        Some(raw) => raw,
+        None => format!(
+            "{method} {} HTTP/1.1\n{}",
+            rewrite::request_uri(&u),
+            head_lines(&e.request_headers)
+        ),
+    };
+    let mut resp_head = format!("HTTP {status}\n{}", head_lines(&e.response_headers));
+    let mut secrets = std::mem::take(&mut e.known);
+    if let Some(w) = &e.written {
+        secrets = secrets.and(w.secrets());
+    }
+    let hidden_url = secrets.hide_url(&u);
+    if let Some(hidden) = &hidden_url {
+        req_head = with_target(&req_head, rewrite::request_uri(hidden));
+        u = hidden.clone();
+    }
+    let raw_url = u.to_string();
+    let changes = e.written.take().and_then(|w| {
+        w.hide_sent(
+            &mut req_head,
+            &mut e.request_body,
+            &mut resp_head,
+            &mut e.response_body,
+            (&method, &raw_url),
+        )
+    });
+    let mut changes = changes.unwrap_or_default();
+    // An Intruder row comes with its URL hidden.
+    if hidden_url.is_some() || (!secrets.is_empty() && raw_url.contains(&MASK_PATH[1..])) {
+        changes.masked = changes.masked.or(Sides::REQ);
+    }
+    if secrets.hide_message(&mut req_head, &mut e.request_body).any {
+        changes.masked = changes.masked.or(Sides::REQ);
+    }
+    let lines = &mut changes.lines;
+    if hide_answer(&secrets, &mut resp_head, &mut e.response_body, lines) {
+        changes.masked = changes.masked.or(Sides::RESP);
+    }
+    let proto = if e.proto.trim().is_empty() {
+        crate::store::head_proto(&req_head).to_owned()
+    } else {
+        e.proto.trim().to_owned()
+    };
+    let meta = RecordMeta {
+        origin: if e.origin.is_empty() {
+            crate::origin::API.to_owned()
+        } else {
+            e.origin
+        },
+        tag: e.tag,
+        parent_id: e.parent_id,
+        fp,
+        proto: proto.clone(),
+        timing: RecordTiming {
+            wait_us: e.wait_us.unwrap_or(-1),
+            ..RecordTiming::default()
+        },
+        release: e.release,
+        ..RecordMeta::default()
+    };
+    let rq = RequestView {
+        method,
+        url: Some(u),
+        proto,
+        head: req_head,
+        body: e.request_body,
+    };
+    let rs = ResponseView {
+        status,
+        head: resp_head,
+        body: e.response_body,
+    };
+    Ok((rq, rs, changes, meta))
+}
+
 impl Traffic {
     /// Stores an externally captured exchange through the same spill/blob/index path as proxy traffic.
     pub fn record_external(&self, e: ExternalExchange) -> Result<()> {
@@ -111,101 +218,43 @@ impl Traffic {
         self.record_raw_with_fp(e, None)
     }
 
+    /// [`Traffic::record_raw`] for many exchanges in a row: the writer thread commits this one
+    /// together with others, so the caller waits only while the queue is full. Readers see it at
+    /// the id returned; when writing it fails, that is logged and the id names nothing.
+    pub fn record_raw_queued(&self, e: RawExchange) -> Result<String> {
+        let (rq, rs, changes, meta) = raw_record(e, None)?;
+        Ok(self.queue_exchange(rq, rs, changes, meta, None, None))
+    }
+
     /// [`Traffic::record_raw`], linking the exchange to the client fingerprint it was sent
     /// with.
     pub(crate) fn record_raw_with_fp(
         &self,
-        mut e: RawExchange,
+        e: RawExchange,
         fp: Option<StoredFp>,
     ) -> Result<String> {
-        // Kept byte for byte like a proxied target (`http::Uri`), not normalized.
-        let u = match e.url.parse::<Uri>() {
-            Ok(u) if !uri_hostname(&u).is_empty() => u,
-            _ => return Err(Error::InvalidUrl { url: e.url }),
-        };
-        // A raw replay records what was sent and received, malformed or not.
-        let raw = e.request_head_raw.is_some();
-        let trimmed_method = e.method.trim();
-        let method = if trimmed_method.is_empty() {
-            if !raw {
-                return Err(Error::EmptyMethod { url: e.url });
-            }
-            head_safe(&e.method).into_owned()
-        } else {
-            trimmed_method.to_uppercase()
-        };
-        if !raw {
-            if !valid_header_name(&method) {
-                return Err(Error::InvalidMethod { method: e.method });
-            }
-            validate_external_headers(&e.request_headers)?;
-            validate_external_headers(&e.response_headers)?;
-        }
-        let status = if e.status == 0 && !raw { 200 } else { e.status };
-        let host = uri_hostname(&u).to_ascii_lowercase();
-        let mut req_head = match e.request_head_raw.take() {
-            Some(raw) => raw,
-            None => format!(
-                "{method} {} HTTP/1.1\n{}",
-                rewrite::request_uri(&u),
-                head_lines(&e.request_headers)
-            ),
-        };
-        let mut resp_head = format!("HTTP {status}\n{}", head_lines(&e.response_headers));
-        let mut u = u;
-        let mut secrets = std::mem::take(&mut e.known);
-        if let Some(w) = &e.written {
-            secrets = secrets.and(w.secrets());
-        }
-        let hidden_url = secrets.hide_url(&u);
-        if let Some(hidden) = &hidden_url {
-            req_head = with_target(&req_head, rewrite::request_uri(hidden));
-            u = hidden.clone();
-        }
-        let raw_url = u.to_string();
-        let changes = e.written.take().and_then(|w| {
-            w.hide_sent(
-                &mut req_head,
-                &mut e.request_body,
-                &mut resp_head,
-                &mut e.response_body,
-                (&method, &raw_url),
-            )
-        });
-        let mut changes = changes.unwrap_or_default();
-        // An Intruder row comes with its URL hidden.
-        if hidden_url.is_some() || (!secrets.is_empty() && raw_url.contains(&MASK_PATH[1..])) {
-            changes.masked = changes.masked.or(Sides::REQ);
-        }
-        if secrets.hide_message(&mut req_head, &mut e.request_body).any {
-            changes.masked = changes.masked.or(Sides::REQ);
-        }
-        let lines = &mut changes.lines;
-        if hide_answer(&secrets, &mut resp_head, &mut e.response_body, lines) {
-            changes.masked = changes.masked.or(Sides::RESP);
-        }
-        let first = |headers: &[(String, String)]| {
-            headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                .map(|(_, v)| head_safe(v).into_owned())
-                .unwrap_or_default()
-        };
-        let req_ct = first(&e.request_headers);
-        let resp_ct = first(&e.response_headers);
+        let (rq, rs, changes, meta) = raw_record(e, fp)?;
+        let url = rq.url.as_ref();
+        let raw_url = url.map(Uri::to_string).unwrap_or_default();
+        let host = url
+            .map(uri_hostname)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let tmpl = url.map(|u| template_path(u.path())).unwrap_or_default();
+        let resp_ct = head_header(&rs.head, "Content-Type");
 
         // Hashing, compression and index text need no lock.
-        let req_body = self.prepare_body(&e.request_body, &req_ct);
-        let resp_body = self.prepare_body(&e.response_body, &resp_ct);
+        let req_body = self.prepare_body(&rq.body, &head_header(&rq.head, "Content-Type"));
+        let resp_body = self.prepare_body(&rs.body, &resp_ct);
         let trace = self.prepare_trace(&changes.lines);
-        let others = self.prepare_others(&changes, &e.request_body, &e.response_body);
+        let others = self.prepare_others(&changes, &rq.body, &rs.body);
         let index = self.fts.then(|| {
             IndexText::new(
                 &raw_url,
-                &req_head,
-                Cow::Owned(BodyText::of(&req_head, &e.request_body)),
-                &resp_head,
-                Cow::Owned(BodyText::of(&resp_head, &e.response_body)),
+                &rq.head,
+                Cow::Owned(BodyText::of(&rq.head, &rq.body)),
+                &rs.head,
+                Cow::Owned(BodyText::of(&rs.head, &rs.body)),
             )
         });
 
@@ -213,32 +262,6 @@ impl Traffic {
         // Taken under the lock: ids of one second sort in the order they are committed.
         let now = unix_now();
         let id = self.new_exchange_id(now);
-        let tmpl = template_path(u.path());
-        let proto = if e.proto.trim().is_empty() {
-            crate::store::head_proto(&req_head).to_owned()
-        } else {
-            e.proto.trim().to_owned()
-        };
-        let meta = RecordMeta {
-            origin: if e.origin.is_empty() {
-                crate::origin::API.to_owned()
-            } else {
-                e.origin
-            },
-            tag: e.tag,
-            parent_id: e.parent_id,
-            fp,
-            replay_tx: None,
-            annotation: Default::default(),
-            proto: proto.clone(),
-            ip: String::new(),
-            timing: RecordTiming {
-                wait_us: e.wait_us.unwrap_or(-1),
-                ..RecordTiming::default()
-            },
-            release: e.release,
-        };
-
         let req_body = self.adopt_body(req_body);
         let resp_body = self.adopt_body(resp_body);
         let marks = changes.marks();
@@ -246,18 +269,18 @@ impl Traffic {
             id: &id,
             ts: now,
             host: &host,
-            method: &method,
+            method: &rq.method,
             url_template: &tmpl,
             url: &raw_url,
-            status,
+            status: rs.status,
             content_type: &resp_ct,
-            req_len: e.request_body.len() as i64,
-            resp_len: e.response_body.len() as i64,
-            req_head: &req_head,
+            req_len: rq.body.len() as i64,
+            resp_len: rs.body.len() as i64,
+            req_head: &rq.head,
             req_body: &req_body,
-            resp_head: &resp_head,
+            resp_head: &rs.head,
             resp_body: &resp_body,
-            proto: &proto,
+            proto: &rq.proto,
             meta: &meta,
             index: index.as_ref(),
             marks,
@@ -279,14 +302,14 @@ impl Traffic {
             tag: meta.tag,
             origin: meta.origin,
             parent_id: meta.parent_id,
-            proto,
-            host: host.to_owned(),
-            method,
+            proto: rq.proto,
+            host,
+            method: rq.method,
             url: raw_url,
             url_template: tmpl,
-            status,
+            status: rs.status,
             content_type: resp_ct,
-            resp_len: e.response_body.len() as i64,
+            resp_len: rs.body.len() as i64,
             rewritten: !marks.edited.is_empty(),
             edited: marks.edited,
             ..ExchangeEvent::default()
@@ -433,6 +456,51 @@ mod tests {
         assert_eq!(ev_h1.id, id_h1);
         assert_eq!(ev_h1.proto, "HTTP/1.1");
 
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_queued_exchange_does_not_wait_and_is_stored_like_a_direct_one() {
+        let dir = tmp_dir("raw-queued");
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        let sent = RawExchange {
+            method: "POST".into(),
+            url: "https://Shop.test:8443/cart/42?a=1".into(),
+            status: 201,
+            request_head_raw: Some("POST /cart/42?a=1 HTTP/2\nHost: Shop.test\n".into()),
+            request_body: b"q=1".to_vec(),
+            response_headers: vec![("Content-Type".into(), "text/html".into())],
+            response_body: vec![b'x'; 300 * 1024],
+            origin: crate::origin::INTRUDER.into(),
+            tag: "t1".into(),
+            parent_id: "parent".into(),
+            wait_us: Some(7),
+            ..RawExchange::default()
+        };
+        let direct = tr.record_raw(sent.clone()).expect("record");
+        let mut events = tr.subscribe();
+
+        let busy = tr.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let queued = tr.record_raw_queued(sent).expect("queue");
+        drop(busy);
+
+        let like_direct = |id: &str| {
+            let mut meta = tr.meta(id).expect("meta");
+            let view = tr.scan_view(id, 1 << 20).expect("read").expect("recorded");
+            (meta.id, meta.ts) = (String::new(), 0);
+            let bodies = (view.req_body, view.resp_body);
+            (format!("{meta:?}"), view.req_head, view.resp_head, bodies)
+        };
+        assert_eq!(like_direct(&queued), like_direct(&direct));
+        assert_eq!(events.try_recv().expect("event").id, queued);
+
+        let bad = RawExchange {
+            url: "no url".into(),
+            ..RawExchange::default()
+        };
+        let err = tr.record_raw_queued(bad).expect_err("refused at once");
+        assert!(matches!(err, Error::InvalidUrl { .. }));
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }

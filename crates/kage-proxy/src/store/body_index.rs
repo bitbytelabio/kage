@@ -12,13 +12,13 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use rusqlite::{Connection, OptionalExtension, ToSql, params};
+use rusqlite::{Connection, ToSql, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tracing::info;
 
 use super::agent::{head_header, head_headers_joined, range_slice};
-use super::sqlite_pool::{DbError, TextBytes, exec_drain};
+use super::sqlite_pool::{DbError, TextBytes, column_text, exec_drain};
 
 pub(super) const BODY_SCHEMA: &str = "
 CREATE VIRTUAL TABLE IF NOT EXISTS ex_fts_body USING fts5(
@@ -109,20 +109,21 @@ impl<'t> IndexedBody<'t> {
 
 /// Indexes the entry `body` if its text still waits; the bytes of text indexed.
 pub(super) fn index_body(c: &Connection, body: i64) -> Result<usize, DbError> {
-    let len: Option<i64> = c
-        .prepare_cached("SELECT octet_length(content) FROM ex_fts_body_pending WHERE body=?")?
-        .query_row([body], |r| r.get(0))
-        .optional()?;
-    let Some(len) = len else {
+    let mut stmt = c.prepare_cached("SELECT content FROM ex_fts_body_pending WHERE body=?")?;
+    let mut rows = stmt.query([body])?;
+    let Some(r) = rows.next()? else {
         return Ok(0);
     };
+    let text = column_text(r, 0)?;
+    let len = text.len();
     exec_drain(
         c,
-        "INSERT INTO ex_fts_body(rowid,content) SELECT body,content FROM ex_fts_body_pending WHERE body=?",
-        [body],
+        "INSERT INTO ex_fts_body(rowid,content) VALUES(?,?)",
+        params![body, TextBytes(text)],
     )?;
+    drop(rows);
     exec_drain(c, "DELETE FROM ex_fts_body_pending WHERE body=?", [body])?;
-    Ok(usize::try_from(len).unwrap_or(0))
+    Ok(len)
 }
 
 /// [`index_body`] for each body of the exchange `id`, if `rowid` is still its row id.

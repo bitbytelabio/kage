@@ -116,6 +116,14 @@ impl ToSql for TextBytes<'_> {
     }
 }
 
+/// The bytes of a `TEXT` or `BLOB` column, as long as the row stands.
+pub(crate) fn column_text<'r>(row: &'r Row<'_>, idx: usize) -> rusqlite::Result<&'r [u8]> {
+    match row.get_ref(idx)? {
+        ValueRef::Blob(b) | ValueRef::Text(b) => Ok(b),
+        _ => Ok(&[]),
+    }
+}
+
 /// Lenient byte extraction from a SQLite column (`BLOB` or `TEXT`, empty on `NULL`).
 pub(crate) fn row_bytes(row: &Row<'_>, idx: usize) -> rusqlite::Result<Vec<u8>> {
     match row.get_ref(idx)? {
@@ -263,9 +271,18 @@ impl SqlitePool {
     /// lock at once: SQLite refuses it without waiting to a transaction that has read before
     /// another process wrote.
     pub fn begin(&self) -> Result<TxGuard, DbError> {
-        let conn = self.conn()?;
+        self.begin_on(self.conn()?, false)
+    }
+
+    fn begin_on(&self, conn: PooledConn, temp_in_memory: bool) -> Result<TxGuard, DbError> {
+        // Its drop also puts the connection back as it was when `BEGIN` fails.
+        let mut tx = TxGuard {
+            conn: Some(conn),
+            finished: true,
+            temp_in_memory,
+        };
         for left in (0..BEGIN_TRIES).rev() {
-            match conn.conn_ref().execute_batch("BEGIN IMMEDIATE") {
+            match tx.conn_ref().execute_batch("BEGIN IMMEDIATE") {
                 Err(e) if left > 0 && e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {}
                 res => {
                     res?;
@@ -273,10 +290,18 @@ impl SqlitePool {
                 }
             }
         }
-        Ok(TxGuard {
-            conn: Some(conn),
-            finished: false,
-        })
+        tx.finished = false;
+        Ok(tx)
+    }
+
+    /// Begins a transaction like [`Self::begin`] does, for many small parts with a savepoint each.
+    /// SQLite copies every page a part changes to be able to undo it. Here the copies stay in
+    /// memory until the savepoint is released instead of going to a temp file.
+    pub(crate) fn begin_parts(&self) -> Result<TxGuard, DbError> {
+        // Not for the other transactions, which may change or sort any amount.
+        let conn = self.conn()?;
+        conn.exec_batch("PRAGMA temp_store=MEMORY")?;
+        self.begin_on(conn, true)
     }
 
     /// Begins a transaction that only reads: everything as of its first statement.
@@ -286,6 +311,7 @@ impl SqlitePool {
         Ok(TxGuard {
             conn: Some(conn),
             finished: false,
+            temp_in_memory: false,
         })
     }
 
@@ -393,6 +419,8 @@ impl Drop for PooledConn {
 pub struct TxGuard {
     conn: Option<PooledConn>,
     finished: bool,
+    /// The connection was set to keep temp files in memory by [`SqlitePool::begin_parts`].
+    temp_in_memory: bool,
 }
 
 impl TxGuard {
@@ -460,14 +488,39 @@ impl TxGuard {
 
 impl Drop for TxGuard {
     fn drop(&mut self) {
-        if !self.finished
-            && let Some(c) = self.conn.take()
-        {
-            let rb_err = c.conn_ref().execute_batch("ROLLBACK").is_err();
-            self.finished = true;
-            if rb_err {
-                c.discard();
-            }
+        let Some(c) = self.conn.take() else {
+            return;
+        };
+        let clean = self.finished || c.conn_ref().execute_batch("ROLLBACK").is_ok();
+        // The next user of the connection gets it as it was.
+        if !clean || self.temp_in_memory && c.exec_batch("PRAGMA temp_store=DEFAULT").is_err() {
+            c.discard();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The next user of the connection may sort more than fits in memory.
+    #[test]
+    fn a_connection_uses_temp_files_again_after_a_transaction_in_parts() {
+        let dir = std::env::temp_dir().join(format!("kage-pool-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let pool = SqlitePool::open(&dir.join("pool.sqlite")).expect("open");
+        let sql = "PRAGMA temp_store";
+        for commit in [true, false] {
+            let mut tx = pool.begin_parts().expect("begin");
+            let inside: i64 = tx.query_row(sql, [], |r| r.get(0)).expect("inside");
+            if commit {
+                tx.commit().expect("commit");
+            }
+            drop(tx);
+            let after: i64 = pool.query_row(sql, [], |r| r.get(0)).expect("after");
+            assert_eq!((inside, after), (2, 0), "commit: {commit}");
+        }
+        pool.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

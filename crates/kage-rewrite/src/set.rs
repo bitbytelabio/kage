@@ -144,6 +144,21 @@ impl Set {
             .map(|body| WsRewrite { body, rules })
     }
 
+    /// Whether a rule of `phase` accepts the message as far as its matchers need no body, so
+    /// `req` and `resp` may come without theirs. When none does, [`Set::apply`] changes and
+    /// traces nothing.
+    pub fn head_matches(
+        &self,
+        phase: &str,
+        req: &Request,
+        resp: &Response,
+        in_scope: Option<bool>,
+    ) -> bool {
+        self.rules(phase)
+            .iter()
+            .any(|r| r.scope_matches(in_scope) && r.match_head(req, resp))
+    }
+
     /// The number of rules the snapshot runs in a phase.
     pub fn len(&self, phase: &str) -> usize {
         self.rules(phase).len()
@@ -232,5 +247,147 @@ impl ErrorLog {
     /// Drops the entry of a rule that was edited or deleted.
     pub fn forget(&self, id: i64) {
         self.lock().remove(&id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ACTION_SET_HEADER, Action, Header, HeaderMatcher, Input, Matchers};
+
+    /// A message whose head no rule accepts is one [`Set::apply`] leaves alone, and a rule that
+    /// only its body keeps from matching does not count as one.
+    #[test]
+    fn a_head_no_rule_accepts_is_left_alone() {
+        let set = |matchers: Matchers| {
+            let rule = RewriteRule {
+                id: 1,
+                name: "r".to_owned(),
+                enabled: true,
+                phase: PHASE_RESPONSE.to_owned(),
+                matchers,
+                actions: Some(vec![Action {
+                    typ: ACTION_SET_HEADER.to_owned(),
+                    name: "X-Rule".to_owned(),
+                    value: "1".to_owned(),
+                    ..Action::default()
+                }]),
+                ..RewriteRule::default()
+            };
+            let set = Set::compile(&[rule], Options::default());
+            assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
+            set
+        };
+        let request = Request {
+            method: "GET".to_owned(),
+            url: "https://shop.test/cart".parse().expect("url"),
+            header: Header::new(),
+            body: Vec::new(),
+        };
+        let response = Response {
+            status: 200,
+            header: Header::from([("Server".to_owned(), vec![b"nginx".to_vec()])]),
+            body: b"the body".to_vec(),
+        };
+        let any = Matchers::default;
+        let header = |name: &str| HeaderMatcher {
+            name: name.to_owned(),
+            ..HeaderMatcher::default()
+        };
+        // Matchers, whether the head passes and whether the rule applies.
+        for (matchers, head, applies) in [
+            (any(), true, true),
+            (
+                Matchers {
+                    host: "*.shop.test".into(),
+                    ..any()
+                },
+                false,
+                false,
+            ),
+            (
+                Matchers {
+                    host: "shop.test".into(),
+                    ..any()
+                },
+                true,
+                true,
+            ),
+            (
+                Matchers {
+                    status: vec!["4xx".into()],
+                    ..any()
+                },
+                false,
+                false,
+            ),
+            (
+                Matchers {
+                    resp_headers: vec![header("Server")],
+                    ..any()
+                },
+                true,
+                true,
+            ),
+            (
+                Matchers {
+                    resp_headers: vec![header("Via")],
+                    ..any()
+                },
+                false,
+                false,
+            ),
+            (
+                Matchers {
+                    scope: "in".into(),
+                    ..any()
+                },
+                true,
+                true,
+            ),
+            (
+                Matchers {
+                    scope: "out".into(),
+                    ..any()
+                },
+                false,
+                false,
+            ),
+            (
+                Matchers {
+                    resp_body_regex: "the".into(),
+                    ..any()
+                },
+                true,
+                true,
+            ),
+            (
+                Matchers {
+                    resp_body_regex: "other".into(),
+                    ..any()
+                },
+                true,
+                false,
+            ),
+        ] {
+            let s = set(matchers.clone());
+            let bare = Response {
+                body: Vec::new(),
+                ..response.clone()
+            };
+            let passes = s.head_matches(PHASE_RESPONSE, &request, &bare, Some(true));
+            assert_eq!(passes, head, "{matchers:?}");
+            let out = s.apply(
+                PHASE_RESPONSE,
+                Input {
+                    request: request.clone(),
+                    response: response.clone(),
+                    in_scope: Some(true),
+                    ..Input::default()
+                },
+            );
+            assert_eq!(out.changed, applies, "{matchers:?}");
+            assert!(head || out.lines.is_empty(), "{matchers:?}");
+        }
     }
 }

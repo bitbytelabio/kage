@@ -1,30 +1,83 @@
-//! Write-behind queue of proxied exchanges: the proxy hook thread enqueues and returns, one
-//! writer thread commits batches under the write lock.
+//! Write-behind queue of proxied exchanges and stream messages: the proxy hook thread enqueues
+//! and returns, one writer thread commits batches under the write lock, in the order queued.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Condvar, Mutex, Weak};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tracing::warn;
+use tracing::{error, warn};
 
 use super::Traffic;
+use super::schema::MAX_INLINE_BODY;
 use super::text_index::BodyText;
 use super::versions::Changes;
 use super::views::{RequestView, ResponseView};
 use super::write::{RecordMeta, SpooledBody};
+use crate::capture::stream::{StreamBatch, StreamEnd};
 
-/// Queued exchanges before `record_views` blocks the hook thread (backpressure).
-const QUEUE_CAPACITY: usize = 4096;
-/// Exchanges committed in one transaction.
+/// Queued jobs before [`WriteQueue::enqueue`] waits for room (backpressure).
+const QUEUE_CAPACITY: u64 = 4096;
+/// Bytes of the queued messages before it waits, so that a slow database does not
+/// fill the memory. A larger job gets in once the queue is empty.
+const QUEUE_BYTES: usize = 256 << 20;
+/// Jobs committed in one transaction.
 pub(crate) const MAX_BATCH: usize = 128;
 /// Longest [`WriteQueue::flush`] wait; only reached when the writer cannot take the write lock
 /// (a caller flushing while it holds it), so a read returns stale rows instead of hanging.
 const FLUSH_MAX: Duration = Duration::from_secs(10);
 
-/// One proxied exchange waiting to be written; `id` and `ts` are allocated at enqueue time.
-pub(crate) struct WriteJob {
+/// What waits to be written.
+pub(crate) enum WriteJob {
+    Exchange(Box<ExchangeJob>),
+    /// Messages of a stream whose exchange is recorded.
+    Messages(StreamBatch),
+    /// The end of a stream, queued behind its messages.
+    StreamEnd(StreamEnd),
+}
+
+impl WriteJob {
+    /// The messages and traces it keeps in memory, with the decoded text of compressed bodies,
+    /// which is many times their size.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Exchange(e) => {
+                let others = e.changes.others().map(|(_, o)| {
+                    o.head.capacity() + o.url.capacity() + o.body.as_ref().map_or(0, Vec::capacity)
+                });
+                let trace = e
+                    .changes
+                    .lines
+                    .iter()
+                    .map(|line| line.after.capacity() + line.rule_snapshot.capacity());
+                let texts = [&e.req_text, &e.resp_text].into_iter().flatten();
+                let spools = [&e.req_spool, &e.resp_spool].into_iter().flatten();
+                e.rq.head.capacity()
+                    + e.rs.head.capacity()
+                    + e.rq.body.capacity()
+                    + e.rs.body.capacity()
+                    + others.sum::<usize>()
+                    + trace.sum::<usize>()
+                    + texts.map(BodyText::len).sum::<usize>()
+                    + spools.map(SpooledBody::in_memory).sum::<usize>()
+            }
+            Self::Messages(b) => b.bytes(),
+            Self::StreamEnd(_) => 0,
+        }
+    }
+
+    /// Tells whether one of its bodies is too large for the database and goes to a blob file.
+    pub(crate) fn has_blobs(&self) -> bool {
+        match self {
+            Self::Exchange(e) => e.rq.body.len().max(e.rs.body.len()) > MAX_INLINE_BODY,
+            Self::Messages(_) | Self::StreamEnd(_) => false,
+        }
+    }
+}
+
+/// One exchange waiting to be written; `id` and `ts` are allocated at enqueue time.
+pub(crate) struct ExchangeJob {
     pub id: String,
     pub ts: i64,
     pub rq: RequestView,
@@ -41,22 +94,38 @@ pub(crate) struct WriteJob {
     pub resp_spool: Option<SpooledBody>,
 }
 
+/// Why a job was not queued; it comes back.
+pub(crate) enum Refused {
+    /// The queue is closed.
+    Closed(WriteJob),
+    /// No room was made in the time the caller waits.
+    Full(WriteJob),
+}
+
+/// What the writer was given and what it has finished.
+#[derive(Default)]
+struct Progress {
+    enqueued: u64,
+    done: u64,
+    /// [`WriteJob::bytes`] of the jobs not done.
+    bytes: usize,
+}
+
 pub(crate) struct WriteQueue {
-    tx: Mutex<Option<SyncSender<WriteJob>>>,
-    enqueued: AtomicU64,
-    done: Mutex<u64>,
+    tx: Mutex<Option<Sender<WriteJob>>>,
+    progress: Mutex<Progress>,
+    /// Signalled when `progress.done` advances.
     cv: Condvar,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WriteQueue {
     pub(crate) fn new() -> (Self, Receiver<WriteJob>) {
-        let (tx, rx) = sync_channel(QUEUE_CAPACITY);
+        let (tx, rx) = channel();
         (
             Self {
                 tx: Mutex::new(Some(tx)),
-                enqueued: AtomicU64::new(0),
-                done: Mutex::new(0),
+                progress: Mutex::new(Progress::default()),
                 cv: Condvar::new(),
                 handle: Mutex::new(None),
             },
@@ -73,18 +142,19 @@ impl WriteQueue {
                 while let Ok(first) = rx.recv() {
                     let mut batch = Vec::with_capacity(MAX_BATCH);
                     batch.push(first);
-                    while batch.len() < MAX_BATCH {
-                        match rx.try_recv() {
-                            Ok(job) => batch.push(job),
-                            Err(_) => break,
-                        }
-                    }
+                    batch.extend(rx.try_iter().take(MAX_BATCH - 1));
                     let Some(t) = t.upgrade() else {
                         continue;
                     };
-                    let n = batch.len() as u64;
-                    t.write_batch(batch);
-                    t.writer.mark_done(n);
+                    let (n, bytes) = (batch.len(), batch.iter().map(WriteJob::bytes).sum());
+                    // Callers wait for the jobs to be done: a panic loses this batch, no more.
+                    if catch_unwind(AssertUnwindSafe(|| t.write_batch(batch))).is_err() {
+                        error!(
+                            jobs = n,
+                            "[traffic] the writer panicked: a batch is not recorded"
+                        );
+                    }
+                    t.writer.mark_done(n as u64, bytes);
                 }
             });
         match handle {
@@ -96,52 +166,68 @@ impl WriteQueue {
         }
     }
 
-    /// Queues `job`, blocking while the queue is full; gives it back when the queue is closed.
-    pub(crate) fn enqueue(&self, job: WriteJob) -> Option<WriteJob> {
-        let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-            return Some(job);
-        };
-        // Increment `enqueued` BEFORE publishing the job to the channel so a concurrent `flush()`
-        // cannot observe the job's existence or miss it while `write_batch` finishes ahead of us.
-        self.enqueued.fetch_add(1, Ordering::AcqRel);
-        let rejected = match tx.try_send(job) {
-            Ok(()) => None,
-            Err(TrySendError::Full(job)) => tx.send(job).err().map(|e| e.0),
-            Err(TrySendError::Disconnected(job)) => Some(job),
-        };
-        if rejected.is_some() {
-            // Writer stopped before accepting this slot; advance `done` so `flush()` never hangs.
-            self.mark_done(1);
-        }
-        rejected
+    fn progress(&self) -> MutexGuard<'_, Progress> {
+        self.progress.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn mark_done(&self, n: u64) {
-        let mut d = self.done.lock().unwrap_or_else(|e| e.into_inner());
-        *d += n;
+    /// Queues `job`. While the queue is full it waits for room, `patience` long (`None`: as long
+    /// as it takes).
+    pub(crate) fn enqueue(&self, job: WriteJob, patience: Option<Duration>) -> Result<(), Refused> {
+        let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return Err(Refused::Closed(job));
+        };
+        let bytes = job.bytes();
+        let deadline = patience.map(|p| Instant::now() + p);
+        let mut p = self.progress();
+        while p.enqueued - p.done >= QUEUE_CAPACITY
+            || (p.bytes > 0 && p.bytes + bytes > QUEUE_BYTES)
+        {
+            p = match deadline {
+                None => self.cv.wait(p).unwrap_or_else(|e| e.into_inner()),
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(Refused::Full(job));
+                    }
+                    let woken = self.cv.wait_timeout(p, left);
+                    woken.unwrap_or_else(|e| e.into_inner()).0
+                }
+            };
+        }
+        // Sent under the lock `mark_done` takes, so no job is done before it counts as queued.
+        tx.send(job).map_err(|e| Refused::Closed(e.0))?;
+        p.enqueued += 1;
+        p.bytes += bytes;
+        Ok(())
+    }
+
+    fn mark_done(&self, n: u64, bytes: usize) {
+        let mut p = self.progress();
+        p.done += n;
+        p.bytes -= bytes;
         self.cv.notify_all();
     }
 
-    /// Waits until every exchange enqueued before this call is written (or failed).
+    /// Waits until every job enqueued before this call is written (or failed).
     pub(crate) fn flush(&self) {
-        let target = self.enqueued.load(Ordering::Acquire);
-        let mut d = self.done.lock().unwrap_or_else(|e| e.into_inner());
-        if *d >= target {
+        let mut p = self.progress();
+        let target = p.enqueued;
+        if p.done >= target {
             return;
         }
         let deadline = Instant::now() + FLUSH_MAX;
-        while *d < target {
+        while p.done < target {
             let now = Instant::now();
             if now >= deadline {
                 warn!(
-                    pending = target - *d,
+                    pending = target - p.done,
                     "[traffic] flush timed out waiting for the writer; reading without them"
                 );
                 return;
             }
-            d = self
+            p = self
                 .cv
-                .wait_timeout(d, deadline - now)
+                .wait_timeout(p, deadline - now)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -156,5 +242,37 @@ impl WriteQueue {
         {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The writer may be far behind: what it holds of a compressed body is mostly its text.
+    #[test]
+    fn a_queued_exchange_counts_with_its_decoded_text() {
+        let text = BodyText::of("HTTP/1.1 200 OK\nContent-Type: text/plain\n", &[b'a'; 5000]);
+        let spool = SpooledBody {
+            text: text.clone(),
+            ..SpooledBody::lost(1 << 40)
+        };
+        let job = WriteJob::Exchange(Box::new(ExchangeJob {
+            id: String::new(),
+            ts: 0,
+            rq: RequestView::default(),
+            rs: ResponseView {
+                head: "h".repeat(1024),
+                body: vec![0; 30],
+                ..ResponseView::default()
+            },
+            changes: Changes::default(),
+            meta: RecordMeta::default(),
+            req_text: None,
+            resp_text: Some(text),
+            req_spool: Some(spool),
+            resp_spool: None,
+        }));
+        assert_eq!(job.bytes(), 1024 + 30 + 5000 + 5000);
     }
 }

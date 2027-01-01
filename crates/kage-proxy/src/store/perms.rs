@@ -73,6 +73,8 @@ pub(crate) fn write_file_0600(path: &Path, data: &[u8]) -> io::Result<()> {
     fs::write(path, data)
 }
 
+/// Restricts the blobs under `root` to their owner and removes those a killed run was still
+/// writing. For a store that is not open yet.
 pub(crate) fn tighten_blob_perms(root: &Path) {
     tighten_dir_walk(root);
 }
@@ -94,9 +96,32 @@ fn tighten_dir_walk(dir: &Path) {
         for entry in entries.flatten() {
             tighten_dir_walk(&entry.path());
         }
+    } else if meta.is_file() && dir.extension().is_some_and(|e| e == "tmp") {
+        let _ = fs::remove_file(dir);
     } else if meta.is_file()
         && let Err(err) = enforce_mode_0600(dir)
     {
         error!(path = %dir.display(), err = %err, "[traffic] failed to restrict blob");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Traffic, TrafficOptions};
+
+    #[test]
+    fn a_half_written_blob_goes_on_open() {
+        let dir = std::env::temp_dir().join(format!("kage-half-{}", uuid::Uuid::new_v4()));
+        let bucket = dir.join("_blobs/sha256/ab");
+        std::fs::create_dir_all(&bucket).expect("bucket");
+        let blob = bucket.join(format!("{}.zst", "ab".repeat(32)));
+        let half = bucket.join(format!("{}.{}.tmp", "ab".repeat(32), uuid::Uuid::new_v4()));
+        for file in [&blob, &half] {
+            std::fs::write(file, b"x").expect("write");
+        }
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        assert!(blob.exists() && !half.exists());
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

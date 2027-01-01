@@ -7,7 +7,7 @@
 //! watermark ([`Traffic::scope_sync`]), so every insert path (proxy, replay, import) is
 //! covered without hooks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Cursor, Read};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -529,14 +529,7 @@ impl Traffic {
         let active = self.scope_active();
         let (where_clause, args) = self.page_where(q)?;
         let refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
-        let total: i64 = self.db.query_row(
-            &format!("SELECT COUNT(*) FROM exchanges{where_clause}"),
-            refs.as_slice(),
-            |r| r.get(0),
-        )?;
-
         let mut page = ListPage {
-            total,
             scope: if active { q.scope.as_str() } else { "unset" },
             ..ListPage::default()
         };
@@ -545,32 +538,130 @@ impl Traffic {
                 scope: ScopeFilter::All,
                 ..q.clone()
             };
-            let (w, a) = self.page_where(&all)?;
-            let joiner = if w.is_empty() { " WHERE " } else { " AND " };
-            let hidden_where = format!("{w}{joiner}NOT {IN_SCOPE_SQL}");
-            let arefs: Vec<&dyn ToSql> = a.iter().map(Box::as_ref).collect();
-            page.hidden = self.db.query_row(
-                &format!("SELECT COUNT(*) FROM exchanges{hidden_where}"),
-                arefs.as_slice(),
+            let (all_where, all_args) = self.page_where(&all)?;
+            if all_where.is_empty() {
+                (page.total, page.hidden, page.hidden_hosts) = self.scoped_totals()?;
+            } else {
+                page.total = self.db.query_row(
+                    &format!("SELECT COUNT(*) FROM exchanges{where_clause}"),
+                    refs.as_slice(),
+                    |r| r.get(0),
+                )?;
+                let hidden_where = format!("{all_where} AND NOT {IN_SCOPE_SQL}");
+                let arefs: Vec<&dyn ToSql> = all_args.iter().map(Box::as_ref).collect();
+                (page.hidden, page.hidden_hosts) =
+                    self.hidden_totals(&hidden_where, arefs.as_slice())?;
+            }
+        } else if active && q.scope == ScopeFilter::Out {
+            let all = PageQuery {
+                scope: ScopeFilter::All,
+                ..q.clone()
+            };
+            let (all_where, _) = self.page_where(&all)?;
+            if all_where.is_empty() {
+                let (_, hidden, _) = self.scoped_totals()?;
+                page.total = hidden;
+            } else {
+                page.total = self.db.query_row(
+                    &format!("SELECT COUNT(*) FROM exchanges{where_clause}"),
+                    refs.as_slice(),
+                    |r| r.get(0),
+                )?;
+            }
+        } else {
+            page.total = self.db.query_row(
+                &format!("SELECT COUNT(*) FROM exchanges{where_clause}"),
+                refs.as_slice(),
                 |r| r.get(0),
             )?;
-            if page.hidden > 0 {
-                page.hidden_hosts = self.db.with_conn(|c| {
-                    let mut stmt = c.prepare(&format!(
-                        "SELECT host, COUNT(*) AS n FROM exchanges{hidden_where} GROUP BY host ORDER BY n DESC, host LIMIT {HIDDEN_HOSTS}"
-                    ))?;
-                    let mut rs = stmt.query(arefs.as_slice())?;
-                    let mut out = Vec::new();
-                    while let Some(r) = rs.next()? {
-                        out.push(row_string(r, 0)?);
-                    }
-                    Ok(out)
-                })?;
-            }
         }
 
-        (page.rows, page.next) = self.page_rows(&where_clause, args, cursor, limit)?;
+        (page.rows, page.next) = self.page_rows(&where_clause, refs.as_slice(), cursor, limit)?;
         Ok(page)
+    }
+
+    /// Computes `(in_scope_total, hidden_total, top_hidden_hosts)` from host counts and scope
+    /// tables when no filter other than scope applies.
+    fn scoped_totals(&self) -> Result<(i64, i64, Vec<String>)> {
+        self.scoped_totals_with(|| {}).map_err(Into::into)
+    }
+
+    fn scoped_totals_with(
+        &self,
+        mut between_reads: impl FnMut(),
+    ) -> std::result::Result<(i64, i64, Vec<String>), DbError> {
+        // One read transaction pins the WAL snapshot across all three SELECTs.
+        let tx = self.db.begin_read()?;
+        let c = tx.conn_ref();
+        let mut in_hosts = HashSet::new();
+        {
+            let mut stmt = c.prepare("SELECT host FROM scope_hosts WHERE verdict=1")?;
+            let mut rs = stmt.query([])?;
+            while let Some(r) = rs.next()? {
+                in_hosts.insert(row_string(r, 0)?);
+            }
+        }
+        between_reads();
+        let mut mixed_in: HashMap<String, i64> = HashMap::new();
+        {
+            let mut stmt = c.prepare(
+                "SELECT e.host, COUNT(*) FROM scope_ex s CROSS JOIN exchanges e ON e.id=s.id WHERE s.verdict=1 GROUP BY e.host",
+            )?;
+            let mut rs = stmt.query([])?;
+            while let Some(r) = rs.next()? {
+                mixed_in.insert(row_string(r, 0)?, r.get(1)?);
+            }
+        }
+        between_reads();
+        let mut stmt = c.prepare("SELECT host, COUNT(*) FROM exchanges GROUP BY host")?;
+        let mut rs = stmt.query([])?;
+        let mut in_total = 0i64;
+        let mut hidden_total = 0i64;
+        let mut hidden_hosts: Vec<(String, i64)> = Vec::new();
+        while let Some(r) = rs.next()? {
+            let host = row_string(r, 0)?;
+            let n: i64 = r.get(1)?;
+            let inside = if in_hosts.contains(&host) {
+                n
+            } else {
+                mixed_in.get(&host).copied().unwrap_or(0)
+            };
+            let outside = n - inside;
+            in_total += inside;
+            if outside > 0 {
+                hidden_total += outside;
+                hidden_hosts.push((host, outside));
+            }
+        }
+        hidden_hosts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        hidden_hosts.truncate(HIDDEN_HOSTS as usize);
+        Ok((
+            in_total,
+            hidden_total,
+            hidden_hosts.into_iter().map(|(h, _)| h).collect(),
+        ))
+    }
+
+    /// Computes `(hidden_total, top_hidden_hosts)` from a single `GROUP BY host` scan.
+    fn hidden_totals(&self, hidden_where: &str, args: &[&dyn ToSql]) -> Result<(i64, Vec<String>)> {
+        self.db
+            .with_conn(|c| {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT host, COUNT(*) AS n FROM exchanges{hidden_where} GROUP BY host ORDER BY n DESC, host"
+                ))?;
+                let mut rs = stmt.query(args)?;
+                let mut total = 0i64;
+                let mut top = Vec::with_capacity(HIDDEN_HOSTS as usize);
+                while let Some(r) = rs.next()? {
+                    let n: i64 = r.get(1)?;
+                    total += n;
+                    if top.len() < HIDDEN_HOSTS as usize {
+                        top.push(row_string(r, 0)?);
+                    }
+                }
+                Ok((total, top))
+            })
+            .map_err(Into::into)
     }
 
     /// One keyset page of rows without totals: [`Self::list`] minus its COUNT queries.
@@ -583,21 +674,27 @@ impl Traffic {
         self.flush();
         self.scope_sync()?;
         let (w, args) = self.page_where(q)?;
-        self.page_rows(&w, args, cursor, limit.clamp(1, 500))
+        let refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
+        self.page_rows(&w, refs.as_slice(), cursor, limit.clamp(1, 500))
     }
 
     /// The rows of one keyset page under `where_clause` and the next page's cursor.
-    fn page_rows(
+    pub(crate) fn page_rows(
         &self,
         where_clause: &str,
-        args: Vec<Box<dyn ToSql>>,
+        args: &[&dyn ToSql],
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<ExchangeMeta>, Option<String>)> {
         let mut sql = format!("SELECT {META_COLS} FROM exchanges{where_clause}");
-        let mut qargs: Vec<Box<dyn ToSql>> = args;
-        if let Some(c) = cursor.filter(|c| !c.is_empty()) {
-            let (ts, id) = parse_cursor(c)?;
+        let mut qargs: Vec<&dyn ToSql> = Vec::with_capacity(args.len() + 5);
+        qargs.extend_from_slice(args);
+        let cursor_parts = cursor
+            .filter(|c| !c.is_empty())
+            .map(parse_cursor)
+            .transpose()?;
+        let limit_arg = limit as i64 + 1;
+        if let Some((ts, id)) = &cursor_parts {
             sql.push_str(if where_clause.is_empty() {
                 " WHERE "
             } else {
@@ -606,17 +703,16 @@ impl Traffic {
             // The bound alone gives SQLite an index range: from the alternatives, whose
             // parameters it cannot know to be equal, it would read the history from its start.
             sql.push_str("ts<=? AND (ts<? OR (ts=? AND id<?))");
-            qargs.push(Box::new(ts));
-            qargs.push(Box::new(ts));
-            qargs.push(Box::new(ts));
-            qargs.push(Box::new(id));
+            qargs.push(ts);
+            qargs.push(ts);
+            qargs.push(ts);
+            qargs.push(id);
         }
         sql.push_str(" ORDER BY ts DESC, id DESC LIMIT ?");
-        qargs.push(Box::new(limit as i64 + 1));
-        let qrefs: Vec<&dyn ToSql> = qargs.iter().map(Box::as_ref).collect();
+        qargs.push(&limit_arg);
         let mut rows = self.db.with_conn(|c| {
             let mut stmt = c.prepare(&sql)?;
-            let mut rs = stmt.query(qrefs.as_slice())?;
+            let mut rs = stmt.query(qargs.as_slice())?;
             let mut out = Vec::new();
             while let Some(r) = rs.next()? {
                 out.push(scan_exchange_meta(r)?);
@@ -1635,6 +1731,88 @@ mod tests {
                 "{bad:?} -> {err:?}"
             );
         }
+
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_totals_reads_one_snapshot() {
+        use kage_scope::{ScopeFile, ScopeRules};
+
+        let dir = test_dir("scoped-totals-snapshot");
+        let tr = crate::Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let rules = ScopeRules::parse(&ScopeFile {
+            include: vec!["*.target.test".into()],
+            exclude: vec!["https://mixed.target.test/admin".into()],
+            locked: false,
+            enforce: false,
+        })
+        .expect("rules");
+        tr.set_scope(Some(rules)).expect("set_scope");
+
+        for url in [
+            "https://in.target.test/1",
+            "https://mixed.target.test/a",
+            "https://mixed.target.test/b",
+            "https://mixed.target.test/c",
+            "https://mixed.target.test/admin",
+        ] {
+            tr.record_raw(crate::RawExchange {
+                method: "GET".into(),
+                url: url.into(),
+                status: 200,
+                ..crate::RawExchange::default()
+            })
+            .expect("record");
+        }
+        tr.flush();
+        tr.scope_sync().expect("scope_sync");
+
+        let mut step = 0usize;
+        let snapshot = tr
+            .scoped_totals_with(|| {
+                step += 1;
+                match step {
+                    1 => {
+                        tr.db
+                            .exec(
+                                "UPDATE scope_hosts SET verdict = 0 WHERE host = 'in.target.test'",
+                                [],
+                            )
+                            .expect("flip scope_hosts");
+                        tr.db
+                            .exec(
+                                "DELETE FROM exchanges WHERE url = 'https://mixed.target.test/a'",
+                                [],
+                            )
+                            .expect("delete /a");
+                    }
+                    2 => {
+                        tr.db
+                            .exec(
+                                "DELETE FROM exchanges WHERE url IN ('https://mixed.target.test/b', 'https://mixed.target.test/c')",
+                                [],
+                            )
+                            .expect("delete /b and /c");
+                    }
+                    _ => {}
+                }
+            })
+            .expect("scoped_totals_with");
+
+        assert_eq!(step, 2);
+        assert_eq!(snapshot, (4, 1, vec!["mixed.target.test".to_owned()]));
+
+        // After the read transaction ends, a new call sees the committed updates.
+        assert_eq!(
+            tr.scoped_totals().expect("fresh scoped_totals"),
+            (
+                0,
+                2,
+                vec!["in.target.test".to_owned(), "mixed.target.test".to_owned()]
+            )
+        );
 
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);

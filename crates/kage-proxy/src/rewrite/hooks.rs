@@ -13,13 +13,13 @@ use kage_hook::{
 };
 use kage_http::{BODY_DEPENDENT_HEADERS, canonical_key};
 use kage_rewrite::{
-    ApplyResult, CompiledMatchers, ERR_CLASS_INVALID_URL, Header, Input, LastError, MAX_BODY_SIZE,
-    Matchers, OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED, PHASE_REQUEST, PHASE_RESPONSE,
-    PHASE_WS_MESSAGE, REASON_BINARY, REASON_BODY_TOO_LARGE, REASON_CONTENT_ENCODING,
-    REASON_NO_BODY_ALLOWED, REASON_STREAM, Request, Response, SOURCE_KIND_HOOK, TraceLine,
-    body_allowed, compile_matchers, fingerprint, has_connection_header, header_get, header_target,
-    header_value, header_values, is_valid_token, parse_path_query, request_uri, sha256_hex,
-    snapshot_name, with_path_and_query,
+    ApplyResult, CompiledMatchers, ERR_CLASS_INVALID_URL, Header, Input, IsBinary, LastError,
+    MAX_BODY_SIZE, Matchers, OUTCOME_APPLIED, OUTCOME_ERROR, OUTCOME_SKIPPED, PHASE_REQUEST,
+    PHASE_RESPONSE, PHASE_WS_MESSAGE, REASON_BINARY, REASON_BODY_TOO_LARGE,
+    REASON_CONTENT_ENCODING, REASON_NO_BODY_ALLOWED, REASON_STREAM, Request, Response,
+    SOURCE_KIND_HOOK, TraceLine, body_allowed, compile_matchers, fingerprint,
+    has_connection_header, header_get, header_target, header_value, header_values, is_valid_token,
+    parse_path_query, request_uri, sha256_hex, snapshot_name, with_path_and_query,
 };
 use serde::Serialize;
 
@@ -321,6 +321,21 @@ impl HookSet {
         self.errors.get(id)
     }
 
+    /// Whether a hook of `phase` whose tag filter admits `tag` accepts the message as far as its
+    /// matchers need no body, so `req` and `resp` may come without theirs. When none does,
+    /// [`HookSet::apply_tagged`] changes and traces nothing.
+    pub(crate) fn head_matches(
+        &self,
+        phase: &str,
+        req: &Request,
+        resp: &Response,
+        tag: Option<&str>,
+    ) -> bool {
+        self.hooks(phase)
+            .iter()
+            .any(|h| h.allows_tag(tag) && h.matchers.match_head(req, resp))
+    }
+
     /// Runs all compiled hooks for `phase` in order, failing open per hook and
     /// preserving tainted-field HMAC masking from earlier rewrite rules.
     pub fn apply(
@@ -341,23 +356,19 @@ impl HookSet {
         tainted: Option<&BTreeSet<String>>,
         tag: Option<&str>,
     ) -> ApplyResult {
-        let mut res = ApplyResult {
-            request: input.request.clone(),
-            response: input.response.clone(),
-            ..ApplyResult::default()
-        };
         let hooks = if phase == PHASE_RESPONSE {
             &self.resp
         } else {
             &self.req
         };
-        if hooks.is_empty() {
-            return res;
-        }
-
-        let mut cur_req = input.request.clone();
-        let mut cur_resp = input.response.clone();
-        let upgrade = !header_values(&input.request.header, "Upgrade").is_empty();
+        let Input {
+            request: mut cur_req,
+            response: mut cur_resp,
+            stream,
+            is_binary,
+            ..
+        } = input;
+        let upgrade = !header_values(&cur_req.header, "Upgrade").is_empty();
 
         let phase_budget = if self.phase_timeout.is_zero() {
             DEFAULT_PHASE_HOOK_TIMEOUT
@@ -380,7 +391,9 @@ impl HookSet {
                 lines.push(hook_trace_skip(h, phase, REASON_STREAM));
                 continue;
             }
-            if let Some(reason) = hook_body_ineligible(phase, &input, &cur_req, &cur_resp) {
+            if let Some(reason) =
+                hook_body_ineligible(phase, stream, is_binary, &cur_req, &cur_resp)
+            {
                 lines.push(hook_trace_skip(h, phase, reason));
                 continue;
             }
@@ -418,13 +431,13 @@ impl HookSet {
             }
         }
 
-        res.lines = lines;
-        if changed {
-            res.changed = true;
-            res.request = cur_req;
-            res.response = cur_resp;
+        ApplyResult {
+            request: cur_req,
+            response: cur_resp,
+            changed,
+            lines,
+            ..ApplyResult::default()
         }
-        res
     }
 
     /// Runs the `ws_message` hooks matching the `handshake` request on one WebSocket message, in
@@ -813,7 +826,8 @@ impl HookSet {
 
 fn hook_body_ineligible(
     phase: &str,
-    input: &Input<'_>,
+    stream: bool,
+    is_binary: Option<IsBinary<'_>>,
     req: &Request,
     resp: &Response,
 ) -> Option<&'static str> {
@@ -830,7 +844,7 @@ fn hook_body_ineligible(
             }
         }
         let ct = header_get(h, "Content-Type");
-        let is_bin = match input.is_binary {
+        let is_bin = match is_binary {
             Some(f) => f(ct, body),
             None => kage_mime::is_binary(ct, body),
         };
@@ -843,7 +857,7 @@ fn hook_body_ineligible(
     if phase == PHASE_REQUEST {
         return check(&req.header, &req.body);
     }
-    if input.stream {
+    if stream {
         return Some(REASON_STREAM);
     }
     if req.method == "HEAD" || !body_allowed(resp.status) {
@@ -1168,6 +1182,9 @@ mod tests {
                 Some(tag),
             );
             assert_eq!(r.changed, want, "tag {tag:?}: {:?}", r.lines);
+            let head = input("https://app.example.test/api");
+            let accepts = set.head_matches(PHASE_REQUEST, &head.request, &head.response, Some(tag));
+            assert_eq!(accepts, want, "tag {tag:?}");
         }
         let direct = set.apply(PHASE_REQUEST, input("https://app.example.test/api"), None);
         assert!(

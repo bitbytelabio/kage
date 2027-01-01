@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use http::Uri;
@@ -13,7 +13,7 @@ use kage_query::url::template_path;
 use kage_rewrite as rewrite;
 use rusqlite::{ToSql, params};
 use serde::{Deserialize, Serialize};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::error::{Error, RecordError, RecordStep, Result};
 use crate::rewrite::edits;
@@ -37,6 +37,13 @@ pub(crate) const WS_BINARY: i32 = 2;
 pub(crate) const STREAM_PREVIEW: usize = 4 * 1024;
 pub(crate) const MAX_STREAM_INLINE: usize = STREAM_PREVIEW;
 pub(crate) const TOOL_STREAM_PREVIEW: usize = 1024;
+/// How long messages wait for room in the write queue, and hold up the stream they came in,
+/// before its recording stops. Shorter than most peers wait for an answer.
+const STREAM_PATIENCE: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(10)
+};
 
 /// Provenance and metadata of a recorded stream exchange (WebSocket / SSE).
 #[derive(Debug, Default)]
@@ -56,7 +63,10 @@ pub(crate) struct StreamState {
     pub seq: i64,
     pub stored: usize,
     pub stored_bytes: i64,
+    /// Nothing more of the stream is stored, only counted.
     pub dropped: bool,
+    /// The `'meta'` row that tells so was queued.
+    pub marked: bool,
     pub dropped_msgs: i64,
     pub dropped_bytes: i64,
     pub req_bytes: i64,
@@ -66,7 +76,58 @@ pub(crate) struct StreamState {
     pub secrets: Secrets,
 }
 
-struct StreamRow {
+impl StreamState {
+    /// Counts `r` as a message that is not stored, nor is any after it.
+    fn leave_out(&mut self, r: &StreamRow) {
+        self.dropped = true;
+        self.dropped_msgs += 1;
+        self.dropped_bytes += i64::from(r.size);
+    }
+}
+
+/// Messages of one stream for the writer thread.
+pub(crate) struct StreamBatch {
+    pub id: String,
+    /// Each with its `seq`.
+    pub rows: Vec<(i64, StreamRow)>,
+    /// The `'meta'` row behind them, when the recording stops there.
+    marker: Option<Marker>,
+}
+
+impl StreamBatch {
+    /// Includes SSE names and ids, and the allocation a truncated payload still owns.
+    pub(crate) fn bytes(&self) -> usize {
+        let other = |r: &StreamRow| {
+            r.edit
+                .as_ref()
+                .and_then(|e| e.other.as_ref())
+                .map_or(0, Vec::capacity)
+        };
+        self.rows
+            .iter()
+            .map(|(_, r)| {
+                r.payload.capacity() + r.event.capacity() + r.event_id.capacity() + other(r)
+            })
+            .sum()
+    }
+}
+
+/// The end of a stream for the writer thread.
+pub(crate) struct StreamEnd {
+    pub id: String,
+    req_bytes: i64,
+    resp_bytes: i64,
+    /// The `'meta'` row with the final counts, when not all was recorded.
+    marker: Option<Marker>,
+}
+
+/// The `seq` and payload of a `'meta'` row, which tells what was not recorded.
+type Marker = (i64, Vec<u8>);
+
+/// The stored form of a message, and that of its other version.
+pub(crate) type ReadyMessage<'b> = (PreparedBody<'b>, Option<PreparedBody<'b>>);
+
+pub(crate) struct StreamRow {
     ts: i64,
     direction: &'static str,
     kind: i32,
@@ -464,7 +525,7 @@ fn ws_row(from_client: bool, kind: i32, payload: Vec<u8>, at: SystemTime) -> Str
 fn sse_events_since(sse: &SseData, st: &mut StreamState) -> Vec<StreamRow> {
     let fresh = sse.events_since(&mut st.consumed);
     let mut rows = Vec::with_capacity(fresh.len());
-    for e in fresh {
+    for mut e in fresh {
         st.resp_bytes += e.raw.len() as i64;
         let ts = e
             .time
@@ -472,7 +533,9 @@ fn sse_events_since(sse: &SseData, st: &mut StreamState) -> Vec<StreamRow> {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let mut payload = e.data.into_bytes();
-        let hid = st.secrets.hide_in(&mut payload);
+        let mut hid = st.secrets.hide_in(&mut payload);
+        hid |= st.secrets.hide_text(&mut e.event);
+        hid |= st.secrets.hide_text(&mut e.id);
         let size = i32::try_from(payload.len()).unwrap_or(i32::MAX);
         rows.push(StreamRow {
             ts,
@@ -724,12 +787,15 @@ impl Traffic {
         self.persist_stream(st, rows);
     }
 
+    /// Queues `rows`, the messages that follow those already queued of the stream `st`, for the
+    /// writer thread. Past the limits of a stream they are only counted, and so they are once
+    /// its messages found no room in the queue for [`STREAM_PATIENCE`]: what is stored of a
+    /// stream has no gaps, and its `'meta'` row tells how much followed.
     fn persist_stream(&self, st: &mut StreamState, rows: Vec<StreamRow>) {
         if st.id.is_empty() || rows.is_empty() {
             return;
         }
         let mut keep = Vec::with_capacity(rows.len());
-        let mut add_meta = false;
         for mut r in rows {
             if r.payload.len() > MAX_STREAM_PAYLOAD {
                 r.payload.truncate(MAX_STREAM_PAYLOAD);
@@ -740,112 +806,113 @@ impl Traffic {
                 || st.stored >= MAX_STREAM_MESSAGES
                 || st.stored_bytes + cost > MAX_STREAM_BYTES
             {
-                if !st.dropped {
-                    st.dropped = true;
-                    add_meta = true;
-                }
-                st.dropped_msgs += 1;
-                st.dropped_bytes += i64::from(r.size);
+                st.leave_out(&r);
                 continue;
             }
             st.stored += 1;
             st.stored_bytes += cost;
-            keep.push(r);
+            st.seq += 1;
+            keep.push((st.seq, r));
         }
-        let meta = if add_meta {
-            Some(stream_meta_payload(st))
-        } else {
-            None
-        };
-        if keep.is_empty() && meta.is_none() {
+        let marker = (st.dropped && !st.marked).then(|| (st.seq + 1, stream_meta_payload(st)));
+        if keep.is_empty() && marker.is_none() {
             return;
         }
+        // The marker alone holds up no traffic: a later message or the end brings it too.
+        let patience = if keep.is_empty() {
+            Duration::ZERO
+        } else {
+            STREAM_PATIENCE
+        };
+        let marks = marker.is_some();
+        let batch = StreamBatch {
+            id: st.id.clone(),
+            rows: keep,
+            marker,
+        };
+        match self.queue_messages(batch, patience) {
+            Ok(()) if marks => {
+                st.seq += 1;
+                st.marked = true;
+            }
+            Ok(()) => {}
+            Err(batch) => {
+                if !batch.rows.is_empty() {
+                    warn!(
+                        exchange_id = %st.id,
+                        "[traffic] the database is too slow: the rest of this stream is relayed but not recorded"
+                    );
+                }
+                st.seq -= batch.rows.len() as i64;
+                for (_, r) in &batch.rows {
+                    st.leave_out(r);
+                }
+            }
+        }
+    }
 
-        // Hashing and compression need no lock.
-        let bodies: Vec<_> = keep
+    /// Hashes and compresses the payloads of `batch`, which needs no lock.
+    pub(crate) fn prepare_messages<'b>(&self, batch: &'b StreamBatch) -> Vec<ReadyMessage<'b>> {
+        batch
+            .rows
             .iter()
-            .map(|r| {
+            .map(|(_, r)| {
                 let other = r.edit.as_ref().and_then(|e| e.other.as_deref());
                 (
                     self.prepare_body_at(&r.payload, r.ctype, MAX_STREAM_INLINE),
                     other.map(|o| self.prepare_body_at(o, r.ctype, MAX_STREAM_INLINE)),
                 )
             })
-            .collect();
+            .collect()
+    }
 
-        let _guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
-        let mut prepared = Vec::with_capacity(keep.len());
-        for (r, (body, other)) in keep.iter().zip(bodies) {
-            st.seq += 1;
+    /// Writes the rows of `batch` inside the open transaction; `ready` is from
+    /// [`Self::prepare_messages`].
+    pub(crate) fn write_messages(
+        &self,
+        tx: &TxGuard,
+        batch: &StreamBatch,
+        ready: Vec<ReadyMessage<'_>>,
+    ) -> Result<(), RecordError> {
+        for ((seq, r), (body, other)) in batch.rows.iter().zip(ready) {
             let body = self.adopt_message(r.kind, body, &r.payload);
             let other = other.map(|o| {
                 let payload = r.edit.as_ref().and_then(|e| e.other.as_deref());
                 self.adopt_message(r.kind, o, payload.unwrap_or_default())
             });
-            prepared.push((r, st.seq, body, other));
-        }
-        let meta_seq = if meta.is_some() {
-            st.seq += 1;
-            st.seq
-        } else {
-            0
-        };
-
-        let mut tx = match self.db.begin() {
-            Ok(tx) => tx,
-            Err(err) => {
-                error!(exchange_id = %st.id, step = "begin tx", err = %err, "[traffic] failed to record stream messages");
-                return;
-            }
-        };
-        for (p, seq, body, other) in prepared {
+            self.write_message_edit(tx, &batch.id, *seq, r, other)
+                .map_err(RecordError::at(RecordStep::WriteVersion))?;
             let inline: &[u8] = body.inline.as_deref().unwrap_or(&[]);
-            if let Err(err) = self.write_message_edit(&tx, &st.id, seq, p, other) {
-                error!(seq = seq, exchange_id = %st.id, err = %err, "[traffic] failed to record stream message edit");
-                return;
-            }
-            if let Err(err) = tx.exec(
+            tx.exec(
                 "INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated)\nVALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 params![
-                    st.id,
+                    batch.id,
                     seq,
-                    p.ts,
-                    p.direction,
-                    p.kind,
-                    p.event,
-                    p.event_id,
-                    p.retry,
-                    p.size,
+                    r.ts,
+                    r.direction,
+                    r.kind,
+                    r.event,
+                    r.event_id,
+                    r.retry,
+                    r.size,
                     inline,
                     opt_nonempty(&body.hash),
-                    i32::from(p.truncated)
+                    i32::from(r.truncated)
                 ],
-            ) {
-                error!(seq = seq, exchange_id = %st.id, err = %err, "[traffic] failed to record stream message");
-                return;
-            }
-            if !body.hash.is_empty()
-                && let Err(err) = tx.exec(
-                    "INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)",
-                    params![body.hash, st.id],
-                )
-            {
-                error!(seq = seq, exchange_id = %st.id, err = %err, "[traffic] failed to register stream message blob ref");
-                return;
-            }
-        }
-        if let Some(m) = meta
-            && let Err(err) = tx.exec(
-                "INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,size,payload)\nVALUES(?,?,?,'meta',0,?,?)",
-                params![st.id, meta_seq, unix_now(), m.len() as i64, m.as_slice()],
             )
-        {
-            error!(exchange_id = %st.id, err = %err, "[traffic] failed to record stream limit marker");
-            return;
+            .map_err(RecordError::at(RecordStep::WriteBody))?;
+            if !body.hash.is_empty() {
+                tx.exec(
+                    "INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)",
+                    params![body.hash, batch.id],
+                )
+                .map_err(RecordError::at(RecordStep::RegisterBlobRef))?;
+            }
         }
-        if let Err(err) = tx.commit() {
-            error!(exchange_id = %st.id, step = "commit", err = %err, "[traffic] failed to record stream messages");
+        if let Some(marker) = &batch.marker {
+            insert_marker(tx, &batch.id, marker)?;
         }
+        Ok(())
     }
 
     /// Stores a prepared message payload. A spilled text WS or SSE frame keeps a UTF-8 preview
@@ -918,52 +985,59 @@ impl Traffic {
         Ok(())
     }
 
+    /// Queues the end of the stream `st` behind its messages.
     pub(crate) fn finish_stream(&self, st: &StreamState) {
         if st.id.is_empty() {
             return;
         }
-        let guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = self.db.exec(
+        self.queue_stream_end(StreamEnd {
+            id: st.id.clone(),
+            req_bytes: st.req_bytes,
+            resp_bytes: st.resp_bytes,
+            marker: st.dropped.then(|| (st.seq + 1, stream_meta_payload(st))),
+        });
+    }
+
+    /// Writes the end of a stream inside the open transaction. Readers take a stream that is not
+    /// in `open_streams` for whole: all its messages are written before.
+    pub(crate) fn write_stream_end(
+        &self,
+        tx: &TxGuard,
+        end: &StreamEnd,
+    ) -> Result<(), RecordError> {
+        tx.exec(
             "UPDATE exchanges SET req_len=?, resp_len=? WHERE id=?",
-            params![st.req_bytes, st.resp_bytes, st.id],
-        ) {
-            error!(exchange_id = %st.id, err = %err, "[traffic] failed to record stream sizes");
-        }
-        if st.dropped {
-            let meta = stream_meta_payload(st);
-            match self.db.exec(
-                "UPDATE stream_messages SET payload=?, size=? WHERE exchange_id=? AND direction='meta'",
-                params![meta.as_slice(), meta.len() as i64, st.id],
-            ) {
-                Ok(0) => {
-                    let meta_seq = st.seq + 1;
-                    if let Err(err) = self.db.exec(
-                        "INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,size,payload)\nVALUES(?,?,?,'meta',0,?,?)",
-                        params![st.id, meta_seq, unix_now(), meta.len() as i64, meta.as_slice()],
-                    ) {
-                        error!(exchange_id = %st.id, err = %err, "[traffic] failed to insert stream limit marker");
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    error!(exchange_id = %st.id, err = %err, "[traffic] failed to update stream limit marker");
-                }
+            params![end.req_bytes, end.resp_bytes, end.id],
+        )
+        .map_err(RecordError::at(RecordStep::WriteIndex))?;
+        if let Some(marker) = &end.marker {
+            let (_, payload) = marker;
+            let updated = tx
+                .exec(
+                    "UPDATE stream_messages SET payload=?, size=? WHERE exchange_id=? AND direction='meta'",
+                    params![payload.as_slice(), payload.len() as i64, end.id],
+                )
+                .map_err(RecordError::at(RecordStep::WriteBody))?;
+            if updated == 0 {
+                insert_marker(tx, &end.id, marker)?;
             }
         }
-        // Last: readers take a stream that is not open for whole.
-        if let Err(err) = self.db.exec(
+        tx.exec(
             "DELETE FROM open_streams WHERE exchange_id=?",
-            params![st.id],
-        ) {
-            error!(exchange_id = %st.id, err = %err, "[traffic] failed to record the end of a stream");
-        }
-        drop(guard);
+            params![end.id],
+        )
+        .map_err(RecordError::at(RecordStep::WriteIndex))?;
+        Ok(())
+    }
+
+    /// Tells the subscribers of stream ends that the end of stream `id` is committed.
+    pub(crate) fn announce_stream_end(&self, id: &str) {
         if self.stream_ends.receiver_count() == 0 {
             return;
         }
         match self.db.query_row(
             &format!("SELECT {META_COLS} FROM exchanges WHERE id=?"),
-            params![st.id],
+            params![id],
             scan_exchange_meta,
         ) {
             Ok(meta) => {
@@ -972,7 +1046,7 @@ impl Traffic {
             // Deleted while it was open.
             Err(DbError::NoRows) => {}
             Err(err) => {
-                error!(exchange_id = %st.id, err = %err, "[traffic] failed to announce the end of a stream");
+                error!(exchange_id = %id, err = %err, "[traffic] failed to announce the end of a stream");
             }
         }
     }
@@ -1026,6 +1100,7 @@ impl Traffic {
         };
         let limit = if limit <= 0 { 50 } else { limit.min(1000) };
         let offset = offset.max(0);
+        self.flush();
 
         let mut base_args: Vec<Box<dyn ToSql>> = vec![Box::new(exchange_id.to_owned())];
         if let Some(d) = dir_arg {
@@ -1112,6 +1187,7 @@ impl Traffic {
         seq: i64,
         version: Version,
     ) -> Result<Option<StreamMessage>> {
+        self.flush();
         let row = match self.db.query_row(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM stream_messages m LEFT JOIN stream_message_edits e ON e.exchange_id=m.exchange_id AND e.seq=m.seq WHERE m.exchange_id=? AND m.seq=?"
@@ -1151,6 +1227,7 @@ impl Traffic {
 
     /// Reports `(message_count, kind)` where `kind` is `"websocket"`, `"sse"`, or `""`.
     pub fn stream_info(&self, exchange_id: &str) -> Result<(i32, String)> {
+        self.flush();
         let ct = match self.db.query_row(
             "SELECT content_type FROM exchanges WHERE id=?",
             params![exchange_id],
@@ -1254,6 +1331,15 @@ fn stream_stored_cost(r: &StreamRow) -> i64 {
     n + truncate_utf8(&r.payload, STREAM_PREVIEW).len() as i64
 }
 
+fn insert_marker(tx: &TxGuard, id: &str, (seq, payload): &Marker) -> Result<(), RecordError> {
+    tx.exec(
+        "INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,size,payload)\nVALUES(?,?,?,'meta',0,?,?)",
+        params![id, seq, unix_now(), payload.len() as i64, payload.as_slice()],
+    )
+    .map(drop)
+    .map_err(RecordError::at(RecordStep::WriteBody))
+}
+
 fn stream_meta_payload(st: &StreamState) -> Vec<u8> {
     #[derive(Serialize)]
     struct Meta {
@@ -1297,6 +1383,9 @@ mod tests {
         Addon, ClientConn, ConnContext, FlowRequest, FlowResponse, Headers, ReceivedHead,
     };
     use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
 
     fn tmp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1501,6 +1590,284 @@ mod tests {
             &healed[0].payload[..healed[0].payload.len().min(40)]
         );
 
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store recording the traffic of a proxy on a local port.
+    async fn live(dir: &std::path::Path) -> (Arc<Traffic>, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy = listener.local_addr().expect("addr");
+        let tr = Traffic::open(dir, TrafficOptions::new(proxy.to_string())).expect("open");
+        let served = Arc::clone(&tr);
+        tokio::spawn(async move { served.serve_listener(listener).await });
+        (tr, proxy)
+    }
+
+    /// The id of the only stream in `tr`.
+    fn only_stream(tr: &Traffic) -> String {
+        let (rows, _) = tr
+            .websocket_page("all", "", None, None, 10)
+            .expect("streams");
+        assert_eq!(rows.len(), 1);
+        rows[0].id.clone()
+    }
+
+    /// Every message of stream `id`, in order.
+    fn all_messages(tr: &Traffic, id: &str) -> Vec<StreamMessage> {
+        let mut out = Vec::new();
+        loop {
+            let (page, total) = tr
+                .stream_messages(id, out.len() as i32, 1000)
+                .expect("messages");
+            out.extend(page);
+            if out.len() >= total as usize {
+                return out;
+            }
+        }
+    }
+
+    async fn read_head(tcp: &mut TcpStream) {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tcp.read_u8().await.expect("head"));
+        }
+    }
+
+    const WAIT: Duration = Duration::from_secs(60);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_messages_pass_while_the_database_is_busy_and_are_all_stored() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+
+        const N: usize = 2000;
+        let dir = tmp_dir("ws-busy");
+        let (tr, proxy) = live(&dir).await;
+        let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = origin.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (tcp, _) = origin.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.expect("upgrade");
+            while let Some(Ok(m)) = ws.next().await {
+                if m.is_text() {
+                    ws.send(m).await.expect("echo");
+                }
+            }
+        });
+        let mut tcp = TcpStream::connect(proxy).await.expect("connect");
+        tcp.write_all(format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+            .await
+            .expect("tunnel");
+        read_head(&mut tcp).await;
+        let (mut ws, _) = tokio_tungstenite::client_async(format!("ws://{addr}/chat"), tcp)
+            .await
+            .expect("handshake");
+
+        let mut busy = None;
+        for i in 0..N {
+            let text = format!("m{i}");
+            ws.send(Message::text(text.as_str())).await.expect("send");
+            let echo = tokio::time::timeout(WAIT, ws.next()).await;
+            let echo = echo.expect("relayed in time").expect("open");
+            assert_eq!(echo.expect("frame").to_text().expect("text"), text);
+            // The handshake is recorded: from here on another writer holds the database.
+            busy.get_or_insert_with(|| tr.wmu.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        drop(busy);
+
+        let id = only_stream(&tr);
+        let stored = all_messages(&tr, &id);
+        assert_eq!(stored.len(), 2 * N);
+        for (i, pair) in stored.chunks(2).enumerate() {
+            let text = format!("m{i}");
+            let seq = 2 * i as i64 + 1;
+            for (m, direction, seq) in [(&pair[0], "c2s", seq), (&pair[1], "s2c", seq + 1)] {
+                assert_eq!(
+                    (m.seq, m.direction.as_str(), m.payload.as_str()),
+                    (seq, direction, text.as_str())
+                );
+            }
+        }
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_burst_of_events_is_stored_whole_while_the_database_is_busy() {
+        const N: usize = 2000;
+        let dir = tmp_dir("sse-burst");
+        let (tr, proxy) = live(&dir).await;
+        let mut ends = tr.subscribe_stream_ends();
+        let origin = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = origin.local_addr().expect("addr");
+        let (go, started) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut tcp, _) = origin.accept().await.expect("accept");
+            read_head(&mut tcp).await;
+            tcp.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("head");
+            started.await.expect("go");
+            let events: String = (0..N).map(|i| format!("id: {i}\ndata: e{i}\n\n")).collect();
+            tcp.write_all(events.as_bytes()).await.expect("events");
+        });
+        let mut tcp = TcpStream::connect(proxy).await.expect("connect");
+        tcp.write_all(
+            format!("GET http://{addr}/feed HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .expect("send");
+        read_head(&mut tcp).await;
+        let busy = tr.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        go.send(()).expect("origin");
+        let mut body = String::new();
+        let read = tokio::time::timeout(WAIT, tcp.read_to_string(&mut body)).await;
+        read.expect("relayed in time").expect("read");
+        assert!(body.contains(&format!("data: e{}\n", N - 1)));
+        drop(busy);
+
+        let ended = tokio::time::timeout(WAIT, ends.recv()).await;
+        let id = ended.expect("recorded in time").expect("the end").id;
+        let stored = all_messages(&tr, &id);
+        let payloads: Vec<&str> = stored.iter().map(|m| m.payload.as_str()).collect();
+        let sent: Vec<String> = (0..N).map(|i| format!("e{i}")).collect();
+        assert_eq!(payloads, sent);
+        let text = tr.stream_transcript(&id, 1 << 20).expect("read");
+        assert!(!text.expect("a stream").truncated);
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn started_ws(tr: &Traffic) -> StreamState {
+        let rq = RequestView::on_the_wire(
+            "GET",
+            "ws://chat.test/ws".parse().expect("uri"),
+            "HTTP/1.1",
+            None,
+            &http::HeaderMap::new(),
+        );
+        let meta = StreamStartMeta::default();
+        let id = tr
+            .record_stream_start(&rq, &ResponseView::default(), "websocket", &meta)
+            .expect("start");
+        StreamState {
+            id,
+            ..StreamState::default()
+        }
+    }
+
+    fn message(text: String) -> Vec<StreamRow> {
+        vec![ws_row(true, WS_TEXT, text.into_bytes(), SystemTime::now())]
+    }
+
+    #[test]
+    fn a_stream_batch_counts_large_event_fields_and_truncated_allocations() {
+        let sse = SseData::new();
+        let name = "a".repeat(4000);
+        let id = "b".repeat(8000);
+        sse.add_event(kage_engine::parse_sse_event(&format!(
+            "event: {name}\nid: {id}\ndata: x"
+        )));
+        let mut rows = sse_events_since(&sse, &mut StreamState::default());
+        let mut ws = ws_row(true, WS_BINARY, vec![0; 4096], SystemTime::now());
+        ws.payload.truncate(1);
+        rows.push(ws);
+        let batch = StreamBatch {
+            id: String::new(),
+            rows: (1..).zip(rows).collect(),
+            marker: None,
+        };
+        assert!(batch.bytes() >= name.len() + id.len() + 4096);
+    }
+
+    #[test]
+    fn a_secret_echoed_only_in_event_fields_is_hidden_and_marked() {
+        let dir = tmp_dir("sse-fields");
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        let mut st = started_ws(&tr);
+        st.secrets.learn_message(b"token123", b"", &[]);
+        let sse = SseData::new();
+        sse.add_event(kage_engine::parse_sse_event(
+            "event: update-token123\nid: token123\ndata: ok",
+        ));
+        let rows = sse_events_since(&sse, &mut st);
+        tr.persist_stream(&mut st, rows);
+        tr.finish_stream(&st);
+        let stored = all_messages(&tr, &st.id);
+        let event = &stored[0];
+        assert_eq!(event.event, format!("update-{MASK}"));
+        assert_eq!(event.event_id, MASK);
+        assert_eq!(event.payload, "ok");
+        assert!(event.masked);
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stream_that_finds_the_queue_full_goes_on_and_tells_what_is_missing() {
+        let dir = tmp_dir("ws-full");
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        let mut st = started_ws(&tr);
+        let mut other = started_ws(&tr);
+        let busy = tr.wmu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = 0;
+        while !st.dropped {
+            tr.persist_stream(&mut st, message(format!("m{n}")));
+            n += 1;
+        }
+        // Once it has waited for room, the stream waits no more.
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            tr.persist_stream(&mut st, message("late".to_owned()));
+        }
+        assert!(start.elapsed() < STREAM_PATIENCE);
+        drop(busy);
+        tr.flush();
+        tr.persist_stream(&mut st, message("later".to_owned()));
+        tr.persist_stream(&mut other, message("another stream".to_owned()));
+
+        // While it is open and after its end.
+        for left_out in [102, 103] {
+            let stored = all_messages(&tr, &st.id);
+            let (marker, kept) = stored.split_last().expect("messages");
+            assert_eq!(marker.direction, "meta");
+            assert!(
+                marker
+                    .payload
+                    .contains(&format!("\"dropped_messages\":{left_out}")),
+                "{}",
+                marker.payload
+            );
+            assert_eq!(kept.len(), n - 1);
+            for (i, m) in kept.iter().enumerate() {
+                assert_eq!((m.seq, &m.payload), (i as i64 + 1, &format!("m{i}")));
+            }
+            tr.persist_stream(&mut st, message("last".to_owned()));
+            tr.finish_stream(&st);
+        }
+        assert_eq!(all_messages(&tr, &other.id).len(), 1);
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_the_store_writes_what_is_queued_and_leaves_the_stream_open() {
+        let dir = tmp_dir("ws-close");
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        let mut st = started_ws(&tr);
+        for i in 0..500 {
+            tr.persist_stream(&mut st, message(format!("m{i}")));
+        }
+        tr.close().expect("close");
+        drop(tr);
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("reopen");
+        assert_eq!(all_messages(&tr, &st.id).len(), 500);
+        let text = tr.stream_transcript(&st.id, 1 << 20).expect("read");
+        assert!(text.expect("a stream").truncated, "its end was not seen");
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }

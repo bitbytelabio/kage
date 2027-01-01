@@ -123,6 +123,10 @@ impl BodyText {
         }
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.text.len()
+    }
+
     /// This text for a body whose stored copy may read differently.
     pub(crate) fn inexact(&self) -> Self {
         Self {

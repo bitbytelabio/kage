@@ -7,11 +7,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rusqlite::{Row, params};
+use rusqlite::{Connection, Row, params};
 use tracing::{error, info, warn};
 
 use crate::store::body_index::{index_bodies_of, index_body};
-use crate::store::sqlite_pool::{DbError, SqlitePool, row_string};
+use crate::store::sqlite_pool::{
+    DbError, SqlitePool, TextBytes, column_text, exec_drain, row_string,
+};
 
 /// Pending FTS queue table (crash-safe: unindexed entries are resumed on next `Open`).
 pub(crate) const FTS_PENDING_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS ex_fts_pending (\n  rowid   INTEGER PRIMARY KEY,\n  id      TEXT NOT NULL,\n  content TEXT NOT NULL,\n  credentials TEXT NOT NULL DEFAULT ''\n);";
@@ -252,20 +254,30 @@ impl FtsQueue {
                 }
             };
             let entry = params![rowid, id];
-            tx.exec(
-                "INSERT INTO ex_fts(rowid,content)\nSELECT p.rowid, p.content FROM ex_fts_pending p JOIN exchanges e ON e.rowid=p.rowid AND e.id=p.id\nWHERE p.rowid=? AND p.id=?",
-                entry,
-            )?;
-            tx.exec(
-                "INSERT INTO ex_fts_cred(rowid,content)\nSELECT p.rowid, p.credentials FROM ex_fts_pending p JOIN exchanges e ON e.rowid=p.rowid AND e.id=p.id\nWHERE p.rowid=? AND p.id=? AND p.credentials<>''",
-                entry,
-            )?;
+            insert_pending(tx.conn_ref(), rowid, id)?;
             tx.exec("DELETE FROM ex_fts_pending WHERE rowid=? AND id=?", entry)?;
             bytes += job.len.max(index_bodies_of(tx.conn_ref(), rowid, id)?);
         }
         tx.commit()?;
         Ok(taken)
     }
+}
+
+/// Moves the text of the exchange `id`, if `rowid` is still its row id, into the index.
+///
+/// Not by `INSERT … SELECT`: SQLite opens a savepoint for that, and at each savepoint FTS5 writes
+/// out what its tables gathered, so every entry became segments of its own to merge.
+fn insert_pending(c: &Connection, rowid: i64, id: &str) -> Result<(), DbError> {
+    let mut stmt = c.prepare_cached(
+        "SELECT p.content, p.credentials FROM ex_fts_pending p JOIN exchanges e ON e.rowid=p.rowid AND e.id=p.id\nWHERE p.rowid=? AND p.id=?",
+    )?;
+    let mut rows = stmt.query(params![rowid, id])?;
+    let Some(r) = rows.next()? else {
+        return Ok(());
+    };
+        "INSERT INTO ex_fts(rowid,content) VALUES(?,?)",
+    }
+    Ok(())
 }
 
 fn text_len(r: &Row<'_>, column: usize) -> rusqlite::Result<usize> {
@@ -384,6 +396,21 @@ mod tests {
             assert_eq!(fx.count("ex_fts_body_docsize"), done);
             assert_eq!(fx.count("ex_fts_body_pending"), 5 - done);
             assert_eq!(fx.count("ex_fts_pending"), 5 - done);
+        }
+    }
+
+    /// With a segment for each entry, recording waits while the index writer merges them.
+    #[test]
+    fn a_transaction_leaves_one_segment_in_an_index() {
+        let fx = Fixture::new("segments");
+        let jobs: Vec<FtsJob> = (0..10)
+            .map(|i| fx.record(&format!("body number {i}")).1)
+            .collect();
+        assert_eq!(fx.queue.index(&jobs).expect("index"), jobs.len());
+        for table in ["ex_fts", "ex_fts_body"] {
+            assert_eq!(fx.count(&format!("{table}_docsize")), 10, "{table}");
+            let segments = fx.count(&format!("(SELECT DISTINCT segid FROM {table}_idx)"));
+            assert_eq!(segments, 1, "{table}");
         }
     }
 

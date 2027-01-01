@@ -458,3 +458,195 @@ fn sitemap_scope_view_uses_recorded_scheme_and_port() {
     tr.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn list_scope_totals_match_legacy_queries_with_mixed_host_and_ties() {
+    const IN_SCOPE_SQL: &str = "(host IN (SELECT host FROM scope_hosts WHERE verdict=1) OR id IN (SELECT id FROM scope_ex WHERE verdict=1))";
+
+    fn legacy_totals(
+        db: &rusqlite::Connection,
+        scope: ScopeFilter,
+        extra_where: &str,
+    ) -> (i64, i64, Vec<String>) {
+        let mut clauses = Vec::new();
+        if !extra_where.is_empty() {
+            clauses.push(extra_where.to_owned());
+        }
+        match scope {
+            ScopeFilter::In => clauses.push(IN_SCOPE_SQL.to_owned()),
+            ScopeFilter::Out => clauses.push(format!("NOT {IN_SCOPE_SQL}")),
+            ScopeFilter::All => {}
+        }
+        let w = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let total: i64 = db
+            .query_row(&format!("SELECT COUNT(*) FROM exchanges{w}"), [], |r| {
+                r.get(0)
+            })
+            .expect("legacy total");
+        if scope != ScopeFilter::In {
+            return (total, 0, Vec::new());
+        }
+        let hidden_where = if extra_where.is_empty() {
+            format!(" WHERE NOT {IN_SCOPE_SQL}")
+        } else {
+            format!(" WHERE {extra_where} AND NOT {IN_SCOPE_SQL}")
+        };
+        let hidden: i64 = db
+            .query_row(
+                &format!("SELECT COUNT(*) FROM exchanges{hidden_where}"),
+                [],
+                |r| r.get(0),
+            )
+            .expect("legacy hidden");
+        let mut hidden_hosts = Vec::new();
+        if hidden > 0 {
+            let mut stmt = db
+                .prepare(&format!(
+                    "SELECT host, COUNT(*) AS n FROM exchanges{hidden_where} GROUP BY host ORDER BY n DESC, host LIMIT 5"
+                ))
+                .expect("legacy top hosts stmt");
+            let mut rs = stmt.query([]).expect("legacy top hosts query");
+            while let Some(r) = rs.next().expect("row") {
+                hidden_hosts.push(r.get::<_, String>(0).expect("host"));
+            }
+        }
+        (total, hidden, hidden_hosts)
+    }
+
+    let dir = tmp("scope-parity");
+    let tr = open(&dir);
+    let rec_m = |method: &str, url: &str| {
+        tr.record_raw(RawExchange {
+            method: method.into(),
+            url: url.into(),
+            status: 200,
+            response_headers: vec![("Content-Type".into(), "text/plain".into())],
+            response_body: b"ok".to_vec(),
+            ..RawExchange::default()
+        })
+        .expect("record")
+    };
+
+    // Fully in-scope hosts.
+    for i in 0..3 {
+        rec_m("GET", &format!("https://in1.target.test/{i}"));
+    }
+    rec_m("POST", "https://in2.target.test/submit");
+
+    // Mixed host: 2 rows in scope, 3 rows out of scope (competes in top-5 hidden hosts).
+    rec_m("GET", "https://mixed.target.test/api/1");
+    rec_m("POST", "https://mixed.target.test/api/2");
+    rec_m("GET", "https://mixed.target.test/logout");
+    rec_m("GET", "https://mixed.target.test/admin/1");
+    rec_m("POST", "https://mixed.target.test/admin/2");
+
+    // Out-of-scope hosts with deliberate count ties and more than 5 hidden hosts.
+    for i in 0..5 {
+        rec_m("GET", &format!("https://top.other.net/{i}"));
+    }
+    for host in ["tie-c.other.net", "tie-a.other.net", "tie-b.other.net"] {
+        for i in 0..2 {
+            rec_m("GET", &format!("https://{host}/{i}"));
+        }
+    }
+    rec_m("GET", "https://solo.other.net/0");
+    rec_m("POST", "https://post-only.other.net/0");
+
+    tr.set_scope(Some(scope_of(
+        &["*.target.test"],
+        &[
+            "https://mixed.target.test/logout",
+            "https://mixed.target.test/admin",
+        ],
+    )))
+    .expect("set scope");
+
+    let db = rusqlite::Connection::open(dir.join("_index").join("index.sqlite")).expect("open db");
+
+    // Unfiltered: in, out, all (tests scoped_totals fast path).
+    for scope in [ScopeFilter::In, ScopeFilter::Out, ScopeFilter::All] {
+        let p = tr
+            .list(
+                &PageQuery {
+                    scope,
+                    ..PageQuery::default()
+                },
+                None,
+                50,
+            )
+            .expect("list");
+        let want = legacy_totals(&db, scope, "");
+        assert_eq!(
+            (p.total, p.hidden, p.hidden_hosts),
+            want,
+            "unfiltered scope={scope:?}"
+        );
+    }
+
+    // Filtered: tests folded single GROUP BY path.
+    let p_get = tr
+        .list(
+            &PageQuery {
+                method: "GET".into(),
+                scope: ScopeFilter::In,
+                ..PageQuery::default()
+            },
+            None,
+            50,
+        )
+        .expect("filtered list");
+    assert_eq!(
+        (p_get.total, p_get.hidden, p_get.hidden_hosts),
+        legacy_totals(&db, ScopeFilter::In, "method='GET'"),
+        "filtered GET scope=In"
+    );
+
+    // Explicitly verify mixed host appears in top hidden hosts and ties sort by host name.
+    let p_in = tr
+        .list(
+            &PageQuery {
+                scope: ScopeFilter::In,
+                ..PageQuery::default()
+            },
+            None,
+            50,
+        )
+        .expect("list in");
+    assert_eq!(p_in.total, 6);
+    assert_eq!(p_in.hidden, 16);
+    assert_eq!(
+        p_in.hidden_hosts,
+        [
+            "top.other.net",
+            "mixed.target.test",
+            "tie-a.other.net",
+            "tie-b.other.net",
+            "tie-c.other.net",
+        ]
+    );
+
+    // Empty history still matches legacy counts.
+    tr.delete_all().expect("delete all");
+    let empty = tr
+        .list(
+            &PageQuery {
+                scope: ScopeFilter::In,
+                ..PageQuery::default()
+            },
+            None,
+            50,
+        )
+        .expect("empty list");
+    assert_eq!(
+        (empty.total, empty.hidden, empty.hidden_hosts),
+        legacy_totals(&db, ScopeFilter::In, ""),
+        "empty store"
+    );
+
+    tr.close().expect("close");
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}

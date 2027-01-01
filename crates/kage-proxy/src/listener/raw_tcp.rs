@@ -366,25 +366,33 @@ pub(crate) fn blob_stored(blob_dir: &Path, hash: &str) -> bool {
     blob_file(blob_dir, hash).exists() || blob_dir.join(format!("{hash}.bin")).exists()
 }
 
+const MAX_BULK: usize = 8 << 20;
+
+pub(crate) fn encode_blob_bytes(data: &[u8], dst: &Path) -> io::Result<()> {
+    if data.len() > MAX_BULK {
+        return encode_blob(&mut &data[..], data.len() as u64, dst);
+    }
+    let blob = zstd::bulk::compress(data, BLOB_ZSTD_LEVEL)?;
+    let res = create_blob_file(dst).and_then(|mut f| f.write_all(&blob));
+    if res.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    res
+}
+
+fn create_blob_file(dst: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(dst)
+}
+
 /// Writes the `len` bytes of `src` zstd-compressed to the new file `dst` (mode 0600), with the
 /// content size in the frame header (`open_blob` requires it); removes `dst` on error.
 pub(crate) fn encode_blob(src: &mut dyn io::Read, len: u64, dst: &Path) -> io::Result<()> {
     let write_res: io::Result<()> = (|| {
-        #[cfg(unix)]
-        let f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(dst)?
-        };
-        #[cfg(not(unix))]
-        let f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(dst)?;
-        let mut enc = zstd::stream::Encoder::new(f, BLOB_ZSTD_LEVEL)?;
+        let mut enc = zstd::stream::Encoder::new(create_blob_file(dst)?, BLOB_ZSTD_LEVEL)?;
         enc.include_contentsize(true)?;
         enc.set_pledged_src_size(Some(len))?;
         io::copy(src, &mut enc)?;
@@ -406,7 +414,7 @@ pub(crate) fn write_blob_atomic(
     data: &[u8],
 ) -> io::Result<()> {
     let tmp_path = blob_dir.join(format!("{hash}.{}.tmp", uuid::Uuid::new_v4()));
-    encode_blob(&mut &data[..], data.len() as u64, &tmp_path)?;
+    encode_blob_bytes(data, &tmp_path)?;
     if let Err(e) = fs::rename(&tmp_path, blob_path) {
         let _ = fs::remove_file(&tmp_path);
         if blob_path.exists() {

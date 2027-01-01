@@ -27,7 +27,8 @@ use crate::error::{Error, RecordError, RecordStep, Result};
 use crate::guard::{GuardedRequest, refusal};
 use crate::intercept::{InterceptPhase, TagMap, item_url};
 use crate::pace::{Pacer, pace_flow};
-use crate::repeater::{NonceInfo, REPLAY_NONCE_HEADER, consume_replay_nonce};
+use crate::query::mask_text;
+use crate::repeater::{NonceInfo, REPLAY_NONCE_HEADER, consume_replay_nonce, tunnel_failed};
 use crate::rewrite::edits::{self, FlowEdits};
 use crate::rewrite::hooks::HookSet;
 use crate::rewrite::secrets::{Before, CUT, Secrets, without_field};
@@ -57,6 +58,16 @@ impl Traffic {
     /// An exchange's rewrite trace lines in order: the values of credential headers redacted as
     /// in a head, the others clipped to 256 bytes.
     pub fn rewrite_trace(&self, id: &str) -> Result<Vec<RewriteTraceRow>> {
+        self.rewrite_trace_masked(id, None)
+    }
+
+    /// [`Traffic::rewrite_trace`] with the plaintexts of `mask` replaced before a value is
+    /// clipped ([`mask_text`]).
+    pub fn rewrite_trace_masked(
+        &self,
+        id: &str,
+        mask: Option<&[(String, String)]>,
+    ) -> Result<Vec<RewriteTraceRow>> {
         Ok(self.db.with_conn(|c| {
             let mut stmt = c.prepare(
                 "SELECT seq,phase,source_kind,COALESCE(rule_id,0),COALESCE(hook_id,0),COALESCE(hook_version,0),COALESCE(action,''),COALESCE(field,''),outcome,reason,COALESCE(after_inline,X''),COALESCE(rule_snapshot,'') FROM exchange_rewrites WHERE exchange_id=? ORDER BY seq",
@@ -83,7 +94,8 @@ impl Traffic {
                 let after = if credential && !after.is_empty() {
                     kage_view::redact_value(&String::from_utf8_lossy(&after))
                 } else {
-                    crate::store::truncate_utf8(&after, 256)
+                    let after = String::from_utf8_lossy(&after);
+                    crate::store::truncate_utf8(mask_text(&after, mask).as_bytes(), 256)
                 };
                 out.push(RewriteTraceRow {
                     seq: r.get(0)?,
@@ -130,11 +142,34 @@ pub struct RewriteTraceRow {
 
 pub(crate) fn engine_request(r: &FlowRequest) -> rewrite::Request {
     rewrite::Request {
+        body: r.body.clone(),
+        ..engine_request_head(r)
+    }
+}
+
+/// [`engine_request`] without the body.
+fn engine_request_head(r: &FlowRequest) -> rewrite::Request {
+    rewrite::Request {
         method: r.method.clone(),
         url: r.url.clone(),
         header: r.header.0.clone(),
-        body: r.body.clone(),
+        body: Vec::new(),
     }
+}
+
+/// Whether a rule or a hook of `phase` accepts the message as far as its matchers need no body.
+/// When none does, none runs: nothing any of them writes could make another match.
+fn head_matches(
+    sets: (Option<&rewrite::Set>, Option<&HookSet>),
+    phase: &str,
+    req: &rewrite::Request,
+    resp: &rewrite::Response,
+    in_scope: Option<bool>,
+    tag: &str,
+) -> bool {
+    let (set, hooks) = sets;
+    set.is_some_and(|s| s.head_matches(phase, req, resp, in_scope))
+        || hooks.is_some_and(|h| h.head_matches(phase, req, resp, Some(tag)))
 }
 
 /// Whether the URL `url` builds is in the project scope, for the rules' scope matcher; `None`
@@ -661,43 +696,54 @@ impl Sink {
         let host = shown_host(f).to_owned();
         let tag = self.conn_tag(f);
         let res = catch_unwind(AssertUnwindSafe(|| {
+            let Input {
+                request,
+                response,
+                stream,
+                is_binary,
+                in_scope,
+            } = input;
             let mut r = match set {
-                Some(s) if set_len > 0 => s.apply(
-                    PHASE_RESPONSE,
-                    Input {
-                        request: input.request.clone(),
-                        response: input.response.clone(),
-                        stream: input.stream,
-                        is_binary: input.is_binary,
-                        in_scope: input.in_scope,
-                    },
-                ),
+                Some(s) if set_len > 0 => {
+                    let before = response.clone();
+                    let r = s.apply(
+                        PHASE_RESPONSE,
+                        Input {
+                            request,
+                            response,
+                            stream,
+                            is_binary,
+                            in_scope,
+                        },
+                    );
+                    secrets.learn(&r, false, &Before::response(&before));
+                    r
+                }
                 _ => ApplyResult {
-                    request: input.request.clone(),
-                    response: input.response.clone(),
+                    request,
+                    response,
                     ..ApplyResult::default()
                 },
             };
-            secrets.learn(&r, false, &Before::response(&input.response));
             if let Some(hs) = hooks
                 && hook_len > 0
             {
+                // Unchanged, both come back as they went in.
                 let h_res = hs.apply_tagged(
                     PHASE_RESPONSE,
                     Input {
-                        request: input.request.clone(),
-                        response: r.response.clone(),
-                        stream: input.stream,
-                        is_binary: input.is_binary,
-                        in_scope: input.in_scope,
+                        request: std::mem::take(&mut r.request),
+                        response: std::mem::take(&mut r.response),
+                        stream,
+                        is_binary,
+                        in_scope,
                     },
                     r.tainted.as_ref(),
                     Some(tag.as_str()),
                 );
-                if h_res.changed {
-                    r.changed = true;
-                    r.response = h_res.response;
-                }
+                r.changed |= h_res.changed;
+                r.request = h_res.request;
+                r.response = h_res.response;
                 r.lines.extend(h_res.lines);
             }
             r
@@ -893,6 +939,28 @@ impl Sink {
         let Some(resp) = flow.response.as_ref().filter(|_| set_len + hook_len > 0) else {
             return;
         };
+        // Most responses match nothing: their bodies are not copied to find that out.
+        let mut request = engine_request_head(&flow.request);
+        let mut response = rewrite::Response {
+            status: i64::from(resp.status_code),
+            header: resp.header.0.clone(),
+            body: Vec::new(),
+        };
+        let scope = in_scope(t, || flow.request.url.to_string());
+        if !head_matches(
+            (set.as_deref(), hooks.as_deref()),
+            PHASE_RESPONSE,
+            &request,
+            &response,
+            scope,
+            &self.conn_tag(flow),
+        ) {
+            return;
+        }
+        request.body.clone_from(&flow.request.body);
+        if !stream {
+            response.body = resp.body.clone().unwrap_or_default();
+        }
         let known = flow.ext.get::<FlowEdits>().map(|e| e.secrets.clone());
         let mut secrets = known.unwrap_or_default();
         let res = self.apply_response(
@@ -900,19 +968,11 @@ impl Sink {
             set.as_deref(),
             hooks.as_deref(),
             Input {
-                request: engine_request(&flow.request),
-                response: rewrite::Response {
-                    status: i64::from(resp.status_code),
-                    header: resp.header.0.clone(),
-                    body: if stream {
-                        Vec::new()
-                    } else {
-                        resp.body.clone().unwrap_or_default()
-                    },
-                },
+                request,
+                response,
                 stream,
                 is_binary: None,
-                in_scope: in_scope(t, || flow.request.url.to_string()),
+                in_scope: scope,
             },
             &mut secrets,
         );
@@ -1091,15 +1151,27 @@ impl Addon for Sink {
         let host = uri_hostname(&flow.request.url).to_owned();
         let tag = self.conn_tag(flow);
         let scope = in_scope(&t, || flow.request.url.to_string());
+        // Most requests match nothing: their bodies are not copied to find that out.
+        let mut req = engine_request_head(&flow.request);
+        if !head_matches(
+            (set.as_deref(), hooks.as_deref()),
+            PHASE_REQUEST,
+            &req,
+            &rewrite::Response::default(),
+            scope,
+            &tag,
+        ) {
+            return;
+        }
+        req.body.clone_from(&flow.request.body);
         let edits = flow.ext.get::<FlowEdits>();
         let mut secrets = edits.map(|e| e.known.clone()).unwrap_or_default();
         let applied = catch_unwind(AssertUnwindSafe(|| {
-            let req = engine_request(&flow.request);
             let mut res = match set.as_deref() {
                 Some(s) if set_len > 0 => s.apply(
                     PHASE_REQUEST,
                     Input {
-                        request: req.clone(),
+                        request: req,
                         response: rewrite::Response::default(),
                         stream: false,
                         is_binary: None,
@@ -1122,7 +1194,8 @@ impl Addon for Sink {
                 let h_res = hs.apply_tagged(
                     PHASE_REQUEST,
                     Input {
-                        request: res.request.clone(),
+                        // Unchanged, it comes back as it went in.
+                        request: std::mem::take(&mut res.request),
                         response: rewrite::Response::default(),
                         stream: false,
                         is_binary: None,
@@ -1131,10 +1204,8 @@ impl Addon for Sink {
                     res.tainted.as_ref(),
                     Some(tag.as_str()),
                 );
-                if h_res.changed {
-                    res.changed = true;
-                    res.request = h_res.request;
-                }
+                res.changed |= h_res.changed;
+                res.request = h_res.request;
                 res.lines.extend(h_res.lines);
             }
             res
@@ -1213,6 +1284,10 @@ impl Addon for Sink {
         }
     }
 
+    fn http_connect_error(&self, flow: &Flow, err: &ProxyError) {
+        tunnel_failed(&kage_engine::uri_addr(&flow.request.url), err);
+    }
+
     fn request_error(&self, flow: &Flow, err: &ProxyError) {
         let Some(t) = self.t.upgrade() else {
             return;
@@ -1229,6 +1304,9 @@ impl Addon for Sink {
         }
         let tag = self.conn_tag(flow);
         t.failed(&tag, flow, err);
+        if let (Some(replay), _) = self.take_replay(flow) {
+            let _ = replay.unanswered.set(err.to_string());
+        }
         self.forget_flow(&fk);
         self.take_req_spool(&fk);
         let (rewritten, ids) = edits.map_or_else(Default::default, |e| applied_rules(&e.lines));
@@ -1357,5 +1435,47 @@ impl Addon for Sink {
 
     fn sse_end(&self, flow: &Flow) {
         self.on_sse_end(flow);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RawExchange, TrafficOptions};
+
+    /// The cut after 256 bytes would leave the start of a value, which no mask finds then.
+    #[test]
+    fn a_trace_is_masked_before_it_is_cut() {
+        let dir = std::env::temp_dir().join(format!("kage-trace-{}", uuid::Uuid::new_v4()));
+        let tr = Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        let id = tr
+            .record_raw(RawExchange {
+                method: "GET".into(),
+                url: "https://a.test/".into(),
+                ..RawExchange::default()
+            })
+            .expect("record");
+        let written = format!("pad={}&pw=hunter2secret&x=1", "a".repeat(236));
+        tr.db()
+            .exec(
+                "INSERT INTO exchange_rewrites(exchange_id,seq,phase,source_kind,field,outcome,reason,after_inline) VALUES(?,0,'request','rule','body','applied','',?)",
+                params![id, written.as_bytes()],
+            )
+            .expect("trace line");
+        let pairs = [("hunter2secret".to_owned(), "‹M›".to_owned())];
+        let after = |mask| {
+            tr.rewrite_trace_masked(&id, mask).expect("trace")[0]
+                .after
+                .clone()
+        };
+        let masked = written.replace("hunter2secret", "‹M›");
+        assert_eq!(after(Some(&pairs[..])), masked);
+        assert_eq!(
+            after(None),
+            written[..256],
+            "without a mask the value stays"
+        );
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

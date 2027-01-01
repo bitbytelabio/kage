@@ -80,12 +80,15 @@ impl Lab {
             }
         });
         servers.spawn(async move {
-            let mut query = [0u8; 512];
             while let Ok((mut conn, _)) = resolver_tcp.accept().await {
-                let n = conn.read(&mut query).await.expect("query");
-                // After the length, two bytes.
-                query[4] |= 0x80;
-                let _ = conn.write_all(&query[..n]).await;
+                let Ok(len) = conn.read_u16().await else {
+                    continue;
+                };
+                let mut query = vec![0u8; usize::from(len)];
+                conn.read_exact(&mut query).await.expect("query");
+                query[2] |= 0x80;
+                let _ = conn.write_all(&len.to_be_bytes()).await;
+                let _ = conn.write_all(&query).await;
             }
         });
 

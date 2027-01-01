@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kage_engine::UdpAssociation;
-use kage_scope::DialPolicy;
+use kage_scope::{DialPolicy, dns_name};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
@@ -34,8 +34,6 @@ const MAX_INFLIGHT_UDP: usize = 256;
 const MAX_INFLIGHT_UDP_FLOW: usize = 16;
 /// TCP clients served at once; more are refused.
 const MAX_TCP_CONNS: usize = 64;
-/// Longest name on the wire, length octets and the root label included (RFC 1035 2.3.4).
-const MAX_NAME_WIRE: usize = 255;
 
 /// A running DNS listener; [`Self::close`] stops both loops.
 pub(crate) struct DnsServer {
@@ -151,45 +149,27 @@ fn u16_at(b: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]))
 }
 
-/// Reads a (possibly compressed) name at `pos`; returns it and the position after it.
-/// Reserved label types and names longer than [`MAX_NAME_WIRE`] are refused.
-fn read_name(msg: &[u8], mut pos: usize) -> Option<(String, usize)> {
-    let mut labels: Vec<String> = Vec::new();
-    let mut end = None;
-    // The root label's octet.
-    let mut wire = 1;
-    for _ in 0..128 {
-        let len = *msg.get(pos)?;
-        match len {
-            0 => {
-                let after = end.unwrap_or(pos + 1);
-                let name = if labels.is_empty() {
-                    ".".to_owned()
-                } else {
-                    labels.join(".")
-                };
-                return Some((name, after));
-            }
-            l if l & 0xc0 == 0xc0 => {
-                let ptr = usize::from(u16_at(msg, pos)? & 0x3fff);
-                end.get_or_insert(pos + 2);
-                pos = ptr;
-            }
-            // 0x40 and 0x80 are reserved (RFC 6891 obsoleted extended labels).
-            l if l & 0xc0 != 0 => return None,
-            l => {
-                let l = usize::from(l);
-                wire += 1 + l;
-                if wire > MAX_NAME_WIRE {
-                    return None;
-                }
-                let label = msg.get(pos + 1..pos + 1 + l)?;
-                labels.push(String::from_utf8_lossy(label).into_owned());
-                pos += 1 + l;
-            }
-        }
+/// The (possibly compressed) name at `pos` as text; and the position after it.
+fn read_name(msg: &[u8], pos: usize) -> Option<(String, usize)> {
+    let (name, after) = dns_name::read(msg, pos)?;
+    if name.labels().is_empty() {
+        return Some((".".to_owned(), after));
     }
-    None
+    let labels: Vec<_> = name
+        .labels()
+        .iter()
+        .map(|l| String::from_utf8_lossy(&msg[l.at..l.at + l.len]))
+        .collect();
+    Some((labels.join("."), after))
+}
+
+/// The first question of `msg`: its name, its type and its bytes.
+fn question(msg: &[u8]) -> Option<(String, u16, &[u8])> {
+    if u16_at(msg, 4)? == 0 {
+        return None;
+    }
+    let (name, p) = read_name(msg, 12)?;
+    Some((name, u16_at(msg, p)?, msg.get(12..p + 4)?))
 }
 
 fn rdata_text(msg: &[u8], rtype: u16, start: usize, rdata: &[u8]) -> String {
@@ -269,12 +249,10 @@ pub(crate) fn summarize(msg: &[u8]) -> Option<DnsSummary> {
 /// The answer DNS mode gives itself for `query` when its first question's name has an
 /// override: the address when the type matches (A, AAAA or ANY), else NOERROR with no answers.
 pub(crate) fn local_answer(query: &[u8], r: &DnsRules) -> Option<Vec<u8>> {
-    if r.overrides.is_empty() || query.get(2)? & 0x80 != 0 || u16_at(query, 4)? == 0 {
+    if r.overrides.is_empty() || query.get(2)? & 0x80 != 0 {
         return None;
     }
-    let (name, p) = read_name(query, 12)?;
-    let qtype = u16_at(query, p)?;
-    let question = query.get(12..p + 4)?;
+    let (name, qtype, question) = question(query)?;
     let ip = r.lookup(&name)?;
     let rdata: Option<(u16, Vec<u8>)> = match (qtype, ip) {
         (1 | 255, IpAddr::V4(v4)) => Some((1, v4.octets().to_vec())),
@@ -309,39 +287,25 @@ pub(crate) fn local_answer(query: &[u8], r: &DnsRules) -> Option<Vec<u8>> {
 
 /// The wire form of the (possibly compressed) name at `pos`, without pointers; and the
 /// position after it.
-fn expand_name(msg: &[u8], mut pos: usize) -> Option<(Vec<u8>, usize)> {
+fn expand_name(msg: &[u8], pos: usize) -> Option<(Vec<u8>, usize)> {
+    let (name, after) = dns_name::read(msg, pos)?;
     let mut out = Vec::new();
-    let mut end = None;
-    for _ in 0..128 {
-        let len = *msg.get(pos)?;
-        match len {
-            0 => {
-                out.push(0);
-                return (out.len() <= MAX_NAME_WIRE).then(|| (out, end.unwrap_or(pos + 1)));
-            }
-            l if l & 0xc0 == 0xc0 => {
-                end.get_or_insert(pos + 2);
-                pos = usize::from(u16_at(msg, pos)? & 0x3fff);
-            }
-            l if l & 0xc0 != 0 => return None,
-            l => {
-                let l = usize::from(l);
-                out.extend_from_slice(msg.get(pos..pos + 1 + l)?);
-                if out.len() >= MAX_NAME_WIRE {
-                    return None;
-                }
-                pos += 1 + l;
-            }
-        }
+    for l in name.labels() {
+        // The octet before a label holds its length.
+        out.extend_from_slice(&msg[l.at - 1..l.at + l.len]);
     }
-    None
+    out.push(0);
+    Some((out, after))
 }
 
-/// SVCB/HTTPS rdata (RFC 9460) without the `ech` key (5), and 5 removed from `mandatory`
-/// (key 0); `None` when it holds neither.
-fn strip_ech_rdata(msg: &[u8], start: usize, rdata: &[u8]) -> Option<Vec<u8>> {
+/// SVCB/HTTPS rdata (RFC 9460) with its target expanded, without the `ech` key (5) and with 5
+/// removed from `mandatory` (key 0); and whether it held either. `None` when it does not parse.
+fn strip_ech_rdata(msg: &[u8], start: usize, rdata: &[u8]) -> Option<(Vec<u8>, bool)> {
     let (target, after) = expand_name(msg, start + 2)?;
     let mut i = after - start;
+    if i > rdata.len() {
+        return None;
+    }
     let mut params = Vec::new();
     let mut changed = false;
     while i < rdata.len() {
@@ -377,13 +341,10 @@ fn strip_ech_rdata(msg: &[u8], start: usize, rdata: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    if !changed {
-        return None;
-    }
-    let mut out = rdata.get(..2)?.to_vec();
+    let mut out = rdata[..2].to_vec();
     out.extend_from_slice(&target);
     out.extend_from_slice(&params);
-    Some(out)
+    Some((out, changed))
 }
 
 /// Rdata with its names expanded, so the record can move within the message.
@@ -407,79 +368,91 @@ fn portable_rdata(msg: &[u8], rtype: u16, start: usize, rdata: &[u8]) -> Option<
     })
 }
 
-/// One resource record of a reply, ready to re-encode.
+/// One resource record of a reply, as received.
 struct Record<'a> {
-    /// Owner name, expanded.
-    name: Vec<u8>,
     rtype: u16,
-    /// Type, class and TTL as received.
+    /// Type, class and TTL.
     fixed: &'a [u8],
-    rdata: Vec<u8>,
+    /// Where `rdata` starts in the reply.
+    start: usize,
+    rdata: &'a [u8],
     /// Where the next record starts.
     next: usize,
 }
 
-/// `reply` with the ECH config removed from its HTTPS/SVCB answers; `None` when it has none.
-/// The message is rebuilt: question as received, answers with names expanded, the OPT record
-/// kept and the authority section dropped.
-pub(crate) fn strip_ech(reply: &[u8]) -> Option<Vec<u8>> {
+/// The record whose owner name ends at `pos`.
+fn record_at(reply: &[u8], pos: usize) -> Option<Record<'_>> {
+    let start = pos + 10;
+    let next = start + usize::from(u16_at(reply, pos + 8)?);
+    Some(Record {
+        rtype: u16_at(reply, pos)?,
+        fixed: reply.get(pos..pos + 8)?,
+        start,
+        rdata: reply.get(start..next)?,
+        next,
+    })
+}
+
+/// What [`strip_ech`] found in a reply.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Ech {
+    /// No ECH config.
+    Absent,
+    /// The reply without the ECH configs it had.
+    Stripped(Vec<u8>),
+    /// The reply does not parse, so it may hold an ECH config.
+    Unreadable,
+}
+
+/// Removes the ECH config from the HTTPS/SVCB answers of `reply`. The message is rebuilt:
+/// question as received, answers with names expanded, the OPT record kept and the authority
+/// section dropped.
+pub(crate) fn strip_ech(reply: &[u8]) -> Ech {
+    try_strip_ech(reply).unwrap_or(Ech::Unreadable)
+}
+
+fn try_strip_ech(reply: &[u8]) -> Option<Ech> {
     let qd = u16_at(reply, 4)?;
     let an = u16_at(reply, 6)?;
     let ns = u16_at(reply, 8)?;
     let ar = u16_at(reply, 10)?;
     let mut pos = 12;
     for _ in 0..qd {
-        pos = read_name(reply, pos)?.1 + 4;
+        pos = dns_name::read(reply, pos)?.1 + 4;
     }
     let question = reply.get(12..pos)?;
     let mut answers = Vec::new();
     let mut changed = false;
-    let mut record = |pos: usize| -> Option<Record<'_>> {
-        let (name, p) = expand_name(reply, pos)?;
-        let rtype = u16_at(reply, p)?;
-        let fixed = reply.get(p..p + 8)?;
-        let len = usize::from(u16_at(reply, p + 8)?);
-        let start = p + 10;
-        let rdata = reply.get(start..start + len)?;
-        let new = match rtype {
-            64 | 65 => match strip_ech_rdata(reply, start, rdata) {
-                Some(r) => {
-                    changed = true;
-                    r
-                }
-                None => portable_rdata(reply, rtype, start, rdata)?,
-            },
-            _ => portable_rdata(reply, rtype, start, rdata)?,
-        };
-        Some(Record {
-            name,
-            rtype,
-            fixed,
-            rdata: new,
-            next: start + len,
-        })
-    };
     for _ in 0..an {
-        let r = record(pos)?;
-        answers.extend_from_slice(&r.name);
+        let (name, p) = expand_name(reply, pos)?;
+        let r = record_at(reply, p)?;
+        let rdata = if matches!(r.rtype, 64 | 65) {
+            let (rdata, had_ech) = strip_ech_rdata(reply, r.start, r.rdata)?;
+            changed |= had_ech;
+            rdata
+        } else {
+            portable_rdata(reply, r.rtype, r.start, r.rdata)?
+        };
+        answers.extend_from_slice(&name);
         answers.extend_from_slice(r.fixed);
-        answers.extend_from_slice(&u16::try_from(r.rdata.len()).ok()?.to_be_bytes());
-        answers.extend_from_slice(&r.rdata);
+        answers.extend_from_slice(&u16::try_from(rdata.len()).ok()?.to_be_bytes());
+        answers.extend_from_slice(&rdata);
         pos = r.next;
     }
-    for _ in 0..ns {
-        pos = record(pos)?.next;
-    }
     let mut opt: Option<&[u8]> = None;
-    for _ in 0..ar {
-        let r = record(pos)?;
-        if r.rtype == 41 && opt.is_none() {
+    for i in 0..u32::from(ns) + u32::from(ar) {
+        let r = record_at(reply, dns_name::read(reply, pos)?.1)?;
+        // Only the OPT record of these stays, so an HTTPS record that does not parse is dropped
+        // like one with ECH.
+        changed |= matches!(r.rtype, 64 | 65)
+            && strip_ech_rdata(reply, r.start, r.rdata).is_none_or(|(_, had_ech)| had_ech);
+        if r.rtype == 41 && i >= u32::from(ns) && opt.is_none() {
             opt = reply.get(pos..r.next);
         }
         pos = r.next;
     }
     if !changed {
-        return None;
+        return Some(Ech::Absent);
     }
     let mut out = Vec::with_capacity(reply.len());
     out.extend_from_slice(reply.get(..6)?);
@@ -490,6 +463,24 @@ pub(crate) fn strip_ech(reply: &[u8]) -> Option<Vec<u8>> {
     if let Some(o) = opt {
         out.extend_from_slice(o);
     }
+    Some(Ech::Stripped(out))
+}
+
+/// What a client gets instead of a `reply` that [`strip_ech`] cannot read: the reply's id, flags
+/// and rcode with the question of `query` and no records. `None` when `query` asks for a type
+/// that clients take no ECH config from; the reply then goes on as it came.
+///
+/// The proxy blocks nothing (DR-1), so this is not a SERVFAIL. A client that finds no HTTPS
+/// record connects without ECH, as it does after an override. After a SERVFAIL it may give up
+/// (RFC 9460 §3.1) or ask its next resolver, which need not be kage. Without the A or AAAA
+/// records it asked for it could not connect at all, so those pass.
+fn without_records(query: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
+    let (_, 64 | 65 | 255, question) = question(query)? else {
+        return None;
+    };
+    let mut out = reply.get(..4)?.to_vec();
+    out.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(question);
     Some(out)
 }
 
@@ -504,13 +495,20 @@ async fn answer(
     if let Some(a) = local_answer(query, &rules) {
         return (Some(a), Some("override"));
     }
-    let reply = forward.await;
-    if rules.strip_ech
-        && let Some(stripped) = reply.as_deref().and_then(strip_ech)
-    {
-        return (Some(stripped), Some("ech-stripped"));
+    let Some(reply) = forward.await else {
+        return (None, None);
+    };
+    if !rules.strip_ech {
+        return (Some(reply), None);
     }
-    (reply, None)
+    match strip_ech(&reply) {
+        Ech::Absent => (Some(reply), None),
+        Ech::Stripped(stripped) => (Some(stripped), Some("ech-stripped")),
+        Ech::Unreadable => match without_records(query, &reply) {
+            Some(empty) => (Some(empty), Some("ech-unreadable")),
+            None => (Some(reply), None),
+        },
+    }
 }
 
 /// Binds UDP on `listen` and TCP on the UDP socket's address. With port 0 the kernel picks a UDP
@@ -1027,11 +1025,6 @@ mod tests {
         let mut nx = r.clone();
         nx[3] = 0x83;
         assert_eq!(rcode_status(summarize(&nx).expect("nx").rcode), 404);
-        // A pointer loop does not hang.
-        let mut looped = q.clone();
-        looped.truncate(12);
-        looped.extend_from_slice(&[0xc0, 12]);
-        assert!(summarize(&looped).is_none());
     }
 
     /// A query (id 0x1234, RD set) for `name` of type `qtype`.
@@ -1110,10 +1103,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An HTTPS reply for `a.test` whose record has alpn (1), ech (5), ipv6hint (6) and
+    /// An HTTPS reply for `name` whose record has alpn (1), ech (5), ipv6hint (6) and
     /// mandatory=[5, 1], plus an NS authority record and an OPT record.
-    fn https_reply() -> Vec<u8> {
-        let mut r = query("a.test", 65);
+    fn https_reply(name: &str) -> Vec<u8> {
+        let mut r = query(name, 65);
         r[2] = 0x81;
         r[3] = 0x80;
         r[7] = 1; // AN
@@ -1139,7 +1132,9 @@ mod tests {
 
     #[test]
     fn ech_is_stripped_from_https_answers() {
-        let out = strip_ech(&https_reply()).expect("changed");
+        let Ech::Stripped(out) = strip_ech(&https_reply("a.test")) else {
+            panic!("not stripped");
+        };
         assert_eq!(u16_at(&out, 6), Some(1), "one answer");
         assert_eq!(
             (u16_at(&out, 8), u16_at(&out, 10)),
@@ -1158,40 +1153,70 @@ mod tests {
             out[out.len() - 11..],
             [0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]
         );
-        assert!(strip_ech(&out).is_none(), "nothing left to strip");
+        assert_eq!(strip_ech(&out), Ech::Absent, "nothing left to strip");
         let (_, plain) = messages();
-        assert!(strip_ech(&plain).is_none(), "no HTTPS record");
+        assert_eq!(strip_ech(&plain), Ech::Absent, "no HTTPS record");
+    }
+
+    /// The name with the most labels: 127 of one byte, 255 octets.
+    fn most_labels() -> String {
+        ["a"; 127].join(".")
+    }
+
+    #[test]
+    fn ech_is_stripped_behind_a_pointer_to_127_labels() {
+        let Ech::Stripped(out) = strip_ech(&https_reply(&most_labels())) else {
+            panic!("not stripped");
+        };
+        let s = summarize(&out).expect("parses");
+        assert!(s.answers[0].starts_with(&most_labels()), "{s:?}");
+        assert!(!s.answers[0].contains(&hex("ECHCONFIG")), "{s:?}");
+    }
+
+    #[test]
+    fn a_reply_that_does_not_parse_is_not_free_of_ech() {
+        let good = https_reply("a.test");
+        assert_eq!(strip_ech(&good[..good.len() - 1]), Ech::Unreadable);
+        // The ech value claims to run past its record.
+        let mut long = good.clone();
+        let at = long
+            .windows(9)
+            .position(|w| w == b"ECHCONFIG")
+            .expect("ech");
+        long[at - 2] = 0xff;
+        assert_eq!(strip_ech(&long), Ech::Unreadable);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_reply_never_blocks_the_client() {
+        let dir = std::env::temp_dir().join(format!("kage-dns-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        tr.set_dns_rules(&[], true).expect("rules");
+        let mut reply = https_reply("a.test");
+        reply.pop();
+        // No HTTPS record: the client connects without ECH.
+        let (got, note) = answer(&tr, &query("a.test", 65), async { Some(reply.clone()) }).await;
+        assert_eq!(note, Some("ech-unreadable"));
+        let s = summarize(&got.expect("answered")).expect("parses");
+        assert_eq!((s.id, s.rcode), (0x1234, 0));
+        assert_eq!(s.question, Some(("a.test".to_owned(), "HTTPS".to_owned())));
+        assert!(s.answers.is_empty(), "{s:?}");
+        // Without its addresses the client could not connect.
+        let (got, note) = answer(&tr, &query("a.test", 1), async { Some(reply.clone()) }).await;
+        assert_eq!((got, note), (Some(reply), None));
+        drop(tr);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn hex(s: &str) -> String {
         s.bytes().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// A name of `labels` labels of `len` bytes each, at offset 0.
-    fn name(labels: usize, len: u8) -> Vec<u8> {
-        let mut m = Vec::new();
-        for _ in 0..labels {
-            m.push(len);
-            m.extend(std::iter::repeat_n(b'a', usize::from(len)));
-        }
-        m.push(0);
-        m
-    }
-
     #[test]
-    fn names_refuse_reserved_labels_and_overlong_wire_forms() {
+    fn names_refuse_reserved_labels() {
         assert!(read_name(b"\x40abc\x00", 0).is_none());
         assert!(read_name(b"\x80abc\x00", 0).is_none());
-        // 3 x 64 + 62 + 1 = 255 octets: the longest name.
-        let mut longest = name(3, 63);
-        longest.pop();
-        longest.push(61);
-        longest.extend(std::iter::repeat_n(b'a', 61));
-        longest.push(0);
-        assert_eq!(longest.len(), 255);
-        assert!(read_name(&longest, 0).is_some());
-        assert!(read_name(&name(4, 63), 0).is_none());
-        assert!(read_name(&name(5, 63), 0).is_none());
     }
 
     #[tokio::test]
@@ -1408,6 +1433,42 @@ mod tests {
                 .is_err(),
             "no reply after close"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_listener_strips_ech_from_the_longest_name() {
+        let up = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let upstream = up.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut b = [0u8; 512];
+            while let Ok((_, from)) = up.recv_from(&mut b).await {
+                let _ = up.send_to(&https_reply(&most_labels()), from).await;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("kage-dns-ech-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        tr.set_dns_rules(&[], true).expect("rules");
+        let bound = tr
+            .start_dns(DnsConfig {
+                listen: "127.0.0.1:0".to_owned(),
+                upstream,
+            })
+            .await
+            .expect("start dns");
+        let c = UdpSocket::bind("127.0.0.1:0").await.expect("client");
+        c.send_to(&query(&most_labels(), 65), &bound)
+            .await
+            .expect("send");
+        let mut b = [0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(5), c.recv(&mut b))
+            .await
+            .expect("reply")
+            .expect("recv");
+        assert_eq!(u16_at(&b, 6), Some(1), "the record is still there");
+        assert!(!b[..n].windows(9).any(|w| w == b"ECHCONFIG"));
+        tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

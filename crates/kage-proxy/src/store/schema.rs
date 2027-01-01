@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS stream_messages (
   truncated    INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (exchange_id, seq)
 );
-CREATE INDEX IF NOT EXISTS idx_stream_messages_ex ON stream_messages(exchange_id, seq);
+-- Older versions kept the primary key a second time.
+DROP INDEX IF EXISTS idx_stream_messages_ex;
 
 -- Streams whose end was not recorded: live ones, and those a stop of the proxy cut off.
 CREATE TABLE IF NOT EXISTS open_streams (exchange_id TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -522,6 +523,38 @@ mod tests {
         };
         assert_eq!(tr.page(&by_url, 0, 10).expect("page").1, 1);
         assert_eq!(tr.delete_ids(&[id]).expect("delete"), 1);
+        tr.close().expect("close");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An index from before [`super::INDEX_SCHEMA`] dropped the second index of messages.
+    #[test]
+    fn an_index_with_messages_indexed_twice_opens_and_keeps_them() {
+        let dir = std::env::temp_dir().join(format!("kage-twice-{}", uuid::Uuid::new_v4()));
+        let index = dir.join("_index/index.sqlite");
+        let open = || Traffic::open(&dir, TrafficOptions::new("")).expect("open");
+        open().close().expect("close");
+        Connection::open(&index)
+            .expect("open index")
+            .execute_batch(
+                "CREATE INDEX idx_stream_messages_ex ON stream_messages(exchange_id, seq);
+                 INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,size,payload)
+                 VALUES('old',2,0,'s2c',1,1,'b'),('old',1,0,'c2s',1,1,'a');",
+            )
+            .expect("an old index");
+        let tr = open();
+        let (messages, _) = tr.stream_messages("old", 0, 10).expect("messages");
+        let payloads: Vec<&str> = messages.iter().map(|m| m.payload.as_str()).collect();
+        assert_eq!(payloads, ["a", "b"]);
+        let left: i64 = tr
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='idx_stream_messages_ex'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(left, 0);
         tr.close().expect("close");
         let _ = fs::remove_dir_all(&dir);
     }

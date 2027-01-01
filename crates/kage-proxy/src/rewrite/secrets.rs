@@ -8,7 +8,6 @@
 //! ([`escapes`]).
 
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::fmt;
 use std::io::Read;
 use std::ops::Range;
@@ -20,6 +19,7 @@ use kage_engine::uri_hostname;
 use kage_rewrite::{
     ApplyResult, FIELD_RESPONSE, FIELD_TARGET, Request, Response, TraceLine, header_values,
 };
+use kage_view::spans::{self, Span};
 use memchr::memmem;
 
 use crate::rewrite::escapes::{self, WIDEST};
@@ -235,36 +235,33 @@ impl Secrets {
 
     /// Where values stand in `b`, in any spelling, in order and apart; `last` is the byte before
     /// `b`.
-    fn found(&self, b: &[u8], last: Option<u8>) -> Vec<Range<usize>> {
+    fn found(&self, b: &[u8], last: Option<u8>) -> Vec<Span<()>> {
         if self.is_empty() {
             return Vec::new();
         }
-        let mut found = escapes::search(b, |text| {
-            let mut found: Vec<Range<usize>> = Vec::new();
+        let found = escapes::search(b, |text| {
+            let alone = |r: Range<usize>| {
+                let left = r
+                    .start
+                    .checked_sub(1)
+                    .map_or(last, |i| text.get(i).copied());
+                let near = [left, text.get(r.end).copied()];
+                !near.iter().flatten().any(u8::is_ascii_alphanumeric)
+            };
+            let mut found = Vec::new();
             for v in self.0.iter() {
-                for at in memmem::find_iter(text, &v.bytes) {
-                    let end = at + v.bytes.len();
-                    if v.alone {
-                        let left = at.checked_sub(1).map_or(last, |i| text.get(i).copied());
-                        let near = [left, text.get(end).copied()];
-                        if near.iter().flatten().any(u8::is_ascii_alphanumeric) {
-                            continue;
-                        }
-                    }
-                    found.push(at..end);
-                }
+                found.extend(spans::find(text, &v.bytes, memmem::find, |r| {
+                    !v.alone || alone(r)
+                }));
             }
             found
         });
-        found.sort_by_key(|r| (r.start, Reverse(r.end)));
-        let mut apart: Vec<Range<usize>> = Vec::with_capacity(found.len());
-        for r in found {
-            match apart.last_mut() {
-                Some(l) if r.start < l.end => l.end = l.end.max(r.end),
-                _ => apart.push(r),
-            }
-        }
-        apart
+        let hits = found.into_iter().map(|r| Span {
+            start: r.start,
+            end: r.end,
+            tag: (),
+        });
+        spans::join(hits.collect())
     }
 
     /// `b` with [`MASK`] for every value in it; `None` when it has none.
@@ -449,6 +446,8 @@ pub(crate) struct Hider {
     secrets: Secrets,
     /// The end of what came, which may be the start of a value.
     held: Vec<u8>,
+    /// Bytes at the start of `held` that the last mask given out stands for.
+    masked: usize,
     /// The byte before `held`.
     last: Option<u8>,
     pub hid: bool,
@@ -464,6 +463,7 @@ impl Hider {
         Self {
             secrets,
             held: Vec::new(),
+            masked: 0,
             last: None,
             hid: false,
         }
@@ -490,24 +490,28 @@ impl Hider {
         if keep > 0 {
             cut = escapes::between(&self.held, cut);
         }
-        let mut at = 0;
-        for r in self.secrets.found(&self.held, self.last) {
-            if r.start >= cut {
+        let mut at = self.masked;
+        for s in self.secrets.found(&self.held, self.last) {
+            if s.start >= cut {
                 break;
             }
-            out.extend_from_slice(&self.held[at..r.start]);
-            out.extend_from_slice(MASK.as_bytes());
-            self.hid = true;
-            at = r.end;
+            if s.start >= at {
+                out.extend_from_slice(&self.held[at..s.start]);
+                out.extend_from_slice(MASK.as_bytes());
+                self.hid = true;
+            }
+            at = at.max(s.end);
         }
         if at < cut {
             out.extend_from_slice(&self.held[at..cut]);
             at = cut;
         }
-        if let Some(i) = at.checked_sub(1) {
+        // What is masked beyond `cut` stays: a value that is not all here yet may overlap it.
+        self.masked = at - cut;
+        if let Some(i) = cut.checked_sub(1) {
             self.last = self.held.get(i).copied();
         }
-        self.held.drain(..at);
+        self.held.drain(..cut);
     }
 }
 
@@ -767,6 +771,68 @@ mod tests {
             }
             h.end(&mut out);
             assert!(h.hid && out == "ab <sensitive> cd ".repeat(9_000).as_bytes());
+        }
+    }
+
+    /// [`Secrets`] of just `values`, and where none of them stands in `text`, looked up at every
+    /// place.
+    fn plain(values: &[String], text: &str) -> (Secrets, String) {
+        let mut s = Secrets::default();
+        s.add_all(
+            values
+                .iter()
+                .map(|v| Value {
+                    bytes: v.clone().into_bytes(),
+                    alone: false,
+                })
+                .collect(),
+        );
+        let mut shown: Vec<Option<char>> = text.chars().map(Some).collect();
+        for v in values {
+            for at in 0..text.len() {
+                if text[at..].starts_with(v.as_str()) {
+                    shown[at..at + v.len()].fill(None);
+                }
+            }
+        }
+        (s, shown.into_iter().flatten().collect())
+    }
+
+    /// Nothing of a value that lies inside a match is shown, whatever the values are, and however
+    /// the text comes.
+    #[test]
+    fn only_what_lies_inside_no_value_is_shown() {
+        let (s, _) = plain(&["1a1a1a".to_owned()], "");
+        assert_eq!(hidden(&s, "x1a1a1a1ay"), format!("x{MASK}y"));
+
+        let mut seed = 3_u64;
+        let mut next = |below: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap() % below
+        };
+        for _ in 0..300 {
+            // Few letters, so that values overlap each other and themselves.
+            let mut word =
+                |len: usize| -> String { (0..len).map(|_| ["1", "a", "1a1a1"][next(3)]).collect() };
+            let text = word(200);
+            let values = [word(4), word(6), word(8)];
+            let (s, shown) = plain(&values, &text);
+            let whole = hidden(&s, &text);
+            assert_eq!(whole.replace(MASK, ""), shown, "{text} {values:?}");
+            // The least that is held back for values this long.
+            let keep = WIDEST + values.iter().map(String::len).max().unwrap();
+            for size in [1, 7, 90] {
+                let mut h = Hider::new(s.clone());
+                let mut out = Vec::new();
+                for c in text.as_bytes().chunks(size) {
+                    h.push(c, &mut out);
+                    h.release(keep, &mut out);
+                }
+                h.end(&mut out);
+                assert_eq!(String::from_utf8(out).unwrap(), whole, "{text} {values:?}");
+            }
         }
     }
 

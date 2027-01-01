@@ -292,6 +292,13 @@ impl Traffic {
         } else if let Some((cond, vs)) = self.host_filter(f)? {
             add(cond, vs);
         }
+        if items(&f.host).any(|h| host_parts(h).1.is_some()) {
+            let (conds, vs): (Vec<String>, Vec<_>) = items(&f.host)
+                .map(|h| url_part_holds(ADDRESS_SQL, h))
+                .unzip();
+            let vs = vs.into_iter().flatten().collect();
+            add(&format!("(({}))", conds.join(") OR (")), vs);
+        }
         if !f.ids.is_empty() {
             let ph = vec!["?"; f.ids.len()].join(",");
             let vs: Vec<Box<dyn ToSql>> = f
@@ -301,19 +308,29 @@ impl Traffic {
                 .collect();
             add(&format!("id IN ({ph})"), vs);
         }
-        let m = f.method.trim();
-        if !m.is_empty() {
-            add("method=?", vec![Box::new(m.to_uppercase())]);
+        let methods: Vec<Box<dyn ToSql>> = items(&f.method)
+            .map(|m| Box::new(m.to_uppercase()) as Box<dyn ToSql>)
+            .collect();
+        match methods.len() {
+            0 => {}
+            1 => add("method=?", methods),
+            n => add(&format!("method IN ({})", vec!["?"; n].join(",")), methods),
         }
         let p = f.path.trim();
         if !p.is_empty() {
-            add(
-                "url_template LIKE ? ESCAPE '\\'",
-                vec![Box::new(format!("%{}%", escape_like(p)))],
-            );
+            let like = || vec![Box::new(format!("%{}%", escape_like(p))) as Box<dyn ToSql>];
+            if p.contains('{') {
+                add("url_template LIKE ? ESCAPE '\\'", like());
+            } else if p.contains('?') || p.contains("://") {
+                // `/search?q` and `https://a/search` go beyond the path.
+                add("url LIKE ? ESCAPE '\\'", like());
+            } else {
+                let (cond, vs) = url_part_holds(PATH_SQL, p);
+                add(&cond, vs);
+            }
         }
         if let Some((cond, sargs)) = status_filter(&f.status) {
-            add(cond, sargs);
+            add(&cond, sargs);
         }
         if let Some(cond) = rewrite_filter_sql(&f.rewritten) {
             add(&cond, Vec::new());
@@ -532,8 +549,13 @@ impl Traffic {
     /// The condition of the host filters of `f`, by the names of the recorded hosts that pass
     /// all of them; `None` without any.
     fn host_filter(&self, f: &PageQuery) -> Result<Option<HostFilter>> {
-        let (part, exact) = (f.host.trim(), f.host_exact.trim());
-        if part.is_empty() && exact.is_empty() && f.hosts.is_empty() && f.host_any.is_empty() {
+        let mut parts: Vec<&str> = items(&f.host).map(|h| host_parts(h).0).collect();
+        if parts.contains(&"") {
+            // One of them is not about the name: every host can have it.
+            parts.clear();
+        }
+        let exact = f.host_exact.trim();
+        if parts.is_empty() && exact.is_empty() && f.hosts.is_empty() && f.host_any.is_empty() {
             return Ok(None);
         }
         let listed: HashSet<String> = f
@@ -542,7 +564,7 @@ impl Traffic {
             .map(|h| h.trim().to_ascii_lowercase())
             .collect();
         let pass = |h: &str| {
-            contains_ci(h, part)
+            (parts.is_empty() || parts.iter().any(|p| contains_ci(h, p)))
                 && (exact.is_empty() || h.eq_ignore_ascii_case(exact))
                 && (listed.is_empty() || listed.contains(&h.to_ascii_lowercase()))
                 && (f.host_any.is_empty() || f.host_any.iter().any(|p| contains_ci(h, p)))
@@ -908,6 +930,45 @@ type HostFilter = (&'static str, Vec<Box<dyn ToSql>>);
 pub(super) const HOST_IN_SQL: &str = "host IN (SELECT value FROM json_each(?))";
 const UNINDEXED_HOST_IN_SQL: &str = "+host IN (SELECT value FROM json_each(?))";
 
+/// The values of a filter that takes several with commas.
+fn items(v: &str) -> impl Iterator<Item = &str> {
+    v.split(',').map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// What the names of all hosts have that the filter `host` matches, and the whole of it when it
+/// is about more than the name (`a.test:8080`, `[::1]`).
+fn host_parts(host: &str) -> (&str, Option<&str>) {
+    let host = host.trim();
+    // As for `host:` in a query, the match can be in the port alone or include a bracket
+    // that `exchanges.host` omits.
+    if host.contains(['[', ']']) || (!host.is_empty() && host.bytes().all(|b| b.is_ascii_digit())) {
+        return ("", Some(host));
+    }
+    match host.split_once(':') {
+        None => (host, None),
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => (name, Some(host)),
+        Some(_) => ("", Some(host)),
+    }
+}
+
+/// `name:port` and the path in what [`url_part_holds`] calls `a`.
+const ADDRESS_SQL: &str =
+    "(SELECT substr(h,instr(h,'@')+1) FROM (SELECT substr(a,1,instr(a||'/','/')-1) AS h))";
+const PATH_SQL: &str = "iif(instr(a,'/'),substr(a,instr(a,'/')),'/')";
+
+/// The condition that the path or address (`part`) of `exchanges.url`, as [`kage_query::url`]
+/// reads it, holds `text`. `part` is made of `a`, the URL without its scheme, query and fragment.
+fn url_part_holds(part: &str, text: &str) -> (String, Vec<Box<dyn ToSql>>) {
+    let like = format!("%{}%", escape_like(text));
+    // A look at the whole URL rules out most rows for half the time that cutting it up takes.
+    (
+        format!(
+            "url LIKE ? ESCAPE '\\' AND (SELECT {part} FROM (SELECT substr(u,instr(u,'://')+1+2*(instr(u,'://')>0)) AS a FROM (SELECT substr(url,1,instr(replace(url,'#','?')||'?','?')-1) AS u))) LIKE ? ESCAPE '\\'"
+        ),
+        vec![Box::new(like.clone()), Box::new(like)],
+    )
+}
+
 /// Rows of several hosts a page sorts at most instead of reading the history in order.
 const SORTED_ROWS: usize = 20_000;
 
@@ -1022,23 +1083,20 @@ pub(super) fn fts_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\0', "").replace('"', "\"\""))
 }
 
-pub(super) fn status_filter(s: &str) -> Option<(&'static str, Vec<Box<dyn ToSql>>)> {
-    let s = s.trim().to_lowercase();
-    if s.is_empty() {
-        return None;
+/// The condition of a status filter ([`kage_query::status_ranges`]); `None` when it is none.
+fn status_filter(s: &str) -> Option<(String, Vec<Box<dyn ToSql>>)> {
+    let mut conds = Vec::new();
+    let mut args: Vec<Box<dyn ToSql>> = Vec::new();
+    for (lo, hi) in kage_query::status_ranges(s)? {
+        args.push(Box::new(lo));
+        if lo == hi {
+            conds.push("status=?");
+        } else {
+            conds.push("status BETWEEN ? AND ?");
+            args.push(Box::new(hi));
+        }
     }
-    let b = s.as_bytes();
-    if b.len() == 3 && (b'1'..=b'5').contains(&b[0]) && b[1] == b'x' && b[2] == b'x' {
-        let base = i64::from(b[0] - b'0') * 100;
-        return Some((
-            "status>=? AND status<?",
-            vec![Box::new(base), Box::new(base + 100)],
-        ));
-    }
-    if let Ok(n) = s.parse::<i64>() {
-        return Some(("status=?", vec![Box::new(n)]));
-    }
-    None
+    Some((format!("({})", conds.join(" OR ")), args))
 }
 
 pub(super) fn rewrite_filter_sql(s: &str) -> Option<String> {
@@ -1181,6 +1239,148 @@ mod tests {
             let plan = plan.join("\n");
             assert!(plan.contains(wanted), "{order}: {plan}");
             assert!(!plan.contains(unwanted), "{order}: {plan}");
+        }
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `host`, `path` and `status` filters find the rows that `host:`, `path:` and `status:`
+    /// do in a query, which reads the URL itself.
+    #[test]
+    fn filters_find_what_the_query_language_finds() {
+        let dir = std::env::temp_dir().join(format!("kage-filters-{}", uuid::Uuid::new_v4()));
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        for (i, url) in [
+            "http://a.test:8080/api/users/1?next=/api/orders/2",
+            "http://a.test:9090/api/users/12#/api/orders/2",
+            "https://api.test/API/Orders/2",
+            "https://a.test",
+            "https://a.test?x=/api",
+            "http://u:8080@b.test/100%25/a_b",
+            "http://[::1]:9000/8080/aXb",
+            "ws://x/y?u=http://a.test:8080/",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tr.record_raw(crate::RawExchange {
+                method: "GET".into(),
+                url: url.into(),
+                status: [0, 200, 204, 301, 400, 403, 404, 500][i],
+                ..crate::RawExchange::default()
+            })
+            .expect("record");
+        }
+        let all = |q: &PageQuery| {
+            let (rows, _) = tr.list_rows(q, None, 100).expect("rows");
+            rows.into_iter().map(|m| m.url).collect::<Vec<_>>()
+        };
+        for (key, values) in [
+            (
+                "host",
+                &[
+                    "a.test:8080",
+                    "A.test:",
+                    ":8080",
+                    "8080",
+                    "::1",
+                    "1]",
+                    "1]:90",
+                    "[::1]:90",
+                    "a.test:1",
+                ][..],
+            ),
+            (
+                "path",
+                &[
+                    "/api",
+                    "/api/users/1",
+                    "api/orders",
+                    "/",
+                    "a_b",
+                    "%25",
+                    "8080",
+                    "x",
+                    "?x=/a",
+                    "http://a.test:8080",
+                    "id",
+                ],
+            ),
+            (
+                "status",
+                &[
+                    "404", "4XX", "40x", ">=400", "<300", "400-403", "204,5xx", "0", "999",
+                ],
+            ),
+        ] {
+            for value in values {
+                let mut q = PageQuery::default();
+                match key {
+                    "host" => q.host = (*value).to_owned(),
+                    "path" => q.path = (*value).to_owned(),
+                    _ => q.status = (*value).to_owned(),
+                }
+                let text = match key {
+                    "status" => format!("status:{value}"),
+                    _ => format!("{key}:\"{value}\""),
+                };
+                let query = kage_query::Query::parse(&text, kage_query::TextOpts::default());
+                let query = query.expect("query");
+                let page = tr
+                    .query_page(
+                        &crate::NoAnnotations,
+                        &PageQuery::default(),
+                        &query,
+                        None,
+                        None,
+                        100,
+                        crate::SearchView::default(),
+                    )
+                    .expect("page");
+                let want: Vec<String> = page.rows.into_iter().map(|(m, _, _)| m.url).collect();
+                assert_eq!(all(&q), want, "{text}");
+            }
+        }
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_and_method_take_several_with_commas() {
+        let dir = std::env::temp_dir().join(format!("kage-lists-{}", uuid::Uuid::new_v4()));
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        for (method, url) in [
+            ("GET", "http://a.test:8080/"),
+            ("POST", "http://a.test:9090/"),
+            ("PUT", "https://b.test/"),
+            ("DELETE", "https://c.test/"),
+        ] {
+            tr.record_raw(crate::RawExchange {
+                method: method.into(),
+                url: url.into(),
+                status: 200,
+                ..crate::RawExchange::default()
+            })
+            .expect("record");
+        }
+        for (host, method, want) in [
+            ("", "post,PUT", &["PUT", "POST"][..]),
+            ("", " get , ", &["GET"]),
+            ("", "PATCH,HEAD", &[]),
+            ("a.test, c.test", "", &["DELETE", "POST", "GET"]),
+            ("a.test:9090,b.test", "", &["PUT", "POST"]),
+            ("8080,c.test", "", &["DELETE", "GET"]),
+            ("a.test,b.test", "GET,PUT", &["PUT", "GET"]),
+            ("x.test,y.test", "", &[]),
+        ] {
+            let q = PageQuery {
+                host: host.to_owned(),
+                method: method.to_owned(),
+                ..PageQuery::default()
+            };
+            let (rows, _) = tr.list_rows(&q, None, 100).expect("rows");
+            let got: Vec<String> = rows.into_iter().map(|m| m.method).collect();
+            assert_eq!(got, want, "host {host:?} method {method:?}");
         }
         tr.close().expect("close");
         let _ = std::fs::remove_dir_all(&dir);

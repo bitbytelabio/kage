@@ -57,6 +57,7 @@ impl Traffic {
         id: &str,
         max_bytes: usize,
     ) -> Result<Option<StreamTranscript>> {
+        self.flush();
         // Read before the messages: a stream that has ended has them all.
         let row = self.db.query_row(
             &format!("SELECT e.content_type,{IS_OPEN},{IS_STREAM},e.req_len,e.resp_len FROM exchanges e WHERE e.id=?"),
@@ -532,6 +533,7 @@ mod tests {
                 resp_bytes: 9,
                 ..StreamState::default()
             });
+            self.tr.flush();
         }
 
         fn read(&self, id: &str, max: usize) -> StreamTranscript {

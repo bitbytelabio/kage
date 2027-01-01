@@ -3,9 +3,12 @@
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read};
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use kage_engine::{Flow, uri_hostname};
 use kage_query::url::template_path;
@@ -23,13 +26,14 @@ use super::views::{
     RequestView, ResponseView, binary_tag, binary_tag_sized, clip_bytes, opt_nonempty,
 };
 use super::{Traffic, unix_now};
+use crate::capture::stream::{ReadyMessage, StreamBatch, StreamEnd};
 use crate::error::{RecordError, RecordStep, Result};
 use crate::rewrite::flow::{applied_rules, write_trace};
 use crate::store::evidence::Release;
 use crate::store::fts_queue::FtsJob;
 use crate::store::sqlite_pool::{TextBytes, TxGuard};
 use crate::store::views::ExchangeEvent;
-use crate::store::writer::WriteJob;
+use crate::store::writer::{ExchangeJob, Refused, WriteJob};
 
 /// Provenance of a recorded exchange: where it came from, which source tag sent it, the
 /// exchange it was derived from and the client fingerprint of a proxied connection.
@@ -208,6 +212,13 @@ impl SpooledBody {
             len: i64::try_from(len).unwrap_or(i64::MAX),
         }
     }
+
+    /// Bytes of it that are not on disk.
+    pub(crate) fn in_memory(&self) -> usize {
+        self.text_head.capacity()
+            + self.text.len()
+            + self.stored.inline.as_ref().map_or(0, |b| b.len())
+    }
 }
 
 /// Send-safe write lock (`Send` guard so `HostDeleteStage` can be held across `.await` points
@@ -266,6 +277,12 @@ impl Drop for WriteLockGuard {
     }
 }
 
+/// Threads that prepare a batch with large bodies: half the cores, the others forward traffic.
+static PREPARERS: LazyLock<usize> = LazyLock::new(|| {
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    (cores / 2).clamp(1, 8)
+});
+
 impl Traffic {
     pub(crate) fn new_exchange_id(&self, now_unix: i64) -> String {
         let n = (self.seq.fetch_add(1, Ordering::Relaxed) + 1) as u64;
@@ -288,7 +305,20 @@ impl Traffic {
         if meta.origin == crate::origin::PROXY && !self.capture_on() {
             return;
         }
-        // Decoded on the hook thread so the single writer does not decompress.
+        self.queue_exchange(rq, rs, changes, meta, req_spool, resp_spool);
+    }
+
+    /// Queues an exchange for the writer thread and returns the id it will have.
+    pub(crate) fn queue_exchange(
+        &self,
+        rq: RequestView,
+        rs: ResponseView,
+        changes: Changes,
+        meta: RecordMeta,
+        req_spool: Option<SpooledBody>,
+        resp_spool: Option<SpooledBody>,
+    ) -> String {
+        // Decoded on the caller's thread so the single writer does not decompress.
         let decoded = |head: &str, body: &[u8]| {
             (!body.is_empty() && !head_headers_joined(head, "Content-Encoding").is_empty())
                 .then(|| BodyText::of(head, body))
@@ -297,8 +327,8 @@ impl Traffic {
         let resp_text = decoded(&rs.head, &rs.body);
         let ts = unix_now();
         let id = self.new_exchange_id(ts);
-        let job = WriteJob {
-            id,
+        self.queue(WriteJob::Exchange(Box::new(ExchangeJob {
+            id: id.clone(),
             ts,
             rq,
             rs,
@@ -308,26 +338,67 @@ impl Traffic {
             resp_text,
             req_spool,
             resp_spool,
-        };
-        if let Some(job) = self.writer.enqueue(job) {
-            self.write_batch(vec![job]);
+        })));
+        id
+    }
+
+    /// Queues messages of a stream for the writer thread. They come back when the queue stays
+    /// full for `patience`.
+    pub(crate) fn queue_messages(
+        &self,
+        batch: StreamBatch,
+        patience: Duration,
+    ) -> Result<(), StreamBatch> {
+        match self
+            .writer
+            .enqueue(WriteJob::Messages(batch), Some(patience))
+        {
+            Ok(()) => {}
+            Err(Refused::Full(WriteJob::Messages(batch))) => return Err(batch),
+            Err(Refused::Full(job) | Refused::Closed(job)) => self.write_here(job),
+        }
+        Ok(())
+    }
+
+    /// Queues the end of a stream behind its messages.
+    pub(crate) fn queue_stream_end(&self, end: StreamEnd) {
+        self.queue(WriteJob::StreamEnd(end));
+    }
+
+    /// Hands `job` to the writer thread, waiting while its queue is full.
+    fn queue(&self, job: WriteJob) {
+        if let Err(Refused::Closed(job) | Refused::Full(job)) = self.writer.enqueue(job, None) {
+            self.write_here(job);
         }
     }
 
-    /// Waits until every proxied exchange queued before the call is committed (or failed).
+    /// Writes `job`, which the closed queue refused, after all it still holds.
+    fn write_here(&self, job: WriteJob) {
+        self.flush();
+        self.write_batch(vec![job]);
+    }
+
+    /// Waits until every proxied exchange, stream message and stream end queued before the call
+    /// is committed (or failed).
     pub fn flush(&self) {
         self.writer.flush();
     }
 
     /// Commits `jobs` in one transaction under the write lock, one savepoint per job so a
-    /// failing exchange is logged and skipped; then queues full-text jobs, fires events, and
+    /// failing one is logged and skipped; then queues full-text jobs, fires events, and
     /// resolves any proxy-mode replay waiters.
     pub(crate) fn write_batch(&self, mut jobs: Vec<WriteJob>) {
-        let replays: Vec<_> = jobs.iter_mut().map(|j| j.meta.replay_tx.take()).collect();
+        let replays: Vec<_> = jobs
+            .iter_mut()
+            .map(|j| match j {
+                WriteJob::Exchange(e) => e.meta.replay_tx.take(),
+                WriteJob::Messages(_) | WriteJob::StreamEnd(_) => None,
+            })
+            .collect();
         // Hashing, compression and index text need no lock.
-        let ready: Vec<ReadyJob<'_>> = jobs.iter().map(|job| self.prepare_job(job)).collect();
+        let ready = self.prepare_all(&jobs);
         let guard = self.wmu.lock().unwrap_or_else(|e| e.into_inner());
-        let mut tx = match self.db.begin() {
+        let mut tx = match self.db.begin_parts() {
             Ok(tx) => tx,
             Err(source) => {
                 let err = RecordError {
@@ -352,17 +423,24 @@ impl Traffic {
                 );
                 continue;
             }
-            match self.write_one(&mut tx, job, ready) {
-                Ok((fts, ev)) => {
+            match self.write(&mut tx, ready) {
+                Ok(done) => {
                     let _ = tx.exec("RELEASE j", []);
-                    written.push((fts, ev, replay_tx));
+                    written.push((done, replay_tx));
                 }
                 Err(err) => {
                     log_record_failure(job, &err);
-                    if tx.exec("ROLLBACK TO j", []).is_err() || tx.exec("RELEASE j", []).is_err() {
+                    let undone = tx
+                        .exec("ROLLBACK TO j", [])
+                        .and_then(|_| tx.exec("RELEASE j", []));
+                    if let Err(source) = undone {
                         // The transaction is unusable: drop it (rolls back) and lose the batch.
-                        for (_, ev, _) in &written {
-                            error!(url = %ev.url, "[traffic] failed to record exchange: batch rolled back");
+                        let err = RecordError {
+                            step: RecordStep::Commit,
+                            source,
+                        };
+                        for job in &jobs {
+                            log_record_failure(job, &err);
                         }
                         return;
                     }
@@ -380,18 +458,85 @@ impl Traffic {
             return;
         }
         drop(guard);
-        for (fts, ev, replay_tx) in written {
-            self.index_later(fts);
-            let id = ev.id.clone();
-            self.emit(ev);
-            if let Some(tx) = replay_tx {
-                let _ = tx.send(id);
+        for (done, replay_tx) in written {
+            match done {
+                Written::Exchange(fts, ev) => {
+                    self.index_later(fts);
+                    let id = ev.id.clone();
+                    self.emit(*ev);
+                    if let Some(tx) = replay_tx {
+                        let _ = tx.send(id);
+                    }
+                }
+                Written::Messages => {}
+                Written::StreamEnd(id) => self.announce_stream_end(id),
             }
         }
     }
 
+    /// Prepares `jobs` for [`Self::write`], in their order. Large bodies come in faster than one
+    /// thread hashes and compresses them, so several threads share a batch that has some.
+    fn prepare_all<'j>(&self, jobs: &'j [WriteJob]) -> Vec<Ready<'j>> {
+        let large = jobs.iter().filter(|j| j.has_blobs()).count();
+        let threads = if large < 2 { 1 } else { large.min(*PREPARERS) };
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::with_capacity(jobs.len() / threads + 1);
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(job) = jobs.get(i) else {
+                    return done;
+                };
+                done.push((i, self.prepare(job)));
+            }
+        };
+        let mut ready = thread::scope(|s| {
+            // Without a helper the others do its part.
+            let helpers: Vec<_> = (1..threads)
+                .filter_map(|_| {
+                    let named = thread::Builder::new().name("kage-proxy-prepare".to_owned());
+                    named.spawn_scoped(s, work).ok()
+                })
+                .collect();
+            let mut ready = work();
+            for helper in helpers {
+                ready.extend(helper.join().unwrap_or_else(|e| resume_unwind(e)));
+            }
+            ready
+        });
+        ready.sort_unstable_by_key(|(i, _)| *i);
+        ready.into_iter().map(|(_, r)| r).collect()
+    }
+
     /// Everything of `job` that can be worked out without the write lock.
-    fn prepare_job<'j>(&self, job: &'j WriteJob) -> ReadyJob<'j> {
+    fn prepare<'j>(&self, job: &'j WriteJob) -> Ready<'j> {
+        match job {
+            WriteJob::Exchange(e) => Ready::Exchange(e, Box::new(self.prepare_job(e))),
+            WriteJob::Messages(b) => Ready::Messages(b, self.prepare_messages(b)),
+            WriteJob::StreamEnd(e) => Ready::StreamEnd(e),
+        }
+    }
+
+    /// Writes the rows of one job inside the open transaction.
+    fn write<'j>(&self, tx: &mut TxGuard, ready: Ready<'j>) -> Result<Written<'j>, RecordError> {
+        match ready {
+            Ready::Exchange(job, ready) => {
+                let (fts, ev) = self.write_one(tx, job, *ready)?;
+                Ok(Written::Exchange(fts, Box::new(ev)))
+            }
+            Ready::Messages(batch, ready) => {
+                self.write_messages(tx, batch, ready)?;
+                Ok(Written::Messages)
+            }
+            Ready::StreamEnd(end) => {
+                self.write_stream_end(tx, end)?;
+                Ok(Written::StreamEnd(&end.id))
+            }
+        }
+    }
+
+    /// The part of [`Self::prepare`] of an exchange.
+    fn prepare_job<'j>(&self, job: &'j ExchangeJob) -> ReadyJob<'j> {
         let (rq, rs) = (&job.rq, &job.rs);
         let url = rq.url.as_ref().map(ToString::to_string).unwrap_or_default();
         let index = self.fts.then(|| {
@@ -423,7 +568,7 @@ impl Traffic {
     fn write_one(
         &self,
         tx: &mut TxGuard,
-        job: &WriteJob,
+        job: &ExchangeJob,
         ready: ReadyJob<'_>,
     ) -> Result<(Option<FtsJob>, ExchangeEvent), RecordError> {
         let (rq, rs, meta) = (&job.rq, &job.rs, &job.meta);
@@ -644,7 +789,7 @@ impl Traffic {
         let dir = self.dir.join("_blobs").join("spool");
         create_dir_0700(&dir)?;
         let tmp = SpoolTmp(dir.join(format!("{}.zst.tmp", uuid::Uuid::new_v4())));
-        crate::listener::raw_tcp::encode_blob(&mut &body[..], body.len() as u64, &tmp.0)?;
+        crate::listener::raw_tcp::encode_blob_bytes(body, &tmp.0)?;
         Ok(tmp)
     }
 
@@ -827,7 +972,23 @@ pub(crate) struct NewExchange<'e> {
     pub marks: Marks,
 }
 
-/// A [`WriteJob`] prepared without the write lock. A spooled side has an empty body here.
+/// A [`WriteJob`] with what was prepared of it without the write lock.
+enum Ready<'j> {
+    Exchange(&'j ExchangeJob, Box<ReadyJob<'j>>),
+    Messages(&'j StreamBatch, Vec<ReadyMessage<'j>>),
+    StreamEnd(&'j StreamEnd),
+}
+
+/// What is left to do for a written job once it is committed.
+enum Written<'j> {
+    /// Its index entry to make and the event to send.
+    Exchange(Option<FtsJob>, Box<ExchangeEvent>),
+    Messages,
+    /// The stream whose end to announce.
+    StreamEnd(&'j str),
+}
+
+/// An [`ExchangeJob`] prepared without the write lock. A spooled side has an empty body here.
 struct ReadyJob<'j> {
     url: String,
     req: PreparedBody<'j>,
@@ -950,6 +1111,28 @@ fn write_fingerprint(tx: &mut TxGuard, meta: &RecordMeta, ts: i64) -> Result<(),
 }
 
 fn log_record_failure(job: &WriteJob, err: &RecordError) {
+    let job = match job {
+        WriteJob::Exchange(e) => e,
+        WriteJob::Messages(b) => {
+            error!(
+                exchange_id = %b.id,
+                messages = b.rows.len(),
+                step = %err.step.as_str(),
+                err = %err.source,
+                "[traffic] failed to record stream messages"
+            );
+            return;
+        }
+        WriteJob::StreamEnd(e) => {
+            error!(
+                exchange_id = %e.id,
+                step = %err.step.as_str(),
+                err = %err.source,
+                "[traffic] failed to record the end of a stream"
+            );
+            return;
+        }
+    };
     let (rewritten, rule_ids) = applied_rules(&job.changes.lines);
     let url = job
         .rq
@@ -999,6 +1182,52 @@ mod tests {
         assert_eq!(head_proto("GET /path\nHost: a.test"), "");
         assert_eq!(head_proto("GET /path BADVER\nHost: a.test"), "");
         assert_eq!(head_proto(""), "");
+    }
+
+    /// Several threads prepare the large bodies of a batch, in any order.
+    #[test]
+    fn each_large_body_of_a_batch_stays_with_its_exchange() {
+        let dir = std::env::temp_dir().join(format!("kage-batch-{}", uuid::Uuid::new_v4()));
+        let tr = Traffic::open(&dir, crate::TrafficOptions::new("")).expect("open");
+        let body = |i: usize| -> Vec<u8> {
+            let len = if i.is_multiple_of(3) {
+                100
+            } else {
+                MAX_INLINE_BODY + i
+            };
+            format!("{i:04} ")
+                .into_bytes()
+                .into_iter()
+                .cycle()
+                .take(len)
+                .collect()
+        };
+        let ids: Vec<String> = (0..40).map(|_| tr.new_exchange_id(unix_now())).collect();
+        let job = |(i, id): (usize, &String)| {
+            WriteJob::Exchange(Box::new(ExchangeJob {
+                id: id.clone(),
+                ts: unix_now(),
+                rq: RequestView::default(),
+                rs: ResponseView {
+                    status: 200,
+                    head: "HTTP 200\nContent-Type: text/plain\n".to_owned(),
+                    body: body(i),
+                },
+                changes: Changes::default(),
+                meta: RecordMeta::default(),
+                req_text: None,
+                resp_text: None,
+                req_spool: None,
+                resp_spool: None,
+            }))
+        };
+        tr.write_batch(ids.iter().enumerate().map(job).collect());
+        for (i, id) in ids.iter().enumerate() {
+            let view = tr.scan_view(id, 1 << 20).expect("read").expect("exchange");
+            assert!(view.resp_body == body(i), "the body of exchange {i}");
+        }
+        tr.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

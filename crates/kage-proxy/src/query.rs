@@ -8,7 +8,10 @@ use std::convert::Infallible;
 use std::ops::ControlFlow;
 
 use kage_query::{Deep, Fields, Query, Sides, Tri};
+use kage_view::spans;
+use memchr::memmem;
 use regex::Regex;
+use rusqlite::ToSql;
 
 use crate::error::Error;
 use crate::store::{BodySide, ExchangeMeta, Narrowing, PageQuery, SearchView, Traffic, Version};
@@ -358,9 +361,14 @@ impl Traffic {
         let Some(base) = narrowed(ann, base, q, needs_note)? else {
             return Ok(end);
         };
+        self.flush();
+        self.scope_sync()?;
+        let (where_clause, args) = self.page_where(&base)?;
+        let arg_refs: Vec<&dyn ToSql> = args.iter().map(Box::as_ref).collect();
         let mut batch = FIRST_BATCH;
         loop {
-            let (rows, next) = self.list_rows(&base, cursor.as_deref(), batch)?;
+            let (rows, next) =
+                self.page_rows(&where_clause, arg_refs.as_slice(), cursor.as_deref(), batch)?;
             batch = NEXT_BATCH;
             let mut notes = {
                 let ids: Vec<&str> = rows.iter().map(|m| m.id.as_str()).collect();
@@ -599,22 +607,18 @@ fn narrowed<A: Annotations>(
 }
 
 /// `text` with the plaintext of every `(plaintext, mask)` pair of `pairs` replaced by its mask,
-/// in its JSON-escaped form (for text that embeds JSON) when it differs, then its plain form:
-/// escaped first, so a value ending in `\` leaves no stray escape behind. Borrowed when nothing
-/// is replaced.
+/// in its plain form and, for text that embeds JSON, in its JSON-escaped one. Values that overlap
+/// are replaced together, so no part of one is left. Borrowed when nothing is replaced.
 pub fn mask_text<'a>(text: &'a str, pairs: Option<&[(String, String)]>) -> Cow<'a, str> {
-    let mut out = Cow::Borrowed(text);
-    for (plain, masked) in pairs.unwrap_or_default() {
-        if let Some(escaped) = json_escaped(plain)
-            && out.contains(escaped.as_str())
-        {
-            out = Cow::Owned(out.replace(escaped.as_str(), masked));
-        }
-        if out.contains(plain.as_str()) {
-            out = Cow::Owned(out.replace(plain.as_str(), masked));
-        }
-    }
-    out
+    let forms = pairs
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|(plain, masked)| {
+            std::iter::once(Cow::Borrowed(plain.as_str()))
+                .chain(json_escaped(plain).map(Cow::Owned))
+                .map(|form| (form, masked.as_str()))
+        });
+    spans::replace(text, forms, memmem::find).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 /// `plain` as it appears inside a JSON string, when escaping changes it.
@@ -1077,5 +1081,17 @@ mod tests {
         );
         assert_matches!(mask_text("p\"w", None), Cow::Borrowed(_));
         assert_matches!(mask_text("p\"w", Some(&[][..])), Cow::Borrowed(_));
+    }
+
+    #[test]
+    fn mask_text_hides_all_of_values_that_overlap() {
+        let pairs = [
+            ("hunter2secret".to_owned(), "‹pw›".to_owned()),
+            ("token=h".to_owned(), "‹t›".to_owned()),
+        ];
+        assert_eq!(
+            mask_text("token=hunter2secret&a=1", Some(&pairs[..])),
+            "‹t›&a=1"
+        );
     }
 }

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use http::Uri;
@@ -73,6 +73,31 @@ pub(crate) struct NonceInfo {
     pub tell: SharedSecrets,
     /// What they wrote to the requests this one follows from.
     pub known: Secrets,
+    /// Told why no server answered, when none did.
+    pub unanswered: Arc<Unanswered>,
+}
+
+/// What a replay waits on to learn why no server answered it ([`NonceInfo::unanswered`]).
+pub(crate) type Unanswered = OnceLock<String>;
+
+/// The `host:port` each running https replay tunnels to: a tunnel that fails has no request yet
+/// whose nonce would tell the replay.
+static TUNNELS: Mutex<Vec<(String, Weak<Unanswered>)>> = Mutex::new(Vec::new());
+
+fn await_tunnel(addr: String, unanswered: &Arc<Unanswered>) {
+    let mut tunnels = TUNNELS.lock().unwrap_or_else(|e| e.into_inner());
+    tunnels.retain(|(_, waiting)| waiting.strong_count() > 0);
+    tunnels.push((addr, Arc::downgrade(unanswered)));
+}
+
+/// Tells the replays that tunnel to `addr` why there is no tunnel.
+pub(crate) fn tunnel_failed(addr: &str, why: &dyn std::fmt::Display) {
+    let tunnels = TUNNELS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, waiting) in tunnels.iter().filter(|(a, _)| a == addr) {
+        if let Some(unanswered) = waiting.upgrade() {
+            let _ = unanswered.set(why.to_string());
+        }
+    }
 }
 
 pub(crate) fn register_replay_nonce(info: NonceInfo) -> Result<String, ReplayError> {
@@ -208,9 +233,10 @@ pub type MacroBrowser = Arc<
 /// wins over the persona).
 pub type RawEdit = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 
-/// Vets the HTTP/1 bytes a direct replay is about to send, given the target's scheme and
-/// authority: an enforced scope sees every `Host` and pipelined request after persona, probe
-/// and macro edits. An error refuses the send ([`ReplayError::Blocked`]).
+/// Vets the HTTP/1 bytes a direct replay is about to send, given the scheme and authority of the
+/// server they go to: an enforced scope checks that server and the path asked of it, as they are
+/// after persona, probe and macro edits. A `Host`, an absolute target or a pipelined request that
+/// names another one does not count. An error refuses the send ([`ReplayError::Blocked`]).
 pub type WireCheck = Arc<dyn Fn(&str, &str, &[u8]) -> Result<(), String> + Send + Sync>;
 
 /// How far a replay got, to tell a caller that gave up on it.
@@ -1017,6 +1043,10 @@ impl Traffic {
         let http_method = Method::from_bytes(method.as_bytes()).map_err(|_| invalid_method())?;
 
         let mut _nonce_guard = NonceGuard(None);
+        let unanswered: Arc<Unanswered> = Arc::default();
+        if scheme == "https" {
+            await_tunnel(kage_engine::uri_addr(&target), &unanswered);
+        }
         let mut replay_rx: Option<tokio::sync::oneshot::Receiver<String>> = None;
         // A passthrough host is tunneled, not recorded: no nonce to wait for.
         if self.replay_recorded(scheme, &kage_engine::uri_addr(&target)) {
@@ -1033,6 +1063,7 @@ impl Traffic {
                 replay_tx: Some(tx),
                 tell: Arc::clone(tell),
                 known: req.known.clone(),
+                unanswered: Arc::clone(&unanswered),
             })?;
             let value = HeaderValue::from_str(&nonce)
                 .map_err(|source| ReplayError::NonceHeader { source })?;
@@ -1059,7 +1090,12 @@ impl Traffic {
         let mut resp = until(deadline, http_req.send())
             .await
             .ok_or_else(|| fail(ReplayFailure::Timeout))?
-            .map_err(|e| fail(ReplayFailure::Send(e.without_url())))?;
+            .map_err(|e| {
+                fail(match unanswered.get() {
+                    Some(why) => ReplayFailure::Wire(why.clone()),
+                    None => ReplayFailure::Send(e.without_url()),
+                })
+            })?;
 
         let compressed = resp
             .headers()
@@ -1129,6 +1165,10 @@ impl Traffic {
         drop(resp);
         let exchange_id = self.recorded_replay_id(replay_rx).await;
         let recorded = !exchange_id.is_empty();
+        // The proxy's own `502` (or `407`) for a request no server answered is not an answer.
+        if !recorded && let Some(why) = unanswered.get() {
+            return Err(fail(ReplayFailure::Wire(why.clone())));
+        }
         let content_type = pairs
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
