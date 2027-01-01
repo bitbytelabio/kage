@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Kage browser profiles on kage-shardx: launch through the capture proxy with CA trust, a CDP client, cookies/storage and a WebAuthn virtual-authenticator bridge"
 
 [features]

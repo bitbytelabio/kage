@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "kaged wire protocol: the frozen kage.v0 Bootstrap service, the versioned kage.v1 API, Unix-socket transport, error metadata and the daemon registry layout"
 
 [dependencies]

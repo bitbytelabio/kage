@@ -1,0 +1,33 @@
+Kage
+Copyright 2026 BITBYTELAB
+
+Licensed under the Apache License, Version 2.0; see LICENSE. The parts below come from other
+projects and keep the licenses named here.
+
+Apache License, Version 2.0
+  Turbo Intruder (releases up to 1.62), HTTP Request Smuggler, Param Miner and Backslash Powered
+  Scanner, Copyright PortSwigger Web Security and James Kettle: crates/kage-intruder/NOTICE.
+  wreq and wreq-util, Copyright 0x676e67 and contributors: crates/kage-engine/NOTICE.
+  Vulnerability data of retire.js and ZAP: crates/kage-scan/scripts/vulnjs.rhai, vulnserver.rhai.
+
+MIT License
+  ShardX SDK, Copyright (c) 2026 ShardBrowser: crates/kage-shardx/LICENSE.
+  html-encoding-sniffer: crates/kage-charset/LICENSE-MIT.
+  SecLists, Copyright (c) 2018 Daniel Miessler: crates/kage-intruder/wordlists/LICENSE-SecLists.
+  go-mitmproxy, Copyright (c) 2020 liqiang, whose proxy semantics crates/kage-engine follows:
+  https://github.com/lqqyt2423/go-mitmproxy.
+
+MIT or Apache License, Version 2.0
+  mimetype-detector: crates/kage-mime/LICENSE-MIT, crates/kage-mime/LICENSE-APACHE.
+  quinn-boring: crates/kage-engine/NOTICE.
+
+SIL Open Font License 1.1
+  Inter: assets/fonts/Inter-OFL.txt.
+
+Other terms
+  crates/kage-scan/scripts/secrets_keyword.rhai is generated from PortSwigger BChecks
+  (https://github.com/PortSwigger/BChecks), licensed under LGPL-3.0.
+  crates/kage-intruder/scripts/micro-crawl.rhai and wordlists/crawl_seeds.txt derive from Turbo
+  Intruder's micro-crawl.py (commit 99e93c8), licensed under AGPL-3.0.
+  data/url-cheatsheet-data and data/xss-cheatsheet-data are PortSwigger's cheat sheet data, which
+  PortSwigger publishes without a license. They are git submodules, and builds embed them.

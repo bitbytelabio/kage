@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "QUIC primitives (RFC 9001 packet protection, client Initial parsing, transport parameters), HTTP/3 and QPACK for kage"
 
 [package.metadata.verus]

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "kage: the agent CLI over kaged (sessions, traffic views, exec, events) plus standalone proxy tools"
 
 [[bin]]

@@ -20,7 +20,7 @@ sed -e "s/@VERSION@/$1/g" -e "s/@SHA_MACOS_ARM@/$2/" \
 class Kage < Formula
   desc "CLI-first Burp Suite for agents: HTTP capture and testing toolkit"
   homepage "https://github.com/bitbytelabio/kage"
-  license "AGPL-3.0-only"
+  license "Apache-2.0"
 
   livecheck do
     url :stable

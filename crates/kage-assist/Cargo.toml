@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Assistants for test flows: a 2Captcha (API v2) client with widget detection and task builders, mail parsing (codes, links) and the fumi Pull API client"
 
 [dependencies]

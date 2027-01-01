@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Pure-Rust Interactsh v1 client: register, poll and decrypt out-of-band interactions, deregister"
 
 [features]

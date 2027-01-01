@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
-license = "AGPL-3.0-only"
+license.workspace = true
 description = "Turbo Intruder port: Rhai-scripted HTTP/1.1 and HTTP/2 request engines with gates and the single-packet attack"
 
 [features]

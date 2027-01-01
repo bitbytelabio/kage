@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Personas: per-identity headers and cookie jars applied to replays, with singleflight refresh macros"
 
 [dependencies]

@@ -1,6 +1,6 @@
 //! Turbo Intruder ported to Rust, scripted in [Rhai](https://rhai.rs) instead of Python.
 //!
-//! Derived from PortSwigger Turbo Intruder (AGPL-3.0); see `NOTICE`.
+//! Derived from PortSwigger Turbo Intruder (Apache-2.0, releases up to 1.62); see `NOTICE`.
 //!
 //! A script defines `fn queue_requests(target, wordlists)` and
 //! `fn handle_response(req, interesting)`, and optionally `fn completed(requests)` (called with

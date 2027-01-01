@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "kage's function registry (names, parameters, docs, effects, JSON handlers) and, behind the `engine` feature, the Rhai exec engine with persistent sessions, budgets and the `ref` index"
 
 [features]

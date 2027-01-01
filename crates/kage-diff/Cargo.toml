@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Response similarity for replay comparison and authorization checks: masked JSON paths, token shingles"
 
 [dependencies]

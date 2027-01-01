@@ -1028,7 +1028,7 @@ impl Desktop {
         let version: [(&'static str, String); 3] = [
             ("Desktop client", env!("CARGO_PKG_VERSION").into()),
             ("Daemon", daemon),
-            ("License", "GNU AGPL-3.0".into()),
+            ("License", "Apache-2.0".into()),
         ];
         // Labels fit the 110 px label column of `property_row`.
         let credits: [(&'static str, &'static str); 11] = [

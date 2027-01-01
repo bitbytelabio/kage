@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "kage's account vault for security testing: identities, secrets, HOTP/TOTP, a bendable software passkey authenticator, masking, audit and placeholders"
 
 [features]
