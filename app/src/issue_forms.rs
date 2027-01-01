@@ -17,7 +17,6 @@ use serde_json::{Value, json};
 use super::{
     field, fill, identity,
     message::downloads_dir,
-    project,
     shared::{self, Shared, ToolEvent},
     transfer, widgets,
 };
@@ -42,6 +41,45 @@ const REPORT_STATES: [&str; 6] = [
     "fixed",
     "reported",
 ];
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum ReportSource {
+    #[default]
+    All,
+    Passive,
+    Active,
+    Authz,
+    Agent,
+}
+
+impl ReportSource {
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::Passive,
+        Self::Active,
+        Self::Authz,
+        Self::Agent,
+    ];
+    const LABELS: [&'static str; 5] = ["All", "Passive", "Active", "Authz", "Agent"];
+
+    fn arg(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Passive => Some("passive"),
+            Self::Active => Some("active"),
+            Self::Authz => Some("authz"),
+            Self::Agent => Some("agent"),
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
+    }
+
+    fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
 const SCOPES: [&str; 2] = ["In scope", "All"];
 
 fn editor(placeholder: &'static str, window: &mut Window, cx: &mut App) -> Entity<EditorState> {
@@ -316,7 +354,14 @@ impl Render for NewIssueForm {
 }
 
 /// The `issue.report` filters (no `format` or `out`).
-fn report_filters(host: &str, severity: usize, state: usize, fp: bool, all_scope: bool) -> Value {
+fn report_filters(
+    host: &str,
+    severity: usize,
+    state: usize,
+    source: ReportSource,
+    fp: bool,
+    all_scope: bool,
+) -> Value {
     let mut args = json!({"scope": if all_scope { "all" } else { "in" }});
     if !host.trim().is_empty() {
         args["host"] = json!(host.trim());
@@ -326,6 +371,9 @@ fn report_filters(host: &str, severity: usize, state: usize, fp: bool, all_scope
     }
     if state > 0 {
         args["state"] = json!(REPORT_STATES[state]);
+    }
+    if let Some(src) = source.arg() {
+        args["source"] = json!(src);
     }
     if fp {
         args["fp"] = json!(true);
@@ -338,6 +386,7 @@ pub(super) struct ReportForm {
     host: Entity<InputState>,
     severity: usize,
     state: usize,
+    source: ReportSource,
     fp: bool,
     scope: usize,
     browsers: Vec<String>,
@@ -355,6 +404,7 @@ impl ReportForm {
             host: field("Host (all when empty)", window, cx),
             severity: 0,
             state: 0,
+            source: ReportSource::All,
             fp: false,
             scope: 0,
             browsers: Vec::new(),
@@ -370,6 +420,7 @@ impl ReportForm {
         self.format = 0;
         self.severity = 0;
         self.state = 0;
+        self.source = ReportSource::All;
         self.fp = false;
         self.scope = 0;
         self.browsers.clear();
@@ -398,7 +449,7 @@ impl ReportForm {
     }
 
     fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(data) = cx.global::<Shared>().data.clone() else {
+        let Some(site) = cx.global::<Shared>().site.clone() else {
             self.error = Some("Not connected to a project".into());
             cx.notify();
             return;
@@ -408,6 +459,7 @@ impl ReportForm {
             &self.host.read(cx).value(),
             self.severity,
             self.state,
+            self.source,
             self.fp,
             self.scope == 1,
         );
@@ -420,7 +472,7 @@ impl ReportForm {
         {
             args["browser"] = json!(b);
         }
-        let name = format!("{}-report.{ext}", project::display_name(&data));
+        let name = format!("{}-report.{ext}", site.name());
         let choice = cx.prompt_for_new_path(&downloads_dir(), Some(&name));
         let ext = ext.to_owned();
         self.task = Some(shared::spawn(
@@ -431,7 +483,7 @@ impl ReportForm {
                     return Ok(None);
                 };
                 let shown = dest.display().to_string();
-                transfer::export_staged(data, &ext, dest, |out| async move {
+                transfer::export_staged(site, &ext, dest, |out| async move {
                     args["out"] = json!(out);
                     super::live::call::<Value>(&mut api, false, "issue.report", args).await
                 })
@@ -500,6 +552,16 @@ impl Render for ReportForm {
                         },
                     )),
             )
+            .child(row("Source", cx).child(widgets::choice(
+                "rep-source",
+                &ReportSource::LABELS,
+                self.source.index(),
+                cx,
+                |v, i, _, cx| {
+                    v.source = ReportSource::from_index(i);
+                    cx.notify();
+                },
+            )))
             .child(
                 row("Scope", cx)
                     .child(widgets::choice(
@@ -575,13 +637,24 @@ mod tests {
             json!({"title": "IDOR", "severity": "high", "confidence": "certain", "cwe": "639", "detail": "x"})
         );
         assert_eq!(
-            report_filters("", 0, 0, false, false),
+            report_filters("", 0, 0, ReportSource::All, false, false),
             json!({"scope": "in"})
         );
         assert_eq!(
-            report_filters(" a.test ", 4, 2, true, true),
-            json!({"scope": "all", "host": "a.test", "severity": "high", "state": "confirmed", "fp": true})
+            report_filters(" a.test ", 4, 2, ReportSource::Authz, true, true),
+            json!({"scope": "all", "host": "a.test", "severity": "high", "state": "confirmed", "source": "authz", "fp": true})
         );
+        for (source, expected) in [
+            (ReportSource::Passive, "passive"),
+            (ReportSource::Active, "active"),
+            (ReportSource::Authz, "authz"),
+            (ReportSource::Agent, "agent"),
+        ] {
+            assert_eq!(
+                report_filters("", 0, 0, source, false, false)["source"],
+                expected
+            );
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ use super::{
     intruder::Personas,
     live::Job,
     message::Message,
+    preferences::Tool,
     shared::{self, Handoff, ToolEvent},
     widgets,
 };
@@ -673,8 +674,26 @@ impl SequencerView {
                 div().h(px(160.)).flex_none().child(if self.requests.is_empty() {
                     widgets::empty(
                         "No requests",
-                        "Send a request that returns a token here (right-click → Send to Sequencer).",
+                        "Send a request that returns a token here (right-click → Send to Sequencer), or paste tokens manually.",
                         cx,
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                widgets::button("seq-empty-proxy", "Open Proxy", cx)
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ToolEvent::Show(Tool::Proxy))
+                                    })),
+                            )
+                            .child(
+                                widgets::button("seq-empty-manual", "Manual load", cx)
+                                    .primary()
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.tab = 1;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .into_any_element()
                 } else {
@@ -861,11 +880,21 @@ impl SequencerView {
         let t = cx.theme();
         let m = widgets::metrics(cx);
         let Some(r) = &self.report else {
-            return v_flex().size_full().child(widgets::empty(
-                "No analysis yet",
-                "Capture tokens live or paste a sample, then analyze it.",
-                cx,
-            ));
+            return v_flex().size_full().child(
+                widgets::empty(
+                    "No analysis yet",
+                    "Capture tokens live or paste a sample, then analyze it.",
+                    cx,
+                )
+                .child(
+                    widgets::button("seq-report-manual", "Manual load", cx)
+                        .primary()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.tab = 1;
+                            cx.notify();
+                        })),
+                ),
+            );
         };
         let num = |v: &Value| match v {
             Value::Number(n) => n

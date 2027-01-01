@@ -105,6 +105,58 @@ fn indicator(status: &str, body: &str, header: &str, url: &str) -> Result<Option
     Ok(v.as_object().is_some_and(|m| !m.is_empty()).then_some(v))
 }
 
+/// Parses an optional JSON array field; blank text or `[]` yields `None`.
+fn json_array_opt(text: &str, name: &str) -> Result<Option<Value>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Array(items)) => Ok((!items.is_empty()).then_some(Value::Array(items))),
+        Ok(_) => Err(format!("{name}: enter a JSON array.")),
+        Err(e) => Err(format!("{name}: {e}")),
+    }
+}
+
+/// Validates and builds `persona.login` arguments, omitting empty optional overrides.
+fn login_args(
+    account: &str,
+    from: &str,
+    persona: &str,
+    body: &str,
+    headers: &str,
+    extract: &str,
+) -> Result<Value, String> {
+    let from = from.trim();
+    if from.is_empty() {
+        return Err("Enter the exchange id of the login request.".to_owned());
+    }
+    let mut args = json!({"account": account, "from": from, "persona": persona});
+    let body = body.trim();
+    if !body.is_empty() {
+        args["body"] = json!(body);
+    }
+    let lines = non_empty_lines(headers);
+    if !lines.is_empty() {
+        let mut parsed = Vec::with_capacity(lines.len());
+        for raw in lines {
+            let Some((name, value)) = raw.split_once(':') else {
+                return Err(format!("Header must be Name: value, got {raw:?}."));
+            };
+            let (name, value) = (name.trim(), value.trim());
+            if name.is_empty() {
+                return Err(format!("Header must start with a name, got {raw:?}."));
+            }
+            parsed.push(format!("{name}: {value}"));
+        }
+        args["set_header"] = json!(parsed);
+    }
+    if let Some(rules) = json_array_opt(extract, "Extract rules")? {
+        args["extract"] = rules;
+    }
+    Ok(args)
+}
+
 /// The login macro options of the form: `steps` and `extract` (JSON arrays) with
 /// `refresh_from`, or the kept browser login; then the indicators.
 fn macro_options(
@@ -114,20 +166,9 @@ fn macro_options(
     browser_login: Option<&Value>,
     indicators: [Option<Value>; 2],
 ) -> Result<Value, String> {
-    let array = |text: &str, name: &str| -> Result<Option<Value>, String> {
-        let text = text.trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
-        match serde_json::from_str::<Value>(text) {
-            Ok(Value::Array(items)) => Ok((!items.is_empty()).then_some(Value::Array(items))),
-            Ok(_) => Err(format!("{name}: a JSON array")),
-            Err(e) => Err(format!("{name}: {e}")),
-        }
-    };
     let mut out = json!({});
-    let steps = array(steps, "Steps")?;
-    let extract = array(extract, "Extract")?;
+    let steps = json_array_opt(steps, "Steps")?;
+    let extract = json_array_opt(extract, "Extract")?;
     match (browser_login, refresh_from.trim(), &steps) {
         (Some(b), "", None) => out["browser_login"] = b.clone(),
         (_, from, _) => {
@@ -263,6 +304,10 @@ pub(in crate::desktop) struct PersonasPanel {
     login_account: usize,
     login_from: Entity<InputState>,
     login_body: Entity<EditorState>,
+    login_headers_open: bool,
+    login_headers: Entity<EditorState>,
+    login_extract_open: bool,
+    login_extract: Entity<EditorState>,
     debounce: Debounce,
     _subscriptions: Vec<Subscription>,
 }
@@ -365,6 +410,18 @@ impl PersonasPanel {
                     r#"{"user":"{{acct:NAME.email}}","pass":"{{acct:NAME.password}}"}"#,
                 )
             }),
+            login_headers_open: false,
+            login_headers: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .soft_wrap(true)
+                    .placeholder("Origin: https://app.example\nX-Tenant: a")
+            }),
+            login_extract_open: false,
+            login_extract: cx.new(|cx| {
+                EditorState::new(window, cx).soft_wrap(true).placeholder(
+                    r#"[{"from":{"kind":"json_pointer","pointer":"/token"},"to":{"kind":"header","name":"Authorization","template":"Bearer {}"}}]"#,
+                )
+            }),
             debounce: Debounce::default(),
             _subscriptions: subscriptions,
         }
@@ -395,6 +452,8 @@ impl PersonasPanel {
         self.confirm_delete = None;
         self.form = None;
         self.login_account = 0;
+        self.login_headers_open = false;
+        self.login_extract_open = false;
         self.debounce.cancel();
         for f in [
             &self.form_name,
@@ -405,7 +464,12 @@ impl PersonasPanel {
         ] {
             fill(f, "", window, cx);
         }
-        for e in [&self.form_headers, &self.login_body] {
+        for e in [
+            &self.form_headers,
+            &self.login_body,
+            &self.login_headers,
+            &self.login_extract,
+        ] {
             e.update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.rebuild_table(cx);
@@ -595,15 +659,21 @@ impl PersonasPanel {
         let Some(account) = self.accounts.get(self.login_account).cloned() else {
             return self.fail("Create a vault account in Accounts first.", cx);
         };
-        let from = self.login_from.read(cx).value().trim().to_owned();
-        if from.is_empty() {
-            return self.fail("Enter the exchange id of the login request.", cx);
-        }
-        let body = self.login_body.read(cx).value().trim().to_owned();
-        let mut args = json!({"account": account, "from": from, "persona": key});
-        if !body.is_empty() {
-            args["body"] = json!(body);
-        }
+        let from = self.login_from.read(cx).value().to_string();
+        let body = self.login_body.read(cx).value().to_string();
+        let headers = self.login_headers.read(cx).value().to_string();
+        let extract = self.login_extract.read(cx).value().to_string();
+        let args = match login_args(&account, &from, &key, &body, &headers, &extract) {
+            Ok(args) => args,
+            Err(e) => {
+                if e.starts_with("Header ") {
+                    self.login_headers_open = true;
+                } else if e.starts_with("Extract rules") {
+                    self.login_extract_open = true;
+                }
+                return self.fail(e, cx);
+            }
+        };
         self.action(
             "persona.login",
             args,
@@ -1013,6 +1083,78 @@ impl PersonasPanel {
                 editor_box(&self.login_body, "Body template", 90., false, cx),
                 cx,
             ))
+            .child({
+                let has_headers = !non_empty_lines(&self.login_headers.read(cx).value()).is_empty();
+                let open = self.login_headers_open;
+                let label = if has_headers {
+                    "Headers (set)"
+                } else {
+                    "Headers"
+                };
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex().child(
+                            widgets::button("persona-login-headers-toggle", label, cx)
+                                .ghost()
+                                .icon(if open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .tooltip("Override request headers for this login (Name: value, one per line)")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.login_headers_open = !view.login_headers_open;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .when(open, |el| {
+                        el.child(editor_box(
+                            &self.login_headers,
+                            "Login headers",
+                            80.,
+                            false,
+                            cx,
+                        ))
+                    })
+            })
+            .child({
+                let has_extract = !self.login_extract.read(cx).value().trim().is_empty();
+                let open = self.login_extract_open;
+                let label = if has_extract {
+                    "Extract rules (set)"
+                } else {
+                    "Extract rules"
+                };
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex().child(
+                            widgets::button("persona-login-extract-toggle", label, cx)
+                                .ghost()
+                                .icon(if open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .tooltip("JSON array of extraction rules applied to the login response")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.login_extract_open = !view.login_extract_open;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .when(open, |el| {
+                        el.child(editor_box(
+                            &self.login_extract,
+                            "Login extract rules",
+                            90.,
+                            false,
+                            cx,
+                        ))
+                    })
+            })
             .child(
                 h_flex().child(
                     widgets::button("persona-login", "Log in", cx)
@@ -1195,8 +1337,16 @@ impl Render for PersonasPanel {
                         .child(resizable_panel().child(if self.personas.is_empty() {
                             widgets::empty(
                                 "No personas",
-                                "Create one with New persona…, or record a browser login in Login recorder.",
+                                "Create one to replay requests as a user, or record a browser login in Login recorder.",
                                 cx,
+                            )
+                            .child(
+                                widgets::button("persona-empty-new", "New persona…", cx)
+                                    .primary()
+                                    .disabled(self.form.is_some())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.new_persona(window, cx)
+                                    })),
                             )
                             .into_any_element()
                         } else {
@@ -1341,5 +1491,44 @@ mod tests {
         assert_eq!(tag_index(Some("profile-gone"), &profiles), 0);
         assert_eq!(tag_index(Some("custom-tag"), &profiles), 0);
         assert_eq!(tag_index(None, &profiles), 0);
+    }
+
+    #[test]
+    fn login_args_validate_and_omit_empty_overrides() {
+        assert_eq!(
+            login_args("alice", " e1 ", "alice", "", "", "").expect("minimal"),
+            json!({"account": "alice", "from": "e1", "persona": "alice"})
+        );
+        let rules = r#"[{"from":{"kind":"json_pointer","pointer":"/t"},"to":{"kind":"header","name":"Authorization","template":"Bearer {}"}}]"#;
+        let full = login_args(
+            "alice",
+            "e1",
+            "p1",
+            "{\"u\":\"a\"}",
+            "Origin: https://app.example\n\nX-Tenant: a",
+            rules,
+        )
+        .expect("full");
+        assert_eq!(
+            full,
+            json!({
+                "account": "alice",
+                "from": "e1",
+                "persona": "p1",
+                "body": "{\"u\":\"a\"}",
+                "set_header": ["Origin: https://app.example", "X-Tenant: a"],
+                "extract": serde_json::from_str::<Value>(rules).expect("rules json"),
+            })
+        );
+        assert!(login_args("alice", " ", "p1", "", "", "").is_err());
+        assert!(login_args("alice", "e1", "p1", "", "bad-header", "").is_err());
+        assert!(login_args("alice", "e1", "p1", "", ": val", "").is_err());
+        assert!(login_args("alice", "e1", "p1", "", "", "{}").is_err());
+        assert_eq!(
+            login_args("alice", "e1", "p1", "", "", "[]")
+                .expect("empty array")
+                .get("extract"),
+            None
+        );
     }
 }

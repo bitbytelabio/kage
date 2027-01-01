@@ -1,7 +1,7 @@
 //! A tool opened in a window of its own (Window › Open Current Tool in New Window).
 
 use gpui::{
-    component::{ActiveTheme, TitleBar, v_flex},
+    component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex},
     prelude::*,
     *,
 };
@@ -11,9 +11,9 @@ use std::{cell::Cell, rc::Rc};
 use super::{
     Desktop, Detached, actions,
     preferences::Tool,
-    project,
     shared::{Handoff, Shared},
     tools::{self, ToolEntity},
+    widgets,
 };
 
 pub(super) struct ToolWindow {
@@ -24,6 +24,14 @@ pub(super) struct ToolWindow {
     /// Holds focus when nothing in the tool does, so actions dispatch inside the KageShell
     /// key context.
     focus: FocusHandle,
+    /// Redraws this window when the shared daemon connection drops or returns.
+    _shared: Subscription,
+    /// Work in this window counts as use of the app (`--data @gui`).
+    _activation: Subscription,
+}
+
+fn is_disconnected(shared: &Shared) -> bool {
+    shared.site.is_some() && shared.api.is_none()
 }
 
 /// Runs `action` in the `main` window, bringing it forward unless the action works unseen.
@@ -44,7 +52,9 @@ fn forward(main: AnyWindowHandle, action: &dyn Action, cx: &mut App) {
 impl Render for ToolWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
-        let m = cx.global::<Shared>().metrics;
+        let shared = cx.global::<Shared>();
+        let m = shared.metrics;
+        let disconnected = is_disconnected(shared);
         let main = self.main;
         // Open Current Tool in New Window is not forwarded: this tool already has one.
         let root = actions::forwarded().fold(
@@ -65,15 +75,68 @@ impl Render for ToolWindow {
                     .size_full()
                     .child(
                         TitleBar::new().h(m.title).pr_2().child(
-                            div()
+                            h_flex()
                                 .flex_1()
+                                .min_w_0()
                                 .mr(px(by_os!(72., 0.)))
-                                .text_center()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.title.clone()),
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.title.clone()),
+                                )
+                                .when(disconnected, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap_1()
+                                            .px_2()
+                                            .rounded_full()
+                                            .bg(t.warning.alpha(0.15))
+                                            .text_color(t.warning)
+                                            .text_size(px(widgets::ui_size(cx)))
+                                            .child(Icon::new(IconName::TriangleAlert).xsmall())
+                                            .child("Disconnected"),
+                                    )
+                                }),
                         ),
                     )
+                    .when(disconnected, |el| {
+                        let warning = t.warning;
+                        el.child(
+                            h_flex()
+                                .flex_none()
+                                .mx(m.gutter)
+                                .mb(m.gutter)
+                                .px_3()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .rounded(px(6.))
+                                .bg(warning.alpha(0.13))
+                                .text_color(warning)
+                                .child(Icon::new(IconName::TriangleAlert).xsmall().flex_none())
+                                .child(div().flex_1().min_w_0().truncate().child(
+                                    "Disconnected from kaged — reconnecting automatically. Work in this window is kept.",
+                                ))
+                                .child(
+                                    widgets::button("detached-reconnect", "Reconnect", cx)
+                                        .on_click(move |_, _, cx| {
+                                            forward(main, &actions::Reconnect, cx)
+                                        }),
+                                )
+                                .child(
+                                    widgets::button("detached-health", "Daemon details…", cx)
+                                        .on_click(move |_, _, cx| {
+                                            forward(main, &actions::Health, cx)
+                                        }),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -118,10 +181,11 @@ impl Desktop {
         let scope = self.scope.clone();
         let jobs = self.jobs.clone();
         let main = window.window_handle();
+        let desktop = cx.weak_entity();
         // Taken by the new window once it is built; still here if it never was.
         let pending = Rc::new(Cell::new(handoff));
         let unopened = pending.clone();
-        let title = format!("{} — {}", tool.label(), project::display_name(&project));
+        let title = format!("{} — {}", tool.label(), project.title());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1200.), px(800.)), cx)),
             window_min_size: Some(size(px(640.), px(420.))),
@@ -154,11 +218,19 @@ impl Desktop {
                     this.focus.focus(window, cx)
                 })
                 .detach();
+                let _shared = cx.observe_global::<Shared>(|_, cx| cx.notify());
+                let _activation = cx.observe_window_activation(window, move |_, window, cx| {
+                    if window.is_window_active() {
+                        let _ = desktop.update(cx, |app, _| app.window_activated());
+                    }
+                });
                 ToolWindow {
                     view,
                     title: title.into(),
                     main,
                     focus,
+                    _shared,
+                    _activation,
                 }
             })
         });
@@ -169,24 +241,23 @@ impl Desktop {
                     let view = root.read(cx).view.clone();
                     let mut subscriptions = view.subscribe(window, cx);
                     subscriptions.push(cx.observe_release(&root, move |app, _, cx| {
-                        // A closed Repeater window's tabs go back to the main Repeater, as
-                        // Burp re-attaches them.
-                        let tabs = app
+                        // A closed Repeater or Intruder window hands its tabs or attacks back
+                        // to the main window, as Burp re-attaches them.
+                        let items = app
                             .detached
                             .iter()
                             .find(|d| d.handle == handle)
-                            .map(|d| d.view.repeater_tabs(cx))
-                            .unwrap_or_default();
+                            .and_then(|d| d.view.reattach_items(cx))
+                            .filter(|items| !items.is_empty());
                         app.detached.retain(|d| d.handle != handle);
-                        if tabs.is_empty() {
+                        let Some(items) = items else {
                             return;
-                        }
+                        };
                         let this = cx.weak_entity();
                         cx.defer(move |cx| {
                             let _ = main.update(cx, |_, window, cx| {
-                                let _ = this.update(cx, |app, cx| {
-                                    app.views.repeater_adopt(tabs, window, cx)
-                                });
+                                let _ =
+                                    this.update(cx, |app, cx| app.views.adopt(items, window, cx));
                             });
                         });
                     }));
@@ -227,9 +298,8 @@ impl Desktop {
     /// Closes every detached window (project switch, quit).
     pub(super) fn close_detached(&mut self, cx: &mut App) {
         for d in std::mem::take(&mut self.detached) {
-            let tabs = d.view.repeater_tabs(cx);
-            if !tabs.is_empty() {
-                self.views.repeater_adopt_unshown(tabs, cx);
+            if let Some(items) = d.view.reattach_items(cx).filter(|i| !i.is_empty()) {
+                self.views.adopt_unshown(items, cx);
             }
             let _ = d.handle.update(cx, |_, window, _| window.remove_window());
         }

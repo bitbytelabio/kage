@@ -946,11 +946,48 @@ impl SiteMapView {
     fn crawl_paths(&self, window: &Window, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         if self.crawl_jobs.is_empty() {
-            return v_flex().size_full().child(widgets::empty(
-                "No crawls yet",
-                "Run Crawl from here on a node; its pages and the links that led to them show here.",
-                cx,
-            ));
+            let selected = self.selected.clone().map(|key| {
+                let kind = self.selected_kind.clone();
+                sitemap::node_url(self.scheme(&kind, &key, cx), &key)
+            });
+            return v_flex().size_full().child(
+                widgets::empty(
+                    "No crawls yet",
+                    "Run Crawl from here on a node; its pages and the links that led to them show here.",
+                    cx,
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .when_some(selected, |el, url| {
+                            el.child(
+                                widgets::button("sitemap-crawl-empty-start", "Crawl selected", cx)
+                                    .primary()
+                                    .disabled(self.action_task.is_some())
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.call(
+                                            "job.start",
+                                            json!({
+                                                "kind": "crawl",
+                                                "url": url,
+                                                "label": format!("discover: crawl {url}")
+                                            }),
+                                            window,
+                                            cx,
+                                        );
+                                        view.follow_crawl(window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            widgets::button("sitemap-crawl-empty-tree", "Show URL tree", cx)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.left_mode = 0;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+            );
         }
         let shown = self
             .crawl_job
@@ -1104,6 +1141,22 @@ impl Render for SiteMapView {
                 "The site map is empty",
                 "Browse through the proxy or run Discover to populate it.",
                 cx,
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        widgets::button("sitemap-empty-proxy", "Open Proxy", cx)
+                            .primary()
+                            .on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(ToolEvent::Show(Tool::Proxy))),
+                            ),
+                    )
+                    .child(
+                        widgets::button("sitemap-empty-discover", "Open Discover", cx).on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(ToolEvent::Show(Tool::Discover))),
+                        ),
+                    ),
             )
             .into_any_element()
         } else {

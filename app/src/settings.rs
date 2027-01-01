@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use super::*;
 use gpui::component::input::EditorState;
@@ -26,13 +26,13 @@ const PAGES: [(Page, &str, &str, &str); 11] = [
         Page::Proxy,
         "Proxy listener",
         "Kage",
-        "listener port proxy.listen invisible pass-through passthrough decrypt intercept_only listeners reverse socks5 transparent dns",
+        "listener port proxy.listen invisible pass-through passthrough decrypt intercept_only listeners reverse socks5 transparent dns wireguard phone device qr code record traffic proxy.capture",
     ),
     (
         Page::Connections,
         "Connections & TLS",
         "Kage",
-        "verify upstream tls ca bundles routes upstream proxy client certificates mtls pkcs11 pkcs12 dns overrides ech",
+        "verify upstream tls ca certificate fingerprint trust keychain nss pem export bundles routes upstream proxy wireguard tunnels vpn wg-quick client certificates mtls pkcs11 pkcs12 dns overrides ech",
     ),
     (
         Page::Pools,
@@ -44,7 +44,7 @@ const PAGES: [(Page, &str, &str, &str); 11] = [
         Page::Scanner,
         "Scanner",
         "Kage",
-        "scan strength threshold confidence disabled rules alert filters",
+        "scan strength threshold confidence disabled rules alert filters passive scanning scan.passive credential headers authz.cred_headers",
     ),
     (
         Page::Collaborator,
@@ -93,6 +93,8 @@ const PAGES: [(Page, &str, &str, &str); 11] = [
 /// Sidebar groups and the pill naming where their settings are saved.
 const GROUPS: [(&str, &str); 2] = [("Kage", "Global · Project"), ("User interface", "User")];
 
+type ConfigAction = Box<dyn FnOnce(&mut Desktop, &mut Window, &mut Context<Desktop>)>;
+
 pub(super) struct Settings {
     pub page: Page,
     pub(super) search: Entity<InputState>,
@@ -107,14 +109,23 @@ pub(super) struct Settings {
     pub(super) config: Option<KageConfig>,
     pub(super) config_task: Option<Task<()>>,
     pub(super) config_error: Option<String>,
+    /// Actions waiting for `config_task` to succeed, in the order the user made them.
+    pub(super) config_queue: VecDeque<ConfigAction>,
+    pub(super) after_saves: Option<Layer>,
+    /// Connection generation and daemon PID that issued the displayed listener IDs.
+    daemon: Option<(u64, u32)>,
     /// Text keys and their inputs.
     pub(super) fields: Vec<(&'static str, Entity<InputState>)>,
     /// List keys and their editors (one item per line).
     pub(super) lists: Vec<(&'static str, Entity<EditorState>)>,
     /// Parse errors of list editors, by key.
     pub(super) list_errors: HashMap<&'static str, String>,
-    /// Listeners and client certificates.
+    /// Table forms for resource pools, upstream proxies, and DNS overrides.
+    pub(super) structured: kage_settings::StructuredForms,
+    /// Listeners, CA certificate, and client certificates.
     pub(super) net: net_settings::NetForms,
+    /// WireGuard tunnels, and the devices of the wireguard listener.
+    pub(super) wg: wireguard::WgForms,
     /// Backups, links, Save temporary project as…, and shortcut recording.
     pub(super) project: project_settings::ProjectForms,
     /// Result and error of the last `oast.check`.
@@ -124,9 +135,34 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    /// A new project's config and links arrive asynchronously. Never show or commit the
+    /// previous project's fields while those reads are pending or if they fail.
+    pub(super) fn clear_project(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        self.config = None;
+        self.config_task = None;
+        self.config_error = None;
+        self.config_queue.clear();
+        self.after_saves = None;
+        self.daemon = None;
+        self.list_errors.clear();
+        for (_, input) in &self.fields {
+            fill(input, "", window, cx);
+        }
+        for (_, editor) in &self.lists {
+            editor.update(cx, |e, cx| e.set_value("", window, cx));
+        }
+        self.structured = kage_settings::StructuredForms::new(window, cx);
+        self.net = net_settings::NetForms::new(window, cx);
+        self.wg.clear(window, cx);
+        self.project.clear_project(window, cx);
+        self.oast_check = None;
+        self.oast_check_error = None;
+        self.oast_check_task = None;
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let search = field("Search settings…", window, cx);
-        cx.subscribe(&search, |app, _, e: &InputEvent, cx| match e {
+        cx.subscribe_in(&search, window, |app, _, e: &InputEvent, w, cx| match e {
             InputEvent::Focus => {
                 if app.settings.project.recording.take().is_some() {
                     cx.notify();
@@ -134,6 +170,7 @@ impl Settings {
             }
             InputEvent::Change => {
                 app.settings.project.recording = None;
+                app.wireguard_page_changed(w, cx);
                 cx.notify();
             }
             _ => {}
@@ -159,7 +196,9 @@ impl Settings {
                 };
                 cx.subscribe_in(&input, window, move |app, _, e: &InputEvent, window, cx| {
                     if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                        app.commit_field(key, window, cx);
+                        app.commit_field(key, false, window, cx);
+                    } else if key == "net.upstream" && matches!(e, InputEvent::Change) {
+                        cx.notify();
                     }
                 })
                 .detach();
@@ -167,6 +206,8 @@ impl Settings {
             })
             .to_vec();
         let lists = kage_settings::LIST_KEYS
+            .into_iter()
+            .filter(|(key, _)| !kage_settings::STRUCTURED_LIST_KEYS.contains(key))
             .map(|(key, placeholder)| {
                 let editor = cx.new(|cx| {
                     EditorState::new(window, cx)
@@ -176,7 +217,7 @@ impl Settings {
                 });
                 (key, editor)
             })
-            .to_vec();
+            .collect();
         Self {
             page: Page::Proxy,
             search,
@@ -189,10 +230,15 @@ impl Settings {
             config: None,
             config_task: None,
             config_error: None,
+            config_queue: VecDeque::new(),
+            after_saves: None,
+            daemon: None,
             fields,
             lists,
             list_errors: HashMap::new(),
+            structured: kage_settings::StructuredForms::new(window, cx),
             net: net_settings::NetForms::new(window, cx),
+            wg: wireguard::WgForms::new(window, cx),
             project: project_settings::ProjectForms::new(window, cx),
             oast_check: None,
             oast_check_error: None,
@@ -207,7 +253,7 @@ pub(super) fn page_of(key: &str) -> Page {
         "net.ca_certs" | "net.routes" | "net.dns_overrides" | "net.upstream" => Page::Connections,
         "pools" => Page::Pools,
         "backup.interval_min" | "backup.keep" => Page::Project,
-        "scan.disabled" | "scan.filters" => Page::Scanner,
+        "scan.disabled" | "scan.filters" | "authz.cred_headers" => Page::Scanner,
         "oast.server" | "oast.token" | "oast.domains" | "oast.id_length" | "oast.nonce_length"
         | "oast.allow_public" | "oast.poll_secs" => Page::Collaborator,
         _ => Page::Proxy,
@@ -236,12 +282,35 @@ impl Desktop {
         s.page = Page::Proxy;
         s.error = None;
         fill(&s.search, "", window, cx);
+        s.structured.reset_ui();
+        s.wg.reset_ui(window, cx);
         s.search.focus_handle(cx).focus(window, cx);
         self.sync_fields(window, cx);
-        self.load_config(window, cx);
-        self.load_net(window, cx);
+        self.reconnect_settings(window, cx);
         self.load_links(cx);
         self.settings.project.recording = None;
+    }
+
+    /// `Ready` can follow a restart while Settings stays open. IDs in the new daemon may
+    /// refer to different listeners; keep typed drafts, never a stale edit or removal target.
+    pub(super) fn reconnect_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shared = cx.global::<Shared>();
+        let daemon = shared
+            .api
+            .as_ref()
+            .map(|_| (shared.generation, self.live_pid));
+        let s = &mut self.settings;
+        if s.daemon != daemon {
+            s.daemon = daemon;
+            s.config_task = None;
+            s.config_queue.clear();
+            s.after_saves = None;
+            s.net.forget_listeners();
+            s.wg.reconnect();
+        }
+        self.load_config(window, cx);
+        self.load_net(window, cx);
+        self.watch_wireguard(window, cx);
     }
 
     fn sync_fields(&self, window: &mut Window, cx: &mut App) {
@@ -483,7 +552,7 @@ impl Desktop {
                 row("Theme")
                     .children(presets)
                     .child(
-                        self.button("import", "Import Custom Theme…")
+                        self.button("import", "Import custom theme…")
                             .on_click(cx.listener(|app, _, w, cx| {
                                 app.pick(
                                     false,
@@ -643,9 +712,10 @@ impl Desktop {
                             }
                         })
                         .child(title)
-                        .on_click(cx.listener(move |app, _, _, cx| {
+                        .on_click(cx.listener(move |app, _, window, cx| {
                             app.settings.page = page;
                             app.settings.project.recording = None;
+                            app.wireguard_page_changed(window, cx);
                             cx.notify();
                         })),
                 );
@@ -682,6 +752,7 @@ impl Desktop {
                             .ghost()
                             .small()
                             .icon(IconName::Close)
+                            .tooltip("Close settings")
                             .accessibility_label("Close settings")
                             .on_click(cx.listener(|app, _, w, cx| app.dismiss(w, cx))),
                     ),
@@ -749,6 +820,7 @@ mod tests {
             ("net.dns_overrides", Page::Connections),
             ("scan.disabled", Page::Scanner),
             ("scan.filters", Page::Scanner),
+            ("authz.cred_headers", Page::Scanner),
             ("pools", Page::Pools),
         ];
         for (key, _) in kage_settings::LIST_KEYS {

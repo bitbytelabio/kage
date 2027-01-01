@@ -49,6 +49,8 @@ pub(super) struct WsForm {
     /// `""`, `"source"` (the browser of `from`) or `"profile:<id>"`.
     #[serde(deserialize_with = "shared::fingerprint_compat")]
     pub fingerprint: String,
+    /// Handshake timeout in seconds (1..=120); empty keeps the daemon default (30 s).
+    pub timeout: String,
 }
 
 impl Default for WsForm {
@@ -63,6 +65,7 @@ impl Default for WsForm {
             persona: String::new(),
             hooks: false,
             fingerprint: String::new(),
+            timeout: String::new(),
         }
     }
 }
@@ -121,8 +124,50 @@ fn ws_send_args(
     Ok(args)
 }
 
+/// Parses a handshake timeout field (seconds, 1..=120) into `ws.open`'s milliseconds.
+/// Empty leaves the daemon's 30 s default untouched.
+fn parse_handshake_timeout(text: &str) -> Result<Option<u64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let secs: u64 = text
+        .parse()
+        .ok()
+        .filter(|s| (1..=120).contains(s))
+        .ok_or_else(|| "Enter a handshake timeout of 1 to 120 seconds.".to_owned())?;
+    Ok(Some(secs * 1000))
+}
+
+/// `ws.close` arguments from the tab's close code and reason fields.
+/// Leaves `code` and `reason` out when unset or at the daemon default (`1000`, `""`).
+fn close_args(id: &str, code: &str, reason: &str) -> Result<Value, String> {
+    let mut args = json!({"id": id});
+    let code = code.trim();
+    if !code.is_empty() {
+        let code: u16 = code.parse().map_err(|_| {
+            "Close code must be a number (1000-1003, 1007-1014 or 3000-4999).".to_owned()
+        })?;
+        if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
+            return Err(format!(
+                "Close code {code} is not allowed; use 1000-1003, 1007-1014 or 3000-4999."
+            ));
+        }
+        if code != 1000 {
+            args["code"] = json!(code);
+        }
+    }
+    if reason.len() > 123 {
+        return Err("Close reason must be at most 123 bytes.".to_owned());
+    }
+    if !reason.is_empty() {
+        args["reason"] = json!(reason);
+    }
+    Ok(args)
+}
+
 /// `ws.open` arguments of the tab: the handshake of the proxied exchange `form.from`, else
-/// `form.url` with the typed headers; plus persona, hooks and the browser fingerprint.
+/// `form.url` with the typed headers; plus persona, hooks, timeout and browser fingerprint.
 fn open_args(form: &WsForm) -> Result<Value, String> {
     let url = form.url.trim();
     let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
@@ -149,6 +194,9 @@ fn open_args(form: &WsForm) -> Result<Value, String> {
     }
     if form.hooks {
         args["hooks"] = json!(true);
+    }
+    if let Some(ms) = parse_handshake_timeout(&form.timeout)? {
+        args["timeout"] = json!(ms);
     }
     Ok(args)
 }
@@ -202,6 +250,7 @@ pub(super) struct WsRepeater {
     /// Browser profiles the Fingerprint dropdown lists.
     profiles: Vec<shared::Profile>,
     profiles_task: Option<Task<()>>,
+    timeout: Entity<InputState>,
     editor: Entity<MessageView>,
     to_server: bool,
     /// Index into [`FRAMES`]; Binary: the editor holds base64.
@@ -321,6 +370,11 @@ impl WsRepeater {
             subscriptions.push(api_client::watch(&headers, cx));
             (url, headers)
         });
+        let timeout = field("30", window, cx);
+        if !form.timeout.is_empty() {
+            fill(&timeout, form.timeout.clone(), window, cx);
+        }
+        subscriptions.push(api_client::watch(&timeout, cx));
         Self {
             from: form.from,
             url: form.url,
@@ -339,6 +393,7 @@ impl WsRepeater {
                 v.profiles_task = None;
                 v.profiles = p;
             })),
+            timeout,
             editor,
             to_server: form.to_server,
             frame,
@@ -621,7 +676,8 @@ impl WsRepeater {
         cx.notify();
     }
 
-    /// Closes the live socket (code 1000); `then_connect` opens a new one afterwards.
+    /// Closes the live socket, with the Close frame's code and reason when that frame is
+    /// picked, else code 1000; `then_connect` opens a new one afterwards.
     fn disconnect(&mut self, then_connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(socket) = self.socket.clone().filter(|_| self.live) else {
             if then_connect {
@@ -629,13 +685,30 @@ impl WsRepeater {
             }
             return;
         };
+        // The code and reason fields show for the Close frame only.
+        let (code, reason) = if self.frame == CLOSE {
+            (
+                self.close_code.read(cx).value(),
+                self.close_reason.read(cx).value(),
+            )
+        } else {
+            Default::default()
+        };
+        let args = match close_args(&socket, &code, &reason) {
+            Ok(args) => args,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
         self.error = None;
         self.connecting = Some(shared::request(
             window,
             cx,
             true,
             "ws.close",
-            json!({"id": socket, "code": 1000}),
+            args,
             move |view: &mut Self, result: Result<Value, String>, window, cx| {
                 view.connecting = None;
                 match result {
@@ -760,6 +833,7 @@ impl WsRepeater {
             persona: self.persona.clone(),
             hooks: self.hooks,
             fingerprint: self.fingerprint.clone(),
+            timeout: self.timeout.read(cx).value().trim().to_owned(),
         }
     }
 
@@ -893,7 +967,11 @@ impl Render for WsRepeater {
                     el.child(
                         widgets::button("wsr-disconnect", "Disconnect", cx)
                             .ghost()
-                            .tooltip("Close this connection (code 1000)")
+                            .tooltip(if self.frame == CLOSE {
+                                "Close this connection with the code and reason below"
+                            } else {
+                                "Close this connection (code 1000)"
+                            })
                             .disabled(connecting)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.disconnect(false, window, cx)
@@ -977,7 +1055,14 @@ impl Render for WsRepeater {
                         cx.notify();
                     },
                 )
-            });
+            })
+            .child(widgets::label("Timeout (s)", cx))
+            .child(
+                div().w(px(56.)).child(
+                    widgets::input(&self.timeout, "Handshake timeout in seconds", cx)
+                        .readonly(connecting),
+                ),
+            );
         let row2 = widgets::toolbar(cx)
             .flex_wrap()
             .py_1()
@@ -1165,5 +1250,37 @@ mod tests {
         assert_eq!(send_target(true, true), "server");
         assert_eq!(send_target(false, false), "client");
         assert_eq!(send_target(false, true), "server");
+    }
+
+    #[test]
+    fn handshake_timeout_and_close_args_validate_and_omit_defaults() {
+        let with_timeout = WsForm {
+            url: "wss://example.com/ws".into(),
+            timeout: "5".into(),
+            ..WsForm::default()
+        };
+        assert_eq!(
+            open_args(&with_timeout).expect("timeout"),
+            json!({"url": "wss://example.com/ws", "timeout": 5000})
+        );
+        for bad in ["0", "121", "-1", "5s"] {
+            let form = WsForm {
+                url: "wss://example.com/ws".into(),
+                timeout: bad.into(),
+                ..WsForm::default()
+            };
+            assert!(open_args(&form).is_err(), "{bad:?} was accepted");
+        }
+        assert_eq!(close_args("x", "", "").expect("empty"), json!({"id": "x"}));
+        assert_eq!(
+            close_args("x", "1000", "").expect("default code"),
+            json!({"id": "x"})
+        );
+        assert_eq!(
+            close_args("x", " 4000 ", "bye").expect("custom"),
+            json!({"id": "x", "code": 4000, "reason": "bye"})
+        );
+        assert!(close_args("x", "1006", "").is_err());
+        assert!(close_args("x", "1000", &"a".repeat(124)).is_err());
     }
 }

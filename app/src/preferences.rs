@@ -9,6 +9,8 @@ use kage_rpc::paths::{create_dir_0700, user_config_dir, write_atomic_0600};
 use serde::{Deserialize, Serialize};
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
 
+use super::remote::{Site, Via};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) enum Preset {
     #[default]
@@ -89,6 +91,44 @@ impl Tool {
 pub(super) struct Recent {
     pub path: PathBuf,
     pub opened_at: i64,
+}
+
+/// How a remote project was reached.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RecentVia {
+    /// Over ssh; `kage` is the path of the command there, empty when it is looked up.
+    Ssh {
+        host: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        kage: String,
+    },
+    /// Through a control port. Its token is never saved, only the file it was read from.
+    Port {
+        address: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_file: Option<PathBuf>,
+    },
+}
+
+/// A project on another machine that was opened from this one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct RecentRemote {
+    /// Its data directory there.
+    pub data: PathBuf,
+    pub opened_at: i64,
+    pub via: RecentVia,
+}
+
+impl RecentRemote {
+    fn is(&self, site: &Site) -> bool {
+        let same_way = match (&self.via, site.via()) {
+            (RecentVia::Ssh { host, .. }, Some(Via::Ssh(ssh))) => *host == ssh.host,
+            (RecentVia::Port { address, .. }, Some(Via::Port(port))) => *address == port.addr,
+            _ => false,
+        };
+        same_way && self.data == site.data()
+    }
 }
 
 /// The remembered Session Configuration of the launcher.
@@ -205,6 +245,8 @@ pub(super) struct Preferences {
     pub tool: Tool,
     /// Projects opened from disk, newest first (never temporary ones).
     pub recent: Vec<Recent>,
+    /// Projects opened on other machines, newest first.
+    pub remote: Vec<RecentRemote>,
     pub startup: Option<StartupChoice>,
     /// The browser profile "Open browser" starts.
     pub default_browser: String,
@@ -283,6 +325,7 @@ impl Default for Preferences {
             drawer_fraction: 0.35,
             tool: Tool::Dashboard,
             recent: Vec::new(),
+            remote: Vec::new(),
             startup: None,
             default_browser: super::browser::BROWSER_PROFILE.into(),
             intercept: InterceptPrefs::default(),
@@ -370,6 +413,39 @@ impl Preferences {
             },
         );
         self.recent.truncate(20);
+    }
+
+    pub(super) fn forget(&mut self, path: &Path) {
+        self.recent.retain(|r| r.path != path);
+    }
+
+    /// Puts `site` first among the recent projects of its kind.
+    pub(super) fn remember_site(&mut self, site: &Site) {
+        let via = match site.via() {
+            None => return self.remember(site.data()),
+            Some(Via::Ssh(ssh)) => RecentVia::Ssh {
+                host: ssh.host.clone(),
+                kage: ssh.kage.clone(),
+            },
+            Some(Via::Port(port)) => RecentVia::Port {
+                address: port.addr.clone(),
+                token_file: port.token_file.clone(),
+            },
+        };
+        self.forget_remote(site);
+        self.remote.insert(
+            0,
+            RecentRemote {
+                data: site.data().to_owned(),
+                opened_at: super::events::now(),
+                via,
+            },
+        );
+        self.remote.truncate(20);
+    }
+
+    pub(super) fn forget_remote(&mut self, site: &Site) {
+        self.remote.retain(|r| !r.is(site));
     }
 
     fn load(dir: &Path) -> io::Result<Self> {
@@ -538,6 +614,7 @@ mod tab_tests {
 #[cfg(test)]
 mod tests {
     use super::super::project::Fixture;
+    use super::super::remote::{Env, Port, Ssh};
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -592,6 +669,32 @@ mod tests {
         assert_eq!(paths[1], Path::new("/p24"));
         assert_eq!(paths.iter().filter(|x| *x == Path::new("/p10")).count(), 1);
         assert!(!paths.contains(&PathBuf::from("/p4")), "oldest dropped");
+        p.forget(Path::new("/p10"));
+        assert!(!p.recent.iter().any(|r| r.path == Path::new("/p10")));
+    }
+
+    #[test]
+    fn remote_projects_round_trip_without_their_token() {
+        let tmp = Fixture::new("prefs-remote");
+        let env = Env::at(&tmp.0);
+        let ssh = Ssh::new(Env::at(&tmp.0).into(), "box", "~/bin/kage").expect("host");
+        let port = Port::new("127.0.0.1:9000", "s3cret-token", Some("/t/token".into()))
+            .expect("control port");
+        let over_ssh = Site::remote(&env, Via::Ssh(ssh.into()), "/work/acme/kage-data".into());
+        let over_port = Site::remote(&env, Via::Port(port.into()), "/work/acme/kage-data".into());
+        let mut p = Preferences::default();
+        for site in [&over_ssh, &over_port, &over_ssh] {
+            p.remember_site(site);
+        }
+        assert_eq!(p.remote.len(), 2, "one entry per way to a project");
+        assert!(p.recent.is_empty(), "no remote path among the local ones");
+        p.save(&tmp.0).expect("save");
+        let text = fs::read_to_string(tmp.0.join(FILE)).expect("saved file");
+        assert!(!text.contains("s3cret"), "the token is not saved: {text}");
+        let mut back = Preferences::load(&tmp.0).expect("load");
+        assert_eq!(back.remote, p.remote);
+        back.forget_remote(&over_ssh);
+        assert!(back.remote.len() == 1 && back.remote[0].is(&over_port));
     }
 
     #[test]

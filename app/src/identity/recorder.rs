@@ -16,8 +16,10 @@ use gpui::{
 use serde_json::{Value, json};
 
 use super::super::{
+    browser::remote_host,
     field, fill,
     grid::{self, Grid, GridRow},
+    preferences::Tool,
     shared::{self, Debounce, ToolEvent},
     widgets,
 };
@@ -25,6 +27,25 @@ use super::{editor_box, group, names, valid_key};
 
 /// How often a recording's steps are read.
 const POLL_MS: u64 = 1000;
+
+/// Whether a `browser.record_start` error asks to restart a headless profile with a window.
+fn needs_headed_restart(err: &str) -> bool {
+    err.contains("--restart") || err.contains("already running headless")
+}
+
+/// Builds the `browser.start` arguments that restart a running headless profile headed.
+fn restart_headed_args(name: &str) -> Value {
+    json!({"name": name, "headed": true, "restart": true})
+}
+
+/// Builds `browser.record_start` arguments, omitting `account` when none is selected.
+fn record_start_args(name: &str, url: &str, headed: bool, account: Option<&str>) -> Value {
+    let mut args = json!({"name": name, "url": url, "headed": headed});
+    if let Some(account) = account {
+        args["account"] = json!(account);
+    }
+    args
+}
 
 /// The #, Action, Target and Value cells of recorded step `i`.
 fn step_cells(i: usize, step: &Value) -> [String; 4] {
@@ -125,6 +146,8 @@ pub(in crate::desktop) struct RecorderPanel {
     login: Option<Value>,
     /// The step being edited: its index, target and value inputs.
     step_edit: Option<(usize, Entity<InputState>, Entity<InputState>)>,
+    /// Set when `browser.record_start` refused because this profile already runs headless.
+    restart_profile: Option<String>,
     list_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
     show_task: Option<Task<()>>,
@@ -164,6 +187,7 @@ impl RecorderPanel {
             unsaved: false,
             login: None,
             step_edit: None,
+            restart_profile: None,
             list_task: None,
             action_task: None,
             show_task: None,
@@ -198,6 +222,7 @@ impl RecorderPanel {
         self.unsaved = false;
         self.login = None;
         self.step_edit = None;
+        self.restart_profile = None;
         self.list_task = None;
         self.action_task = None;
         self.show_task = None;
@@ -317,14 +342,14 @@ impl RecorderPanel {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return self.fail("Enter the login page as an http(s) URL.", cx);
         }
-        let mut args = json!({"name": name, "url": url, "headed": self.headed});
-        if let Some(account) = self
+        let account = self
             .account_ix
             .checked_sub(1)
             .and_then(|i| self.accounts.get(i))
-        {
-            args["account"] = json!(account);
-        }
+            .map(String::as_str);
+        let headed = self.headed;
+        let args = record_start_args(&name, &url, headed, account);
+        self.restart_profile = None;
         self.error = None;
         self.action_task = Some(shared::request(
             window,
@@ -336,6 +361,7 @@ impl RecorderPanel {
                 view.action_task = None;
                 match result {
                     Ok(_) => {
+                        view.restart_profile = None;
                         view.recording = Some(name.clone());
                         view.steps.clear();
                         view.unsaved = false;
@@ -344,6 +370,76 @@ impl RecorderPanel {
                         view.poll.schedule(window, cx, POLL_MS, Self::show);
                     }
                     Err(e) if e.contains("already recording") => {
+                        view.restart_profile = None;
+                        view.recording = Some(name.clone());
+                        view.steps.clear();
+                        view.unsaved = false;
+                        view.rebuild_table(cx);
+                        cx.emit(ToolEvent::Info(format!(
+                            "{name} is already recording a login: showing it"
+                        )));
+                        view.show(window, cx);
+                    }
+                    Err(e) => {
+                        if headed && needs_headed_restart(&e) {
+                            view.restart_profile = Some(name.clone());
+                        }
+                        view.error = Some(e.clone());
+                        cx.emit(ToolEvent::Error(e));
+                    }
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    /// Restarts the headless profile with a window and immediately starts recording.
+    fn restart_headed_and_record(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.action_task.is_some() || self.recording.is_some() {
+            return;
+        }
+        let url = self.url.read(cx).value().trim().to_owned();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return self.fail("Enter the login page as an http(s) URL.", cx);
+        }
+        let account = self
+            .account_ix
+            .checked_sub(1)
+            .and_then(|i| self.accounts.get(i))
+            .cloned();
+        let rec_args = record_start_args(&name, &url, true, account.as_deref());
+        let start_args = restart_headed_args(&name);
+        self.error = None;
+        self.action_task = Some(shared::spawn(
+            window,
+            cx,
+            move |mut api| async move {
+                super::super::live::call::<Value>(&mut api, false, "browser.start", start_args)
+                    .await?;
+                super::super::live::call::<Value>(&mut api, false, "browser.record_start", rec_args)
+                    .await
+            },
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.action_task = None;
+                match result {
+                    Ok(_) => {
+                        view.restart_profile = None;
+                        view.recording = Some(name.clone());
+                        view.steps.clear();
+                        view.unsaved = false;
+                        view.rebuild_table(cx);
+                        cx.emit(ToolEvent::Info(format!(
+                            "Restarted {name} headed and started recording"
+                        )));
+                        view.poll.schedule(window, cx, POLL_MS, Self::show);
+                    }
+                    Err(e) if e.contains("already recording") => {
+                        view.restart_profile = None;
                         view.recording = Some(name.clone());
                         view.steps.clear();
                         view.unsaved = false;
@@ -663,6 +759,21 @@ impl RecorderPanel {
         let profiles: Vec<SharedString> = self.profiles.iter().map(|p| p.clone().into()).collect();
         let mut accounts: Vec<SharedString> = vec!["None".into()];
         accounts.extend(self.accounts.iter().map(|a| SharedString::from(a.clone())));
+        let note = match (&self.recording, remote_host(cx)) {
+            (Some(name), None) => Some(format!(
+                "Recording in {name}: log in in the browser window, then stop below."
+            )),
+            (Some(name), Some(host)) => Some(format!(
+                "Recording in {name}: log in in the browser on {host}, then stop below."
+            )),
+            (None, Some(host)) if self.headed => Some(format!(
+                "The browser opens on {host}: someone must log in there."
+            )),
+            (None, Some(host)) => Some(format!(
+                "The browser runs on {host} without a window: only a script or an agent can log in."
+            )),
+            (None, None) => None,
+        };
         v_flex()
             .flex_none()
             .gap_3()
@@ -683,6 +794,7 @@ impl RecorderPanel {
                             cx,
                             |view: &mut Self, i, window, cx| {
                                 view.profile_ix = i;
+                                view.restart_profile = None;
                                 view.probe(window, cx);
                                 cx.notify();
                             },
@@ -734,14 +846,7 @@ impl RecorderPanel {
                             .disabled(busy || recording)
                             .on_click(cx.listener(|view, _, window, cx| view.start(window, cx))),
                     )
-                    .when_some(self.recording.clone(), |el, name| {
-                        el.child(widgets::label(
-                            format!(
-                                "Recording in {name}: log in in the browser window, then stop below."
-                            ),
-                            cx,
-                        ))
-                    }),
+                    .children(note.map(|note| widgets::label(note, cx))),
             )
     }
 
@@ -851,6 +956,8 @@ impl RecorderPanel {
                             .child(
                                 widgets::button(id("up"), "↑", cx)
                                     .ghost()
+                                    .tooltip("Move step up")
+                                    .accessibility_label("Move step up")
                                     .disabled(i == 0)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.move_step(i, -1, window, cx)
@@ -859,6 +966,8 @@ impl RecorderPanel {
                             .child(
                                 widgets::button(id("down"), "↓", cx)
                                     .ghost()
+                                    .tooltip("Move step down")
+                                    .accessibility_label("Move step down")
                                     .disabled(i + 1 == self.steps.len())
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.move_step(i, 1, window, cx)
@@ -916,21 +1025,58 @@ impl RecorderPanel {
 impl Render for RecorderPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
-        let root = v_flex()
-            .size_full()
-            .min_h_0()
-            .when_some(self.list_error.clone(), |el, e| {
-                el.child(widgets::banner(e, t.danger))
-            })
-            .when_some(self.error.clone(), |el, e| {
-                el.child(widgets::banner(e, t.danger))
-            });
+        let root =
+            v_flex()
+                .size_full()
+                .min_h_0()
+                .when_some(self.list_error.clone(), |el, e| {
+                    el.child(widgets::banner(e, t.danger))
+                })
+                .when_some(self.error.clone(), |el, e| {
+                    el.child(widgets::banner(e, t.danger))
+                })
+                .when_some(self.restart_profile.clone(), |el, name| {
+                    let busy = self.action_task.is_some();
+                    el.child(
+                    h_flex()
+                        .flex_none()
+                        .px_3()
+                        .pb_2()
+                        .gap_2()
+                        .child(
+                            widgets::button(
+                                "record-restart-headed",
+                                "Restart headed and record",
+                                cx,
+                            )
+                            .primary()
+                            .loading(busy)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.restart_headed_and_record(name.clone(), window, cx)
+                            })),
+                        )
+                        .child(widgets::label(
+                            "Restarts the profile with a window; session-only cookies are lost.",
+                            cx,
+                        )),
+                )
+                });
         if self.profiles.is_empty() && self.recording.is_none() {
-            return root.child(widgets::empty(
-                "No browser profiles",
-                "Create one in Browser first.",
-                cx,
-            ));
+            return root.child(
+                widgets::empty(
+                    "No browser profiles",
+                    "Create a browser profile before recording a login.",
+                    cx,
+                )
+                .child(
+                    widgets::button("record-empty-browser", "Open Browser", cx)
+                        .primary()
+                        .on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(ToolEvent::Show(Tool::Browser))),
+                        ),
+                ),
+            );
         }
         root.child(self.start_form(cx))
             .child(
@@ -1034,6 +1180,29 @@ mod tests {
         assert_eq!(
             step_cells(3, &json!({"action":"check","selector":"#r","checked":true}))[3],
             "true"
+        );
+    }
+
+    #[test]
+    fn headed_restart_detection_and_args() {
+        assert!(needs_headed_restart(
+            "browser profile p1 is already running headless"
+        ));
+        assert!(needs_headed_restart(
+            "hint: kage browser start p1 --headed --restart"
+        ));
+        assert!(!needs_headed_restart("invalid login URL"));
+        assert_eq!(
+            restart_headed_args("p1"),
+            json!({"name": "p1", "headed": true, "restart": true})
+        );
+        assert_eq!(
+            record_start_args("p1", "https://e.test/login", true, None),
+            json!({"name": "p1", "url": "https://e.test/login", "headed": true})
+        );
+        assert_eq!(
+            record_start_args("p1", "https://e.test/login", true, Some("alice")),
+            json!({"name": "p1", "url": "https://e.test/login", "headed": true, "account": "alice"})
         );
     }
 }

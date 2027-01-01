@@ -143,7 +143,7 @@ pub(in crate::desktop) struct AuthzPanel {
     rows_task: Option<Task<()>>,
     job_check: Option<Task<()>>,
     control_task: Option<Task<()>>,
-    /// Reads an exchange for "Open in Repeater"; apart from `control_task` so Cancel stays
+    /// Reads an exchange for "Send to Repeater"; apart from `control_task` so Cancel stays
     /// usable.
     open_task: Option<Task<()>>,
     error: Option<String>,
@@ -1093,14 +1093,14 @@ impl AuthzPanel {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        widgets::button("authz-open-probe", "Open probe in Repeater", cx)
+                        widgets::button("authz-open-probe", "Send probe to Repeater", cx)
                             .disabled(busy || row.x.is_empty())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open(Open::Probe, window, cx)
                             })),
                     )
                     .child(
-                        widgets::button("authz-open-owner", "Open owner in Repeater", cx)
+                        widgets::button("authz-open-owner", "Send owner to Repeater", cx)
                             .disabled(busy || extra_str(row, "owner").is_empty())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open(Open::Owner, window, cx)
@@ -1132,8 +1132,17 @@ impl Render for AuthzPanel {
                         .child(resizable_panel().child(if self.job.is_none() {
                             widgets::empty(
                                 "No authorization matrix",
-                                "Pick personas and targets, then Run matrix. Every exchange is replayed as each identity; a 2xx response like the owner's is a possible bypass.",
+                                "Pick personas and targets, then run the matrix. Every exchange is replayed as each identity; a 2xx response like the owner's is a possible bypass.",
                                 cx,
+                            )
+                            .child(
+                                widgets::button("authz-empty-run", "Run matrix", cx)
+                                    .primary()
+                                    .icon(IconName::Play)
+                                    .disabled(self.start_task.is_some())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.start(window, cx)
+                                    })),
                             )
                             .into_any_element()
                         } else if self.matrix {

@@ -646,6 +646,12 @@ impl Render for CaptchaPanel {
                     "Detect lists the captchas of a recorded page or a live profile.",
                     cx,
                 )
+                .child(
+                    widgets::button("captcha-empty-detect", "Detect", cx)
+                        .primary()
+                        .disabled(self.detect_task.is_some())
+                        .on_click(cx.listener(|view, _, window, cx| view.detect(window, cx))),
+                )
                 .into_any_element()
             } else {
                 grid::table(&self.widget_table, cx)

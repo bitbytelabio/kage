@@ -661,6 +661,18 @@ fn parse_rps(raw: &str) -> Result<Option<f64>, &'static str> {
         .ok_or("RPS must be a number above 0.")
 }
 
+/// Attacks a closing window hands back to the main window: none for a persisting view, all
+/// shown attacks for a detached one.
+fn hand_back_attacks(persist: bool, attacks: Vec<SavedAttack>) -> Vec<SavedAttack> {
+    if persist { Vec::new() } else { attacks }
+}
+
+/// Appends unshown adopted attacks after the main window's shown attacks, preserving order.
+fn merge_adopted(mut shown: Vec<SavedAttack>, adopted: &[SavedAttack]) -> Vec<SavedAttack> {
+    shown.extend(adopted.iter().cloned());
+    shown
+}
+
 /// Whether a live job update changes the attack's cached state, progress, or surfaced error.
 fn job_needs_update(
     job_state: &str,
@@ -676,13 +688,13 @@ fn job_needs_update(
 }
 
 /// The saved attacks, under the project's data directory.
-const ATTACKS_FILE: &str = "_desktop/intruder.json";
+pub(super) const ATTACKS_FILE: &str = "_desktop/intruder.json";
 const ATTACKS_VERSION: u64 = 1;
 
 /// The attacks file: `{"version":1,"active","next","groups","attacks":[…]}`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-struct SavedAttacks {
+pub(super) struct SavedAttacks {
     version: u64,
     active: usize,
     next: usize,
@@ -694,7 +706,7 @@ struct SavedAttacks {
 /// load again from the daemon).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-struct SavedAttack {
+pub(super) struct SavedAttack {
     name: String,
     color: String,
     group: String,
@@ -733,6 +745,7 @@ struct SavedAttack {
     ws_from: String,
     settings_open: bool,
     job: Option<i64>,
+    viewed: bool,
     baseline: Option<String>,
 }
 
@@ -824,6 +837,9 @@ struct Attack {
     log_task: Option<Task<()>>,
     settings_open: bool,
     job: Option<i64>,
+    /// `job` was opened from the job list, not started here: closing the tab leaves it
+    /// running for whoever started it.
+    viewed: bool,
     job_state: String,
     job_progress: (i64, i64),
     rows: Vec<JobRow>,
@@ -861,6 +877,28 @@ struct Attack {
     rows_task: Option<Task<()>>,
     task: Option<Task<()>>,
     error: Option<String>,
+}
+
+impl Attack {
+    /// Whether closing the tab stops its job.
+    fn closing_cancels(&self) -> bool {
+        !self.viewed && matches!(self.job_state.as_str(), "running" | "paused")
+    }
+}
+
+/// Whether `job` has result rows an attack tab can show.
+pub(super) fn is_attack(job: &Job) -> bool {
+    matches!(job.kind.as_str(), "intruder" | "ws_intruder")
+}
+
+/// The attacks among `jobs`, newest first, without those Discover runs and lists.
+fn attack_jobs(jobs: &[Job]) -> Vec<&Job> {
+    let mut found: Vec<&Job> = jobs
+        .iter()
+        .filter(|j| is_attack(j) && !j.label.starts_with(super::discover::PREFIX))
+        .collect();
+    found.sort_by_key(|j| std::cmp::Reverse(j.id));
+    found
 }
 
 impl TabLike for Attack {
@@ -912,6 +950,9 @@ pub(super) struct IntruderView {
     written: Arc<Mutex<u64>>,
     /// The attacks as last loaded or written: a quit writes them when they differ.
     saved: Option<SavedAttacks>,
+    /// Attacks of Intruder windows closed with no window to show them in (quit, project
+    /// switch): saved after the shown attacks.
+    adopted: Vec<SavedAttack>,
     /// The attacks file could not be read or written.
     notice: Option<String>,
     /// Every job the job list reported, for attacks restored after it came.
@@ -959,6 +1000,7 @@ impl IntruderView {
             generation: 0,
             written: Arc::new(Mutex::new(0)),
             saved: None,
+            adopted: Vec::new(),
             notice: None,
             seen_jobs: Vec::new(),
             hosted: Vec::new(),
@@ -1086,6 +1128,7 @@ impl IntruderView {
 
     pub(super) fn reset(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.flush(cx);
+        self.adopted.clear();
         self.attacks.clear();
         self.active = 0;
         self.next = 1;
@@ -1330,6 +1373,7 @@ impl IntruderView {
             }),
             settings_open: false,
             job: None,
+            viewed: false,
             job_state: String::new(),
             job_progress: (0, 0),
             rows: Vec::new(),
@@ -1807,6 +1851,7 @@ impl IntruderView {
         Personas::arg(&mut args, &a.persona);
         a.error = None;
         a.job = None;
+        a.viewed = false;
         a.job_state.clear();
         a.job_progress = (0, 0);
         a.rows.clear();
@@ -2371,6 +2416,7 @@ impl IntruderView {
             ws_from: a.ws_from.clone(),
             settings_open: a.settings_open,
             job: a.job,
+            viewed: a.viewed,
             baseline: a.baseline.clone(),
         })
     }
@@ -2423,6 +2469,7 @@ impl IntruderView {
         }
         a.fingerprint = s.fingerprint;
         a.job = s.job;
+        a.viewed = s.viewed;
         a.baseline = s.baseline;
         let inputs = [
             (a.max_hops.clone(), s.max_hops),
@@ -2465,6 +2512,7 @@ impl IntruderView {
         };
         s.name.clear();
         s.job = None;
+        s.viewed = false;
         s.baseline = None;
         s.pinned = false;
         let copy = self.restore_attack(s, window, cx);
@@ -2478,14 +2526,14 @@ impl IntruderView {
         );
     }
 
-    /// Closes attack `ix`, cancelling its job when it runs; the last one closed leaves an
-    /// empty attack.
+    /// Closes attack `ix`, cancelling its job when it runs and was started here; the last one
+    /// closed leaves an empty attack.
     fn close_attack(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(a) = self.attacks.get(ix) else {
             return;
         };
         let key = a.key;
-        if matches!(a.job_state.as_str(), "running" | "paused") {
+        if a.closing_cancels() {
             self.control_key(key, "job.cancel", window, cx);
         }
         if self.renaming.as_ref().is_some_and(
@@ -2518,7 +2566,7 @@ impl IntruderView {
     /// stay, before them.
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shared = cx.global::<Shared>();
-        let Some(path) = shared.data.as_ref().map(|d| d.join(ATTACKS_FILE)) else {
+        let Some(path) = shared.files().map(|d| d.join(ATTACKS_FILE)) else {
             return;
         };
         if self.file.as_ref() == Some(&path) || self.load_task.is_some() {
@@ -2594,16 +2642,115 @@ impl IntruderView {
         }
     }
 
+    /// Every attack a closing detached window hands back to the main window; empty for a
+    /// persisting view, which already owns the project's file.
+    pub(super) fn saved_attacks(&self, cx: &App) -> Vec<SavedAttack> {
+        let attacks = (0..self.attacks.len())
+            .filter_map(|ix| self.saved_attack(ix, cx))
+            .collect();
+        hand_back_attacks(self.persist, attacks)
+    }
+
+    /// Attacks of an Intruder window that closed: shown here, after the others, and queued
+    /// to save with the project.
+    pub(super) fn adopt(
+        &mut self,
+        attacks: Vec<SavedAttack>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if attacks.is_empty() {
+            return;
+        }
+        let mut with_job = Vec::new();
+        for s in attacks {
+            let ix = self.restore_attack(s, window, cx);
+            if self.attacks[ix].job.is_some() {
+                with_job.push(self.attacks[ix].key);
+            }
+        }
+        tab_strip::normalize(&mut self.attacks, &mut self.active);
+        tab_strip::sync_groups(&self.attacks, &mut self.groups);
+        let seen = self.seen_jobs.clone();
+        self.jobs(&seen, window, cx);
+        for key in with_job {
+            if self.attack_mut(key).is_some_and(|a| a.job_state.is_empty()) {
+                self.load_rows(key, window, cx);
+            }
+            self.refresh_log(key, window, cx);
+        }
+        self.changed(window, cx);
+        cx.notify();
+    }
+
+    /// "Open results": shows `job`'s rows in its tab, or in a new one when it was started
+    /// elsewhere (the CLI, an agent) or its tab was closed.
+    pub(super) fn open_job(&mut self, job: &Job, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.attacks.iter().position(|a| a.job == Some(job.id)) {
+            self.strip_activate(ix, window, cx);
+            return;
+        }
+        let ix = self.new_attack("", window, cx);
+        if job.kind == "ws_intruder" {
+            self.set_mode(WS_MODE, window, cx);
+        }
+        let a = &mut self.attacks[ix];
+        a.name = match job.label.trim() {
+            "" => format!("Job {}", job.id),
+            label => label.to_owned(),
+        };
+        a.job = Some(job.id);
+        a.viewed = true;
+        let (key, note) = (
+            a.key,
+            format!(
+                "Only the results of job #{} show here: it was started outside this tab.",
+                job.id
+            ),
+        );
+        a.editor.update(cx, |e, cx| e.set_status(Some(note), cx));
+        self.jobs(std::slice::from_ref(job), window, cx);
+        // An ended job's rows are being read by now.
+        if self.attack_mut(key).is_some_and(|a| a.rows_task.is_none()) {
+            self.load_rows(key, window, cx);
+        }
+        self.changed(window, cx);
+    }
+
+    /// Attacks of an Intruder window closed with no window to show them in (quit, project
+    /// switch): saved with the others.
+    pub(super) fn adopt_unshown(&mut self, attacks: Vec<SavedAttack>, _: &mut Context<Self>) {
+        if attacks.is_empty() {
+            return;
+        }
+        self.adopted.extend(attacks);
+        self.dirty |= self.file.is_some();
+    }
+
     fn snapshot(&self, cx: &App) -> SavedAttacks {
+        let shown = (0..self.attacks.len())
+            .filter_map(|ix| self.saved_attack(ix, cx))
+            .collect();
         SavedAttacks {
             version: ATTACKS_VERSION,
             active: self.active,
             next: self.next,
             groups: self.groups.clone(),
-            attacks: (0..self.attacks.len())
-                .filter_map(|ix| self.saved_attack(ix, cx))
-                .collect(),
+            attacks: merge_adopted(shown, &self.adopted),
         }
+    }
+
+    /// Save As also needs edits that do not mark the tab dirty, just like `flush`.
+    pub(super) fn snapshot_for_copy(
+        &self,
+        detached: Vec<SavedAttack>,
+        cx: &App,
+    ) -> Option<SavedAttacks> {
+        self.file.as_ref()?;
+        let mut snapshot = self.snapshot(cx);
+        snapshot.attacks.extend(detached);
+        (self.dirty || self.save_task.is_some() || self.saved.as_ref() != Some(&snapshot))
+            .then_some(snapshot)
     }
 
     /// Writes the attacks off the UI thread.
@@ -2644,15 +2791,18 @@ impl IntruderView {
     /// marked nothing (payload lists, settings) are caught by comparing with the last save.
     pub(super) fn flush(&mut self, cx: &mut Context<Self>) {
         self.save_debounce.cancel();
-        self.save_task = None;
+        let saving = self.save_task.take().is_some();
         let Some(path) = self.file.clone() else {
             return;
         };
         let snapshot = self.snapshot(cx);
-        if !std::mem::take(&mut self.dirty) && self.saved.as_ref() == Some(&snapshot) {
+        if std::mem::take(&mut self.dirty) || self.saved.as_ref() != Some(&snapshot) {
+            self.generation += 1;
+        } else if !saving {
             return;
         }
-        self.generation += 1;
+        // An in-flight save must land before switching projects. Its generation makes
+        // this a no-op when the background writer got there first.
         match tab_strip::write_json(&path, &snapshot, self.generation, &self.written) {
             Ok(()) => self.saved = Some(snapshot),
             Err(e) => cx.emit(ToolEvent::Error(format!(
@@ -3102,6 +3252,7 @@ impl IntruderView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::ArrowUp)
+                        .tooltip("Move rule up")
                         .accessibility_label("Move rule up")
                         .disabled(i == 0)
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -3113,6 +3264,7 @@ impl IntruderView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::ArrowDown)
+                        .tooltip("Move rule down")
                         .accessibility_label("Move rule down")
                         .disabled(i == last)
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -3124,6 +3276,7 @@ impl IntruderView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Close)
+                        .tooltip("Remove rule")
                         .accessibility_label("Remove rule")
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.with_process(position, window, cx, |p| {
@@ -3464,6 +3617,11 @@ impl IntruderView {
                                 IconName::ChevronDown
                             } else {
                                 IconName::ChevronRight
+                            })
+                            .tooltip(if open {
+                                "Hide settings"
+                            } else {
+                                "Show settings"
                             })
                             .accessibility_label(if open {
                                 "Hide settings"
@@ -3952,6 +4110,11 @@ impl IntruderView {
                             } else {
                                 IconName::ChevronRight
                             })
+                            .tooltip(if open {
+                                "Hide payloads"
+                            } else {
+                                "Show payloads"
+                            })
                             .accessibility_label(if open {
                                 "Hide payloads"
                             } else {
@@ -4002,6 +4165,11 @@ impl IntruderView {
                                 IconName::ChevronDown
                             } else {
                                 IconName::ChevronRight
+                            })
+                            .tooltip(if a.base_open {
+                                "Hide base input"
+                            } else {
+                                "Show base input"
                             })
                             .accessibility_label(if a.base_open {
                                 "Hide base input"
@@ -4308,7 +4476,7 @@ fn tab_menu(
             a.color.clone(),
             a.group.clone(),
             a.pinned,
-            matches!(a.job_state.as_str(), "running" | "paused"),
+            a.closing_cancels(),
             tab_strip::group_names(&v.attacks),
             tab_strip::can_move(&v.attacks, i, -1),
             tab_strip::can_move(&v.attacks, i, 1),
@@ -4477,7 +4645,7 @@ impl Render for IntruderView {
                     group: a.group.clone(),
                     pinned: a.pinned,
                     busy,
-                    close_tip: if busy {
+                    close_tip: if a.closing_cancels() {
                         "Close (cancels the attack)".into()
                     } else {
                         "Close".into()
@@ -4515,14 +4683,42 @@ impl Render for IntruderView {
                 el.child(widgets::banner(notice, t.danger))
             });
         let Some(a) = self.attacks.get(self.active) else {
-            return widgets::island(cx).child(strip).child(widgets::empty(
+            let jobs = attack_jobs(&self.seen_jobs);
+            let empty = widgets::empty(
                 "No attacks",
                 by_os!(
                     "Send a request here from Proxy, Logger or Target (⌘I), then mark the payload positions with §.",
                     "Send a request here from Proxy, Logger or Target (Ctrl+I), then mark the payload positions with §."
                 ),
                 cx,
-            ));
+            )
+            .when_some(jobs.first().copied().cloned(), |el, newest| {
+                el.child(widgets::label(
+                    match jobs.len() {
+                        1 => "1 attack of this project was started elsewhere, such as the CLI, or its tab was closed.".to_owned(),
+                        n => format!("{n} attacks of this project were started elsewhere, such as the CLI, or their tabs were closed."),
+                    },
+                    cx,
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            widgets::button("intruder-open-newest", "Open newest results", cx)
+                                .primary()
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.open_job(&newest, window, cx)
+                                })),
+                        )
+                        .child(
+                            widgets::button("intruder-jobs", "Show all on the Dashboard", cx)
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(ToolEvent::Show(Tool::Dashboard))
+                                })),
+                        ),
+                )
+            });
+            return widgets::island(cx).child(strip).child(empty);
         };
         let text = a.editor.read(cx).text(cx);
         let marks = positions(&text);
@@ -4795,6 +4991,91 @@ impl Render for IntruderView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    async fn a_job_started_elsewhere_opens_once_and_survives_its_tab(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        cx.update(|cx| shared::init_test(runtime.handle().clone(), None, cx));
+        let (window, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| IntruderView::new(window, cx))
+                })
+            })
+            .await
+            .unwrap();
+        let job = |id: i64, kind: &str, label: &str| Job {
+            id,
+            kind: kind.into(),
+            label: label.into(),
+            state: "running".into(),
+            planned: 66,
+            ..Job::default()
+        };
+        let listed = [
+            job(3, "intruder", "ids"),
+            job(4, "scan", ""),
+            job(5, "ws_intruder", ""),
+            job(6, "intruder", "discover: content https://a.test/"),
+        ];
+        let found: Vec<i64> = attack_jobs(&listed).iter().map(|j| j.id).collect();
+        assert_eq!(found, [5, 3]);
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_job(&listed[0], window, cx);
+                v.open_job(&listed[2], window, cx);
+                v.open_job(&listed[0], window, cx);
+                assert_eq!(v.attacks.len(), 2, "the tab of a job is found again");
+                assert_eq!(v.active, 0);
+                let [http, ws] = &v.attacks[..] else {
+                    panic!("two tabs");
+                };
+                assert_eq!((http.name.as_str(), http.job_progress), ("ids", (0, 66)));
+                assert_eq!((ws.name.as_str(), ws.mode), ("Job 5", WS_MODE));
+                assert!(
+                    !http.closing_cancels(),
+                    "the job goes on for whoever started it"
+                );
+                let saved = v.saved_attack(0, cx).expect("tab 0");
+                assert!(saved.viewed, "also after a restart");
+                let dir = crate::desktop::project::Fixture::new("copy-attacks");
+                v.file = Some(dir.0.join(ATTACKS_FILE));
+                v.saved = Some(v.snapshot(cx));
+                assert!(v.snapshot_for_copy(Vec::new(), cx).is_none());
+                let copy = v.snapshot_for_copy(vec![saved], cx).unwrap();
+                assert_eq!(copy.attacks.len(), 3, "Save As includes detached attacks");
+                assert_eq!(v.attacks.len(), 2, "copying did not reattach a window");
+                v.file = None;
+                v.attacks[0].viewed = false;
+                assert!(v.attacks[0].closing_cancels());
+            });
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn detached_attacks_hand_back_and_merge_without_dropping() {
+        let attack = |name: &str, job: Option<i64>| SavedAttack {
+            name: name.into(),
+            job,
+            ..SavedAttack::default()
+        };
+        let main = vec![attack("main", Some(1))];
+        let detached = vec![attack("d1", Some(2)), attack("d2", None)];
+        assert!(hand_back_attacks(true, main.clone()).is_empty());
+        assert_eq!(hand_back_attacks(false, detached.clone()), detached);
+        assert_eq!(
+            merge_adopted(main, &detached),
+            vec![
+                attack("main", Some(1)),
+                attack("d1", Some(2)),
+                attack("d2", None),
+            ]
+        );
+    }
 
     #[test]
     fn attacks_file_round_trips() {

@@ -56,6 +56,7 @@ use super::{
     history::table::SendFn,
     live,
     preferences::Tool,
+    remote::Site,
     shared::{self, Debounce, Handoff, Shared, ToolEvent},
     versions::{Edits, MessageEdits, Shown, exchange_at, plain_id, shown_version},
     websocket::WsMsg,
@@ -76,6 +77,7 @@ gpui::actions!(
         SendToComparer,
         SendToIntruderMsg,
         SendToRepeaterMsg,
+        TestHookOnExchange,
         CopyAsCurl,
         CopyAsPython,
         CopyAsRaw,
@@ -401,6 +403,64 @@ const FULL_MAX: u64 = 32 * 1024 * 1024;
 
 /// Most protobuf bytes the structured view decodes.
 const PROTO_MAX: u64 = 4 * 1024 * 1024;
+/// Initial byte slice read from an editable rope when checking its HTTP head.
+const HEAD_SLICE: usize = 4 * 1024;
+
+/// Reads just enough of `rope` (doubling from `initial` bytes) to cover the HTTP head,
+/// avoiding materializing a large body during render.
+fn head_slice(rope: &Rope, initial: usize) -> String {
+    let total = rope.len();
+    let mut limit = initial.max(4);
+    loop {
+        let end = rope.floor_char_boundary(limit.min(total));
+        let prefix = rope.slice(..end).to_string();
+        let (head, _) = msg::split(&prefix);
+        if end == total {
+            return head.to_owned();
+        }
+        let after = &prefix[head.len()..];
+        if after.starts_with("\n\n")
+            || after.starts_with("\r\n\r\n")
+            || after.starts_with("\n\r\n")
+            || after.starts_with("\r\n\n")
+        {
+            return head.to_owned();
+        }
+        limit = limit.saturating_mul(2);
+    }
+}
+
+fn is_html_head(head: &str) -> bool {
+    kage_query::mime::mime_class(content_type_of(&msg::parse(head).headers), "")
+        == kage_query::mime::Mime::Html
+}
+
+fn grpc_decode_args(
+    body: String,
+    bare: bool,
+    encoding: Option<String>,
+    schema: Option<(&str, &str)>,
+) -> Value {
+    let mut args = json!({"base64": body, "bare": bare});
+    if let Some(encoding) = encoding {
+        args["encoding"] = encoding.into();
+    }
+    if let Some((descriptor_set, message_type)) = schema {
+        args["descriptor_set"] = descriptor_set.into();
+        args["message_type"] = message_type.into();
+    }
+    args
+}
+
+/// First per-message `$error` returned by `grpc.decode`, if any.
+fn proto_decode_error(value: &Value) -> Option<String> {
+    value
+        .get("messages")
+        .and_then(Value::as_array)?
+        .iter()
+        .find_map(|m| m.get("$error").and_then(Value::as_str))
+        .map(str::to_owned)
+}
 
 /// Most body bytes handed raw to Decoder or Comparer.
 const HANDOFF_MAX: u64 = 4 * 1024 * 1024;
@@ -560,6 +620,16 @@ pub(super) struct MessageView {
     jwt_edit: Option<JwtEdit>,
     /// The decoded selection as edited for Re-encode & apply (editable views).
     sel_edit: Option<Entity<InputState>>,
+    /// Project-relative `.pb` descriptor set selected for the Protobuf view (DR-3).
+    proto_schema: Option<String>,
+    /// Fully qualified message type for typed `grpc.decode`, created on first Protobuf view.
+    proto_type: Option<Entity<InputState>>,
+    /// Inline error from schema picking or typed protobuf decoding.
+    proto_error: Option<String>,
+    /// Open `.pb` file picker task.
+    proto_picker: Option<Task<()>>,
+    /// Whether a `grpc.decode` call is currently running.
+    loading_proto: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -943,6 +1013,11 @@ impl MessageView {
             row_edit: None,
             jwt_edit: None,
             sel_edit: None,
+            proto_schema: None,
+            proto_type: None,
+            proto_error: None,
+            proto_picker: None,
+            loading_proto: false,
             _subscriptions: subscriptions,
         }
     }
@@ -1127,7 +1202,7 @@ impl MessageView {
     }
 
     /// The `version` kaged reads for what is on screen; `None`: its default.
-    fn version(&self) -> Option<&'static str> {
+    pub(super) fn version(&self) -> Option<&'static str> {
         shown_version(self.part, self.shown, self.edits.as_ref())
     }
 
@@ -1194,6 +1269,8 @@ impl MessageView {
         self.full = false;
         self.cut = false;
         self.loading_full = false;
+        self.loading_proto = false;
+        self.proto_error = None;
         self.full_task = None;
         self.facts_task = None;
         self.row_edit = None;
@@ -1319,16 +1396,113 @@ impl MessageView {
 
     /// Whether the message is an HTML page (Render is offered).
     fn is_html(&self, cx: &App) -> bool {
-        let ct = match &self.msg {
-            Some(msg) if msg.binary => String::new(),
-            Some(msg) => content_type_of(&msg.headers).to_owned(),
-            None if self.editable && !self.frame => {
-                let text = self.text(cx);
-                content_type_of(&msg::parse(msg::split(&text).0).headers).to_owned()
+        match &self.msg {
+            Some(msg) if msg.binary => false,
+            Some(msg) => {
+                kage_query::mime::mime_class(content_type_of(&msg.headers), "")
+                    == kage_query::mime::Mime::Html
             }
-            None => String::new(),
-        };
-        kage_query::mime::mime_class(&ct, "") == kage_query::mime::Mime::Html
+            None if self.editable && !self.frame => {
+                is_html_head(&head_slice(self.editor.read(cx).text(), HEAD_SLICE))
+            }
+            None => false,
+        }
+    }
+
+    fn is_protobuf_view(&self) -> bool {
+        !self.editable
+            && !self.diffing()
+            && self.mode == Mode::Pretty
+            && self.shown_id().is_some()
+            && self
+                .msg
+                .as_ref()
+                .is_some_and(|m| is_protobuf(content_type_of(&m.headers)))
+    }
+
+    fn proto_type_text(&self, cx: &App) -> String {
+        self.proto_type
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    fn ensure_proto_type(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.proto_type.is_some() || !self.is_protobuf_view() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. acme.v1.Order"));
+        self._subscriptions.push(cx.subscribe_in(
+            &input,
+            window,
+            |view, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    view.apply_proto_schema(window, cx);
+                }
+            },
+        ));
+        self.proto_type = Some(input);
+    }
+
+    fn pick_proto_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.global::<Shared>().site.is_none() {
+            self.proto_error = Some("Open a project before choosing a schema (.pb) file.".into());
+            cx.notify();
+            return;
+        }
+        self.proto_picker = Some(shared::pick_project_path(
+            window,
+            cx,
+            "Choose",
+            false,
+            |view: &mut Self, picked, window, cx| {
+                view.proto_picker = None;
+                match picked {
+                    Ok(None) => {}
+                    Ok(Some(picked)) => {
+                        // A copy stays: every decode names it.
+                        view.proto_schema = Some(picked.keep());
+                        view.proto_error = None;
+                        view.ensure_proto_type(window, cx);
+                        if view.proto_type_text(cx).is_empty() {
+                            if let Some(input) = &view.proto_type {
+                                input.update(cx, |s, cx| s.focus(window, cx));
+                            }
+                        } else {
+                            view.render_text(window, cx);
+                        }
+                    }
+                    Err(e) => view.proto_error = Some(e),
+                }
+                cx.notify();
+            },
+        ));
+    }
+
+    fn apply_proto_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let msg_type = self.proto_type_text(cx);
+        match (self.proto_schema.is_some(), msg_type.is_empty()) {
+            (true, true) => {
+                self.proto_error = Some("Enter a message type, e.g. acme.v1.Order.".into());
+                cx.notify();
+                return;
+            }
+            (false, false) => {
+                self.proto_error = Some("Choose a schema (.pb) file first.".into());
+                cx.notify();
+                return;
+            }
+            _ => self.proto_error = None,
+        }
+        self.render_text(window, cx);
+        cx.notify();
+    }
+
+    fn clear_proto_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.proto_schema = None;
+        self.proto_error = None;
+        self.render_text(window, cx);
+        cx.notify();
     }
 
     /// Switches Render to Pretty once the message is no longer an HTML page; whether it did
@@ -1795,6 +1969,7 @@ impl MessageView {
 
     /// Builds the text for the current mode off the UI thread, then shows it.
     fn render_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.loading_proto = false;
         if self.editable {
             return self.render_preview(window, cx);
         }
@@ -1838,6 +2013,7 @@ impl MessageView {
             && let Some(id) = self.shown_id()
             && is_protobuf(&content_type)
         {
+            self.ensure_proto_type(window, cx);
             let part = self.part.as_str();
             let ct = content_type.to_ascii_lowercase();
             let bare = !ct.starts_with("application/grpc");
@@ -1849,46 +2025,91 @@ impl MessageView {
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("grpc-encoding"))
                 .map(|(_, v)| v.trim().to_owned());
+            let schema = match (&self.proto_schema, self.proto_type_text(cx)) {
+                (Some(path), ty) if !ty.is_empty() => Some((path.clone(), ty)),
+                _ => None,
+            };
             self.status = Some("Loading…".into());
+            self.loading_proto = true;
             self.render = Some(shared::spawn(
                 window,
                 cx,
                 move |mut api| async move {
                     let head = head_text(&msg.head);
-                    let decoded = async {
-                        let bytes = shared::read_blob(api.clone(), id, part, PROTO_MAX).await?;
+                    let outcome = async {
+                        let bytes = shared::read_blob(api.clone(), id, part, PROTO_MAX)
+                            .await
+                            .map_err(|e| (e, None))?;
                         let body = if text_body {
                             String::from_utf8_lossy(&bytes).into_owned()
                         } else {
                             STANDARD.encode(&bytes)
                         };
-                        let mut args = json!({"base64": body, "bare": bare});
-                        if let Some(encoding) = encoding {
-                            args["encoding"] = encoding.into();
-                        }
-                        live::call::<Value>(&mut api, true, "grpc.decode", args).await
+                        let mut typed_error = None;
+                        let typed = if let Some((path, msg_type)) = schema {
+                            let args = grpc_decode_args(
+                                body.clone(),
+                                bare,
+                                encoding.clone(),
+                                Some((&path, &msg_type)),
+                            );
+                            match live::call::<Value>(&mut api, true, "grpc.decode", args).await {
+                                Ok(value) => match proto_decode_error(&value) {
+                                    Some(err) => {
+                                        typed_error = Some(err);
+                                        None
+                                    }
+                                    None => Some(value),
+                                },
+                                Err(err) => {
+                                    typed_error = Some(err);
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        // Keep the schemaless view available when typed decode fails.
+                        let value = match typed {
+                            Some(value) => value,
+                            None => {
+                                let args = grpc_decode_args(body, bare, encoding, None);
+                                live::call::<Value>(&mut api, true, "grpc.decode", args)
+                                    .await
+                                    .map_err(|e| (e, typed_error.clone()))?
+                            }
+                        };
+                        Ok::<_, (String, Option<String>)>((value, typed_error))
                     }
                     .await;
-                    Ok(match decoded {
-                        Ok(value) => {
+                    Ok(match outcome {
+                        Ok((value, typed_error)) => {
                             let json = serde_json::to_string_pretty(&value).unwrap_or_default();
                             let (body, cut) = capped(&json, json.len(), opts);
-                            (format!("{head}\n\n{body}"), cut)
+                            let err =
+                                typed_error.map(|e| format!("{e}. Showing schemaless fields."));
+                            (format!("{head}\n\n{body}"), cut, err)
                         }
-                        Err(e) => (
+                        Err((e, typed_error)) => (
                             format!(
                                 "{head}\n\n{}\n[protobuf decode failed: {e}]",
                                 binary_note(&msg)
                             ),
                             false,
+                            typed_error.or(Some(e)),
                         ),
                     })
                 },
-                move |view: &mut Self, result: Result<(String, bool), String>, window, cx| {
+                move |view: &mut Self,
+                      result: Result<(String, bool, Option<String>), String>,
+                      window,
+                      cx| {
                     view.status = None;
+                    view.loading_proto = false;
                     match result {
-                        Ok((text, cut)) => {
+                        Ok((text, cut, proto_error)) => {
                             view.cut = cut;
+                            view.proto_error = proto_error;
                             view.set_editor(text, window, cx)
                         }
                         Err(e) => view.status = Some(e),
@@ -1902,13 +2123,18 @@ impl MessageView {
         let frame = self
             .frame
             .then(|| self.frame_bytes.clone().unwrap_or_default());
-        let job = cx
-            .global::<Shared>()
-            .runtime
-            .spawn_blocking(move || match frame {
+        let warm =
+            frame.is_none() && mode != Mode::Hex && mode != Mode::Render && self.language == "http";
+        let job = cx.global::<Shared>().runtime.spawn_blocking(move || {
+            let out = match frame {
                 Some(bytes) => frame_text(&msg, &bytes, mode, opts),
                 None => view_text(&msg, mode, opts),
-            });
+            };
+            if warm {
+                let _ = highlight::lex(highlight::Lang::Http, &out.0);
+            }
+            out
+        });
         self.render = Some(cx.spawn_in(window, async move |view, cx| {
             let Ok((text, cut)) = job.await else { return };
             let _ = view.update_in(cx, |view, window, cx| {
@@ -2036,8 +2262,9 @@ impl MessageView {
         let update_length = self.update_length();
         let json = self.language == "json";
         let binary_frame = self.frame && self.frame_binary;
+        let warm = !hex && !render && self.language == "http";
         let job = cx.global::<Shared>().runtime.spawn_blocking(move || {
-            if render {
+            let out = if render {
                 pretty::html_text(view_prefix(msg::split(&text).1))
             } else if hex && binary_frame {
                 // A binary frame is typed as base64: its decoded bytes.
@@ -2054,7 +2281,11 @@ impl MessageView {
                 pretty::pretty_body("application/json", &text).unwrap_or(text)
             } else {
                 pretty::pretty_message(&text)
+            };
+            if warm {
+                let _ = highlight::lex(highlight::Lang::Http, &out);
             }
+            out
         });
         let target = preview.clone();
         self.render = Some(cx.spawn_in(window, async move |view, cx| {
@@ -2474,6 +2705,10 @@ impl MessageView {
             let Some(id) = self.shown_id() else {
                 return;
             };
+            let mut args = json!({"id": id, "format": kind.format()});
+            if let Some(version) = self.version() {
+                args["version"] = version.into();
+            }
             #[derive(Deserialize)]
             struct Text {
                 text: String,
@@ -2483,7 +2718,7 @@ impl MessageView {
                 cx,
                 true,
                 "export.snippet",
-                json!({"id": id, "format": kind.format()}),
+                args,
                 move |view: &mut Self, result: Result<Text, String>, _, cx| match result {
                     Ok(t) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(t.text));
@@ -2655,7 +2890,15 @@ impl MessageView {
                 "Send to Intruder",
                 !(can_send && has_request && request),
                 Box::new(SendToIntruderMsg),
-            )
+            );
+        if !self.frame && !self.editable && request && self.shown_id().is_some() {
+            menu = menu.menu_with_disabled(
+                "Test hook on this exchange",
+                !(can_send && self.url.is_some()),
+                Box::new(TestHookOnExchange),
+            );
+        }
+        menu = menu
             .menu_with_disabled(
                 "Send selection to Decoder",
                 !can_send,
@@ -2720,6 +2963,13 @@ impl MessageView {
                 .item(item("Send to Intruder".into(), can_send, |v, w, cx| {
                     v.send_request(Tool::Intruder, w, cx)
                 }));
+            if !this.editable && this.shown_id().is_some() {
+                menu = menu.item(item(
+                    "Test hook on this exchange".into(),
+                    can_send && this.url.is_some(),
+                    |v, w, cx| v.send_request(Tool::Scripts, w, cx),
+                ));
+            }
         }
         menu = menu.item(item("Send to Decoder".into(), can_send, |v, w, cx| {
             v.send_text(Tool::Decoder, false, w, cx)
@@ -2836,6 +3086,88 @@ impl MessageView {
                             .gap_1()
                             .children(diff_controls(&d.state, d.equal, cx)),
                     )
+                }),
+        )
+    }
+
+    /// Schema picker and message type controls above a Protobuf/gRPC body.
+    fn proto_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.is_protobuf_view() {
+            return None;
+        }
+        let t = cx.theme();
+        let (muted, border, danger) = (t.muted_foreground, t.border, t.danger);
+        let input = self.proto_type.as_ref()?;
+        let schema = self.proto_schema.clone();
+        let error = self.proto_error.clone();
+        let row = h_flex()
+            .flex_none()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                widgets::button("proto-schema", "Schema (.pb)…", cx)
+                    .tooltip(
+                        match cx.global::<Shared>().site.as_ref().and_then(Site::ssh) {
+                            Some(ssh) => {
+                                format!("Pick a FileDescriptorSet (.pb) to copy to {}", ssh.host)
+                            }
+                            None => "Pick a FileDescriptorSet (.pb) inside the project folder"
+                                .to_owned(),
+                        },
+                    )
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.pick_proto_schema(window, cx)),
+                    ),
+            )
+            .when_some(schema.clone(), |el, path| {
+                let full = path.clone();
+                el.child(
+                    div()
+                        .id("proto-schema-path")
+                        .max_w(px(220.))
+                        .truncate()
+                        .text_color(muted)
+                        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                        .child(path),
+                )
+            })
+            .child(widgets::label("Message type", cx))
+            .child(div().w(px(220.)).min_w(px(140.)).child(widgets::input(
+                input,
+                "Message type",
+                cx,
+            )))
+            .child(
+                widgets::button("proto-decode", "Decode", cx)
+                    .disabled(self.loading_proto)
+                    .loading(self.loading_proto)
+                    .tooltip("Decode with the selected schema and message type")
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.apply_proto_schema(window, cx)),
+                    ),
+            )
+            .when(schema.is_some(), |el| {
+                el.child(
+                    widgets::button("proto-clear", "Schemaless", cx)
+                        .ghost()
+                        .tooltip("Clear the schema and show numbered protobuf fields")
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.clear_proto_schema(window, cx)),
+                        ),
+                )
+            });
+        Some(
+            v_flex()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .gap_1()
+                .border_t_1()
+                .border_b_1()
+                .border_color(border)
+                .child(row)
+                .when_some(error, |el, err| {
+                    el.child(widgets::banner(err, danger).mx_0())
                 }),
         )
     }
@@ -3523,6 +3855,9 @@ impl MessageView {
             cx.listener(|v, _: &SendToIntruderMsg, w, cx| v.send_request(Tool::Intruder, w, cx)),
         )
         .on_action(
+            cx.listener(|v, _: &TestHookOnExchange, w, cx| v.send_request(Tool::Scripts, w, cx)),
+        )
+        .on_action(
             cx.listener(|v, _: &SendToDecoder, w, cx| v.send_text(Tool::Decoder, true, w, cx)),
         )
         .on_action(
@@ -3595,6 +3930,7 @@ impl Render for MessageView {
             .min_h_0()
             .child(self.header(cx))
             .children(self.versions_strip(cx))
+            .children(self.proto_strip(cx))
             .when_some(self.find.clone(), |el, find| el.child(find))
             .child(body);
         self.actions(root, cx)
@@ -3966,6 +4302,85 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("[binary body, 42 bytes — see Hex]"), "{text}");
+    }
+
+    #[test]
+    fn is_html_head_matches_full_text_including_long_heads() {
+        let full = |text: &str| {
+            kage_query::mime::mime_class(
+                content_type_of(&msg::parse(msg::split(text).0).headers),
+                "",
+            ) == kage_query::mime::Mime::Html
+        };
+        let long_headers = "X-Pad: 0123456789abcdef\r\n".repeat(250);
+        let samples = [
+            "GET / HTTP/1.1\nHost: a.test\n\n<html></html>".to_owned(),
+            "POST / HTTP/1.1\nContent-Type: text/html; charset=utf-8\n\n<p>hi</p>".to_owned(),
+            "POST / HTTP/1.1\nContent-Type: application/json\n\nContent-Type: text/html\n"
+                .to_owned(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>ok</p>".to_owned(),
+            "HTTP/1.1 200 OK\nContent-Type: text/html\r\n\n<p>ok</p>".to_owned(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\n\r\n<p>ok</p>".to_owned(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n<h1>no</h1>".to_owned(),
+            format!(
+                "HTTP/1.1 200 OK\r\n{long_headers}Content-Type: text/html\r\n\r\n{}",
+                "body ".repeat(2000)
+            ),
+            format!(
+                "POST /submit HTTP/1.1\r\n{long_headers}Content-Type: text/plain\r\n\r\n{}",
+                "Content-Type: text/html\r\n".repeat(200)
+            ),
+            "GET / HTTP/1.1\r\nX-A: 1\r\n\rX-B: 2\r\nContent-Type: text/html\r\n\r\nbody"
+                .to_owned(),
+            "HTTP/1.1 200 OK\r\nX-No-Body: 1\r\nContent-Type: text/html".to_owned(),
+            format!(
+                "GET / HTTP/1.1\nX-Utf8: {}\nContent-Type: text/html\n\nbody",
+                "é".repeat(12)
+            ),
+            String::new(),
+        ];
+        for sample in &samples {
+            let rope = Rope::from(sample.as_str());
+            let want = full(sample);
+            for initial in [16, 32, HEAD_SLICE] {
+                assert_eq!(
+                    is_html_head(&head_slice(&rope, initial)),
+                    want,
+                    "initial={initial} sample={:?}",
+                    &sample[..sample.len().min(80)]
+                );
+            }
+        }
+        // A bare \r landing right at the first slice boundary must not stop head scanning early.
+        let bare_cr = "GET / HTTP/1.1\r\nX-A: 1\r\n\rX-B: 2\r\nContent-Type: text/html\r\n\r\n";
+        let cut = bare_cr.find("\rX-B").expect("bare cr") + 1;
+        assert!(is_html_head(&head_slice(&Rope::from(bare_cr), cut)));
+    }
+
+    #[test]
+    fn grpc_decode_args_and_error_helpers() {
+        let bare = grpc_decode_args("AA==".into(), true, Some("gzip".into()), None);
+        assert_eq!(bare["base64"], "AA==");
+        assert_eq!(bare["bare"], true);
+        assert_eq!(bare["encoding"], "gzip");
+        assert!(bare.get("descriptor_set").is_none());
+        assert!(bare.get("message_type").is_none());
+
+        let typed = grpc_decode_args(
+            "AA==".into(),
+            false,
+            None,
+            Some(("schemas/app.pb", "acme.v1.Order")),
+        );
+        assert_eq!(typed["descriptor_set"], "schemas/app.pb");
+        assert_eq!(typed["message_type"], "acme.v1.Order");
+        assert!(typed.get("encoding").is_none());
+
+        assert_eq!(
+            proto_decode_error(&json!({"messages": [{"id": 1}, {"$error": "message not found"}]})),
+            Some("message not found".to_owned())
+        );
+        assert_eq!(proto_decode_error(&json!({"messages": [{"id": 1}]})), None);
     }
 
     #[test]

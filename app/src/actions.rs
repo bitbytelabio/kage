@@ -65,6 +65,7 @@ gpui::actions!(
         Health,
         Dismiss,
         OpenBrowser,
+        OpenBrowserHeadless,
         Hide,
         HideOthers,
         ShowAll,
@@ -394,7 +395,7 @@ pub(super) fn valid_keys(keys: &str) -> bool {
 /// The actions [`Desktop::shell_actions`] handles, except Open Current Tool in New Window: a
 /// tool's own window forwards these to the main window. Keep the two in step.
 pub(super) fn forwarded() -> impl Iterator<Item = Box<dyn Action>> {
-    let shell: [Box<dyn Action>; 23] = [
+    let shell: [Box<dyn Action>; 24] = [
         Box::new(ExportPack),
         Box::new(ImportBurp),
         Box::new(ImportMitm),
@@ -411,6 +412,7 @@ pub(super) fn forwarded() -> impl Iterator<Item = Box<dyn Action>> {
         Box::new(ToggleLog),
         Box::new(ToggleIssues),
         Box::new(OpenBrowser),
+        Box::new(OpenBrowserHeadless),
         Box::new(ImportHar),
         Box::new(ImportSpec),
         Box::new(ExportHar),
@@ -427,6 +429,7 @@ pub(super) fn background(action: &dyn Action) -> bool {
     let name = action.name();
     [
         OpenBrowser.name(),
+        OpenBrowserHeadless.name(),
         ToggleIntercept.name(),
         RefreshLive.name(),
     ]
@@ -480,8 +483,8 @@ fn app_menu() -> Vec<MenuItem> {
         MenuItem::os_submenu("Services", SystemMenuType::Services),
         MenuItem::separator(),
         MenuItem::action("Hide Kage", Hide),
-        MenuItem::action("Hide Others", HideOthers),
-        MenuItem::action("Show All", ShowAll),
+        MenuItem::action("Hide others", HideOthers),
+        MenuItem::action("Show all", ShowAll),
         MenuItem::separator(),
     ]);
     items.push(MenuItem::action("Quit Kage", Quit));
@@ -498,18 +501,19 @@ fn menus() -> Vec<Menu> {
     vec![
         Menu::new("Kage").items(app_menu()),
         Menu::new("File").items([
-            MenuItem::action("Switch Project…", SwitchProject),
+            MenuItem::action("Switch project…", SwitchProject),
             MenuItem::action("Reconnect", Reconnect),
             MenuItem::separator(),
-            MenuItem::action("Open Browser", OpenBrowser),
+            MenuItem::action("Open browser", OpenBrowser),
+            MenuItem::action("Open browser headless", OpenBrowserHeadless),
             MenuItem::separator(),
             MenuItem::action("Import HAR…", ImportHar),
-            MenuItem::action("Import Burp Items…", ImportBurp),
-            MenuItem::action("Import mitmproxy Flows…", ImportMitm),
-            MenuItem::action("Import API Definition…", ImportSpec),
+            MenuItem::action("Import Burp items…", ImportBurp),
+            MenuItem::action("Import mitmproxy flows…", ImportMitm),
+            MenuItem::action("Import API definition…", ImportSpec),
             MenuItem::action("Export HAR…", ExportHar),
-            MenuItem::action("Export Report…", ExportReport),
-            MenuItem::action("Export Pack…", ExportPack),
+            MenuItem::action("Export report…", ExportReport),
+            MenuItem::action("Export pack…", ExportPack),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
@@ -518,13 +522,13 @@ fn menus() -> Vec<Menu> {
             MenuItem::os_action("Cut", input::Cut, OsAction::Cut),
             MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
             MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
-            MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
+            MenuItem::os_action("Select all", input::SelectAll, OsAction::SelectAll),
         ]),
         Menu::new("View").items([
-            MenuItem::action("Command Palette…", Palette),
+            MenuItem::action("Command palette…", Palette),
             MenuItem::separator(),
-            MenuItem::action("Event Log", ToggleLog),
-            MenuItem::action("All Issues", ToggleIssues),
+            MenuItem::action("Toggle Event log", ToggleLog),
+            MenuItem::action("Toggle All issues", ToggleIssues),
         ]),
         Menu::new("Go").items([
             MenuItem::action("Dashboard", GoDashboard),
@@ -548,22 +552,22 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("Send to Intruder", SendToIntruder),
             MenuItem::separator(),
             MenuItem::submenu(Menu::new("Daemon").items([
-                MenuItem::action("Daemon Details", Health),
-                MenuItem::action("Refresh Live Data", RefreshLive),
+                MenuItem::action("Daemon details", Health),
+                MenuItem::action("Refresh live data", RefreshLive),
                 MenuItem::separator(),
-                MenuItem::action("Restart Daemon", RestartDaemon),
-                MenuItem::action("Stop Daemon", StopDaemon),
+                MenuItem::action("Restart daemon", RestartDaemon),
+                MenuItem::action("Stop daemon", StopDaemon),
             ])),
         ]),
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", Zoom),
             MenuItem::separator(),
-            MenuItem::action("Open Current Tool in New Window", DetachTool),
+            MenuItem::action("Open current tool in new window", DetachTool),
         ]),
         Menu::new("Help").items([
-            MenuItem::action("Kage Help", OpenHelp),
-            MenuItem::action("Report an Issue…", ReportIssue),
+            MenuItem::action("Kage help", OpenHelp),
+            MenuItem::action("Report an issue…", ReportIssue),
         ]),
     ]
 }
@@ -665,9 +669,12 @@ impl Desktop {
             }))
             .on_action(cx.listener(|app, _: &Health, w, cx| app.show(Overlay::Health, w, cx)))
             .on_action(cx.listener(|app, _: &Reconnect, w, cx| {
-                if let Some(path) = app.connection.project.clone() {
-                    let temporary = app.temporary.as_ref() == Some(&path);
-                    app.connect(path, temporary, w, cx);
+                if let Some(site) = app.connection.project.clone() {
+                    let temporary = app
+                        .temporary
+                        .as_deref()
+                        .is_some_and(|t| site.local() == Some(t));
+                    app.connect(site, temporary, w, cx);
                 }
             }))
             .on_action(
@@ -678,7 +685,12 @@ impl Desktop {
                     app.toggle_drawer(Drawer::Issues, w, cx)
                 }),
             )
-            .on_action(cx.listener(|app, _: &OpenBrowser, w, cx| app.views.open_browser(w, cx)))
+            .on_action(cx.listener(|app, _: &OpenBrowser, w, cx| {
+                app.views.open_browser(browser::WindowMode::Headed, w, cx)
+            }))
+            .on_action(cx.listener(|app, _: &OpenBrowserHeadless, w, cx| {
+                app.views.open_browser(browser::WindowMode::Headless, w, cx)
+            }))
             .on_action(cx.listener(|app, _: &ImportHar, w, cx| app.import_har(w, cx)))
             .on_action(cx.listener(|app, _: &ImportBurp, w, cx| {
                 app.import_traffic("import.burp", "Burp item", w, cx)
@@ -753,6 +765,7 @@ impl Desktop {
         commands.extend([
             action("Search everything…", Box::new(GlobalSearch)),
             action("Open browser", Box::new(OpenBrowser)),
+            action("Open browser headless", Box::new(OpenBrowserHeadless)),
             action("Toggle intercept", Box::new(ToggleIntercept)),
             action("Toggle Event log", Box::new(ToggleLog)),
             action("Toggle All issues", Box::new(ToggleIssues)),
@@ -790,7 +803,7 @@ impl Desktop {
                     run: PaletteRun::Scripts(i),
                 }),
         );
-        commands.push(action("Settings", Box::new(OpenSettings)));
+        commands.push(action("Settings…", Box::new(OpenSettings)));
         commands.push(action("About Kage", Box::new(About)));
         commands.extend(
             self.traffic
@@ -1158,13 +1171,32 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(data) = self.connection.project.clone() else {
+        let Some(site) = self.connection.project.clone() else {
             return;
         };
-        let temporary = self.temporary.as_ref() == Some(&data);
+        let temporary = self
+            .temporary
+            .as_deref()
+            .is_some_and(|t| site.local() == Some(t));
         if self.daemon_task.is_some() || (op == HealthOp::Stop && temporary) {
             return;
         }
+        if let (HealthOp::Restart, Some(remote::Via::Port(port))) = (op, site.via()) {
+            let notice = format!(
+                "A daemon behind a control port is started on its own machine. Restart the kaged that serves {} there.",
+                port.addr
+            );
+            if self.overlay != Some(Overlay::Health) {
+                self.show(Overlay::Health, window, cx);
+            }
+            self.health_notice = Some(notice);
+            cx.notify();
+            return;
+        }
+        // The endpoint of a stopped remote daemon leads nowhere: a restart only starts it.
+        let endpoint = (self.connection.state == ConnectionState::Connected)
+            .then(|| self.connection.info.as_ref().map(|i| i.endpoint.clone()))
+            .flatten();
         self.health_force = None;
         self.health_notice = Some(
             match op {
@@ -1177,25 +1209,38 @@ impl Desktop {
             HealthOp::Restart => "restart from Kage Proxy",
             HealthOp::Stop => "stop from Kage Proxy",
         };
-        let dir = data.clone();
+        let asked = site.clone();
         let ops = self.ops.clone();
         let job = self.runtime.spawn(async move {
             // Closing a temporary project waits for this Restart instead of racing it.
             let _op = ops.lock_owned().await;
-            let busy = daemon::stop(&dir, force, reason).await?;
+            let busy = match (asked.local(), &endpoint) {
+                (Some(data), _) => daemon::stop(data, force, reason).await?,
+                (None, Some(endpoint)) => {
+                    daemon::stop_remote(&asked, endpoint, force, reason).await?
+                }
+                (None, None) if op == HealthOp::Restart => Vec::new(),
+                (None, None) => return Err("There is no connection to stop it over.".into()),
+            };
             if !busy.is_empty() {
                 return Ok(busy);
             }
-            if op == HealthOp::Restart {
-                daemon::ensure(dir, temporary).await?;
+            // The reconnect below starts the daemon of a remote project.
+            if let (HealthOp::Restart, Some(data)) = (op, asked.local()) {
+                daemon::ensure(data.to_owned(), temporary).await?;
             }
             Ok::<_, String>(Vec::new())
         });
+        // Its monitor would start the daemon again at once.
+        let stopping_remote = op == HealthOp::Stop && site.host().is_some();
+        let hold = self.monitor_hold.clone();
+        hold.store(stopping_remote, Ordering::Release);
         self.daemon_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update_in(cx, |app, window, cx| {
                 app.daemon_task = None;
-                if app.connection.project.as_ref() != Some(&data) {
+                hold.store(false, Ordering::Release);
+                if app.connection.project.as_ref() != Some(&site) {
                     return;
                 }
                 match result {
@@ -1210,7 +1255,20 @@ impl Desktop {
                     Ok(_) => {
                         app.health_notice = None;
                         match op {
-                            HealthOp::Restart => app.connect(data, temporary, window, cx),
+                            HealthOp::Restart => app.connect(site, temporary, window, cx),
+                            HealthOp::Stop if stopping_remote => {
+                                if let Some(task) = app.monitor.take() {
+                                    task.abort();
+                                }
+                                // What it still had to say is out of date.
+                                app.connection.generation += 1;
+                                app.sync_shared(cx);
+                                let generation = app.connection.generation;
+                                app.connection
+                                    .accept((generation, Err(connection::ConnectError::Stopped)));
+                                app.connection.info = None;
+                                app.sync_clock(cx);
+                            }
                             HealthOp::Stop => {
                                 app.connection.events.push(
                                     Level::Info,
@@ -1264,8 +1322,9 @@ mod tests {
 
     #[test]
     fn background_actions_skip_activation() {
-        let unseen: [Box<dyn Action>; 3] = [
+        let unseen: [Box<dyn Action>; 4] = [
             Box::new(OpenBrowser),
+            Box::new(OpenBrowserHeadless),
             Box::new(ToggleIntercept),
             Box::new(RefreshLive),
         ];

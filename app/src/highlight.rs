@@ -6,12 +6,11 @@
 //! head.
 
 use std::{
-    cell::RefCell,
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::Rc,
-    sync::LazyLock,
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use gpui::{
@@ -61,10 +60,20 @@ const RHAI_BUILTINS: &[&str] = &[
 /// syntect's bundled grammars, loaded on the first highlighted body.
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 
-thread_local! {
-    /// Recent syntect results by hash of (grammar, text), oldest first.
-    static PARSED: RefCell<Vec<(u64, Vec<Span>)>> = const { RefCell::new(Vec::new()) };
+struct CachedSyntax {
+    hash: u64,
+    token: &'static str,
+    text: Box<str>,
+    spans: Arc<[Span]>,
 }
+
+/// Recent syntect results by (grammar, text), oldest first. Shared so a background
+/// render can warm an entry the UI thread then reads.
+static PARSED: Mutex<Vec<CachedSyntax>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+static PARSE_COUNTS: LazyLock<Mutex<HashMap<u64, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Lang {
@@ -503,35 +512,82 @@ fn json(text: &str, base: usize, out: &mut Vec<Span>) {
     }
 }
 
+fn cache_key(token: &str, text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (token, text).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn cache_get(
+    cache: &mut Vec<CachedSyntax>,
+    hash: u64,
+    token: &'static str,
+    text: &str,
+) -> Option<Arc<[Span]>> {
+    let i = cache
+        .iter()
+        .position(|e| e.hash == hash && e.token == token && &*e.text == text)?;
+    let hit = cache.remove(i);
+    let spans = Arc::clone(&hit.spans);
+    cache.push(hit);
+    Some(spans)
+}
+
+fn cache_put(
+    cache: &mut Vec<CachedSyntax>,
+    hash: u64,
+    token: &'static str,
+    text: &str,
+    spans: Arc<[Span]>,
+) {
+    if cache_get(cache, hash, token, text).is_some() {
+        return;
+    }
+    if cache.len() == PARSED_CACHE {
+        cache.remove(0);
+    }
+    cache.push(CachedSyntax {
+        hash,
+        token,
+        text: Box::from(text),
+        spans,
+    });
+}
+
+fn cached_syntax(token: &'static str, text: &str) -> Arc<[Span]> {
+    let key = cache_key(token, text);
+    {
+        let mut cache = PARSED.lock().expect("highlight cache lock");
+        if let Some(spans) = cache_get(&mut cache, key, token, text) {
+            return spans;
+        }
+    }
+    // Parse outside the lock so background warming does not block the UI thread.
+    #[cfg(test)]
+    {
+        *PARSE_COUNTS
+            .lock()
+            .expect("highlight parse count lock")
+            .entry(key)
+            .or_default() += 1;
+    }
+    let spans: Arc<[Span]> = Arc::from(parse_syntax(token, text));
+    let mut cache = PARSED.lock().expect("highlight cache lock");
+    cache_put(&mut cache, key, token, text, Arc::clone(&spans));
+    spans
+}
+
 /// `text` (a body at `base`) through syntect's grammar for the extension `token`.
 fn syntax(token: &'static str, text: &str, base: usize, out: &mut Vec<Span>) {
     if text.len() > SYNTAX_BODY_MAX || text.split('\n').any(|l| l.len() > LONG_LINE) {
         return;
     }
-    let mut hasher = DefaultHasher::new();
-    (token, text).hash(&mut hasher);
-    let key = hasher.finish();
-    PARSED.with_borrow_mut(|cache| {
-        let spans = match cache.iter().position(|(k, _)| *k == key) {
-            Some(i) => {
-                let hit = cache.remove(i);
-                cache.push(hit);
-                &cache[cache.len() - 1].1
-            }
-            None => {
-                if cache.len() == PARSED_CACHE {
-                    cache.remove(0);
-                }
-                cache.push((key, parse_syntax(token, text)));
-                &cache[cache.len() - 1].1
-            }
-        };
-        out.extend(
-            spans
-                .iter()
-                .map(|(r, name)| (r.start + base..r.end + base, *name)),
-        );
-    });
+    let spans = cached_syntax(token, text);
+    out.extend(
+        spans
+            .iter()
+            .map(|(r, name)| (r.start + base..r.end + base, *name)),
+    );
 }
 
 fn parse_syntax(token: &str, text: &str) -> Vec<Span> {
@@ -1016,6 +1072,18 @@ impl InputHighlighter for Lexed {
         self.spans = lex(self.lang, &text.slice(..end).to_string());
     }
 
+    fn update_batch(
+        &mut self,
+        edits: &[(InputEdit, Rope)],
+        folding: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        if let Some((_, text)) = edits.last() {
+            self.update(None, text, folding, window, cx);
+        }
+    }
+
     fn styles(
         &self,
         range: &Range<usize>,
@@ -1296,6 +1364,59 @@ mod tests {
             }
             assert_eq!(at, b.max(a));
         }
+    }
+
+    #[test]
+    fn warmed_cache_is_reused_across_threads() {
+        let body = "<article id=\"warm-cache-check\"><span>ok</span></article>\n";
+        let html = format!("HTTP/1.1 200 OK\nContent-Type: text/html\n\n{body}");
+        let warmed = std::thread::spawn({
+            let html = html.clone();
+            move || lex(Lang::Http, &html)
+        })
+        .join()
+        .expect("worker thread");
+        let cached = lex(Lang::Http, &html);
+        assert_eq!(cached, warmed);
+        assert_has(&html, &cached, &[("article", "tag"), ("id", "attribute")]);
+        let count = PARSE_COUNTS
+            .lock()
+            .expect("highlight parse count lock")
+            .get(&cache_key("html", body))
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(count, 1, "warmed entry should be parsed once");
+    }
+
+    #[test]
+    fn cache_rejects_hash_collision_for_different_token_or_text() {
+        let mut cache = Vec::new();
+        let html_spans: Arc<[Span]> = Arc::from([(0..3, "tag")]);
+        let xml_spans: Arc<[Span]> = Arc::from([(0..5, "attribute")]);
+        let other_spans: Arc<[Span]> = Arc::from([(1..2, "string")]);
+
+        cache_put(&mut cache, 7, "html", "<a>", Arc::clone(&html_spans));
+        assert!(cache_get(&mut cache, 7, "xml", "<a>").is_none());
+        assert!(cache_get(&mut cache, 7, "html", "<b>").is_none());
+        assert_eq!(
+            cache_get(&mut cache, 7, "html", "<a>").as_deref(),
+            Some(html_spans.as_ref())
+        );
+
+        cache_put(&mut cache, 7, "xml", "<a>", Arc::clone(&xml_spans));
+        cache_put(&mut cache, 7, "html", "<b>", Arc::clone(&other_spans));
+        assert_eq!(
+            cache_get(&mut cache, 7, "xml", "<a>").as_deref(),
+            Some(xml_spans.as_ref())
+        );
+        assert_eq!(
+            cache_get(&mut cache, 7, "html", "<b>").as_deref(),
+            Some(other_spans.as_ref())
+        );
+        assert_eq!(
+            cache_get(&mut cache, 7, "html", "<a>").as_deref(),
+            Some(html_spans.as_ref())
+        );
     }
 
     #[test]

@@ -69,6 +69,8 @@ mod project;
 mod project_settings;
 #[path = "proxy.rs"]
 mod proxy;
+#[path = "remote.rs"]
+mod remote;
 #[path = "repeater.rs"]
 mod repeater;
 #[path = "rhai_filter.rs"]
@@ -105,6 +107,8 @@ mod versions;
 mod websocket;
 #[path = "widgets.rs"]
 mod widgets;
+#[path = "wireguard.rs"]
+mod wireguard;
 #[path = "ws_repeater.rs"]
 mod ws_repeater;
 #[path = "ws_transcript.rs"]
@@ -113,8 +117,11 @@ mod ws_transcript;
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 use clap::Parser;
@@ -132,6 +139,7 @@ use gpui::{
     prelude::*,
     *,
 };
+use kage_rpc::projects::Projects;
 use tokio::{
     runtime::{Builder, Handle},
     sync::mpsc,
@@ -147,6 +155,7 @@ use launcher::{Launcher, StartupPlan};
 use live::{Api, Issue, IssueDetail, Job, LiveUpdate, ScopeInfo};
 use message::{MessageView, Part};
 use preferences::{Store, Tool, ViewPrefs};
+use remote::{Site, Tunnel};
 use serde_json::{Value, json};
 use settings::Settings;
 use shared::{Handoff, Shared, ToolEvent};
@@ -170,17 +179,25 @@ pub(super) fn run() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let handle = runtime.handle().clone();
-    // Temporary projects of crashed or killed app instances.
-    handle.spawn(daemon::sweep_temporary());
+    let projects = Projects::of_user();
+    let env = Arc::new(remote::Env::of_user());
+    // Temporary projects and ssh sockets of crashed or killed app instances.
+    handle.spawn(daemon::sweep_temporary(projects.clone()));
+    let sweep = env.clone();
+    handle.spawn_blocking(move || sweep.sweep());
     let startup = runtime.block_on(handle.spawn_blocking(move || {
-        let store = Store::load(preferences::directory().as_deref());
+        let dir = preferences::directory();
+        let store = Store::load(dir.as_deref());
         let custom = store.prefs.theme_path.as_ref().map(std::fs::read_to_string);
         let project = args.data.map(|path| {
-            let result = project::open_existing(&path);
+            let result = project::open_existing_or_data(&path);
             (path, result)
         });
         Startup {
             store,
+            dir,
+            projects,
+            env,
             custom,
             project,
         }
@@ -222,6 +239,12 @@ pub(super) fn run() -> anyhow::Result<()> {
 
 struct Startup {
     store: Store,
+    /// Where `store` is saved; `None` keeps it in memory.
+    dir: Option<PathBuf>,
+    /// Shared project registry for discovery, cleanup and `@gui`; absent in test windows.
+    projects: Option<Projects>,
+    /// What projects on other machines need here.
+    env: Arc<remote::Env>,
     custom: Option<std::io::Result<String>>,
     project: Option<(PathBuf, std::io::Result<PathBuf>)>,
 }
@@ -253,16 +276,71 @@ enum HealthOp {
     Stop,
 }
 
+/// The local project `--data @gui` names and when a window of this app was last activated;
+/// `None` withdraws it.
+type Front = Option<(PathBuf, SystemTime)>;
+
+/// Minimum time a live feed must stay up after `Ready` before another immediate retry runs.
+const LIVE_STABLE: Duration = Duration::from_secs(5);
+
+/// Allows one immediate reconnect after a `Watch`-only drop, then falls back to the
+/// `connection::monitor` tick so a missing or broken stream never spins.
+#[derive(Default)]
+struct LiveRetry {
+    immediate_spent: bool,
+    ready_at: Option<Instant>,
+}
+
+impl LiveRetry {
+    fn on_ready(&mut self, now: Instant) {
+        self.ready_at = Some(now);
+    }
+
+    /// Returns `true` when `Lost` may trigger an immediate reconnect attempt.
+    fn on_lost(&mut self, now: Instant) -> bool {
+        let stayed_up = self
+            .ready_at
+            .take()
+            .is_some_and(|t| now.saturating_duration_since(t) >= LIVE_STABLE);
+        if stayed_up {
+            self.immediate_spent = false;
+        }
+        if self.immediate_spent {
+            return false;
+        }
+        self.immediate_spent = true;
+        true
+    }
+
+    fn reset(&mut self) {
+        self.immediate_spent = false;
+        self.ready_at = None;
+    }
+}
+
 struct Desktop {
     runtime: Handle,
+    projects: Option<Projects>,
+    env: Arc<remote::Env>,
     connection: Connection,
     monitor: Option<JoinHandle<()>>,
+    /// The sessions of the project just left, closing over the connection `monitor` holds.
+    closing: Option<JoinHandle<()>>,
+    /// Keeps `monitor` from starting a remote daemon that is being stopped.
+    monitor_hold: Arc<AtomicBool>,
     tx: mpsc::Sender<connection::Update>,
     _updates: Task<()>,
+    /// When a window of this app last became active: `@gui` is the app used last.
+    active_at: SystemTime,
+    front_tx: Option<mpsc::UnboundedSender<Front>>,
+    front_worker: Option<JoinHandle<()>>,
     /// The open project when it is temporary (closed on switch and quit).
     temporary: Option<PathBuf>,
     live: Option<JoinHandle<()>>,
+    /// Even on the same connection, a replaced Watch may still have updates queued.
+    live_generation: u64,
     live_pid: u32,
+    live_retry: LiveRetry,
     live_tx: mpsc::Sender<(u64, LiveUpdate)>,
     _live_updates: Task<()>,
     api: Option<Api>,
@@ -321,6 +399,8 @@ struct Desktop {
     /// Held by Restart/Stop and by closing a temporary project, so they never interleave.
     ops: Arc<tokio::sync::Mutex<()>>,
     daemon_task: Option<Task<()>>,
+    /// `--data` or a linked project being opened; a start from the launcher replaces it.
+    opening: Option<Task<()>>,
     uptime: Entity<Uptime>,
     store: Store,
     writer: Option<JoinHandle<()>>,
@@ -362,8 +442,9 @@ struct Desktop {
     intercept: (bool, usize),
     /// OAST interactions since Collaborator was last shown.
     oast_unseen: usize,
-    /// Import HAR in flight; Export HAR has its own slot so neither drops the other's result.
+    /// Traffic import in flight (HAR, Burp, mitmproxy); Export HAR has its own slot.
     har_import_task: Option<Task<()>>,
+    har_import_active: Option<transfer::ActiveImport>,
     har_export_task: Option<Task<()>>,
     import_spec: transfer::SpecDialog,
     global_search: Entity<global_search::GlobalSearch>,
@@ -443,6 +524,9 @@ impl Desktop {
     fn new(runtime: Handle, startup: Startup, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Startup {
             mut store,
+            dir,
+            projects,
+            env,
             custom,
             project,
         } = startup;
@@ -468,7 +552,7 @@ impl Desktop {
             runtime: runtime.clone(),
             api: None,
             generation: 0,
-            data: None,
+            site: None,
             metrics,
             ui_size: store.prefs.ui_size,
         });
@@ -480,12 +564,29 @@ impl Desktop {
             .expect("embedded Kage mark");
         brand.tint(metrics.ink, metrics.glow);
 
+        let (front_tx, mut front_rx) = mpsc::unbounded_channel::<Front>();
+        let registry = projects.clone();
+        let front_worker = runtime.spawn(async move {
+            while let Some(front) = front_rx.recv().await {
+                let Some(projects) = registry.clone() else {
+                    break;
+                };
+                let _ = tokio::task::spawn_blocking(move || match front {
+                    Some((data, active_at)) => projects.set_front_at(Some(&data), active_at),
+                    None => projects.set_front(None),
+                })
+                .await;
+            }
+        });
         let (tx, mut rx) = mpsc::channel(16);
         let updates = cx.spawn(async move |this, cx| {
             while let Some(update) = rx.recv().await {
                 if this
                     .update(cx, |app, cx| {
                         if app.connection.accept(update) {
+                            if app.connection.state == ConnectionState::Connected {
+                                app.live_retry.reset();
+                            }
                             app.sync_clock(cx);
                             cx.notify();
                         }
@@ -502,7 +603,7 @@ impl Desktop {
             while let Some((generation, update)) = live_rx.recv().await {
                 if this
                     .update_in(cx, |app, window, cx| {
-                        if generation == app.connection.generation {
+                        if app.live.is_some() && generation == app.live_generation {
                             app.apply_live(update, window, cx);
                             cx.notify();
                         }
@@ -513,7 +614,7 @@ impl Desktop {
                 }
             }
         });
-        let (writer, receipts) = if let Some(dir) = preferences::directory() {
+        let (writer, receipts) = if let Some(dir) = dir {
             let (mut rx, writer) = store.start(&runtime, dir);
             let task = cx.spawn(async move |this, cx| {
                 while rx.changed().await.is_ok() {
@@ -553,6 +654,12 @@ impl Desktop {
         cx.observe_window_bounds(window, |app, window, cx| {
             if window.scale_factor() != app.brand.scale {
                 app.load_logo(window, cx);
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |app, window, _| {
+            if window.is_window_active() {
+                app.window_activated();
             }
         })
         .detach();
@@ -775,12 +882,21 @@ impl Desktop {
         let mut app = Self {
             runtime,
             connection: Connection::default(),
+            projects,
+            env,
             monitor: None,
+            closing: None,
+            monitor_hold: Arc::default(),
             tx,
             _updates: updates,
+            active_at: SystemTime::now(),
+            front_tx: Some(front_tx),
+            front_worker: Some(front_worker),
             temporary: None,
             live: None,
+            live_generation: 0,
             live_pid: 0,
+            live_retry: LiveRetry::default(),
             live_tx,
             _live_updates: live_updates,
             api: None,
@@ -823,6 +939,7 @@ impl Desktop {
             issue_load: None,
             ops: Arc::default(),
             daemon_task: None,
+            opening: None,
             uptime: cx.new(|_| Uptime::default()),
             store,
             writer,
@@ -861,6 +978,7 @@ impl Desktop {
             intercept: (false, 0),
             oast_unseen: 0,
             har_import_task: None,
+            har_import_active: None,
             har_export_task: None,
             import_spec: transfer::SpecDialog::new(window, cx),
             global_search,
@@ -876,35 +994,39 @@ impl Desktop {
         };
         app.root.focus(window, cx);
         match project {
-            Some((_, Ok(data))) => app.open_disk(data, window, cx),
+            Some((_, Ok(data))) => app.open_site(data.into(), window, cx),
             invalid => {
                 app.show(Overlay::Launcher, window, cx);
                 if let Some((path, Err(e))) = invalid {
-                    app.launcher.set_existing(path, window, cx);
-                    app.launcher.error = Some(e.to_string());
+                    app.launcher.set_existing(path.into(), window, cx);
+                    app.launcher.error = Some(e.to_string().into());
                 }
             }
         }
         app
     }
 
-    /// `--data`: starts the project's daemon when none runs (like Open existing), then
-    /// connects.
-    fn open_disk(&mut self, data: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let job = self.runtime.spawn(daemon::ensure(data.clone(), false));
-        self.daemon_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
+    /// `--data` and linked projects: starts the project's daemon when none runs (like Open
+    /// existing), then connects.
+    fn open_site(&mut self, site: Site, window: &mut Window, cx: &mut Context<Self>) {
+        let (env, asked) = (self.env.clone(), site.clone());
+        let job = self.runtime.spawn(async move {
+            daemon::start(&env, asked, None, /* create= */ false).await
+        });
+        self.opening = Some(cx.spawn_in(window, async move |this, cx| {
+            let _abort = shared::AbortOnDrop(job.abort_handle());
+            let result = job.await.map_err(|e| e.to_string().into()).and_then(|r| r);
             let _ = this.update_in(cx, |app, window, cx| match result {
-                Ok(()) => {
-                    app.daemon_task = None;
-                    app.store.prefs.remember(&data);
+                Ok(started) => {
+                    app.opening = None;
+                    app.store.prefs.remember_site(&started.site);
                     app.store.queue();
-                    app.connect(data, false, window, cx);
+                    app.connect_over(started, window, cx);
                 }
                 Err(e) => {
-                    app.daemon_task = None;
+                    app.opening = None;
                     app.show(Overlay::Launcher, window, cx);
-                    app.launcher.set_existing(data, window, cx);
+                    app.launcher.set_existing(site, window, cx);
                     app.launcher.error = Some(e);
                 }
             });
@@ -912,39 +1034,83 @@ impl Desktop {
     }
 
     fn shutdown(&mut self, cx: &mut App) {
+        // Drop any in-flight launcher start first so its temporary cleanup runs before exit.
+        self.launcher.abort_start();
         // Detached Repeater tabs go to the main Repeater first: one write saves them all.
         self.close_detached(cx);
         self.views.flush_repeater(cx);
         self.views.flush_intruder(cx);
+        let quitting = self.front_tx.is_some();
+        if let Some(tx) = self.front_tx.take() {
+            let _ = tx.send(None);
+        }
+        if let Some(task) = self.front_worker.take() {
+            let flush = async { tokio::time::timeout(Duration::from_secs(2), task).await };
+            let _ = self.runtime.block_on(flush);
+        }
         self.connection.generation += 1;
         let api = self.api.take();
         self.sync_shared(cx);
-        if let Some(task) = self.monitor.take() {
-            task.abort();
-        }
         if let Some(task) = self.live.take() {
             task.abort();
         }
-        if let Some(api) = api.filter(|_| self.temporary.is_none()) {
-            // The timer needs the runtime's context: build it inside the future.
+        if self.temporary.is_none() && quitting {
+            // The file picker may still hold credentials. Remove its remote copies before the
+            // tunnel closes, within the same deadline as session cleanup.
+            let site = self.connection.project.as_ref();
             let close = async {
-                tokio::time::timeout(Duration::from_secs(2), live::close_sessions(api)).await
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(
+                        async {
+                            if let Some(api) = api {
+                                live::close_sessions(api).await;
+                            }
+                        },
+                        async {
+                            if let Some(site) = site {
+                                transfer::cleanup_remote(site, transfer::Cleanup::Quit).await;
+                            }
+                        }
+                    );
+                })
+                .await
             };
             let _ = self.runtime.block_on(close);
+        }
+        // After the sessions: the ssh connection of a remote project ends with this task.
+        self.launcher.close_remote();
+        if let Some(task) = self.monitor.take() {
+            task.abort();
+            let ended = async { tokio::time::timeout(Duration::from_secs(2), task).await };
+            let _ = self.runtime.block_on(ended);
         }
         if let Some(dir) = self.temporary.take() {
             // The timer needs the runtime's context: build it inside the future.
             let ops = self.ops.clone();
+            let projects = self.projects.clone();
             let close = async {
                 tokio::time::timeout(Duration::from_secs(12), async {
                     let _op = ops.lock_owned().await;
-                    daemon::close_temporary(dir).await
+                    daemon::close_temporary(dir, projects).await
                 })
                 .await
             };
             if self.runtime.block_on(close).is_err() {
                 eprintln!("Kage: temporary project cleanup timed out");
             }
+        }
+        let cleanups = self.launcher.take_temporary_cleanups();
+        if !cleanups.is_empty() {
+            let close = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+                for job in cleanups {
+                    if tokio::time::timeout_at(deadline, job).await.is_err() {
+                        eprintln!("Kage: temporary project cleanup timed out");
+                        break;
+                    }
+                }
+            };
+            self.runtime.block_on(close);
         }
         self.store.close();
         // GPUI limits async quit handlers. Drain the sole writer before returning to AppKit.
@@ -960,12 +1126,27 @@ impl Desktop {
             .update(cx, |clock, cx| clock.sync(&self.connection, cx));
     }
 
+    /// The main window or a tool's own window became active.
+    pub(super) fn window_activated(&mut self) {
+        self.active_at = SystemTime::now();
+        self.publish_front();
+    }
+
+    /// Publishes the open project for `--data @gui`. It stays published while its daemon is
+    /// away: `Projects::front` checks the daemon itself. A project on another machine is none
+    /// that `@gui` could name here, and withdraws the one shown before.
+    fn publish_front(&self) {
+        if let (Some(site), Some(tx)) = (&self.connection.project, &self.front_tx) {
+            let _ = tx.send(site.local().map(|data| (data.to_owned(), self.active_at)));
+        }
+    }
+
     /// Publishes the connection to the tool views (`Shared`).
     fn sync_shared(&self, cx: &mut App) {
         let shared = cx.global_mut::<Shared>();
         shared.api = self.api.clone();
         shared.generation = self.connection.generation;
-        shared.data = self.connection.project.clone();
+        shared.site = self.connection.project.clone();
     }
 
     pub(super) fn select_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1171,23 +1352,38 @@ impl Desktop {
 
     fn connect(
         &mut self,
-        data: PathBuf,
+        site: Site,
         temporary: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.connect_inner(data, temporary, true, window, cx);
+        self.connect_inner(site, None, temporary, true, window, cx);
+    }
+
+    /// Connects to a project whose daemon was just started, over its ssh connection if it has
+    /// one.
+    fn connect_over(
+        &mut self,
+        started: daemon::Started,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let daemon::Started { site, tunnel } = started;
+        self.connect_inner(site, tunnel, false, true, window, cx);
     }
 
     pub(super) fn connect_inner(
         &mut self,
-        data: PathBuf,
+        site: Site,
+        tunnel: Option<Tunnel>,
         temporary: bool,
         dismiss_overlay: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.connection.project.as_ref() != Some(&data) {
+        let switched = self.connection.project.as_ref() != Some(&site);
+        if switched {
+            self.pending.take_if(|plan| plan.site != site);
             self.level = None;
             self.severity = None;
             fill(&self.filter, "", window, cx);
@@ -1196,14 +1392,22 @@ impl Desktop {
             }
             self.close_detached(cx);
             self.reset_live(window, cx);
-            if let Some(previous) = self.temporary.take_if(|p| *p != data) {
+            if let Some(previous) = self
+                .temporary
+                .take_if(|p| Some(p.as_path()) != site.local())
+            {
                 let ops = self.ops.clone();
+                let projects = self.projects.clone();
+                let (closed, done) = tokio::sync::oneshot::channel();
                 let job = self.runtime.spawn(async move {
                     let _op = ops.lock_owned().await;
-                    daemon::close_temporary(previous).await
+                    daemon::close_temporary(previous, projects).await;
+                    let _ = closed.send(());
                 });
+                // A quit right after the switch waits for it: its kaged never exits by itself.
+                self.launcher.track_cleanup(job);
                 cx.spawn(async move |this, cx| {
-                    if job.await.is_ok() {
+                    if done.await.is_ok() {
                         let _ = this.update(cx, |app, cx| {
                             app.connection.events.push(
                                 Level::Info,
@@ -1218,7 +1422,7 @@ impl Desktop {
             }
         }
         if temporary {
-            self.temporary = Some(data.clone());
+            self.temporary = site.local().map(Path::to_path_buf);
         }
         if self.connection.project.is_none()
             && self.overlay == Some(Overlay::Launcher)
@@ -1227,23 +1431,45 @@ impl Desktop {
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             window.resize(bounds.size);
         }
-        window.set_window_title(&format!("{} — Kage", project::display_name(&data)));
-        self.connection.select(data.clone());
-        if dismiss_overlay && self.overlay.is_some() {
+        window.set_window_title(&format!("{} — Kage", site.title()));
+        self.connection.select(site.clone());
+        self.publish_front();
+        // A Restart can end while another dialog is open: it closes none but its own, and never
+        // the launcher while that starts another project.
+        let dismiss = match self.overlay {
+            Some(Overlay::Launcher) => !self.launcher.starting,
+            Some(Overlay::Health) => true,
+            Some(_) => switched,
+            None => false,
+        };
+        if dismiss_overlay && dismiss {
             self.dismiss(window, cx);
         }
         self.sync_clock(cx);
-        let old = self.monitor.take();
+        let mut old = self.monitor.take();
+        if let Some(closing) = self.closing.take()
+            && let Some(left) = old.take()
+        {
+            // Without the connection, traffic held for this app's Intercept would stay held.
+            let job = self.runtime.spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(3), closing).await;
+                left.abort();
+                let _ = left.await;
+            });
+            self.launcher.track_cleanup(job);
+        }
         if let Some(handle) = &old {
             handle.abort();
         }
         let generation = self.connection.generation;
         let tx = self.tx.clone();
+        self.monitor_hold = Arc::default();
+        let hold = self.monitor_hold.clone();
         self.monitor = Some(self.runtime.spawn(async move {
             if let Some(task) = old {
                 let _ = task.await;
             }
-            connection::monitor(data, generation, tx).await;
+            connection::monitor(site, tunnel, hold, generation, tx).await;
         }));
         // The feed of the previous generation is dropped; ensure_live restarts it.
         if let Some(task) = self.live.take() {
@@ -1259,8 +1485,9 @@ impl Desktop {
         if let Some(task) = self.live.take() {
             task.abort();
         }
+        self.live_retry.reset();
         if let Some(api) = self.api.take() {
-            self.runtime.spawn(live::close_sessions(api));
+            self.closing = Some(self.runtime.spawn(live::close_sessions(api)));
         }
         self.sync_shared(cx);
         self.traffic.update(cx, |t, cx| t.clear(cx));
@@ -1292,6 +1519,9 @@ impl Desktop {
         self.scope_verdict = None;
         self.scope_audit.clear();
         self.scope_audit_task = None;
+        if let Some(active) = self.har_import_active.take() {
+            active.cancel();
+        }
         self.har_import_task = None;
         self.har_export_task = None;
         self.import_spec.clear(window, cx);
@@ -1302,7 +1532,9 @@ impl Desktop {
         for input in &self.triage_note {
             fill(input, "", window, cx);
         }
-        self.settings.net.clear();
+        if self.connection.project.is_some() {
+            self.settings.clear_project(window, cx);
+        }
         self.global_search.update(cx, |v, cx| v.clear(window, cx));
         self.scan_launch.update(cx, |v, cx| v.clear(window, cx));
         self.new_issue.update(cx, |v, cx| v.clear(window, cx));
@@ -1316,7 +1548,7 @@ impl Desktop {
         if self.connection.state != ConnectionState::Connected {
             return;
         }
-        let Some(info) = &self.connection.info else {
+        let (Some(info), Some(site)) = (&self.connection.info, &self.connection.project) else {
             return;
         };
         if self
@@ -1330,17 +1562,22 @@ impl Desktop {
             task.abort();
         }
         self.live_pid = info.pid;
-        let socket = info.socket.clone();
+        let (endpoint, keys) = (info.endpoint.clone(), daemon::session_keys(site));
         let since = self.connection.seen;
-        let generation = self.connection.generation;
+        self.live_generation += 1;
+        let generation = self.live_generation;
         let tx = self.live_tx.clone();
-        self.live = Some(self.runtime.spawn(live::run(socket, since, generation, tx)));
+        self.live = Some(
+            self.runtime
+                .spawn(live::run(endpoint, keys, since, generation, tx)),
+        );
     }
 
     fn restart_live(&mut self, cx: &mut Context<Self>) {
         if let Some(task) = self.live.take() {
             task.abort();
         }
+        self.live_retry.reset();
         self.api = None;
         self.sync_shared(cx);
         self.ensure_live(cx);
@@ -1350,16 +1587,20 @@ impl Desktop {
     fn apply_live(&mut self, update: LiveUpdate, window: &mut Window, cx: &mut Context<Self>) {
         match update {
             LiveUpdate::Ready(api) => {
+                self.live_retry.on_ready(Instant::now());
                 self.api = Some(api.clone());
                 self.sync_shared(cx);
+                if self.overlay == Some(Overlay::Settings) {
+                    self.reconnect_settings(window, cx);
+                }
                 self.views.ready(window, cx);
                 self.each_detached(cx, |v, w, cx| v.ready(w, cx));
                 if self.task.job().is_some() {
                     self.load_task(cx);
                 }
                 self.load_live_cfg(window, cx);
-                let data = self.connection.project.clone();
-                if let Some(plan) = self.pending.take_if(|p| Some(&p.data) == data.as_ref()) {
+                let site = self.connection.project.as_ref();
+                if let Some(plan) = self.pending.take_if(|p| Some(&p.site) == site) {
                     self.run_plan(plan, api, cx);
                 }
             }
@@ -1449,7 +1690,10 @@ impl Desktop {
                 self.connection
                     .events
                     .push_at(live::level(&kind), &kind, ts, line);
-                self.connection.seen = self.connection.seen.max(seq);
+                // Not the maximum: the numbers start over when the daemon's event log does.
+                if seq > 0 {
+                    self.connection.seen = seq;
+                }
             }
             LiveUpdate::Lost(msg) => {
                 self.connection.events.push(
@@ -1459,6 +1703,12 @@ impl Desktop {
                 );
                 self.api = None;
                 self.sync_shared(cx);
+                if let Some(task) = self.live.take() {
+                    task.abort();
+                }
+                if self.live_retry.on_lost(Instant::now()) {
+                    self.ensure_live(cx);
+                }
             }
         }
     }
@@ -1640,13 +1890,14 @@ impl Desktop {
 
     /// The Session Configuration chosen in the launcher: scope enforcement and a pack import.
     fn run_plan(&mut self, plan: StartupPlan, api: Api, cx: &mut Context<Self>) {
-        let generation = self.connection.generation;
+        let site = plan.site.clone();
         let restart = plan.import.is_some();
         let job = self.runtime.spawn(live::startup(plan, api));
         cx.spawn(async move |this, cx| {
             let Ok(lines) = job.await else { return };
             let _ = this.update(cx, |app, cx| {
-                if app.connection.generation != generation {
+                // The plan runs once: a Reconnect meanwhile must not lose its outcome.
+                if app.connection.project.as_ref() != Some(&site) {
                     return;
                 }
                 for (level, line) in lines {
@@ -1702,5 +1953,50 @@ impl Desktop {
                 }
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn live_retry_tries_once_immediately_then_waits_for_tick() {
+        let t0 = Instant::now();
+        let mut retry = LiveRetry::default();
+
+        // First drop retries immediately even if Ready never arrived.
+        assert!(retry.on_lost(t0), "first drop should retry immediately");
+        assert!(
+            !retry.on_lost(t0 + Duration::from_millis(50)),
+            "repeat drop before Ready must fall back to monitor tick"
+        );
+
+        // Quick flap after Ready still stays on the monitor tick.
+        retry.on_ready(t0 + Duration::from_millis(100));
+        assert!(
+            !retry.on_lost(t0 + Duration::from_secs(1)),
+            "drop before LIVE_STABLE must not spin"
+        );
+
+        // Staying up past LIVE_STABLE restores the immediate retry budget.
+        let ready = t0 + Duration::from_secs(10);
+        retry.on_ready(ready);
+        assert!(
+            retry.on_lost(ready + LIVE_STABLE),
+            "stable stream should retry immediately when dropped"
+        );
+        assert!(
+            !retry.on_lost(ready + LIVE_STABLE + Duration::from_millis(10)),
+            "second drop right after retry must wait for monitor tick"
+        );
+
+        // Reconnect / project switch / manual restart resets the budget.
+        retry.reset();
+        assert!(
+            retry.on_lost(ready + LIVE_STABLE + Duration::from_millis(20)),
+            "reset should allow an immediate retry again"
+        );
     }
 }

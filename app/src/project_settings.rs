@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use super::{
     Desktop, Level, Overlay, actions, daemon, field, fill, project,
+    remote::Site,
     settings::{Page, heading},
     shared::{self, Shared},
     widgets,
@@ -35,20 +36,37 @@ fn links_path(data: &Path) -> PathBuf {
     data.join("links.toml")
 }
 
-fn read_links(data: &Path) -> BTreeMap<String, PathBuf> {
-    fs::read_to_string(links_path(data))
-        .ok()
-        .and_then(|s| toml::from_str::<LinksFile>(&s).ok())
-        .unwrap_or_default()
-        .links
+fn read_links(data: &Path) -> io::Result<BTreeMap<String, PathBuf>> {
+    let text = match fs::read_to_string(links_path(data)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        result => result?,
+    };
+    Ok(toml::from_str::<LinksFile>(&text)
+        .map_err(io::Error::other)?
+        .links)
 }
 
-fn write_links(data: &Path, links: &BTreeMap<String, PathBuf>) -> io::Result<()> {
-    let raw = toml::to_string_pretty(&LinksFile {
-        links: links.clone(),
-    })
-    .map_err(io::Error::other)?;
-    kage_rpc::paths::write_atomic_0600(&links_path(data), raw.as_bytes())
+fn edit_link(
+    data: &Path,
+    name: String,
+    target: Option<PathBuf>,
+) -> io::Result<BTreeMap<String, PathBuf>> {
+    // The list in the window may not have loaded yet, or another client may have changed it.
+    let mut file = LinksFile {
+        links: read_links(data)?,
+    };
+    if let Some(path) = target {
+        let resolved = project::open_existing_or_data(&path)?;
+        if resolved == data {
+            return Err(io::Error::other("A project cannot link to itself."));
+        }
+        file.links.insert(name, resolved);
+    } else {
+        file.links.remove(&name);
+    }
+    let raw = toml::to_string_pretty(&file).map_err(io::Error::other)?;
+    kage_rpc::paths::write_atomic_0600(&links_path(data), raw.as_bytes())?;
+    Ok(file.links)
 }
 
 /// Whether `name` can name a link (as `kage link add --as`).
@@ -120,6 +138,22 @@ pub(super) struct ProjectForms {
 }
 
 impl ProjectForms {
+    pub(super) fn clear_project(&mut self, window: &mut Window, cx: &mut App) {
+        self.links.clear();
+        self.links_load = None;
+        self.links_write = None;
+        self.link_path = None;
+        self.link_error = None;
+        self.picker = None;
+        self.backup_task = None;
+        self.backup_line = None;
+        // A Save As may still be finishing; it owns its source project and reports separately.
+        self.save_folder = None;
+        self.save_error = None;
+        fill(&self.link_name, "", window, cx);
+        fill(&self.save_name, "", window, cx);
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let owner = cx.weak_entity();
         let intercept = cx.intercept_keystrokes(move |e, window, cx| {
@@ -172,11 +206,20 @@ impl ProjectForms {
 }
 
 impl Desktop {
+    /// The open project's data directory when it is on this machine.
+    fn local_data(&self) -> Option<PathBuf> {
+        let site = self.connection.project.as_ref()?;
+        site.local().map(Path::to_path_buf)
+    }
+
     /// Reads the project's links (Settings › Project opened), off the UI thread.
     pub(super) fn load_links(&mut self, cx: &mut Context<Self>) {
-        let Some(data) = self.connection.project.clone() else {
+        let Some(data) = self.local_data() else {
             return;
         };
+        if self.settings.project.links_write.is_some() {
+            return;
+        }
         let read = cx
             .background_executor()
             .spawn(async move { read_links(&data) });
@@ -185,27 +228,29 @@ impl Desktop {
             let _ = this.update(cx, |app, cx| {
                 let f = &mut app.settings.project;
                 f.links_load = None;
-                // A write in flight shows its own result, newer than this read.
-                if f.links_write.is_none() {
-                    f.links = links;
+                match links {
+                    Ok(links) => f.links = links,
+                    Err(e) => f.link_error = Some(format!("Cannot read links.toml: {e}")),
                 }
                 cx.notify();
             });
         }));
     }
 
-    /// Writes `links` to links.toml off the UI thread, then shows them (or the error).
+    /// Applies a single edit to links.toml off the UI thread, then shows the result.
     fn write_links_then(
         &mut self,
         data: PathBuf,
-        links: BTreeMap<String, PathBuf>,
+        name: String,
+        target: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        self.settings.project.links_load = None;
         let write = cx
             .background_executor()
-            .spawn(async move { write_links(&data, &links).map(|()| links) });
+            .spawn(async move { edit_link(&data, name, target) });
         self.settings.project.links_write = Some(cx.spawn_in(window, async move |this, cx| {
             let result = write.await;
             let _ = this.update_in(cx, |app, window, cx| {
@@ -235,14 +280,19 @@ impl Desktop {
             let Ok(Ok(Some(paths))) = choice.await else {
                 return;
             };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .next()
+                        .map(|p| project::open_existing_or_data(&p))
+                })
+                .await;
             let _ = this.update(cx, |app, cx| {
                 let f = &mut app.settings.project;
                 f.picker = None;
-                match paths
-                    .into_iter()
-                    .next()
-                    .map(|p| project::open_existing_or_data(&p))
-                {
+                match result {
                     Some(Ok(p)) => {
                         f.link_path = Some(p);
                         f.link_error = None;
@@ -256,7 +306,7 @@ impl Desktop {
     }
 
     fn add_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(data) = self.connection.project.clone() else {
+        let Some(data) = self.local_data() else {
             return;
         };
         let f = &mut self.settings.project;
@@ -264,45 +314,27 @@ impl Desktop {
             return;
         }
         let name = f.link_name.read(cx).value().trim().to_owned();
-        let current = data.canonicalize().unwrap_or_else(|_| data.clone());
-        let links = if !valid_link_name(&name) {
-            Err("Link names use letters, digits, - _ . (≤ 64).".to_owned())
-        } else {
-            match &f.link_path {
-                None => Err("Choose the linked project's folder.".to_owned()),
-                Some(p) => match project::open_existing_or_data(p) {
-                    Err(e) => Err(e.to_string()),
-                    Ok(resolved) if resolved == current => {
-                        Err("A project cannot link to itself.".to_owned())
-                    }
-                    Ok(resolved) => {
-                        let mut links = f.links.clone();
-                        links.insert(name, resolved);
-                        Ok(links)
-                    }
-                },
-            }
-        };
-        match links {
-            Ok(links) => self.write_links_then(data, links, window, cx, |app, window, cx| {
+        if !valid_link_name(&name) {
+            f.link_error = Some("Link names use letters, digits, - _ . (≤ 64).".to_owned());
+        } else if let Some(path) = f.link_path.clone() {
+            self.write_links_then(data, name, Some(path), window, cx, |app, window, cx| {
                 app.settings.project.link_path = None;
                 fill(&app.settings.project.link_name.clone(), "", window, cx);
-            }),
-            Err(e) => f.link_error = Some(e),
+            });
+        } else {
+            f.link_error = Some("Choose the linked project's folder.".to_owned());
         }
         cx.notify();
     }
 
     fn remove_link(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(data) = self.connection.project.clone() else {
+        let Some(data) = self.local_data() else {
             return;
         };
         if self.settings.project.links_write.is_some() {
             return;
         }
-        let mut links = self.settings.project.links.clone();
-        links.remove(name);
-        self.write_links_then(data, links, window, cx, |_, _, _| {});
+        self.write_links_then(data, name.to_owned(), None, window, cx, |_, _, _| {});
     }
 
     /// Open: switches the window to the linked project, as the launcher opens one.
@@ -310,7 +342,7 @@ impl Desktop {
         match project::open_existing(&path) {
             Ok(data) => {
                 self.dismiss(window, cx);
-                self.open_disk(data, window, cx);
+                self.open_site(data.into(), window, cx);
             }
             Err(e) => {
                 self.settings.project.link_error = Some(e.to_string());
@@ -330,8 +362,13 @@ impl Desktop {
             |app: &mut Self, result: Result<Value, String>, _, cx| {
                 let f = &mut app.settings.project;
                 f.backup_task = None;
+                let host = app.connection.host();
+                let place = host.map(|h| format!(" on {h}")).unwrap_or_default();
                 f.backup_line = Some(match result {
-                    Ok(v) => format!("Backed up to {}", v["out"].as_str().unwrap_or("backups/")),
+                    Ok(v) => format!(
+                        "Backed up to {}{place}",
+                        v["out"].as_str().unwrap_or("backups/")
+                    ),
                     Err(e) => format!("Backup failed: {e}"),
                 });
                 cx.notify();
@@ -374,31 +411,34 @@ impl Desktop {
             cx.notify();
             return;
         };
-        let target = match project::check_new(&folder, &name) {
-            // Under the temporary projects folder it would be swept as temporary.
-            Ok(t) if t.parent().is_some_and(project::is_temporary) => {
-                f.save_error =
-                    Some("Choose a folder outside the temporary projects folder.".into());
-                cx.notify();
-                return;
-            }
-            Ok(t) => t,
-            Err(e) => {
-                f.save_error = Some(e.to_string());
-                cx.notify();
-                return;
-            }
-        };
         f.save_error = None;
+        let (tabs, attacks) = self.views.tabs_for_copy(&self.detached, cx);
+        let saved_from = temp.clone();
         let ops = self.ops.clone();
         let job = self.runtime.spawn(async move {
             // Held through stop, copy, start and rollback: no restart or close runs between.
             let _op = ops.lock_owned().await;
-            daemon::stop(&temp, true, "saving the temporary project").await?;
+            let target = tokio::task::spawn_blocking(move || project::new_project(&folder, &name))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            if let Err(e) = daemon::stop(&temp, true, "saving the temporary project").await {
+                let _ = tokio::task::spawn_blocking(move || fs::remove_dir(target)).await;
+                return Err(e);
+            }
             let (from, to) = (temp.clone(), target.clone());
             let copied = tokio::task::spawn_blocking(move || {
                 copy_tree(&from, &to)?;
-                to.canonicalize()
+                if let Some(tabs) = tabs {
+                    super::tab_strip::write_snapshot(&to.join(super::repeater::TABS_FILE), &tabs)?;
+                }
+                if let Some(attacks) = attacks {
+                    super::tab_strip::write_snapshot(
+                        &to.join(super::intruder::ATTACKS_FILE),
+                        &attacks,
+                    )?;
+                }
+                Ok::<_, io::Error>(to)
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -407,13 +447,13 @@ impl Desktop {
                     Ok(()) => Ok(data),
                     Err(e) => {
                         // Leave nothing behind, so the same name works on a retry.
-                        let _ = fs::remove_dir_all(&data);
+                        let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(data)).await;
                         daemon::ensure(temp.clone(), true).await?;
                         Err(format!("Starting the new project failed: {e}"))
                     }
                 },
                 Err(e) => {
-                    let _ = fs::remove_dir_all(&target);
+                    let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(target)).await;
                     daemon::ensure(temp.clone(), true).await?;
                     Err(format!("Copying the project failed: {e}"))
                 }
@@ -432,8 +472,13 @@ impl Desktop {
                             "desktop",
                             format!("Saved the temporary project as {}", data.display()),
                         );
-                        app.dismiss(window, cx);
-                        app.connect(data, false, window, cx);
+                        // The user may have opened another project while the copy ran.
+                        if app.connection.project.as_ref().and_then(Site::local)
+                            == Some(saved_from.as_path())
+                        {
+                            app.dismiss(window, cx);
+                            app.connect(data.into(), false, window, cx);
+                        }
                     }
                     Err(e) => {
                         app.connection.events.push(
@@ -441,9 +486,9 @@ impl Desktop {
                             "desktop",
                             format!("Save temporary project: {e}"),
                         );
-                        app.settings.project.save_error = Some(e);
-                        if let Some(temp) = app.temporary.clone() {
-                            app.connect_inner(temp, true, false, window, cx);
+                        if app.temporary.as_ref() == Some(&saved_from) {
+                            app.settings.project.save_error = Some(e);
+                            app.connect_inner(saved_from.into(), None, true, false, window, cx);
                         }
                     }
                 }
@@ -457,8 +502,11 @@ impl Desktop {
     pub(super) fn project_extras(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let f = &self.settings.project;
-        let data = cx.global::<Shared>().data.clone();
-        let temporary = data.as_deref().is_some_and(project::is_temporary);
+        let site = cx.global::<Shared>().site.as_ref();
+        let temporary = site
+            .and_then(Site::local)
+            .is_some_and(project::is_temporary);
+        let host = site.and_then(Site::host);
         let links = f.links.iter().map(|(name, path)| {
             let (open, rm) = (path.clone(), name.clone());
             h_flex()
@@ -504,23 +552,31 @@ impl Desktop {
                     "Other projects whose data `kage --project NAME` and kage://@NAME/… handles read (read-only).",
                 ),
             ))
-            .when(f.links.is_empty(), |el| el.child(widgets::label("No links.", cx)))
-            .children(links)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().w(px(140.)).child(self.input(&f.link_name, "Link name")))
+            .when_some(host, |el, host| {
+                el.child(widgets::label(
+                    format!("The links of this project are kept on {host}. Edit them in a terminal there: kage link ls, kage link add PATH --as NAME."),
+                    cx,
+                ))
+            })
+            .when(host.is_none(), |el| {
+                el.when(f.links.is_empty(), |el| el.child(widgets::label("No links.", cx)))
+                    .children(links)
                     .child(
-                        self.button("link-folder", "Folder…")
-                            .ghost()
-                            .on_click(cx.listener(|app, _, w, cx| app.pick_link_folder(w, cx))),
+                        h_flex()
+                            .gap_2()
+                            .child(div().w(px(140.)).child(self.input(&f.link_name, "Link name")))
+                            .child(
+                                self.button("link-folder", "Folder…")
+                                    .ghost()
+                                    .on_click(cx.listener(|app, _, w, cx| app.pick_link_folder(w, cx))),
+                            )
+                            .children(f.link_path.as_ref().map(|p| widgets::label(p.display().to_string(), cx)))
+                            .child(
+                                self.button("link-add", "Add link")
+                                    .on_click(cx.listener(|app, _, w, cx| app.add_link(w, cx))),
+                            ),
                     )
-                    .children(f.link_path.as_ref().map(|p| widgets::label(p.display().to_string(), cx)))
-                    .child(
-                        self.button("link-add", "Add link")
-                            .on_click(cx.listener(|app, _, w, cx| app.add_link(w, cx))),
-                    ),
-            )
+            })
             .when_some(f.link_error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
             .when(temporary, |el| {
                 el.child(
@@ -690,15 +746,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kage-links-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         kage_rpc::paths::create_dir_0700(&dir).unwrap();
-        let mut links = BTreeMap::new();
-        links.insert("prod".to_owned(), PathBuf::from("/abs/prod"));
-        write_links(&dir, &links).unwrap();
-        assert_eq!(read_links(&dir), links);
+        let prod = dir.join("prod");
+        fs::create_dir_all(prod.join("_index")).unwrap();
+        let prod = prod.canonicalize().unwrap();
+        let links = edit_link(&dir, "prod".into(), Some(prod.clone())).unwrap();
+        assert_eq!(links["prod"], prod);
+        assert_eq!(read_links(&dir).unwrap(), links);
         let raw = fs::read_to_string(links_path(&dir)).unwrap();
         assert!(
-            raw.contains("[links]") && raw.contains("prod = \"/abs/prod\""),
+            raw.contains("[links]") && raw.contains(&format!("prod = \"{}\"", prod.display())),
             "{raw}"
         );
+        fs::write(links_path(&dir), "[links]\nnew = \"/x\"").unwrap();
+        let links = edit_link(&dir, "prod".into(), None).unwrap();
+        assert_eq!(links["new"], Path::new("/x"));
+        fs::write(links_path(&dir), "[broken").unwrap();
+        assert!(edit_link(&dir, "prod".into(), Some(prod)).is_err());
+        assert_eq!(fs::read_to_string(links_path(&dir)).unwrap(), "[broken");
         assert!(valid_link_name("prod-2") && !valid_link_name("a b") && !valid_link_name(""));
         let src = dir.join("src");
         fs::create_dir_all(src.join("_kaged")).unwrap();

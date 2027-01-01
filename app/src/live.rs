@@ -3,14 +3,17 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
 
 use base64::Engine as _;
 use kage_query::Sides;
-use kage_rpc::v1::{CallReq, Empty, OpenSessionReq, SessionRef, WatchReq, kage_client::KageClient};
+use kage_rpc::{
+    tcp::AuthChannel,
+    v1::{CallReq, Empty, OpenSessionReq, SessionRef, WatchReq, kage_client::KageClient},
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
@@ -18,21 +21,29 @@ use tokio::{
     task::spawn_blocking,
     time::{Instant, sleep_until},
 };
-use tonic::transport::Channel;
 
-use super::{events::Level, launcher::StartupPlan, traffic::Removal};
+use super::{
+    connection::Endpoint,
+    events::Level,
+    launcher::StartupPlan,
+    remote::{Site, Via},
+    traffic::Removal,
+    transfer,
+};
 
 /// How often the job list is refetched without an event asking for it.
 const JOB_POLL: Duration = Duration::from_secs(5);
 /// How often the feed re-reads the newest history pages: kaged pushes new rows (`Watch` with
 /// `rows`), and this catches any a lagging stream dropped.
 const HISTORY_RECONCILE: Duration = Duration::from_secs(30);
+/// Backoff before retrying a transient list or history refresh while `Watch` stays open.
+const RETRY_DELAY: Duration = Duration::from_secs(5);
 /// Ids remembered by the feed before it forgets them (`Traffic` dedups too).
 const KNOWN_CAP: usize = 200_000;
 
 #[derive(Clone)]
 pub(super) struct Api {
-    pub client: KageClient<Channel>,
+    pub client: KageClient<AuthChannel>,
     /// Handle of the read-only session the feed reads through.
     pub ro: String,
     /// Key of the session actions run in (opened by the daemon on first use).
@@ -260,7 +271,14 @@ pub(super) async fn call<T: DeserializeOwned>(
             idempotency_key: String::new(),
         })
         .await
-        .map_err(|s| s.message().to_owned())?;
+        .map_err(|s| {
+            let msg = s.message();
+            if msg.is_empty() {
+                format!("{f}: {} (check that kaged is running)", s.code())
+            } else {
+                msg.to_owned()
+            }
+        })?;
     serde_json::from_str(&response.into_inner().result_json).map_err(|e| format!("{f}: {e}"))
 }
 
@@ -333,6 +351,73 @@ impl Dirty {
             _ => return false,
         }
         true
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.jobs |= other.jobs;
+        self.issues |= other.issues;
+        self.scope |= other.scope;
+    }
+}
+
+/// The `since_seq` passed to `Watch`: `-1` on initial connect or when `backlog_seq` moved
+/// backwards (a replaced or recreated daemon database), otherwise `since`.
+fn effective_since(since: i64, backlog_seq: i64) -> i64 {
+    if since > 0 && since <= backlog_seq {
+        since
+    } else {
+        -1
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Reread {
+    #[default]
+    Normal,
+    Overflow,
+    Backlog,
+}
+
+impl Reread {
+    fn on_overflow(&mut self) {
+        if *self == Self::Normal {
+            *self = Self::Overflow;
+        }
+    }
+
+    fn on_import_failed(&mut self) {
+        *self = Self::Backlog;
+    }
+}
+
+/// `(limit, pages, until_known)` for a history re-read: normal reconcile stops at the first
+/// known row, while overflow recovery scans the full 5,000-row window so dropped rows behind
+/// newer known ones are recovered.
+fn reread_plan(overflow: bool) -> (u32, usize, bool) {
+    if overflow {
+        (500, 10, false)
+    } else {
+        (200, 25, true)
+    }
+}
+
+async fn reload_backlog(api: &mut Api) -> Result<(Known, LiveUpdate, u64), String> {
+    let mut fresh_known = Known::new(KNOWN_CAP);
+    let (rows, older, total) = history(api, &mut fresh_known, 500, 10, false).await?;
+    Ok((
+        fresh_known,
+        LiveUpdate::Backlog { rows, older, total },
+        total,
+    ))
+}
+
+fn warning_event(line: impl Into<String>) -> LiveUpdate {
+    LiveUpdate::Event {
+        seq: 0,
+        kind: "net-warning".into(),
+        line: line.into(),
+        ts: super::events::now(),
+        replayed: false,
     }
 }
 
@@ -410,10 +495,19 @@ impl Known {
     }
 
     fn remove_ids(&mut self, ids: &[String]) {
+        self.remove(ids.iter().map(String::as_str));
+    }
+
+    /// Makes `rows` new again.
+    fn forget(&mut self, rows: &[Row]) {
+        self.remove(rows.iter().map(|r| r.id.as_str()));
+    }
+
+    fn remove<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
         let mut changed = false;
         for id in ids {
-            if self.ids.remove(id.as_str()) {
-                self.hosts.remove(id.as_str());
+            if self.ids.remove(id) {
+                self.hosts.remove(id);
                 changed = true;
             }
         }
@@ -475,7 +569,14 @@ async fn history(
         if let Some(c) = &cursor {
             args["cursor"] = json!(c);
         }
-        let page: Page = call(api, true, "history.ls", args).await?;
+        let page: Page = match call(api, true, "history.ls", args).await {
+            Ok(page) => page,
+            Err(e) => {
+                // The rows read so far are not sent: the retry must find them new again.
+                known.forget(&out);
+                return Err(e);
+            }
+        };
         total.get_or_insert(page.meta.total);
         let (new, overlap) = fresh(page.items, known);
         out.extend(new);
@@ -489,15 +590,18 @@ async fn history(
 
 type Tx = mpsc::Sender<(u64, LiveUpdate)>;
 
-async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(), String> {
+async fn feed(
+    endpoint: Endpoint,
+    [rw, ro_key]: [String; 2],
+    since: i64,
+    generation: u64,
+    tx: &Tx,
+) -> Result<(), String> {
     let send = async |update| tx.send((generation, update)).await.is_ok();
-    let channel = kage_rpc::uds::connect(&socket)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut client = KageClient::new(channel)
+    let (channel, auth) = endpoint.channel().await?;
+    let mut client = KageClient::with_interceptor(channel, auth)
         .max_decoding_message_size(kage_rpc::MAX_MESSAGE)
         .max_encoding_message_size(kage_rpc::MAX_MESSAGE);
-    let [rw, ro_key] = super::daemon::session_keys();
     let ro = client
         .open_session(OpenSessionReq {
             key: ro_key,
@@ -510,7 +614,35 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
         .into_inner()
         .handle;
     let mut api = Api { client, ro, rw };
+    // Deletes and notes up to this event are in the backlog read next; the watch below replays
+    // them too, and only later ones may change it.
+    let backlog_seq = events_seq(&mut api).await?;
+    let since_seq = effective_since(since, backlog_seq);
+    // Watch before sending Ready or reading the backlog: rows recorded meanwhile arrive pushed
+    // (`known` drops the ones the backlog has), and Ready never flaps if Watch fails.
+    let mut stream = api
+        .client
+        .watch(WatchReq {
+            session: api.ro.clone(),
+            since_seq,
+            types: Vec::new(),
+            scope: "all".into(),
+            exchanges: false,
+            rows: true,
+        })
+        .await
+        .map_err(|s| s.message().to_owned())?
+        .into_inner();
     if !send(LiveUpdate::Ready(api.clone())).await {
+        return Ok(());
+    }
+    if since > 0
+        && since > backlog_seq
+        && !send(warning_event(format!(
+            "Daemon event log restarted at #{backlog_seq} (was #{since}); resynced live state."
+        )))
+        .await
+    {
         return Ok(());
     }
     let all = Dirty {
@@ -523,24 +655,6 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
             return Ok(());
         }
     }
-    // Deletes and notes up to this event are in the backlog read next; the watch below replays
-    // them too, and only later ones may change it.
-    let backlog_seq = events_seq(&mut api).await?;
-    // Watch before reading the backlog: rows recorded meanwhile arrive pushed (`known` drops
-    // the ones the backlog has).
-    let mut stream = api
-        .client
-        .watch(WatchReq {
-            session: api.ro.clone(),
-            since_seq: if since > 0 { since } else { -1 },
-            types: Vec::new(),
-            scope: "all".into(),
-            exchanges: false,
-            rows: true,
-        })
-        .await
-        .map_err(|s| s.message().to_owned())?
-        .into_inner();
     let mut known = Known::new(KNOWN_CAP);
     let (rows, older, total) = history(&mut api, &mut known, 500, 10, false).await?;
     let mut last_total = total;
@@ -549,6 +663,10 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
     }
     let mut dirty = Dirty::default();
     let mut deadline: Option<Instant> = None;
+    let mut reread_at: Option<Instant> = None;
+    let mut reread_state = Reread::Normal;
+    let mut fetch_failed = false;
+    let mut reread_failed = false;
     // A job without progress emits no event.
     let mut poll = tokio::time::interval_at(Instant::now() + JOB_POLL, JOB_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -576,7 +694,10 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
                     if !rows.is_empty() && !send(LiveUpdate::History { rows, total: None }).await {
                         return Ok(());
                     }
-                    reread = pushed.overflow;
+                    if pushed.overflow {
+                        reread_state.on_overflow();
+                        reread = true;
+                    }
                 } else {
                     // A replayed event is already in the backlog (seq 0: live, not persisted).
                     let after_backlog = event.seq == 0 || event.seq > backlog_seq;
@@ -589,12 +710,28 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
                         .unwrap_or(&event.line)
                         .to_owned();
                     if after_backlog && event.kind == "history-import" {
-                        known = Known::new(KNOWN_CAP);
-                        let (rows, older, total) =
-                            history(&mut api, &mut known, 500, 10, false).await?;
-                        last_total = total;
-                        if !send(LiveUpdate::Backlog { rows, older, total }).await {
-                            return Ok(());
+                        match reload_backlog(&mut api).await {
+                            Ok((fresh_known, update, total)) => {
+                                known = fresh_known;
+                                last_total = total;
+                                reread_state = Reread::Normal;
+                                reread_failed = false;
+                                reread_at = None;
+                                if !send(update).await {
+                                    return Ok(());
+                                }
+                            }
+                            Err(e) => {
+                                reread_state.on_import_failed();
+                                reread_at = Some(Instant::now() + RETRY_DELAY);
+                                if !send(warning_event(format!(
+                                    "Could not reload imported history: {e}; retrying automatically."
+                                )))
+                                .await
+                                {
+                                    return Ok(());
+                                }
+                            }
                         }
                     } else if after_backlog
                         && let Some(u) = history_update(&event.kind, &event.json)
@@ -628,26 +765,87 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
             {
                 deadline = None;
                 let now = std::mem::take(&mut dirty);
-                for update in fetch(&mut api, &now).await? {
-                    if !send(update).await {
-                        return Ok(());
+                match fetch(&mut api, &now).await {
+                    Ok(updates) => {
+                        fetch_failed = false;
+                        for update in updates {
+                            if !send(update).await {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        dirty.merge(now);
+                        deadline = Some(Instant::now() + RETRY_DELAY);
+                        if !fetch_failed {
+                            fetch_failed = true;
+                            if !send(warning_event(format!(
+                                "Live refresh failed: {e}; retrying automatically."
+                            )))
+                            .await
+                            {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
             }
+            () = async { sleep_until(reread_at.unwrap_or_else(Instant::now)).await },
+                if reread_at.is_some() =>
+            {
+                reread_at = None;
+                reread = true;
+            }
         }
         if reread {
-            // Up to 5000 rows back from the newest, stopping at the first known one.
-            let (rows, _, total) = history(&mut api, &mut known, 200, 25, true).await?;
-            if (!rows.is_empty() || total != last_total)
-                && !send(LiveUpdate::History {
-                    rows,
-                    total: Some(total),
-                })
-                .await
-            {
-                return Ok(());
+            let synced = if reread_state == Reread::Backlog {
+                reload_backlog(&mut api)
+                    .await
+                    .map(|(fresh_known, update, total)| {
+                        known = fresh_known;
+                        Some((update, total))
+                    })
+            } else {
+                let (limit, pages, until_known) = reread_plan(reread_state == Reread::Overflow);
+                history(&mut api, &mut known, limit, pages, until_known)
+                    .await
+                    .map(|(rows, _, total)| {
+                        let send_it = !rows.is_empty() || total != last_total;
+                        send_it.then_some((
+                            LiveUpdate::History {
+                                rows,
+                                total: Some(total),
+                            },
+                            total,
+                        ))
+                    })
+            };
+            match synced {
+                Ok(pending) => {
+                    reread_state = Reread::Normal;
+                    reread_failed = false;
+                    reread_at = None;
+                    if let Some((update, total)) = pending {
+                        if !send(update).await {
+                            return Ok(());
+                        }
+                        last_total = total;
+                    }
+                }
+                Err(e) => {
+                    reread_at = Some(Instant::now() + RETRY_DELAY);
+                    if !reread_failed {
+                        reread_failed = true;
+                        if !send(warning_event(format!(
+                            "History sync failed: {e}; retrying automatically."
+                        )))
+                        .await
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
             }
-            last_total = total;
         }
     }
 }
@@ -657,7 +855,7 @@ async fn feed(socket: PathBuf, since: i64, generation: u64, tx: &Tx) -> Result<(
 fn import_options(manifest: &Value, passphrase: Option<&str>) -> Result<Value, String> {
     let mut args = json!({"scope": true});
     if manifest["manifest"]["secrets"].as_bool() == Some(true) {
-        match passphrase {
+        match passphrase.filter(|p| !p.is_empty()) {
             Some(p) => args["passphrase"] = json!(p),
             None => return Err("This pack has encrypted secrets: enter its passphrase.".into()),
         }
@@ -665,29 +863,40 @@ fn import_options(manifest: &Value, passphrase: Option<&str>) -> Result<Value, S
     Ok(args)
 }
 
+/// The bytes of the local `pack`, as `pack.import` takes them in `data`.
+async fn inline(pack: &Path) -> Result<Value, String> {
+    let pack = pack.to_owned();
+    let bytes = spawn_blocking(move || fs::read(pack))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(json!(
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
 async fn import(
     api: &mut Api,
-    data: &Path,
+    site: &Site,
     pack: &Path,
     passphrase: Option<&str>,
 ) -> Result<Value, String> {
     if pack.file_name().is_none() {
         return Err("Choose an existing .kpack file.".into());
     }
-    // kaged only reads files inside the project: a pack already there is read in place (a
-    // copy onto itself would truncate it), any other is staged under a name of its own.
-    let (dir, src) = (data.to_owned(), pack.to_owned());
-    let (file, copied) = spawn_blocking(move || super::transfer::stage(&dir, &src))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    let shown = call::<Value>(
-        api,
-        false,
-        "pack.show",
-        json!({"file": file.display().to_string()}),
-    )
-    .await;
+    // kaged only reads files inside the project: a pack already there is read in place, any
+    // other is copied there for the import. A control port carries no files, but the bytes.
+    let staged = match site.via() {
+        Some(Via::Port(_)) => None,
+        _ => Some(transfer::stage_import(site.clone(), pack.to_owned()).await?),
+    };
+    let (key, source) = match &staged {
+        Some(staged) => ("file", json!(staged.arg())),
+        None => ("data", inline(pack).await?),
+    };
+    let mut args = json!({});
+    args[key] = source.clone();
+    let shown = call::<Value>(api, false, "pack.show", args).await;
     let options = match &shown {
         Ok(m) => import_options(m, passphrase),
         // Read whole below (a pack outside the project): its secrets need the passphrase too.
@@ -696,38 +905,17 @@ async fn import(
             |p| json!({"scope": true, "passphrase": p}),
         )),
     };
-    let options = match options {
-        Ok(o) => o,
-        Err(e) => {
-            if copied {
-                let _ = spawn_blocking(move || fs::remove_file(file)).await;
-            }
-            return Err(e);
-        }
-    };
+    let options = options?;
     let mut args = options.clone();
-    args["file"] = json!(file.display().to_string());
-    let first = call(api, false, "pack.import", args).await;
-    let result = match first {
-        Err(e) if e.contains("outside") || e.contains("confin") => {
-            let pack = pack.to_owned();
-            match spawn_blocking(move || fs::read(pack)).await {
-                Ok(Ok(bytes)) => {
-                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-                    let mut args = options;
-                    args["data"] = json!(data);
-                    call(api, false, "pack.import", args).await
-                }
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(e) => Err(e.to_string()),
-            }
+    args[key] = source;
+    match call(api, false, "pack.import", args).await {
+        Err(e) if staged.is_some() && (e.contains("outside") || e.contains("confin")) => {
+            let mut args = options;
+            args["data"] = inline(pack).await?;
+            call(api, false, "pack.import", args).await
         }
         result => result,
-    };
-    if copied {
-        let _ = spawn_blocking(move || fs::remove_file(file)).await;
     }
-    result
 }
 
 fn count(report: &Value, key: &str) -> i64 {
@@ -751,7 +939,7 @@ pub(super) async fn startup(plan: StartupPlan, mut api: Api) -> Vec<(Level, Stri
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         out.push(
-            match import(&mut api, &plan.data, &pack, plan.passphrase.as_deref()).await {
+            match import(&mut api, &plan.site, &pack, plan.passphrase.as_deref()).await {
                 Ok(report) => (
                     Level::Info,
                     format!(
@@ -778,9 +966,15 @@ pub(super) async fn close_sessions(mut api: Api) {
 }
 
 /// Streams the project's live state until the daemon goes away (`Lost`) or the receiver
-/// does.
-pub(super) async fn run(socket: PathBuf, since: i64, generation: u64, tx: Tx) {
-    if let Err(e) = feed(socket, since, generation, &tx).await {
+/// does. `keys` are this app's [`session_keys`](super::daemon::session_keys).
+pub(super) async fn run(
+    endpoint: Endpoint,
+    keys: [String; 2],
+    since: i64,
+    generation: u64,
+    tx: Tx,
+) {
+    if let Err(e) = feed(endpoint, keys, since, generation, &tx).await {
         let _ = tx.send((generation, LiveUpdate::Lost(e))).await;
     }
 }
@@ -846,10 +1040,46 @@ mod tests {
         );
         let sealed = json!({"manifest": {"secrets": true}});
         assert!(import_options(&sealed, None).is_err());
+        assert!(import_options(&sealed, Some("")).is_err());
         assert_eq!(
             import_options(&sealed, Some("pw")).unwrap(),
             json!({"scope": true, "passphrase": "pw"})
         );
+    }
+
+    #[test]
+    fn resync_handles_restarted_event_log_and_overflow_scans_full_window() {
+        assert_eq!(effective_since(0, 100), -1);
+        assert_eq!(effective_since(-1, 100), -1);
+        assert_eq!(effective_since(42, 100), 42);
+        assert_eq!(effective_since(100, 100), 100);
+        // Daemon DB replaced/recreated: events_seq dropped below the previous `seen`.
+        assert_eq!(effective_since(500, 12), -1);
+
+        assert_eq!(reread_plan(false), (200, 25, true));
+        assert_eq!(reread_plan(true), (500, 10, false));
+        let mut state = Reread::Normal;
+        state.on_overflow();
+        assert_eq!(state, Reread::Overflow);
+        state.on_import_failed();
+        assert_eq!(state, Reread::Backlog);
+        state.on_overflow();
+        assert_eq!(
+            state,
+            Reread::Backlog,
+            "an overflow event must not downgrade a pending backlog retry"
+        );
+
+        let mut dirty = Dirty {
+            jobs: true,
+            ..Dirty::default()
+        };
+        dirty.merge(Dirty {
+            issues: true,
+            scope: true,
+            ..Dirty::default()
+        });
+        assert!(dirty.jobs && dirty.issues && dirty.scope);
     }
 
     #[test]
@@ -966,6 +1196,10 @@ mod tests {
         assert_eq!(new.len(), 1);
         assert_eq!(new[0].id, "b");
         assert!(!known.insert("b"), "b is remembered");
+        // The next page failed, so "b" was not sent.
+        known.forget(&new);
+        assert!(known.insert("b"), "the retry must send b");
+        assert!(!known.insert("a"), "a was sent before the read that failed");
         let (new, overlap) = fresh(vec![Row::default()], &mut Known::new(10));
         assert!(!overlap && new.len() == 1);
     }

@@ -12,6 +12,7 @@ use gpui::{
         h_flex,
         input::{InputEvent, InputState},
         menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+        spinner::Spinner,
         tooltip::Tooltip,
     },
     prelude::*,
@@ -414,13 +415,18 @@ pub(super) fn write_json<T: Serialize>(
     if generation <= *last {
         return Ok(());
     }
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    if let Some(dir) = path.parent() {
-        create_dir_0700(dir).map_err(|e| e.to_string())?;
-    }
-    write_atomic_0600(path, &bytes).map_err(|e| e.to_string())?;
+    write_snapshot(path, value).map_err(|e| e.to_string())?;
     *last = generation;
     Ok(())
+}
+
+/// Writes a snapshot to a new project or under the current project's writer lock.
+pub(super) fn write_snapshot(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    if let Some(dir) = path.parent() {
+        create_dir_0700(dir)?;
+    }
+    write_atomic_0600(path, &bytes)
 }
 
 /// What is being renamed in place.
@@ -459,6 +465,7 @@ pub(super) struct Chip {
 pub(super) struct DraggedTab {
     pub strip: &'static str,
     pub key: usize,
+    pub from: usize,
     pub name: SharedString,
 }
 
@@ -600,40 +607,66 @@ pub(super) fn strip<V: TabHost>(
             if rename.is_some_and(|r| r.target == RenameTarget::Group(group.clone())) {
                 items.push(rename_field(rename.expect("renaming"), cx));
             } else {
-                let n = chips.iter().filter(|c| c.group == group).count();
+                let (mut n, mut group_busy) = (0usize, false);
+                let group_chips = chips.iter().filter(|c| c.group == group);
+                for c in group_chips {
+                    n += 1;
+                    group_busy |= c.busy;
+                }
+                let hidden_busy = collapsed && group_busy;
                 let label = if collapsed {
                     format!("{group} ({n})")
                 } else {
                     group.clone()
                 };
+                let tip: SharedString = match (collapsed, hidden_busy) {
+                    (true, true) => {
+                        format!("Group {group}, {n} tabs (collapsed, running) — click to expand, double-click to rename")
+                    }
+                    (true, false) => {
+                        format!("Group {group}, {n} tabs (collapsed) — click to expand, double-click to rename")
+                    }
+                    (false, _) => {
+                        format!("Group {group}, {n} tabs — click to collapse, double-click to rename")
+                    }
+                }
+                .into();
+                let a11y = tip.clone();
                 let (toggle, menu_view) = (group.clone(), cx.weak_entity());
                 let menu_group = group.clone();
                 items.push(
-                    div()
+                    h_flex()
                         .id(SharedString::from(format!("{}-group-{group}", V::STRIP)))
                         .flex_none()
                         .h(m.control - px(4.))
                         .px_2()
-                        .flex()
+                        .gap_1()
                         .items_center()
                         .rounded_full()
-                        .bg(group_color.map_or(t.muted, |c| c.alpha(0.85)))
-                        .text_color(black())
+                        .border_1()
+                        .border_color(group_color.unwrap_or(t.border))
+                        .bg(group_color.map_or(t.muted, |c| c.alpha(0.18)))
+                        .text_color(t.accent_foreground)
                         .text_size(px(widgets::ui_size(cx)))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
-                        .child(label)
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(if collapsed {
-                                "Show this group's tabs"
+                        .aria_label(a11y)
+                        .child(
+                            Icon::new(if collapsed {
+                                IconName::ChevronRight
                             } else {
-                                "Hide this group's tabs"
+                                IconName::ChevronDown
                             })
-                            .build(window, cx)
+                            .xsmall(),
+                        )
+                        .child(label)
+                        .when(hidden_busy, |el| {
+                            el.child(Spinner::new().xsmall().color(t.primary))
                         })
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .on_click(
                             cx.listener(move |view: &mut V, e: &ClickEvent, window, cx| {
-                                if e.click_count() >= 2 {
+                                if e.click_count() == 2 {
                                     // The first click of the pair folded the group: unfold it.
                                     view.strip_toggle_group(toggle.clone(), window, cx);
                                     view.strip_rename(
@@ -641,7 +674,7 @@ pub(super) fn strip<V: TabHost>(
                                         window,
                                         cx,
                                     );
-                                } else {
+                                } else if e.click_count() == 1 {
                                     view.strip_toggle_group(toggle.clone(), window, cx);
                                 }
                             }),
@@ -688,7 +721,13 @@ fn tab_chip<V: TabHost>(
     } else {
         chip.name.clone()
     };
-    let full = chip.name.clone();
+    let full: SharedString = match (chip.pinned, chip.busy) {
+        (true, true) => format!("{} (pinned, running)", chip.name).into(),
+        (true, false) => format!("{} (pinned)", chip.name).into(),
+        (false, true) => format!("{} (running)", chip.name).into(),
+        (false, false) => chip.name.clone(),
+    };
+    let a11y = full.clone();
     let (pinned, key) = (chip.pinned, chip.key);
     let inner = h_flex()
         .relative()
@@ -733,7 +772,7 @@ fn tab_chip<V: TabHost>(
                 .child(label),
         )
         .when(chip.busy, |el| {
-            el.child(div().flex_none().size(px(6.)).rounded_full().bg(t.primary))
+            el.child(Spinner::new().xsmall().color(t.primary))
         })
         .when(!pinned, |el| {
             let tip = chip.close_tip.clone();
@@ -742,7 +781,8 @@ fn tab_chip<V: TabHost>(
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip(tip)
+                    .tooltip(tip.clone())
+                    .accessibility_label(tip)
                     .on_click(cx.listener(move |view: &mut V, _, window, cx| {
                         cx.stop_propagation();
                         view.strip_close(i, window, cx);
@@ -770,12 +810,13 @@ fn tab_chip<V: TabHost>(
         .border_l_2()
         .border_color(transparent_black())
         .cursor_pointer()
+        .aria_label(a11y)
         .child(inner)
         .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
         .on_click(
             cx.listener(move |view: &mut V, e: &ClickEvent, window, cx| {
                 view.strip_activate(i, window, cx);
-                if e.click_count() >= 2 {
+                if e.click_count() == 2 {
                     view.strip_rename(RenameTarget::Tab(key), window, cx);
                 }
             }),
@@ -790,15 +831,19 @@ fn tab_chip<V: TabHost>(
             DraggedTab {
                 strip: V::STRIP,
                 key: chip.key,
+                from: i,
                 name: chip.name.clone(),
             },
             |drag, _, _, cx| cx.new(|_| DragLabel(drag.name.clone())),
         )
         .drag_over::<DraggedTab>(move |style, drag, _, _| {
-            if drag.strip == V::STRIP {
-                style.border_color(accent)
+            if drag.strip != V::STRIP || drag.key == key {
+                return style;
+            }
+            if drag.from < i {
+                style.border_l_0().border_r_2().border_color(accent)
             } else {
-                style
+                style.border_l_2().border_r_0().border_color(accent)
             }
         })
         .on_drop(move |drag: &DraggedTab, window, cx| {

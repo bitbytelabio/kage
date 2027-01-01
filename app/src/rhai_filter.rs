@@ -6,7 +6,7 @@ use gpui::{
         ActiveTheme, Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
         h_flex,
-        input::{Editor, EditorState},
+        input::{Editor, EditorState, InputEvent},
         v_flex,
     },
     prelude::*,
@@ -137,10 +137,13 @@ pub(super) struct RhaiFilterEditor {
     editor: Entity<EditorState>,
     open: bool,
     applied: Option<String>,
+    /// Validation error from the last Apply click; cleared when the script changes or closes.
+    error: Option<String>,
     /// Focus the editor on the next render (it is only in the tree while open).
     focus_pending: bool,
     /// What had focus before the dialog opened; it gets it back on close.
     previous: Option<FocusHandle>,
+    _subscription: Subscription,
 }
 
 impl EventEmitter<RhaiFilterChanged> for RhaiFilterEditor {}
@@ -148,6 +151,19 @@ impl EventEmitter<RhaiFilterChanged> for RhaiFilterEditor {}
 /// `source` on one line, for the summary under the toolbar.
 pub(super) fn one_line(source: &str) -> String {
     source.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Validates a Rhai filter script before applying it: blank clears the filter, non-empty
+/// compiles with [`kage_hook::Filter::compile`] so typos stay in the dialog instead of
+/// silently matching nothing.
+fn validate_filter(source: &str) -> Result<Option<String>, String> {
+    let text = source.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    kage_hook::Filter::compile(text)
+        .map(|_| Some(text.to_owned()))
+        .map_err(|e| format!("Filter error: {e}. Fix the script or press Cancel."))
 }
 
 impl RhaiFilterEditor {
@@ -166,14 +182,21 @@ impl RhaiFilterEditor {
             highlight::install(&mut editor, "rhai", cx);
             editor
         });
+        let _subscription = cx.subscribe_in(&editor, window, |view, _, e: &InputEvent, _, cx| {
+            if matches!(e, InputEvent::Change) && view.error.take().is_some() {
+                cx.notify();
+            }
+        });
         Self {
             title,
             help,
             editor,
             open: false,
             applied: None,
+            error: None,
             focus_pending: false,
             previous: None,
+            _subscription,
         }
     }
 
@@ -184,6 +207,7 @@ impl RhaiFilterEditor {
     /// Opens the dialog on the applied script.
     pub(super) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = SharedString::from(self.applied.clone().unwrap_or_default());
+        self.error = None;
         self.editor
             .update(cx, |e, cx| e.set_value(text, window, cx));
         self.open = true;
@@ -206,6 +230,7 @@ impl RhaiFilterEditor {
     /// Forgets the script and closes the dialog without an event (a project switch).
     pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.applied = None;
+        self.error = None;
         self.open = false;
         self.previous = None;
         self.editor.update(cx, |e, cx| e.set_value("", window, cx));
@@ -214,10 +239,17 @@ impl RhaiFilterEditor {
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value();
-        let text = text.trim();
-        self.applied = (!text.is_empty()).then(|| text.to_owned());
-        self.close(window, cx);
-        cx.emit(RhaiFilterChanged);
+        match validate_filter(text.as_ref()) {
+            Ok(applied) => {
+                self.applied = applied;
+                self.close(window, cx);
+                cx.emit(RhaiFilterChanged);
+            }
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+            }
+        }
     }
 
     fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -229,6 +261,7 @@ impl RhaiFilterEditor {
     /// Closes without changing the applied script; focus goes back where it was.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = false;
+        self.error = None;
         if let Some(previous) = self.previous.take() {
             previous.focus(window, cx);
         }
@@ -297,6 +330,9 @@ impl Render for RhaiFilterEditor {
                             .h(relative(1.)),
                     ),
             )
+            .when_some(self.error.clone(), |el, e| {
+                el.child(div().mt_2().mx_2().child(widgets::banner(e, t.danger)))
+            })
             .child(
                 h_flex()
                     .flex_none()
@@ -375,5 +411,18 @@ mod tests {
             one_line("f.status >= 500\n  && f.tag == \"x\""),
             "f.status >= 500 && f.tag == \"x\""
         );
+    }
+
+    #[test]
+    fn validate_filter_accepts_expressions_and_rejects_syntax_errors() {
+        assert_eq!(validate_filter("  \n\t "), Ok(None));
+        assert_eq!(
+            validate_filter("  f.status >= 500  "),
+            Ok(Some("f.status >= 500".into()))
+        );
+        assert!(validate_filter("fn filter(f) { f.method == \"POST\" }").is_ok());
+        let err = validate_filter("f.status === 500").expect_err("invalid Rhai");
+        assert!(err.starts_with("Filter error:"), "{err}");
+        assert!(err.contains("Cancel"), "{err}");
     }
 }

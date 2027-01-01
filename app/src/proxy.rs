@@ -29,7 +29,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    actions::{OpenBrowser, SendToIntruder, SendToRepeater, dispatch},
+    actions::{OpenBrowser, OpenBrowserHeadless, SendToIntruder, SendToRepeater, dispatch},
+    browser::{
+        RunningWindow, StartErrorFix, WindowMode, remote_host, restart_warning, start_error_fix,
+    },
     field, fill,
     grid::{self, Grid, GridRow},
     history::{
@@ -350,12 +353,73 @@ struct HeldMeta {
     settings: Option<Value>,
 }
 
-/// A `browser.ls` row; Intercept needs only the name and state.
+/// A `browser.ls` row; Intercept uses its name, state, and window mode.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 struct ProfileRow {
     name: String,
     state: String,
+    window: Option<RunningWindow>,
+    recording: bool,
+    headless: bool,
+}
+
+fn profile_menu_label(p: &ProfileRow) -> String {
+    if p.state == "running" {
+        match p.window {
+            Some(RunningWindow::Headed) => format!("{} · running (headed)", p.name),
+            Some(RunningWindow::Headless) => format!("{} · running (headless)", p.name),
+            Some(RunningWindow::Unknown) | None => format!("{} · running", p.name),
+        }
+    } else if p.headless {
+        format!("{} · headless default", p.name)
+    } else {
+        format!("{} · headed default", p.name)
+    }
+}
+
+/// Which side of a live proxied WebSocket `ws.close` closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsCloseTarget {
+    Both,
+    Server,
+    Client,
+}
+
+impl WsCloseTarget {
+    const ALL: [Self; 3] = [Self::Both, Self::Server, Self::Client];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Server => "server",
+            Self::Client => "client",
+        }
+    }
+
+    fn menu_label(self) -> &'static str {
+        match self {
+            Self::Both => "Close both sides",
+            Self::Server => "Close server side",
+            Self::Client => "Close client side",
+        }
+    }
+}
+
+fn ws_close_args(id: &str, target: WsCloseTarget) -> Value {
+    json!({"id": id, "code": 1000, "to": target.as_str()})
+}
+
+fn filter_active(settings: &FilterSettings, needle: &str, rhai: bool) -> bool {
+    !needle.is_empty()
+        || rhai
+        || settings.in_scope
+        || settings.hide_empty
+        || settings.params_only
+        || settings.show_only
+        || settings.hide
+        || settings.mime.iter().any(|&on| !on)
+        || settings.status.iter().any(|&on| !on)
 }
 
 /// The `icpt.on` source covering every browser profile (agent-driven ones too).
@@ -675,6 +739,10 @@ pub(super) struct ProxyView {
     /// `icpt.get` for "Send to …" of a held item that is not loaded.
     held_send: Option<Task<()>>,
     icpt_error: Option<String>,
+    /// `(profile_name, error_message)` offering a Restart headed action alongside `icpt_error`.
+    icpt_error_fix: Option<(String, String)>,
+    /// Profile awaiting confirmation before stopping and restarting headed from Intercept.
+    icpt_confirm_restart: Option<String>,
     icpt_debounce: Debounce,
     /// Intercept calls waiting for the one in flight (`icpt_task`), run in order.
     icpt_queue: VecDeque<(&'static str, Value)>,
@@ -684,6 +752,7 @@ pub(super) struct ProxyView {
     /// The Hold menu's profiles.
     profiles: Vec<ProfileRow>,
     profiles_task: Option<Task<()>>,
+    profile_start_task: Option<Task<()>>,
     profiles_debounce: Debounce,
     // WebSockets
     /// Recorded sockets (`ws.ls --all`), newest first; grid keys index it.
@@ -753,15 +822,20 @@ impl ProxyView {
         cx: &mut Context<Self>,
     ) -> Self {
         let send = sender(cx);
+        let clear_view = cx.weak_entity();
         let pane = cx.new(|cx| {
-            HistoryPane::new(
+            let mut pane = HistoryPane::new(
                 "proxy-history",
                 traffic.clone(),
                 COLS,
                 send.clone(),
                 window,
                 cx,
-            )
+            );
+            pane.set_on_clear_filter(Rc::new(move |window, cx| {
+                let _ = clear_view.update(cx, |v, cx| v.clear_history_filter(window, cx));
+            }));
+            pane
         });
         let filter = field(
             "Filter: words or host: status:4xx resp:\"token\" hl:red note:any … AND OR NOT ( )",
@@ -888,7 +962,7 @@ impl ProxyView {
                 ("Live", 90.),
                 ("Started", 170.),
             ])
-            .menu(std::rc::Rc::new(move |key, menu, _, cx| {
+            .menu(std::rc::Rc::new(move |key, menu, window, cx| {
                 let Some(view) = ws_view.upgrade() else {
                     return menu;
                 };
@@ -914,12 +988,20 @@ impl ProxyView {
                     },
                 ));
                 let menu = if live && !sse {
-                    menu.item(PopupMenuItem::new("Close connection").on_click(
-                        move |_, window, cx| {
-                            let id = id.clone();
-                            let _ = close.update(cx, |v, cx| v.close_socket(id, window, cx));
-                        },
-                    ))
+                    let sub = PopupMenu::build(window, cx, move |mut sub, _, _| {
+                        for target in WsCloseTarget::ALL {
+                            let (close, id) = (close.clone(), id.clone());
+                            sub = sub.item(PopupMenuItem::new(target.menu_label()).on_click(
+                                move |_, window, cx| {
+                                    let id = id.clone();
+                                    let _ = close
+                                        .update(cx, |v, cx| v.close_socket(id, target, window, cx));
+                                },
+                            ));
+                        }
+                        sub
+                    });
+                    menu.item(PopupMenuItem::submenu("Close connection", sub))
                 } else {
                     menu
                 };
@@ -1228,12 +1310,15 @@ impl ProxyView {
             held_load: None,
             held_send: None,
             icpt_error: None,
+            icpt_error_fix: None,
+            icpt_confirm_restart: None,
             icpt_debounce: Debounce::default(),
             icpt_queue: VecDeque::new(),
             icpt_sources,
             default_browser,
             profiles: Vec::new(),
             profiles_task: None,
+            profile_start_task: None,
             profiles_debounce: Debounce::default(),
             ws_sockets: Vec::new(),
             ws_socket_next: None,
@@ -1298,7 +1383,10 @@ impl ProxyView {
                     },
                     since: None,
                 });
+                let rhai_on = self.rhai_filter.read(cx).applied().is_some();
+                let active = filter_active(&self.settings, &needle, rhai_on);
                 self.pane.update(cx, |p, cx| {
+                    p.set_filtered(active, cx);
                     p.set_filter(f.and_gate(|r| r.o == "proxy"), cx);
                     p.set_server(server, cx);
                 });
@@ -1306,6 +1394,24 @@ impl ProxyView {
             Err(e) => self.filter_error = Some(e),
         }
         cx.notify();
+    }
+
+    /// Clears text, Rhai, and panel filters so every captured proxy row is visible.
+    fn clear_history_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        fill(&self.filter, "", window, cx);
+        self.filter_debounce.cancel();
+        self.settings.mime = [true; 9];
+        self.settings.status = [true; 4];
+        self.settings.in_scope = false;
+        self.settings.hide_empty = false;
+        self.settings.params_only = false;
+        self.settings.show_only = false;
+        self.settings.hide = false;
+        self.settings.negative = false;
+        self.rhai_filter.update(cx, |r, cx| r.clear(window, cx));
+        self.push_rhai(window, cx);
+        self.apply_filter(cx);
+        self.persist_filter(cx);
     }
 
     /// The project scope changed.
@@ -1590,9 +1696,12 @@ impl ProxyView {
         self.held_load = None;
         self.held_send = None;
         self.icpt_error = None;
+        self.icpt_error_fix = None;
+        self.icpt_confirm_restart = None;
         self.icpt_debounce.cancel();
         self.profiles.clear();
         self.profiles_task = None;
+        self.profile_start_task = None;
         self.profiles_debounce.cancel();
         self.held_editor
             .update(cx, |e, cx| e.set_text("", window, cx));
@@ -1705,6 +1814,171 @@ impl ProxyView {
     pub(super) fn set_default_browser(&mut self, name: &str, cx: &mut Context<Self>) {
         self.default_browser = name.to_owned();
         cx.notify();
+    }
+
+    fn open_profile(
+        &mut self,
+        name: String,
+        mode: WindowMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut args = json!({"name": name});
+        match mode {
+            WindowMode::ProfileDefault => {}
+            WindowMode::Headed => args["headed"] = json!(true),
+            WindowMode::Headless => args["headless"] = json!(true),
+        }
+        self.run_profile_start(name, args, window, cx);
+    }
+
+    fn run_profile_start(
+        &mut self,
+        name: String,
+        args: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.icpt_error = None;
+        self.icpt_error_fix = None;
+        self.icpt_confirm_restart = None;
+        self.profile_start_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "browser.start",
+            args,
+            move |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.profile_start_task = None;
+                match result {
+                    Ok(started) => {
+                        let win = match started["headless"].as_bool() {
+                            Some(true) => " (headless)",
+                            Some(false) => " (headed)",
+                            None => "",
+                        };
+                        cx.emit(ToolEvent::Info(format!(
+                            "Browser profile {name} running{win} (pid {})",
+                            started["pid"]
+                        )));
+                        view.refresh_profiles(window, cx);
+                    }
+                    Err(e) => {
+                        let restart_fix = matches!(
+                            start_error_fix(&e, Some(&name)),
+                            Some(StartErrorFix::RestartHeaded(_))
+                        );
+                        let msg = format!("Cannot open profile {name}: {e}");
+                        if restart_fix {
+                            view.icpt_error_fix = Some((name.clone(), msg.clone()));
+                            view.refresh_profiles(window, cx);
+                        }
+                        view.icpt_error = Some(msg.clone());
+                        cx.emit(ToolEvent::Error(msg));
+                    }
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    fn open_browser_button(&self, cx: &Context<Self>) -> Div {
+        let default = self.default_browser.clone();
+        let mut others: Vec<ProfileRow> = self
+            .profiles
+            .iter()
+            .filter(|p| p.name != default)
+            .cloned()
+            .collect();
+        others.sort_by_key(|p| p.state != "running");
+        let view = cx.weak_entity();
+        // `OpenBrowser` starts no window on another machine.
+        let host = remote_host(cx);
+        let keys = by_os!("⌘⇧B", "Ctrl+Shift+B");
+        let (label, tip) = match &host {
+            Some(host) => (
+                "Open headless",
+                format!(
+                    "Open browser profile {default} on {host} without a window, through its proxy  {keys}"
+                ),
+            ),
+            None => (
+                "Open headed",
+                format!("Open browser profile {default} with a window through the proxy  {keys}"),
+            ),
+        };
+        let here = host.is_none();
+        let headed_label: SharedString = match host {
+            Some(host) => format!("Open a window on {host}").into(),
+            None => "Open headed".into(),
+        };
+        widgets::split_button(
+            "open-browser",
+            widgets::button("open-browser-headed", label, cx)
+                .icon(IconName::Globe)
+                .tooltip(tip)
+                .on_click(dispatch(OpenBrowser)),
+            false,
+            "Browser launch options",
+            false,
+            move |mut menu, window, cx| {
+                menu = menu
+                    .when(here, |menu| {
+                        menu.item(
+                            PopupMenuItem::new(format!("Open headed ({default})"))
+                                .on_click(dispatch(OpenBrowser)),
+                        )
+                    })
+                    .item(
+                        PopupMenuItem::new(format!("Open headless ({default})"))
+                            .on_click(dispatch(OpenBrowserHeadless)),
+                    );
+                if !others.is_empty() {
+                    menu = menu.separator();
+                    if others.len() > 14 {
+                        menu = menu.scrollable(true).max_h(px(360.));
+                    }
+                    for p in &others {
+                        let label = profile_menu_label(p);
+                        let name = p.name.clone();
+                        let view_sub = view.clone();
+                        let headed_label = headed_label.clone();
+                        let sub = PopupMenu::build(window, cx, move |sub, _, _| {
+                            let (v1, n1) = (view_sub.clone(), name.clone());
+                            let (v2, n2) = (view_sub.clone(), name.clone());
+                            sub.item(PopupMenuItem::new(headed_label.clone()).on_click(
+                                move |_, window, cx| {
+                                    let n = n1.clone();
+                                    let _ = v1.update(cx, |v, cx| {
+                                        v.open_profile(n, WindowMode::Headed, window, cx)
+                                    });
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new("Open headless").on_click(
+                                    move |_, window, cx| {
+                                        let n = n2.clone();
+                                        let _ = v2.update(cx, |v, cx| {
+                                            v.open_profile(n, WindowMode::Headless, window, cx)
+                                        });
+                                    },
+                                ),
+                            )
+                        });
+                        menu = menu.item(PopupMenuItem::submenu(label, sub));
+                    }
+                }
+                let manage_view = view.clone();
+                menu.separator()
+                    .item(PopupMenuItem::new("Manage browser profiles…").on_click(
+                        move |_, _, cx| {
+                            let _ = manage_view
+                                .update(cx, |_, cx| cx.emit(ToolEvent::Show(Tool::Browser)));
+                        },
+                    ))
+            },
+            cx,
+        )
     }
 
     /// Checks or unchecks a Hold source; re-applies it at once while intercept is on.
@@ -2719,18 +2993,93 @@ impl ProxyView {
                     )
                     .child(div().flex_1())
                     .child(widgets::label(format!("{} held", self.held.len()), cx))
-                    .child(
-                        widgets::button("open-browser", "Open browser", cx)
-                            .icon(IconName::Globe)
-                            .tooltip(by_os!(
-                                "Open the default browser profile through the proxy  ⌘⇧B",
-                                "Open the default browser profile through the proxy  Ctrl+Shift+B"
-                            ))
-                            .on_click(dispatch(OpenBrowser)),
-                    ),
+                    .child(self.open_browser_button(cx)),
             )
             .when(self.icpt_rules_open, |el| el.child(self.icpt_rules_panel(cx)))
-            .when_some(self.icpt_error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
+            .when_some(self.icpt_error.clone(), |el, e| {
+                let restart_name = self
+                    .icpt_error_fix
+                    .as_ref()
+                    .filter(|(_, msg)| msg == &e)
+                    .map(|(name, _)| name.clone());
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .gap_2()
+                        .items_center()
+                        .pr_2()
+                        .child(div().flex_1().min_w_0().child(widgets::banner(e, t.danger)))
+                        .when_some(restart_name, |row, name| {
+                            row.child(
+                                widgets::button("icpt-restart-headed", "Restart headed", cx)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.icpt_error = None;
+                                        view.icpt_error_fix = None;
+                                        let known = view.profiles.iter().any(|p| p.name == name);
+                                        view.icpt_confirm_restart = Some(name.clone());
+                                        if !known {
+                                            view.refresh_profiles(window, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .when_some(self.icpt_confirm_restart.clone(), |el, name| {
+                let recording = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.name == name)
+                    .map(|p| p.recording);
+                let busy = self.profile_start_task.is_some();
+                el.child(
+                    v_flex()
+                        .flex_none()
+                        .gap_2()
+                        .mx_3()
+                        .my_2()
+                        .p_3()
+                        .rounded(t.radius)
+                        .border_1()
+                        .border_color(t.warning.alpha(0.6))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Restart \u{201c}{name}\u{201d} headed?")),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child(restart_warning(recording)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    widgets::button("icpt-restart-cancel", "Cancel", cx).on_click(
+                                        cx.listener(|view, _, _, cx| {
+                                            view.icpt_confirm_restart = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    widgets::button("icpt-restart-confirm", "Restart", cx)
+                                        .danger()
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.run_profile_start(
+                                                name.clone(),
+                                                json!({"name": name, "headed": true, "restart": true}),
+                                                window,
+                                                cx,
+                                            )
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("intercept-split")
@@ -2748,6 +3097,20 @@ impl ProxyView {
                                         },
                                         cx,
                                     )
+                                    .when(!on, |el| {
+                                        el.child(
+                                            widgets::button(
+                                                "intercept-empty-on",
+                                                "Turn intercept on",
+                                                cx,
+                                            )
+                                            .primary()
+                                            .disabled(busy)
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.toggle_intercept(true, window, cx)
+                                            })),
+                                        )
+                                    })
                                     .into_any_element()
                                 } else {
                                     grid::table(&self.held_table, cx)
@@ -3185,14 +3548,20 @@ impl ProxyView {
         ));
     }
 
-    /// Closes live socket `id` (both sides), then lists the sockets again.
-    fn close_socket(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes live socket `id` toward `target`, then lists the sockets again.
+    fn close_socket(
+        &mut self,
+        id: String,
+        target: WsCloseTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.ws_close_task = Some(shared::request(
             window,
             cx,
             true,
             "ws.close",
-            json!({"id": id, "code": 1000}),
+            ws_close_args(&id, target),
             |view: &mut Self, result: Result<Value, String>, window, cx| {
                 view.ws_close_task = None;
                 if let Err(e) = result {
@@ -3584,15 +3953,43 @@ impl ProxyView {
                     })
                     .child(div().flex_1())
                     .when_some(close_id, |el, id| {
-                        el.child(
-                            widgets::button("ws-close", "Close", cx)
-                                .ghost()
+                        let busy = self.ws_close_task.is_some();
+                        let main_id = id.clone();
+                        let view = cx.weak_entity();
+                        el.child(widgets::split_button(
+                            "ws-close",
+                            widgets::button("ws-close-both", "Close", cx)
                                 .tooltip("Close both sides of this connection (code 1000)")
-                                .disabled(self.ws_close_task.is_some())
+                                .disabled(busy)
                                 .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.close_socket(id.clone(), window, cx)
+                                    view.close_socket(
+                                        main_id.clone(),
+                                        WsCloseTarget::Both,
+                                        window,
+                                        cx,
+                                    )
                                 })),
-                        )
+                            false,
+                            "Close target",
+                            busy,
+                            move |mut menu, _, _| {
+                                for target in WsCloseTarget::ALL {
+                                    let (view, id) = (view.clone(), id.clone());
+                                    menu = menu.item(
+                                        PopupMenuItem::new(target.menu_label()).on_click(
+                                            move |_, window, cx| {
+                                                let id = id.clone();
+                                                let _ = view.update(cx, |v, cx| {
+                                                    v.close_socket(id, target, window, cx)
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            },
+                            cx,
+                        ))
                     }),
             )
             .child(div().flex_1().min_h_0().child(if self.ws_pane == 0 {
@@ -4101,6 +4498,52 @@ mod tests {
         assert!(custom.ws_rules.is_none());
         assert!(custom.ws_dir.is_empty());
         assert_eq!(rules_summary(&custom), "Rules: none");
+    }
+
+    #[test]
+    fn ws_close_target_and_profile_labels() {
+        assert_eq!(
+            ws_close_args("ws1", WsCloseTarget::Both),
+            json!({"id": "ws1", "code": 1000, "to": "both"})
+        );
+        assert_eq!(
+            ws_close_args("ws1", WsCloseTarget::Server),
+            json!({"id": "ws1", "code": 1000, "to": "server"})
+        );
+        assert_eq!(
+            ws_close_args("ws1", WsCloseTarget::Client),
+            json!({"id": "ws1", "code": 1000, "to": "client"})
+        );
+        let p = ProfileRow {
+            name: "work".into(),
+            state: "running".into(),
+            window: Some(RunningWindow::Headed),
+            recording: false,
+            headless: true,
+        };
+        assert_eq!(profile_menu_label(&p), "work · running (headed)");
+        let stopped = ProfileRow {
+            name: "bot".into(),
+            state: "stopped".into(),
+            window: None,
+            recording: false,
+            headless: true,
+        };
+        assert_eq!(profile_menu_label(&stopped), "bot · headless default");
+    }
+
+    #[test]
+    fn filter_active_tracks_text_rhai_and_settings() {
+        let mut s = FilterSettings {
+            mime: [true; 9],
+            status: [true; 4],
+            ..FilterSettings::default()
+        };
+        assert!(!filter_active(&s, "", false));
+        assert!(filter_active(&s, "host:a.test", false));
+        assert!(filter_active(&s, "", true));
+        s.mime[0] = false;
+        assert!(filter_active(&s, "", false));
     }
 
     #[test]

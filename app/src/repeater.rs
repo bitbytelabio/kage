@@ -55,7 +55,7 @@ const REDIRECTS: &[&str] = &["Redirects: never", "On-site", "In-scope", "Always"
 const REDIRECT_VALUES: [&str; 4] = ["", "on_site", "in_scope", "always"];
 
 /// The saved tabs, under the project's data directory.
-const TABS_FILE: &str = "_desktop/repeater.json";
+pub(super) const TABS_FILE: &str = "_desktop/repeater.json";
 const TABS_VERSION: u64 = 1;
 
 /// Shortest request value (trimmed, in characters) Reflections looks for.
@@ -83,7 +83,7 @@ struct Sent {
 
 /// The tabs file: `{"version":1,"active","next","tabs":[…]}`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-struct SavedTabs {
+pub(super) struct SavedTabs {
     version: u64,
     #[serde(default)]
     active: usize,
@@ -177,7 +177,10 @@ fn send_args(
     }
     if !opts.follow_redirects.is_empty() {
         args["follow_redirects"] = json!(opts.follow_redirects);
-        args["max_redirects"] = json!(opts.max_redirects.clamp(1, 10));
+        let max = opts.max_redirects.clamp(1, 10);
+        if max != 10 {
+            args["max_redirects"] = json!(max);
+        }
     }
     if !opts.persona.is_empty() {
         args["persona"] = json!(opts.persona);
@@ -241,6 +244,11 @@ fn hooks_host_conflict(raw: &str, url: &str) -> Option<String> {
 /// A timeout field's seconds, when within 1..=300.
 fn parse_timeout(text: &str) -> Option<u32> {
     text.trim().parse().ok().filter(|s| (1..=300).contains(s))
+}
+
+/// A Max hops field's count, when within 1..=10.
+fn parse_max_hops(text: &str) -> Option<u8> {
+    text.trim().parse().ok().filter(|h| (1..=10).contains(h))
 }
 
 fn send_summary(sent: &SentSummary) -> String {
@@ -572,6 +580,8 @@ struct HttpTab {
     source: String,
     /// Seconds; `opts.timeout` follows it while valid.
     timeout: Entity<InputState>,
+    /// Redirect hops (1..=10); `opts.max_redirects` follows it while valid.
+    max_hops: Entity<InputState>,
     /// `history[at]`'s response is loaded once the tab shows (restored tabs).
     pending: bool,
     /// The latest send's warning and comparison.
@@ -781,7 +791,7 @@ impl RepeaterView {
     /// after them.
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shared = cx.global::<Shared>();
-        let Some(path) = shared.data.as_ref().map(|d| d.join(TABS_FILE)) else {
+        let Some(path) = shared.files().map(|d| d.join(TABS_FILE)) else {
             return;
         };
         if self.file.as_ref() == Some(&path) || self.load_task.is_some() {
@@ -912,6 +922,13 @@ impl RepeaterView {
             tab.source = state.source;
             tab.opts.timeout = tab.opts.timeout.clamp(1, 300);
             fill(&tab.timeout, tab.opts.timeout.to_string(), window, cx);
+            tab.opts.max_redirects = tab.opts.max_redirects.clamp(1, 10);
+            fill(
+                &tab.max_hops,
+                tab.opts.max_redirects.to_string(),
+                window,
+                cx,
+            );
             tab.at = state.at.min(state.sends.len().saturating_sub(1));
             tab.history = state.sends;
             tab.summary = tab.history.get(tab.at).map(send_summary);
@@ -926,6 +943,8 @@ impl RepeaterView {
         fill(&input, target.to_owned(), window, cx);
         let timeout = field("30", window, cx);
         fill(&timeout, "30", window, cx);
+        let max_hops = field("10", window, cx);
+        fill(&max_hops, "10", window, cx);
         let send = sender(cx);
         let request = cx.new(|cx| {
             let mut v = MessageView::new("Request", Part::Req, true, window, cx);
@@ -981,6 +1000,24 @@ impl RepeaterView {
                     }
                 },
             ),
+            cx.subscribe_in(
+                &max_hops,
+                window,
+                |view, input, e: &InputEvent, window, cx| {
+                    if !matches!(e, InputEvent::Change) {
+                        return;
+                    }
+                    let hops = parse_max_hops(&input.read(cx).value());
+                    let tab = view.tabs.iter_mut().find_map(|t| match &mut t.body {
+                        Body::Http(tab) if tab.max_hops == *input => Some(tab),
+                        _ => None,
+                    });
+                    if let (Some(tab), Some(hops)) = (tab, hops) {
+                        tab.opts.max_redirects = hops;
+                        view.changed(window, cx);
+                    }
+                },
+            ),
         ];
         HttpTab {
             target: input,
@@ -991,6 +1028,7 @@ impl RepeaterView {
             opts: SendOptions::default(),
             source: String::new(),
             timeout,
+            max_hops,
             pending: false,
             outcome: None,
             reflections: Vec::new(),
@@ -1581,6 +1619,16 @@ impl RepeaterView {
         }
     }
 
+    /// The on-disk copy misses pending edits and tabs in other windows.
+    pub(super) fn snapshot_for_copy(&self, detached: Vec<SavedTab>, cx: &App) -> Option<SavedTabs> {
+        if self.file.is_none() || (!self.dirty && self.save_task.is_none() && detached.is_empty()) {
+            return None;
+        }
+        let mut snapshot = self.snapshot(cx);
+        snapshot.tabs.extend(detached);
+        Some(snapshot)
+    }
+
     /// Writes the tabs off the UI thread.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dirty {
@@ -1617,14 +1665,17 @@ impl RepeaterView {
     /// Writes unsaved tabs now (the project is closing).
     pub(super) fn flush(&mut self, cx: &mut Context<Self>) {
         self.save_debounce.cancel();
-        self.save_task = None;
-        if !std::mem::take(&mut self.dirty) {
+        let saving = self.save_task.take().is_some();
+        if std::mem::take(&mut self.dirty) {
+            self.generation += 1;
+        } else if !saving {
             return;
         }
         let Some(path) = self.file.clone() else {
             return;
         };
-        self.generation += 1;
+        // Reuse an in-flight save's generation: do not write it twice, but do not
+        // let a save from the next project overtake it either.
         if let Err(e) =
             tab_strip::write_json(&path, &self.snapshot(cx), self.generation, &self.written)
         {
@@ -1659,6 +1710,14 @@ impl RepeaterView {
             return;
         };
         tab.opts.timeout = timeout;
+        if !tab.opts.follow_redirects.is_empty() {
+            let Some(hops) = parse_max_hops(&tab.max_hops.read(cx).value()) else {
+                tab.error = Some("Enter max hops of 1 to 10.".into());
+                cx.notify();
+                return;
+            };
+            tab.opts.max_redirects = hops;
+        }
         let origin = target.clone();
         tab.request.update(cx, |r, _| r.set_origin(Some(origin)));
         let text = tab.request.read(cx).text(cx);
@@ -2577,20 +2636,22 @@ impl Render for RepeaterView {
                             .iter()
                             .position(|v| *v == opts.fingerprint)
                             .unwrap_or(0);
+                        let tip = if opts.hooks {
+                            "Disabled while Hooks is on: hooked sends go through the proxy, \
+                             which presents its own TLS ClientHello"
+                        } else {
+                            "Send with a browser's TLS ClientHello and HTTP/2 start: the \
+                             source exchange's browser or a profile"
+                        };
                         div()
                             .id("repeater-fingerprint-box")
-                            .when(opts.hooks, |el| el.opacity(0.5))
-                            .tooltip(|w, cx| {
-                                Tooltip::new(
-                                    "Send with a browser's TLS ClientHello and HTTP/2 start: the \
-                                     source exchange's browser or a profile (not with Hooks)",
-                                )
-                                .build(w, cx)
-                            })
-                            .child(widgets::choice_list(
+                            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+                            .child(widgets::choice_list_opts(
                                 "repeater-fingerprint",
                                 labels.into_iter().map(SharedString::from).collect(),
                                 selected,
+                                opts.hooks,
+                                None,
                                 cx,
                                 move |view: &mut Self, i, window, cx| {
                                     let value = values.get(i).cloned().unwrap_or_default();
@@ -2612,6 +2673,15 @@ impl Render for RepeaterView {
                             })
                         },
                     ))
+                    .when(!opts.follow_redirects.is_empty(), |el| {
+                        el.child(widgets::label("Max hops", cx)).child(
+                            div().w(px(48.)).child(widgets::input(
+                                &tab.max_hops,
+                                "Max hops (1 to 10)",
+                                cx,
+                            )),
+                        )
+                    })
                     .child(persona_menu(
                         "repeater-persona",
                         &self.personas,
@@ -2836,6 +2906,7 @@ mod tests {
                         persona: "bob".into(),
                         hooks: true,
                         fingerprint: "source".into(),
+                        timeout: "5".into(),
                     },
                 }),
                 SavedTab::Grpc(Named {
@@ -3067,6 +3138,15 @@ mod tests {
         let args = send_args(raw.into(), "https://x/a?b=1".into(), &opts, "", None);
         assert_eq!(args["fingerprint"], "profile:chrome-133-macos");
         assert_eq!(args.get("from"), None, "a profile needs no source");
+        opts.follow_redirects = "on_site".into();
+        opts.max_redirects = 10;
+        let default_hops = send_args(raw.into(), "https://x/a?b=1".into(), &opts, "", None);
+        assert_eq!(default_hops["follow_redirects"], "on_site");
+        assert_eq!(
+            default_hops.get("max_redirects"),
+            None,
+            "daemon default 10 is omitted"
+        );
         let plain = send_args(
             String::new(),
             String::new(),
@@ -3076,5 +3156,10 @@ mod tests {
         );
         let keys: Vec<&String> = plain.as_object().expect("map").keys().collect();
         assert_eq!(keys.len(), 3, "{plain}");
+        assert_eq!(parse_max_hops("1"), Some(1));
+        assert_eq!(parse_max_hops("10"), Some(10));
+        assert_eq!(parse_max_hops("0"), None);
+        assert_eq!(parse_max_hops("11"), None);
+        assert_eq!(parse_max_hops("abc"), None);
     }
 }

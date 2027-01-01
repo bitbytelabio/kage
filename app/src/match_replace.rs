@@ -5,13 +5,14 @@ use std::collections::VecDeque;
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable,
-        button::ButtonVariants,
+        ActiveTheme, Disableable, IconName, Sizable,
+        button::{Button, ButtonVariants},
         checkbox::Checkbox,
         h_flex,
-        input::{Editor, EditorState, InputState},
+        input::{Editor, EditorState, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
         table::TableState,
+        tooltip::Tooltip,
         v_flex,
     },
     prelude::*,
@@ -32,9 +33,77 @@ use super::{
     grid::{self, Grid, GridRow},
     highlight,
     hooks::code_editor,
-    shared::{self, Items},
+    identity::confirm_box,
+    shared::{self, Debounce, Items, Shared},
     widgets,
 };
+
+/// Largest local file accepted for a `respond` rule body (matches `kage_rewrite`).
+const MAX_RESPOND_BODY: u64 = 10 << 20;
+
+/// Whether a rule JSON buffer selects the WebSocket message phase.
+fn is_ws_phase_json(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .is_some_and(|v| v["phase"] == "ws_message")
+}
+
+/// Validates a `respond` rule's optional HTTP status code (blank defaults to 200).
+fn validate_respond_status(raw: &str) -> Result<(), String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    match raw.parse::<u16>() {
+        Ok(100..=599) => Ok(()),
+        _ => Err("Status must be blank (200) or an HTTP code from 100 to 599".into()),
+    }
+}
+
+/// Reads and base64-encodes a `respond` body file with a size bound checked before allocation.
+fn read_respond_body_file(path: &std::path::Path) -> Result<(String, String), String> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.len() > MAX_RESPOND_BODY {
+        return Err("The body file is over 10 MiB".into());
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_RESPOND_BODY + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_RESPOND_BODY {
+        return Err("The body file is over 10 MiB".into());
+    }
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    Ok((
+        name,
+        base64::engine::general_purpose::STANDARD.encode(bytes),
+    ))
+}
+
+/// Counts live and errored rules and formats the summary line shown above the table.
+fn rule_summary_line(rules: &[Rule]) -> (String, usize, usize) {
+    let total = rules.len();
+    let enabled = rules.iter().filter(|r| r.rule.enabled).count();
+    let errors = rules
+        .iter()
+        .filter(|r| r.load_error.is_some() || r.last_error.is_some())
+        .count();
+    let line = if total == 0 {
+        "No rules configured".to_owned()
+    } else if errors == 0 {
+        format!("{enabled} of {total} live")
+    } else if errors == 1 {
+        format!("{enabled} of {total} live · 1 error")
+    } else {
+        format!("{enabled} of {total} live · {errors} errors")
+    };
+    (line, enabled, errors)
+}
 
 /// Whether `rule`'s actions still hold a `rewrite.ls` redacted placeholder (`<sensitive>` or
 /// a `respond` action's `<N bytes>`).
@@ -66,6 +135,38 @@ fn parse_test_seq(raw: &str) -> Result<Option<i64>, String> {
     }
 }
 
+fn attach_ws_test_args(
+    args: &mut Value,
+    ws: Option<(Option<i64>, String, bool)>,
+) -> Result<(), String> {
+    match ws {
+        None => {}
+        Some((Some(seq), _, _)) => args["seq"] = json!(seq),
+        Some((None, message, _)) if message.is_empty() => {
+            return Err("Enter a recorded message's seq, or a message to test".into());
+        }
+        Some((None, message, from_server)) => {
+            args["message"] = json!(message);
+            args["from_server"] = json!(from_server);
+        }
+    }
+    Ok(())
+}
+
+/// The arguments of `rewrite.test` for a stored rule tested directly from its row.
+fn stored_test_args(
+    id: i64,
+    from: &str,
+    ws: Option<(Option<i64>, String, bool)>,
+) -> Result<Value, String> {
+    if from.trim().is_empty() {
+        return Err("Enter the exchange to test on".into());
+    }
+    let mut args = json!({"from": from.trim(), "id": id});
+    attach_ws_test_args(&mut args, ws)?;
+    Ok(args)
+}
+
 /// The arguments of `rewrite.test`: the stored `id` when `rule` holds a redacted placeholder,
 /// else the inline `rule`; the exchange it runs on; and for a `ws_message` rule
 /// `(seq, message, from_server)`: a recorded message, else the typed one.
@@ -89,17 +190,7 @@ fn test_args(
     } else {
         json!({"from": from.trim(), "rule": rule})
     };
-    match ws {
-        None => {}
-        Some((Some(seq), _, _)) => args["seq"] = json!(seq),
-        Some((None, message, _)) if message.is_empty() => {
-            return Err("Enter a recorded message's seq, or a message to test".into());
-        }
-        Some((None, message, from_server)) => {
-            args["message"] = json!(message);
-            args["from_server"] = json!(from_server);
-        }
-    }
+    attach_ws_test_args(&mut args, ws)?;
     Ok(args)
 }
 
@@ -165,6 +256,14 @@ pub(super) struct MatchReplaceView {
     editing: Option<i64>,
     /// The JSON editor and the id of the rule it edits (`None`: a new rule).
     json: Option<(Option<i64>, Entity<EditorState>)>,
+    /// Cached phase check for the open JSON editor so `render` never parses JSON.
+    json_is_ws: bool,
+    json_sub: Option<Subscription>,
+    json_debounce: Debounce,
+    /// Rule waiting for delete confirmation.
+    confirm_delete: Option<i64>,
+    /// `rewrite.ls`; kept separate so refreshing never disables form controls.
+    list_task: Option<Task<()>>,
     task: Option<Task<()>>,
     queue: VecDeque<(&'static str, Value)>,
     /// The call in flight saves the form or the JSON editor.
@@ -172,6 +271,9 @@ pub(super) struct MatchReplaceView {
     error: Option<String>,
     // The Test panel: a dry run of the form's (or JSON editor's) rule on a recorded exchange.
     test_open: bool,
+    /// When set, the Test panel runs against this stored rule `(id, name, is_ws)` instead of the
+    /// editor contents.
+    test_stored: Option<(i64, String, bool)>,
     test_exchange: Entity<InputState>,
     test_seq: Entity<InputState>,
     test_message: Entity<InputState>,
@@ -218,11 +320,17 @@ impl MatchReplaceView {
             enabled: true,
             editing: None,
             json: None,
+            json_is_ws: false,
+            json_sub: None,
+            json_debounce: Debounce::default(),
+            confirm_delete: None,
+            list_task: None,
             task: None,
             queue: VecDeque::new(),
             closes: false,
             error: None,
             test_open: false,
+            test_stored: None,
             test_exchange: field("Exchange id", window, cx),
             test_seq: field("Message seq (recorded)", window, cx),
             test_message: field("Or a message to test", window, cx),
@@ -283,18 +391,40 @@ impl MatchReplaceView {
         }
     }
 
+    fn ws_test_input(
+        &self,
+        is_ws: bool,
+        cx: &App,
+    ) -> Result<Option<(Option<i64>, String, bool)>, String> {
+        if !is_ws {
+            return Ok(None);
+        }
+        let seq = parse_test_seq(&self.test_seq.read(cx).value())?;
+        let message = self.test_message.read(cx).value().to_string();
+        Ok(Some((seq, message, self.test_from_server)))
+    }
+
     fn run_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let stored_id = self.test_stored_id();
-        let args = self.test_rule(cx).and_then(|rule| {
-            let ws = if rule["phase"] == "ws_message" {
-                let seq = parse_test_seq(&self.test_seq.read(cx).value())?;
-                let message = self.test_message.read(cx).value().to_string();
-                Some((seq, message, self.test_from_server))
-            } else {
-                None
-            };
-            test_args(rule, stored_id, &self.test_exchange.read(cx).value(), ws)
-        });
+        let from = self.test_exchange.read(cx).value().to_string();
+        let args = if let Some((id, _, is_ws)) = &self.test_stored {
+            let is_ws = *is_ws;
+            let id = *id;
+            self.ws_test_input(is_ws, cx)
+                .and_then(|ws| stored_test_args(id, &from, ws))
+        } else {
+            let stored_id = self.test_stored_id();
+            match self.test_rule(cx) {
+                Ok(rule) => {
+                    let is_ws = rule["phase"] == "ws_message";
+                    if self.json.is_some() {
+                        self.json_is_ws = is_ws;
+                    }
+                    self.ws_test_input(is_ws, cx)
+                        .and_then(|ws| test_args(rule, stored_id, &from, ws))
+                }
+                Err(e) => Err(e),
+            }
+        };
         let args = match args {
             Ok(a) => a,
             Err(e) => {
@@ -304,7 +434,7 @@ impl MatchReplaceView {
             }
         };
         self.test_error = None;
-        self.test_task = Some(shared::request(
+        self.test_task = Some(shared::request_abortable(
             window,
             cx,
             true,
@@ -361,9 +491,11 @@ impl MatchReplaceView {
 
     /// The Test panel under the form or the JSON editor.
     fn test_panel(&self, cx: &mut Context<Self>) -> Div {
-        let ws = self
-            .test_rule(cx)
-            .is_ok_and(|rule| rule["phase"] == "ws_message");
+        let ws = match (&self.test_stored, &self.json) {
+            (Some((_, _, is_ws)), _) => *is_ws,
+            (None, Some(_)) => self.json_is_ws,
+            (None, None) => self.phase_value() == "ws_message",
+        };
         let t = cx.theme().clone();
         let row = |label: &'static str, input: &Entity<InputState>, w: f32| {
             h_flex()
@@ -371,6 +503,22 @@ impl MatchReplaceView {
                 .child(widgets::label(label, cx))
                 .child(div().w(px(w)).child(widgets::input(input, label, cx)))
         };
+        let target_chip = self.test_stored.as_ref().map(|(id, name, _)| {
+            h_flex()
+                .gap_2()
+                .child(widgets::badge(format!("Rule #{id}: {name}"), t.info))
+                .child(
+                    widgets::button("mr-test-editor", "Use editor", cx)
+                        .ghost()
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.test_stored = None;
+                            v.test_changed = None;
+                            v.test_error = None;
+                            cx.notify();
+                        })),
+                )
+        });
+        let running = self.test_task.is_some();
         v_flex()
             .flex_none()
             .gap_2()
@@ -379,13 +527,18 @@ impl MatchReplaceView {
             .border_b_1()
             .border_color(t.border)
             .child(
-                Checkbox::new("mr-test-open")
-                    .label("Test panel")
-                    .checked(self.test_open)
-                    .on_click(cx.listener(|v, on: &bool, _, cx| {
-                        v.test_open = *on;
-                        cx.notify();
-                    })),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Checkbox::new("mr-test-open")
+                            .label("Test panel")
+                            .checked(self.test_open)
+                            .on_click(cx.listener(|v, on: &bool, _, cx| {
+                                v.test_open = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .children(target_chip),
             )
             .when(self.test_open, |el| {
                 el.child(
@@ -408,11 +561,19 @@ impl MatchReplaceView {
                         })
                         .child(
                             widgets::button("mr-test-run", "Run test", cx)
-                                .disabled(self.test_task.is_some())
+                                .loading(running)
+                                .disabled(running)
                                 .on_click(cx.listener(|v, _, window, cx| v.run_test(window, cx))),
                         )
-                        .when(self.test_task.is_some(), |el| {
-                            el.child(widgets::label("Running…", cx))
+                        .when(running, |el| {
+                            el.child(
+                                widgets::button("mr-test-cancel", "Cancel", cx)
+                                    .ghost()
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.test_task = None;
+                                        cx.notify();
+                                    })),
+                            )
                         })
                         .when_some(self.test_changed, |el, changed| {
                             el.child(
@@ -457,13 +618,16 @@ impl MatchReplaceView {
 
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.rules.clear();
+        self.list_task = None;
         self.task = None;
         self.queue.clear();
         self.closes = false;
         self.error = None;
-        self.json = None;
+        self.clear_json();
+        self.confirm_delete = None;
         self.file_task = None;
         self.test_task = None;
+        self.test_stored = None;
         self.test_from_server = false;
         self.test_changed = None;
         self.test_error = None;
@@ -482,20 +646,86 @@ impl MatchReplaceView {
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.task = Some(shared::request(
+        self.list_task = Some(shared::request(
             window,
             cx,
             false,
             "rewrite.ls",
             json!({}),
             |view: &mut Self, result: Result<Items<Rule>, String>, _, _| {
-                view.task = None;
+                view.list_task = None;
                 match result {
                     Ok(list) => view.rules = list.items,
                     Err(e) => view.error = Some(e),
                 }
             },
         ));
+    }
+
+    fn clear_json(&mut self) {
+        self.json = None;
+        self.json_sub = None;
+        self.json_is_ws = false;
+        self.json_debounce.cancel();
+    }
+
+    fn watch_json_editor(
+        &mut self,
+        editor: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.json_debounce.cancel();
+        self.json_is_ws = is_ws_phase_json(editor.read(cx).value().as_ref());
+        self.json_sub =
+            Some(
+                cx.subscribe_in(editor, window, |view, _, e: &InputEvent, window, cx| {
+                    if matches!(e, InputEvent::Change) {
+                        view.json_debounce
+                            .schedule(window, cx, 150, Self::refresh_json_ws);
+                    }
+                }),
+            );
+    }
+
+    fn refresh_json_ws(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, editor)) = &self.json else {
+            self.json_is_ws = false;
+            return;
+        };
+        let is_ws = is_ws_phase_json(editor.read(cx).value().as_ref());
+        if self.json_is_ws != is_ws {
+            self.json_is_ws = is_ws;
+            cx.notify();
+        }
+    }
+
+    fn test_rule_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Rule { rule, .. }) = self.rules.get(ix) else {
+            return;
+        };
+        self.test_stored = Some((rule.id, rule.name.clone(), rule.phase == "ws_message"));
+        self.test_open = true;
+        self.test_changed = None;
+        self.test_error = None;
+        if !self.test_exchange.read(cx).value().trim().is_empty() {
+            self.run_test(window, cx);
+        } else {
+            self.test_exchange.update(cx, |i, cx| i.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    fn disable_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let calls: Vec<(&'static str, Value)> = self
+            .rules
+            .iter()
+            .filter(|r| r.rule.enabled)
+            .map(|r| ("rewrite.set", json!({"id": r.rule.id, "enabled": false})))
+            .collect();
+        if !calls.is_empty() {
+            self.run(calls, window, cx);
+        }
     }
 
     /// Runs `calls` in order, stopping at the first error, then lists the rules again.
@@ -531,7 +761,7 @@ impl MatchReplaceView {
                         // A form or JSON save went through: the editors close.
                         if std::mem::take(&mut view.closes) && view.queue.is_empty() {
                             view.clear_form(window, cx);
-                            view.json = None;
+                            view.clear_json();
                         }
                         view.next(window, cx);
                     }
@@ -646,37 +876,41 @@ impl MatchReplaceView {
             editor
         });
         editor.update(cx, |e, cx| e.set_value(pretty, window, cx));
+        self.watch_json_editor(&editor, window, cx);
         self.json = Some((None, editor));
         self.editing = None;
+        self.test_stored = None;
+        self.error = None;
         cx.notify();
     }
 
-    /// Respond locally: the body from a picked file.
+    /// Respond locally: reads the picked body file off the UI thread with a 10 MiB bound.
     fn pick_respond_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let runtime = cx.global::<Shared>().runtime.clone();
         self.file_task = Some(shared::pick_path(
             window,
             cx,
             "Choose",
-            |view: &mut Self, path, _, cx| {
-                view.file_task = None;
+            move |view: &mut Self, path, window, cx| {
                 let Some(path) = path else {
+                    view.file_task = None;
                     return;
                 };
-                match std::fs::read(&path) {
-                    Ok(bytes) if bytes.len() <= 10 << 20 => {
-                        use base64::Engine as _;
-                        let name = path
-                            .file_name()
-                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                        view.respond_body = Some((
-                            name,
-                            base64::engine::general_purpose::STANDARD.encode(bytes),
-                        ));
-                    }
-                    Ok(_) => view.error = Some("The body file is over 10 MiB".into()),
-                    Err(e) => view.error = Some(format!("{}: {e}", path.display())),
-                }
-                cx.notify();
+                let task = runtime.spawn_blocking(move || read_respond_body_file(&path));
+                view.file_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+                    let _ = this.update_in(cx, |view, _, cx| {
+                        view.file_task = None;
+                        match result {
+                            Ok(body) => {
+                                view.error = None;
+                                view.respond_body = Some(body);
+                            }
+                            Err(e) => view.error = Some(e),
+                        }
+                        cx.notify();
+                    });
+                }));
             },
         ));
     }
@@ -684,12 +918,19 @@ impl MatchReplaceView {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let form = self.form_rule(cx);
         if is_header(form.kind) && form.header.is_empty() {
-            self.error = Some("Enter the header name".into());
+            self.error = Some("Enter the header name (for example, X-Test)".into());
             cx.notify();
             return;
         }
         if is_replace(form.kind) && form.pattern.is_empty() {
-            self.error = Some("Enter what to match".into());
+            self.error = Some("Enter the text or regex to match".into());
+            cx.notify();
+            return;
+        }
+        if form.kind == "respond"
+            && let Err(e) = validate_respond_status(&self.respond_status.read(cx).value())
+        {
+            self.error = Some(e);
             cx.notify();
             return;
         }
@@ -729,7 +970,8 @@ impl MatchReplaceView {
         let Some(form) = form_of(&rule.rule) else {
             return self.edit_json(ix, window, cx);
         };
-        self.json = None;
+        self.clear_json();
+        self.test_stored = None;
         self.phase = PHASES
             .iter()
             .position(|(_, p)| *p == form.phase)
@@ -796,6 +1038,7 @@ impl MatchReplaceView {
         let Some(Rule { rule, .. }) = self.rules.get(ix) else {
             return;
         };
+        let id = rule.id;
         let text = serde_json::to_string_pretty(&json!({
             "name": rule.name,
             "enabled": rule.enabled,
@@ -815,8 +1058,11 @@ impl MatchReplaceView {
             editor
         });
         editor.update(cx, |e, cx| e.set_value(text, window, cx));
-        self.json = Some((Some(rule.id), editor));
+        self.watch_json_editor(&editor, window, cx);
+        self.json = Some((Some(id), editor));
         self.editing = None;
+        self.test_stored = None;
+        self.error = None;
         cx.notify();
     }
 
@@ -970,7 +1216,14 @@ impl MatchReplaceView {
                                     })),
                             )
                             .when_some(self.respond_body.as_ref(), |el, (name, _)| {
-                                el.child(widgets::label(name.clone(), cx))
+                                el.child(widgets::label(name.clone(), cx)).child(
+                                    widgets::button("mr-respond-body-clear", "Clear body", cx)
+                                        .ghost()
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.respond_body = None;
+                                            cx.notify();
+                                        })),
+                                )
                             })
                     })
                     .when(kind != "delete_header", |el| {
@@ -1131,6 +1384,9 @@ impl MatchReplaceView {
                         )
                     }),
             )
+            .when_some(self.error.clone(), |el, e| {
+                el.child(widgets::banner(e, cx.theme().danger))
+            })
     }
 
     fn json_panel(&self, editor: &Entity<EditorState>, cx: &mut Context<Self>) -> Div {
@@ -1148,6 +1404,9 @@ impl MatchReplaceView {
                     .min_h_0()
                     .child(Editor::new(editor).aria_label("Rule JSON").h(relative(1.))),
             )
+            .when_some(self.error.clone(), |el, e| {
+                el.child(widgets::banner(e, cx.theme().danger))
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -1163,7 +1422,7 @@ impl MatchReplaceView {
                         widgets::button("mr-json-cancel", "Cancel", cx)
                             .ghost()
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.json = None;
+                                view.clear_json();
                                 cx.notify();
                             })),
                     ),
@@ -1184,6 +1443,40 @@ impl Render for MatchReplaceView {
                 .child(label)
         };
         let count = self.rules.len();
+        let (summary, enabled_count, error_count) = rule_summary_line(&self.rules);
+        let confirm = self.confirm_delete.and_then(|id| {
+            let rule = self.rules.iter().find(|r| r.rule.id == id)?;
+            Some(
+                div().px_3().py_2().child(confirm_box(
+                    format!("Remove rule \u{201c}{}\u{201d}?", rule.rule.name),
+                    "This rule stops running on live traffic and is deleted. Past trace entries stay.",
+                    widgets::button("mr-rm-cancel", "Cancel", cx).on_click(cx.listener(
+                        |view, _, _, cx| {
+                            view.confirm_delete = None;
+                            cx.notify();
+                        },
+                    )),
+                    widgets::button("mr-rm-confirm", "Remove", cx)
+                        .danger()
+                        .disabled(busy)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.confirm_delete = None;
+                            // Stop pointing at the removed rule so Save never targets a deleted id.
+                            if view.editing == Some(id) {
+                                view.clear_form(window, cx);
+                            }
+                            if view.json.as_ref().is_some_and(|(j, _)| *j == Some(id)) {
+                                view.clear_json();
+                            }
+                            if view.test_stored.as_ref().is_some_and(|(tid, _, _)| *tid == id) {
+                                view.test_stored = None;
+                            }
+                            view.run([("rewrite.rm", json!({"id": id}))], window, cx);
+                        })),
+                    cx,
+                )),
+            )
+        });
         let rows: Vec<Div> = self
             .rules
             .iter()
@@ -1209,14 +1502,16 @@ impl Render for MatchReplaceView {
                         .clone()
                         .or_else(|| last_error.clone())
                         .unwrap_or_default();
+                    let err_tip = error.clone();
                     h_flex()
                         .h(m.row)
                         .px_3()
                         .gap_3()
                         .when(i % 2 == 1, |el| el.bg(t.table_even))
                         .child(
-                            div().w(px(64.)).flex_none().child(
+                            div().w(px(76.)).flex_none().child(
                                 Checkbox::new(("rule-enabled", i))
+                                    .label(if rule.enabled { "On" } else { "Off" })
                                     .checked(rule.enabled)
                                     .disabled(busy)
                                     .on_click(cx.listener(move |view, on: &bool, window, cx| {
@@ -1252,53 +1547,68 @@ impl Render for MatchReplaceView {
                         )
                         .child(
                             div()
+                                .id(("rule-err", i))
                                 .w(px(140.))
                                 .flex_none()
                                 .truncate()
                                 .text_color(t.danger)
+                                .when(!err_tip.is_empty(), |el| {
+                                    el.tooltip(move |w, cx| {
+                                        Tooltip::new(err_tip.clone()).build(w, cx)
+                                    })
+                                })
                                 .child(error),
                         )
                         .child(
-                            div().id(("rule-edit-tip", i)).flex_none().child(
-                                widgets::button(("rule-edit", i), "Edit", cx)
-                                    .ghost()
-                                    // kaged keeps the values its placeholders stand for.
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.edit(i, window, cx)
-                                    })),
-                            ),
+                            widgets::button(("rule-test", i), "Test", cx)
+                                .ghost()
+                                .tooltip("Dry-run this rule on a recorded exchange")
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.test_rule_row(i, window, cx)
+                                })),
                         )
                         .child(
-                            widgets::button(("rule-up", i), "↑", cx)
+                            widgets::button(("rule-edit", i), "Edit", cx)
                                 .ghost()
+                                // kaged keeps the values its placeholders stand for.
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(move |view, _, window, cx| {
+                                        view.edit(i, window, cx)
+                                    }),
+                                ),
+                        )
+                        .child(
+                            Button::new(("rule-up", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ArrowUp)
+                                .tooltip("Move rule up")
+                                .accessibility_label("Move rule up")
                                 .disabled(busy || i == 0)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.shift(i, -1, window, cx)
                                 })),
                         )
                         .child(
-                            widgets::button(("rule-down", i), "↓", cx)
+                            Button::new(("rule-down", i))
                                 .ghost()
+                                .xsmall()
+                                .icon(IconName::ArrowDown)
+                                .tooltip("Move rule down")
+                                .accessibility_label("Move rule down")
                                 .disabled(busy || i + 1 >= count)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.shift(i, 1, window, cx)
                                 })),
                         )
                         .child(
-                            widgets::button(("rule-rm", i), "Remove", cx)
+                            widgets::button(("rule-rm", i), "Remove…", cx)
                                 .ghost()
                                 .disabled(busy)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    // The form and the JSON editor stop pointing at the
-                                    // removed rule, else Save would set a deleted id.
-                                    if view.editing == Some(id) {
-                                        view.clear_form(window, cx);
-                                    }
-                                    if view.json.as_ref().is_some_and(|(j, _)| *j == Some(id)) {
-                                        view.json = None;
-                                    }
-                                    view.run([("rewrite.rm", json!({"id": id}))], window, cx)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.confirm_delete = Some(id);
+                                    cx.notify();
                                 })),
                         )
                 },
@@ -1312,7 +1622,37 @@ impl Render for MatchReplaceView {
                 None => el.child(self.form_panel(cx)),
             })
             .child(self.test_panel(cx))
-            .when_some(self.error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
+            .child(
+                widgets::toolbar(cx)
+                    .child(widgets::badge(
+                        summary,
+                        if error_count > 0 {
+                            t.danger
+                        } else if enabled_count > 0 {
+                            t.success
+                        } else {
+                            t.muted_foreground
+                        },
+                    ))
+                    .child(div().flex_1())
+                    .when(enabled_count > 0, |el| {
+                        el.child(
+                            widgets::button("mr-disable-all", "Disable all", cx)
+                                .ghost()
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.disable_all(window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        widgets::button("mr-refresh", "Refresh", cx)
+                            .ghost()
+                            .disabled(self.list_task.is_some())
+                            .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
+                    ),
+            )
+            .children(confirm)
             .child(
                 h_flex()
                     .flex_none()
@@ -1320,14 +1660,14 @@ impl Render for MatchReplaceView {
                     .px_3()
                     .gap_3()
                     .bg(t.table_head)
-                    .child(head("Enabled", Some(64.)))
+                    .child(head("Enabled", Some(76.)))
                     .child(head("#", Some(32.)))
                     .child(head("Name", Some(160.)))
                     .child(head("Phase", Some(90.)))
                     .child(head("What", None))
                     .child(head("When", None))
                     .child(head("Error", Some(140.)))
-                    .child(div().w(px(260.)).flex_none()),
+                    .child(div().w(px(290.)).flex_none()),
             )
             .child(
                 v_flex()
@@ -1336,11 +1676,20 @@ impl Render for MatchReplaceView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .when(self.rules.is_empty(), |el| {
-                        el.child(widgets::empty(
-                            "No match and replace rules",
-                            "Rules rewrite proxied requests, responses and WebSocket messages live, for example to strip a security header.",
-                            cx,
-                        ))
+                        el.child(
+                            widgets::empty(
+                                "No match and replace rules",
+                                "Rules rewrite proxied requests, responses and WebSocket messages live, for example to strip a security header.",
+                                cx,
+                            )
+                            .child(
+                                widgets::button("mr-empty-preset", "Try Strip CSP preset", cx)
+                                    .primary()
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.load_preset(0, window, cx)
+                                    })),
+                            ),
+                        )
                     })
                     .children(rows),
             )
@@ -1432,5 +1781,58 @@ mod tests {
         assert_eq!(rule.rule.matchers.host, "a.test");
         assert_eq!(rule.last_error.as_deref(), Some("boom"));
         assert_eq!(rule.load_error, None);
+    }
+
+    #[test]
+    fn respond_status_and_ws_json_and_summary_helpers() {
+        assert!(validate_respond_status("").is_ok());
+        assert!(validate_respond_status("  ").is_ok());
+        assert!(validate_respond_status("204").is_ok());
+        assert!(validate_respond_status("599").is_ok());
+        assert!(validate_respond_status("99").is_err());
+        assert!(validate_respond_status("abc").is_err());
+
+        assert!(is_ws_phase_json(r#"{"phase": "ws_message"}"#));
+        assert!(!is_ws_phase_json(r#"{"phase": "request"}"#));
+        assert!(!is_ws_phase_json("{bad json"));
+
+        assert_eq!(
+            stored_test_args(9, " 1-2 ", None).expect("stored"),
+            json!({"from": "1-2", "id": 9})
+        );
+        assert_eq!(
+            stored_test_args(9, "1-2", Some((Some(3), "".into(), false))).expect("ws seq"),
+            json!({"from": "1-2", "id": 9, "seq": 3})
+        );
+        assert!(stored_test_args(9, "", None).is_err());
+
+        let mk = |enabled: bool, err: Option<&str>| Rule {
+            rule: RewriteRule {
+                enabled,
+                ..RewriteRule::default()
+            },
+            last_error: err.map(str::to_owned),
+            load_error: None,
+        };
+        assert_eq!(rule_summary_line(&[]), ("No rules configured".into(), 0, 0));
+        assert_eq!(
+            rule_summary_line(&[mk(true, None), mk(false, Some("boom"))]),
+            ("1 of 2 live · 1 error".into(), 1, 1)
+        );
+        assert_eq!(
+            rule_summary_line(&[mk(true, Some("a")), mk(true, Some("b"))]),
+            ("2 of 2 live · 2 errors".into(), 2, 2)
+        );
+    }
+
+    #[test]
+    fn read_respond_body_file_encodes_and_rejects_oversized() {
+        let dir = std::env::temp_dir().join(format!("kage-mr-body-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ok_path = dir.join("ok.txt");
+        std::fs::write(&ok_path, b"hi").expect("write ok");
+        let (name, b64) = read_respond_body_file(&ok_path).expect("read ok");
+        assert_eq!((name.as_str(), b64.as_str()), ("ok.txt", "aGk="));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

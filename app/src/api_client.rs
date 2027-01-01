@@ -565,24 +565,20 @@ impl GrpcClient {
                     return;
                 };
                 let shared = cx.global::<shared::Shared>();
-                let Some(data) = shared.data.clone() else {
+                let Some(site) = shared.site.clone() else {
                     view.error = Some("Open a project first.".into());
                     return;
                 };
-                let job = shared
-                    .runtime
-                    .spawn_blocking(move || transfer::stage(&data, &path));
+                let job = shared.runtime.spawn(transfer::stage(site, path));
                 view.stage_task = Some(cx.spawn_in(window, async move |this, cx| {
-                    let result = job
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    let _abort = shared::AbortOnDrop(job.abort_handle());
+                    let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
                     let _ = this.update_in(cx, |view, window, cx| {
                         view.stage_task = None;
                         match result {
                             // The copy stays: the saved tab refers to it.
-                            Ok((staged, _)) => {
-                                view.descriptor_set = staged.display().to_string();
+                            Ok(staged) => {
+                                view.descriptor_set = staged.keep().display().to_string();
                                 cx.emit(Edited);
                                 view.list(window, cx);
                             }
@@ -803,6 +799,7 @@ impl Render for GrpcClient {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Close)
+                                .tooltip("Stop using the schema file")
                                 .accessibility_label("Stop using the schema file")
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.descriptor_set.clear();
@@ -1297,23 +1294,21 @@ impl GraphqlClient {
                     return;
                 };
                 let shared = cx.global::<shared::Shared>();
-                let Some(data) = shared.data.clone() else {
+                let Some(site) = shared.site.clone() else {
                     view.error = Some("Open a project first.".into());
                     return;
                 };
-                let job = shared
-                    .runtime
-                    .spawn_blocking(move || transfer::stage(&data, &path));
+                let job = shared.runtime.spawn(transfer::stage(site, path));
                 view.stage_task = Some(cx.spawn_in(window, async move |this, cx| {
-                    let result = job
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    let _abort = shared::AbortOnDrop(job.abort_handle());
+                    let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
                     let _ = this.update_in(cx, |view, window, cx| {
                         view.stage_task = None;
                         match result {
-                            Ok((staged, _)) => {
-                                fill(&view.wordlist, staged.display().to_string(), window, cx)
+                            // The copy stays: the field goes on naming it.
+                            Ok(staged) => {
+                                let path = staged.keep().display().to_string();
+                                fill(&view.wordlist, path, window, cx)
                             }
                             Err(e) => view.error = Some(format!("Wordlist: {e}")),
                         }

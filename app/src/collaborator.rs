@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use gpui::{
     component::{
-        ActiveTheme, Disableable,
+        ActiveTheme, Disableable, IconName,
         button::ButtonVariants,
         checkbox::Checkbox,
         h_flex, h_resizable,
@@ -24,10 +24,10 @@ use kage_query::url::contains_ci;
 use super::{
     events, field, fill,
     grid::{self, Grid, GridRow},
-    highlight,
+    highlight, live,
     preferences::Tool,
     shared::{self, Debounce, Handoff, ToolEvent},
-    widgets,
+    transfer, widgets,
 };
 
 /// An `oast.poll` hit.
@@ -151,6 +151,179 @@ fn payload_text(domain: &str, with_location: bool) -> &str {
     }
 }
 
+/// Optional `oast.new` custom HTTP response arguments, validated against the daemon limits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CustomAnswer {
+    status: Option<u16>,
+    path: Option<String>,
+    delay: Option<u32>,
+    headers: Vec<String>,
+    body: Option<String>,
+}
+
+impl CustomAnswer {
+    fn is_empty(&self) -> bool {
+        self.status.is_none()
+            && self.path.is_none()
+            && self.delay.is_none()
+            && self.headers.is_empty()
+            && self.body.is_none()
+    }
+}
+
+/// Checks whether the server answers `path` itself instead of `-dynamic-resp`.
+fn reserved_answer_path(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    if lower == "/robots.txt" {
+        return Some("robots.txt");
+    }
+    if lower.ends_with(".json") || lower.ends_with(".xml") {
+        return Some("reflection path");
+    }
+    if lower.starts_with("/s/") || lower.starts_with("/f/") {
+        return Some("static or hosted file path");
+    }
+    if matches!(
+        lower.as_str(),
+        "/register" | "/deregister" | "/poll" | "/upload" | "/metrics"
+    ) {
+        return Some("API endpoint");
+    }
+    None
+}
+
+/// Validates the Custom HTTP response fields against `oast.new` and `kage-oast`'s rules.
+fn parse_custom_answer(
+    status: &str,
+    path: &str,
+    delay: &str,
+    headers: &[String],
+    body: &str,
+) -> Result<CustomAnswer, String> {
+    let status = match status.trim() {
+        "" => None,
+        s => Some(
+            s.parse::<u16>()
+                .ok()
+                .filter(|n| (100..=999).contains(n))
+                .ok_or_else(|| "Status must be between 100 and 999.".to_owned())?,
+        ),
+    };
+    let path = match path.trim() {
+        "" => None,
+        p => {
+            if !p.starts_with('/') {
+                return Err("Path must start with /.".to_owned());
+            }
+            if p.contains('?') || p.contains('#') {
+                return Err("Path must not contain a query or fragment.".to_owned());
+            }
+            if let Some(reason) = reserved_answer_path(p) {
+                return Err(format!(
+                    "The server answers {p} itself ({reason}); choose another path."
+                ));
+            }
+            Some(p.to_owned())
+        }
+    };
+    let delay = match delay.trim() {
+        "" => None,
+        d => {
+            let secs = d
+                .parse::<u32>()
+                .map_err(|_| "Delay must be whole seconds, 0 or more.".to_owned())?;
+            (secs > 0).then_some(secs)
+        }
+    };
+    let mut parsed_headers = Vec::new();
+    for raw in headers {
+        let Some((name, value)) = raw.split_once(':') else {
+            return Err(format!("Header must be Name: value, got {raw:?}."));
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() {
+            return Err(format!("Header must start with a name, got {raw:?}."));
+        }
+        parsed_headers.push(format!("{name}: {value}"));
+    }
+    let body = (!body.is_empty()).then(|| body.to_owned());
+    Ok(CustomAnswer {
+        status,
+        path,
+        delay,
+        headers: parsed_headers,
+        body,
+    })
+}
+
+/// Builds `oast.new` arguments, omitting unset custom response fields so daemon defaults apply.
+fn new_probe_args(label: &str, domain: Option<&str>, short: bool, answer: &CustomAnswer) -> Value {
+    let mut args = json!({"label": label});
+    if let Some(d) = domain {
+        args["domain"] = json!(d);
+    }
+    if short {
+        args["short"] = json!(true);
+    }
+    if let Some(status) = answer.status {
+        args["status"] = json!(status);
+    }
+    if let Some(path) = &answer.path {
+        args["path"] = json!(path);
+    }
+    if let Some(delay) = answer.delay {
+        args["delay"] = json!(delay);
+    }
+    if !answer.headers.is_empty() {
+        args["header"] = json!(answer.headers);
+    }
+    if let Some(body) = &answer.body {
+        args["body"] = json!(body);
+    }
+    args
+}
+
+/// What "Copy to clipboard" copies of an `oast.new` reply in the chosen `form`. A custom HTTP
+/// response is part of the probe's URL: every form a target reaches over HTTP copies that.
+fn copied_payload(probe: &Value, form: &str, with_location: bool, custom: bool) -> String {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let host = probe["domain"].as_str().unwrap_or_default();
+    match form {
+        "Mail" => text(&probe["payloads"]["mail"]),
+        "LDAP" => text(&probe["payloads"]["ldap"]),
+        "FTP" => text(&probe["payloads"]["ftp"]),
+        "SMB" => text(&probe["payloads"]["smb"]),
+        "HTTPS" if custom => text(&probe["url"]).replacen("http://", "https://", 1),
+        _ if custom => text(&probe["url"]),
+        "HTTPS" => text(&probe["payloads"]["https"]),
+        "Short" if !with_location => text(&probe["nonce"]),
+        "Short" => host.to_owned(),
+        "Host" => payload_text(host, with_location).to_owned(),
+        _ => text(&probe["payloads"]["http"]),
+    }
+}
+
+/// Validates and builds `oast.upload` arguments for inline text content.
+fn inline_upload_args(
+    name: &str,
+    text: &str,
+    label: &str,
+    domain: Option<&str>,
+) -> Result<Value, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a file name (for example, payload.dtd).".to_owned());
+    }
+    if text.is_empty() {
+        return Err("Enter content to host.".to_owned());
+    }
+    let mut args = json!({"name": name, "text": text, "label": label});
+    if let Some(d) = domain {
+        args["domain"] = json!(d);
+    }
+    Ok(args)
+}
+
 pub(super) struct CollaboratorView {
     hits: Vec<Hit>,
     shown: Vec<usize>,
@@ -168,6 +341,19 @@ pub(super) struct CollaboratorView {
     shared_loaded: bool,
     shared_last_id: i64,
     upload_task: Option<Task<()>>,
+    /// Collapsed "Custom HTTP response" section for `oast.new`.
+    custom_resp_open: bool,
+    resp_status: Entity<InputState>,
+    resp_path: Entity<InputState>,
+    resp_delay: Entity<InputState>,
+    resp_headers: Entity<EditorState>,
+    resp_body: Entity<EditorState>,
+    custom_error: Option<String>,
+    /// Inline content hosting panel for `oast.upload`.
+    inline_open: bool,
+    inline_name: Entity<InputState>,
+    inline_text: Entity<EditorState>,
+    inline_error: Option<String>,
     probe_table: Entity<TableState<Grid>>,
     /// The probe the hits are filtered to.
     probe_filter: Option<String>,
@@ -278,6 +464,17 @@ impl CollaboratorView {
             shared_loaded: false,
             shared_last_id: 0,
             upload_task: None,
+            custom_resp_open: false,
+            resp_status: field("200", window, cx),
+            resp_path: field("/callback", window, cx),
+            resp_delay: field("0", window, cx),
+            resp_headers: widgets::lines_field("Name: value (one per line)", window, cx),
+            resp_body: widgets::lines_field("Response body", window, cx),
+            custom_error: None,
+            inline_open: false,
+            inline_name: field("payload.dtd", window, cx),
+            inline_text: widgets::lines_field("Inline content to host", window, cx),
+            inline_error: None,
             probe_table,
             probe_filter: None,
             label: field("desktop", window, cx),
@@ -316,6 +513,21 @@ impl CollaboratorView {
         self.shared_loaded = false;
         self.shared_last_id = 0;
         self.upload_task = None;
+        self.custom_resp_open = false;
+        self.custom_error = None;
+        self.inline_open = false;
+        self.inline_error = None;
+        for f in [
+            &self.resp_status,
+            &self.resp_path,
+            &self.resp_delay,
+            &self.inline_name,
+        ] {
+            fill(f, "", window, cx);
+        }
+        for e in [&self.resp_headers, &self.resp_body, &self.inline_text] {
+            widgets::fill_lines(e, "", window, cx);
+        }
         self.probe_filter = None;
         self.cleared.clear();
         self.client = 0;
@@ -629,16 +841,24 @@ impl CollaboratorView {
             "" => "desktop".to_owned(),
             l => l.to_owned(),
         };
-        let mut args = json!({"file": path.display().to_string(), "label": label});
+        let mut args = json!({"label": label});
         if let Some(domain) = self.domains.get(self.domain_ix) {
             args["domain"] = json!(domain);
         }
-        self.upload_task = Some(shared::request(
+        let Some(site) = cx.global::<shared::Shared>().site.clone() else {
+            self.error = Some("Open a project first.".into());
+            cx.notify();
+            return;
+        };
+        self.upload_task = Some(shared::spawn(
             window,
             cx,
-            true,
-            "oast.upload",
-            args,
+            move |mut api| async move {
+                // A copy is removed once kaged has answered.
+                let file = transfer::stage_import(site, path).await?;
+                args["file"] = json!(file.arg());
+                live::call::<Value>(&mut api, false, "oast.upload", args).await
+            },
             |view: &mut Self, result: Result<Value, String>, window, cx| {
                 view.upload_task = None;
                 match result {
@@ -656,6 +876,61 @@ impl CollaboratorView {
         cx.notify();
     }
 
+    fn has_custom_response(&self, cx: &App) -> bool {
+        !self.resp_status.read(cx).value().trim().is_empty()
+            || !self.resp_path.read(cx).value().trim().is_empty()
+            || !self.resp_delay.read(cx).value().trim().is_empty()
+            || !widgets::field_lines(&self.resp_headers, cx).is_empty()
+            || !self.resp_body.read(cx).value().is_empty()
+    }
+
+    fn upload_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.upload_task.is_some() {
+            return;
+        }
+        let label = match self.label.read(cx).value().trim() {
+            "" => "desktop".to_owned(),
+            l => l.to_owned(),
+        };
+        let domain = self.domains.get(self.domain_ix).map(String::as_str);
+        let name = self.inline_name.read(cx).value().to_string();
+        let text = self.inline_text.read(cx).value().to_string();
+        let args = match inline_upload_args(&name, &text, &label, domain) {
+            Ok(args) => args,
+            Err(e) => {
+                self.inline_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.inline_error = None;
+        self.error = None;
+        self.upload_task = Some(shared::request(
+            window,
+            cx,
+            true,
+            "oast.upload",
+            args,
+            |view: &mut Self, result: Result<Value, String>, window, cx| {
+                view.upload_task = None;
+                match result {
+                    Ok(v) => {
+                        let url = v["url"].as_str().unwrap_or_default().to_owned();
+                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                        cx.emit(ToolEvent::Info(format!("Copied hosted file URL {url}")));
+                        fill(&view.inline_name, "", window, cx);
+                        widgets::fill_lines(&view.inline_text, "", window, cx);
+                        view.inline_open = false;
+                        view.load_probes(window, cx);
+                    }
+                    Err(e) => view.inline_error = Some(e),
+                }
+                cx.notify();
+            },
+        ));
+        cx.notify();
+    }
+
     fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let n = match self.count.read(cx).value().trim().parse::<usize>() {
             Ok(n) if (1..=100).contains(&n) => n,
@@ -665,6 +940,21 @@ impl CollaboratorView {
                 return;
             }
         };
+        let status = self.resp_status.read(cx).value().to_string();
+        let path = self.resp_path.read(cx).value().to_string();
+        let delay = self.resp_delay.read(cx).value().to_string();
+        let headers = widgets::field_lines(&self.resp_headers, cx);
+        let body = self.resp_body.read(cx).value().to_string();
+        let answer = match parse_custom_answer(&status, &path, &delay, &headers, &body) {
+            Ok(answer) => answer,
+            Err(e) => {
+                self.custom_resp_open = true;
+                self.custom_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.custom_error = None;
         let with_location = self.with_location;
         let form = FORMS[self.form_ix];
         let short = form == "Short";
@@ -680,39 +970,14 @@ impl CollaboratorView {
             move |mut api| async move {
                 let mut payloads = Vec::with_capacity(n);
                 for _ in 0..n {
-                    let mut args = json!({"label": label});
-                    if let Some(d) = &domain {
-                        args["domain"] = json!(d);
-                    }
-                    if short {
-                        args["short"] = json!(true);
-                    }
+                    let args = new_probe_args(&label, domain.as_deref(), short, &answer);
                     let probe: Value = super::live::call(&mut api, false, "oast.new", args).await?;
-                    let host = probe["domain"].as_str().unwrap_or_default();
-                    let text = if short {
-                        if with_location {
-                            host.to_owned()
-                        } else {
-                            probe["nonce"].as_str().unwrap_or_default().to_owned()
-                        }
-                    } else if form == "Host" {
-                        payload_text(host, with_location).to_owned()
-                    } else {
-                        let key = match form {
-                            "HTTP" => "http",
-                            "HTTPS" => "https",
-                            "Mail" => "mail",
-                            "LDAP" => "ldap",
-                            "FTP" => "ftp",
-                            "SMB" => "smb",
-                            _ => "http",
-                        };
-                        probe["payloads"][key]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned()
-                    };
-                    payloads.push(text);
+                    payloads.push(copied_payload(
+                        &probe,
+                        form,
+                        with_location,
+                        !answer.is_empty(),
+                    ));
                 }
                 Ok(payloads)
             },
@@ -892,8 +1157,23 @@ impl Render for CollaboratorView {
         let hits = if self.hits.is_empty() {
             widgets::empty(
                 "Your interactions will appear here",
-                "Click \"Copy to clipboard\" to generate payloads that you can use when testing.",
+                "Generate a payload and use it in a test, or poll for stored interactions.",
                 cx,
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        widgets::button("oast-empty-copy", "Copy to clipboard", cx)
+                            .primary()
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, window, cx| view.copy(window, cx))),
+                    )
+                    .child(
+                        widgets::button("oast-empty-poll", "Poll now", cx)
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, window, cx| view.poll_now(window, cx))),
+                    ),
             )
             .into_any_element()
         } else {
@@ -1027,6 +1307,15 @@ impl Render for CollaboratorView {
                             .on_click(cx.listener(|view, _, window, cx| view.pick_host_file(window, cx))),
                     )
                     .child(
+                        widgets::button("oast-inline-toggle", "Inline content…", cx)
+                            .disabled(self.upload_task.is_some())
+                            .tooltip("Host inline text content on the Collaborator server and copy its URL")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.inline_open = !view.inline_open;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Checkbox::new("oast-location")
                             .label("Include Collaborator server location")
                             .checked(self.with_location)
@@ -1106,6 +1395,182 @@ impl Render for CollaboratorView {
                         cx,
                     )),
             )
+            .child({
+                let has_custom = self.has_custom_response(cx);
+                let open = self.custom_resp_open;
+                let label = if has_custom {
+                    "Custom HTTP response (set)"
+                } else {
+                    "Custom HTTP response"
+                };
+                v_flex()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .child(
+                        h_flex()
+                            .px_3()
+                            .py_1()
+                            .gap_2()
+                            .child(
+                                widgets::button("oast-custom-toggle", label, cx)
+                                    .ghost()
+                                    .icon(if open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .tooltip("Configure the HTTP answer returned by generated probes (needs -dynamic-resp)")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.custom_resp_open = !view.custom_resp_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(open, |el| {
+                                el.child(widgets::label(
+                                    "Copy to clipboard copies the URL that returns this; Mail, LDAP, FTP and SMB are unchanged.",
+                                    cx,
+                                ))
+                                .child(div().flex_1())
+                                .when(has_custom, |el| {
+                                    el.child(
+                                        widgets::button("oast-custom-clear", "Clear fields", cx)
+                                            .ghost()
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                for f in [
+                                                    &view.resp_status,
+                                                    &view.resp_path,
+                                                    &view.resp_delay,
+                                                ] {
+                                                    fill(f, "", window, cx);
+                                                }
+                                                widgets::fill_lines(&view.resp_headers, "", window, cx);
+                                                widgets::fill_lines(&view.resp_body, "", window, cx);
+                                                view.custom_error = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                            }),
+                    )
+                    .when(open, |el| {
+                        el.child(
+                            v_flex()
+                                .px_3()
+                                .pb_2()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(widgets::label("Status", cx))
+                                        .child(div().w(px(72.)).child(widgets::input(
+                                            &self.resp_status,
+                                            "HTTP response status (100 to 999)",
+                                            cx,
+                                        )))
+                                        .child(widgets::label("Path", cx))
+                                        .child(div().w(px(180.)).child(widgets::input(
+                                            &self.resp_path,
+                                            "HTTP response path",
+                                            cx,
+                                        )))
+                                        .child(widgets::label("Delay (s)", cx))
+                                        .child(div().w(px(72.)).child(widgets::input(
+                                            &self.resp_delay,
+                                            "HTTP response delay in seconds",
+                                            cx,
+                                        ))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_start()
+                                        .gap_3()
+                                        .child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(widgets::label("Headers", cx))
+                                                .child(widgets::lines_input(
+                                                    &self.resp_headers,
+                                                    "Custom response headers",
+                                                    300.,
+                                                    cx,
+                                                )),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(widgets::label("Body", cx))
+                                                .child(widgets::lines_input(
+                                                    &self.resp_body,
+                                                    "Custom response body",
+                                                    360.,
+                                                    cx,
+                                                )),
+                                        ),
+                                )
+                                .when_some(self.custom_error.clone(), |el, e| {
+                                    el.child(widgets::banner(e, t.danger))
+                                }),
+                        )
+                    })
+            })
+            .when(self.inline_open, |el| {
+                let uploading = self.upload_task.is_some();
+                el.child(
+                    v_flex()
+                        .flex_none()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(t.border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(widgets::heading("Host inline content", cx))
+                                .child(widgets::label("Name", cx))
+                                .child(div().w(px(200.)).child(widgets::input(
+                                    &self.inline_name,
+                                    "Hosted file name",
+                                    cx,
+                                )))
+                                .child(
+                                    widgets::button(
+                                        "oast-inline-send",
+                                        "Upload and copy URL",
+                                        cx,
+                                    )
+                                    .primary()
+                                    .loading(uploading)
+                                    .disabled(uploading)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.upload_inline(window, cx)
+                                    })),
+                                )
+                                .child(
+                                    widgets::button("oast-inline-cancel", "Cancel", cx)
+                                        .ghost()
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.inline_open = false;
+                                            view.inline_error = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(widgets::lines_input(
+                            &self.inline_text,
+                            "Inline content to host",
+                            600.,
+                            cx,
+                        ))
+                        .when_some(self.inline_error.clone(), |el, e| {
+                            el.child(widgets::banner(e, t.danger))
+                        }),
+                )
+            })
             .when(self.show_unattributed, |el| {
                 el.child(
                     div()
@@ -1198,5 +1663,95 @@ mod tests {
             .map(|h| h.id)
             .collect();
         assert_eq!(remaining, [1, 3]);
+    }
+
+    #[test]
+    fn custom_answer_and_inline_upload_validate_and_omit_defaults() {
+        use serde_json::json;
+
+        use super::{CustomAnswer, inline_upload_args, new_probe_args, parse_custom_answer};
+
+        let empty = parse_custom_answer("", "", "", &[], "").expect("empty");
+        assert_eq!(empty, CustomAnswer::default());
+        assert!(empty.is_empty());
+        assert_eq!(
+            new_probe_args("lab", None, false, &empty),
+            json!({"label": "lab"})
+        );
+
+        let headers = vec!["Location: http://127.0.0.1".to_owned()];
+        let full = parse_custom_answer("302", "/hook", "2", &headers, "hi").expect("full");
+        assert_eq!(
+            new_probe_args("lab", Some("oast.test"), false, &full),
+            json!({
+                "label": "lab",
+                "domain": "oast.test",
+                "status": 302,
+                "path": "/hook",
+                "delay": 2,
+                "header": ["Location: http://127.0.0.1"],
+                "body": "hi",
+            })
+        );
+        let zero_delay = parse_custom_answer("", "", "0", &[], "").expect("zero delay");
+        assert_eq!(zero_delay.delay, None);
+        assert!(parse_custom_answer("99", "", "", &[], "").is_err());
+        assert!(parse_custom_answer("1000", "", "", &[], "").is_err());
+        assert!(parse_custom_answer("", "no-slash", "", &[], "").is_err());
+        assert!(parse_custom_answer("", "/a?b=1", "", &[], "").is_err());
+        assert!(parse_custom_answer("", "/robots.txt", "", &[], "").is_err());
+        assert!(parse_custom_answer("", "/x.xml", "", &[], "").is_err());
+        assert!(parse_custom_answer("", "/f/file", "", &[], "").is_err());
+        assert!(parse_custom_answer("", "", "-1", &[], "").is_err());
+        assert!(parse_custom_answer("", "", "", &["no-colon".to_owned()], "").is_err());
+        assert!(parse_custom_answer("", "", "", &[": value".to_owned()], "").is_err());
+
+        assert_eq!(
+            inline_upload_args(
+                " payload.dtd ",
+                "<!ENTITY x SYSTEM 'file:///'>",
+                "lab",
+                Some("o.test")
+            )
+            .expect("inline"),
+            json!({
+                "name": "payload.dtd",
+                "text": "<!ENTITY x SYSTEM 'file:///'>",
+                "label": "lab",
+                "domain": "o.test",
+            })
+        );
+        assert!(inline_upload_args("  ", "abc", "lab", None).is_err());
+        assert!(inline_upload_args("a.dtd", "", "lab", None).is_err());
+    }
+
+    #[test]
+    fn a_custom_response_changes_only_what_is_fetched_over_http() {
+        use serde_json::json;
+
+        use super::copied_payload;
+
+        let probe = json!({
+            "domain": "id.oast.test",
+            "nonce": "id",
+            "url": "http://id.oast.test/hook?status=302",
+            "payloads": {
+                "http": "http://id.oast.test/",
+                "https": "https://id.oast.test/",
+                "mail": "probe@id.oast.test",
+            },
+        });
+        for (form, custom, want) in [
+            ("Host", false, "id.oast.test"),
+            ("HTTP", false, "http://id.oast.test/"),
+            ("HTTPS", false, "https://id.oast.test/"),
+            ("Mail", false, "probe@id.oast.test"),
+            ("Host", true, "http://id.oast.test/hook?status=302"),
+            ("HTTPS", true, "https://id.oast.test/hook?status=302"),
+            ("Mail", true, "probe@id.oast.test"),
+        ] {
+            assert_eq!(copied_payload(&probe, form, true, custom), want, "{form}");
+        }
+        assert_eq!(copied_payload(&probe, "Short", false, false), "id");
     }
 }

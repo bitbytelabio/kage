@@ -115,6 +115,13 @@ fn result_text(v: &Value) -> String {
     }
 }
 
+/// A list of texts (a job's log, a script's prints), one per line.
+fn result_lines(v: &Value) -> Option<String> {
+    let items = v.as_array().filter(|items| !items.is_empty())?;
+    let lines: Option<Vec<&str>> = items.iter().map(Value::as_str).collect();
+    lines.map(|l| l.join("\n"))
+}
+
 /// Characters of a result value shown before it is cut.
 const RESULT_CHARS: usize = 300;
 
@@ -612,7 +619,17 @@ impl Desktop {
         let buttons: Vec<Button> = match &job {
             Some(job) => {
                 let id = job.id;
-                match job.state.as_str() {
+                let results = intruder::is_attack(job).then(|| {
+                    let job = job.clone();
+                    self.button("open-results", "Open results")
+                        .small()
+                        .tooltip("Show one row per request in Intruder")
+                        .on_click(cx.listener(move |app, _, w, cx| {
+                            app.views.open_job(&job, w, cx);
+                            app.select_tool(Tool::Intruder, w, cx);
+                        }))
+                });
+                let ops = match job.state.as_str() {
                     "running" => vec![
                         job_button("Pause", "job.pause", id),
                         job_button("Cancel", "job.cancel", id),
@@ -625,7 +642,8 @@ impl Desktop {
                         vec![job_button("Restart", "job.restart", id)]
                     }
                     _ => Vec::new(),
-                }
+                };
+                results.into_iter().chain(ops).collect()
             }
             None => match (&self.live_cfg, self.task) {
                 (Some(c), task @ (TaskRef::LiveAudit | TaskRef::LiveCapture)) => {
@@ -1018,10 +1036,7 @@ impl Desktop {
                 vec![
                     ("Requests", traffic.rows.len().to_string()),
                     ("Hosts", traffic.host_count().to_string()),
-                    (
-                        "No response",
-                        traffic.rows.iter().filter(|r| r.s == 0).count().to_string(),
-                    ),
+                    ("No response", traffic.no_response_count().to_string()),
                     (
                         "Last request",
                         traffic
@@ -1073,7 +1088,7 @@ impl Desktop {
                             .and_then(Value::as_i64)
                             .map_or_else(|| "—".to_owned(), |n| n.to_string())
                     };
-                    cells.push(("Issues filed", result("issues")));
+                    cells.push(("Issues", result("issues")));
                     cells.push(("Check errors", result("errors")));
                 }
                 cells.push((
@@ -1313,6 +1328,8 @@ impl Desktop {
                 .min_h_0()
                 .overflow_y_scroll()
                 .children(fields.iter().enumerate().map(|(i, (key, value))| {
+                    let lines = result_lines(value);
+                    let listed = lines.is_some();
                     let full = result_text(value);
                     let shown: String = if full.chars().count() > RESULT_CHARS {
                         format!("{}…", full.chars().take(RESULT_CHARS).collect::<String>())
@@ -1342,12 +1359,22 @@ impl Desktop {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
                                 .font_family(t.mono_font_family.clone())
                                 .text_size(t.mono_font_size)
-                                .child(shown),
+                                .map(|el| match lines {
+                                    Some(lines) => el.child(SelectableText::new(
+                                        ("task-result-lines", i),
+                                        lines,
+                                    )),
+                                    None => el.truncate().child(shown),
+                                }),
                         )
-                        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                        .when(listed, |el| el.items_start())
+                        .when(!listed, |el| {
+                            el.tooltip(move |window, cx| {
+                                Tooltip::new(full.clone()).build(window, cx)
+                            })
+                        })
                 }))
                 .into_any_element(),
             (None, Some(result)) => div()
@@ -1884,6 +1911,15 @@ mod tests {
         assert_eq!((items[1].checks, items[1].errors), (2, 1));
         assert_eq!(items[1].url, "");
         assert_eq!(row_check(&rows[2]), "sqli");
+    }
+
+    #[test]
+    fn a_log_shows_as_lines() {
+        let log = json!(["sent 66", "3 anomalies"]);
+        assert_eq!(result_lines(&log).as_deref(), Some("sent 66\n3 anomalies"));
+        for other in [json!([]), json!([1, 2]), json!("text"), json!({"a": 1})] {
+            assert_eq!(result_lines(&other), None, "{other}");
+        }
     }
 
     #[test]

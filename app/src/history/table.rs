@@ -29,7 +29,9 @@ use kage_http::msg::Snippet;
 use kage_query::{TextOpts, Tri, url::hostname};
 
 use super::super::{
-    actions::{DeleteRows, SelectAllRows, SendToIntruder, SendToRepeater},
+    actions::{
+        DeleteRows, ImportHar, OpenBrowser, SelectAllRows, SendToIntruder, SendToRepeater, dispatch,
+    },
     events, field, fill,
     grid::{self, Grid, GridRow},
     live::{self, Page, Row},
@@ -44,6 +46,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(in crate::desktop) type SendFn = Rc<dyn Fn(ToolEvent, &mut Window, &mut App)>;
+/// Clears the filter that hides every row.
+type OnClear = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// A `SendFn` that emits the event from view `V`.
 pub(in crate::desktop) fn sender<V: EventEmitter<ToolEvent>>(cx: &Context<V>) -> SendFn {
@@ -688,6 +692,21 @@ impl HistoryTable {
                 },
             ));
         }
+        {
+            let send = self.send.clone();
+            let handoff = exchanges[0].clone();
+            menu = menu.item(
+                PopupMenuItem::new("Test hook on this exchange")
+                    .disabled(!single)
+                    .on_click(move |_, window, cx| {
+                        send(
+                            ToolEvent::SendTo(Tool::Scripts, handoff.clone()),
+                            window,
+                            cx,
+                        )
+                    }),
+            );
+        }
 
         // Highlight ▸: checked when every target has that colour.
         let shared_hl = targets
@@ -747,7 +766,7 @@ impl HistoryTable {
                 move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(urls.clone())),
             ),
         );
-        for kind in [Snippet::Curl, Snippet::Python] {
+        for kind in [Snippet::Curl, Snippet::Python, Snippet::Raw] {
             let pane = self.pane.clone();
             let id = ids[0].clone();
             menu = menu.item(
@@ -1286,6 +1305,14 @@ struct SnippetText {
     text: String,
 }
 
+fn snippet_args(id: &str, kind: Snippet, version: Option<&str>) -> Value {
+    let mut args = json!({"id": id, "format": kind.format()});
+    if let Some(version) = version {
+        args["version"] = json!(version);
+    }
+    args
+}
+
 /// A row's verdict: the filter, then kaged's header/body answer, ANDed with the Rhai filter's
 /// (no verdict yet: unknown).
 fn verdict(
@@ -1370,6 +1397,8 @@ pub(in crate::desktop) struct HistoryPane {
     scope_task: Option<Task<()>>,
     delete_task: Option<Task<()>>,
     confirm: Option<Confirm>,
+    filtered: bool,
+    on_clear_filter: Option<OnClear>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1480,6 +1509,8 @@ impl HistoryPane {
             scope_task: None,
             delete_task: None,
             confirm: None,
+            filtered: false,
+            on_clear_filter: None,
             _subscriptions: subscriptions,
         };
         // A pane opened over loaded traffic (a detached window) lists it at once.
@@ -1552,6 +1583,17 @@ impl HistoryPane {
         ));
         self.refresh_can_load(cx);
         cx.notify();
+    }
+
+    pub(in crate::desktop) fn set_filtered(&mut self, filtered: bool, cx: &mut Context<Self>) {
+        if self.filtered != filtered {
+            self.filtered = filtered;
+            cx.notify();
+        }
+    }
+
+    pub(in crate::desktop) fn set_on_clear_filter(&mut self, on_clear: OnClear) {
+        self.on_clear_filter = Some(on_clear);
     }
 
     pub(in crate::desktop) fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
@@ -2570,7 +2612,8 @@ impl HistoryPane {
         self.note.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    /// Copies exchange `id`'s request as code (`export.snippet`).
+    /// Copies exchange `id`'s request as code (`export.snippet`), preserving the displayed
+    /// version when `id` is the selected row.
     fn copy_snippet(
         &mut self,
         id: String,
@@ -2579,7 +2622,10 @@ impl HistoryPane {
         cx: &mut Context<Self>,
     ) {
         self.error = None;
-        let args = json!({"id": id, "format": kind.format()});
+        let version = (self.selected.as_deref() == Some(id.as_str()))
+            .then(|| self.request.read(cx).version())
+            .flatten();
+        let args = snippet_args(&id, kind, version);
         self.copy_task = Some(shared::request(
             window,
             cx,
@@ -2591,6 +2637,45 @@ impl HistoryPane {
                 match result {
                     Ok(s) => cx.write_to_clipboard(ClipboardItem::new_string(s.text)),
                     Err(e) => pane.error = Some(format!("Cannot copy as {}: {e}", kind.label())),
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    fn copy_proxy_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        let send = self.send.clone();
+        self.copy_task = Some(shared::request(
+            window,
+            cx,
+            false,
+            "net.show",
+            json!({}),
+            move |pane: &mut Self, result: Result<Value, String>, window, cx| {
+                pane.copy_task = None;
+                match result {
+                    Ok(v) => {
+                        let addr = v["proxy"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim_start_matches("http://")
+                            .to_owned();
+                        if addr.is_empty() {
+                            pane.error =
+                                Some("Proxy listener address is not available yet.".into());
+                        } else {
+                            cx.write_to_clipboard(ClipboardItem::new_string(addr.clone()));
+                            send(
+                                ToolEvent::Info(format!("Copied proxy address {addr}")),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        pane.error = Some(format!("Cannot read proxy address: {e}"));
+                    }
                 }
             },
         ));
@@ -3110,6 +3195,78 @@ impl HistoryPane {
             );
         }
     }
+
+    fn proxy_empty_view(&self, cx: &mut Context<Self>) -> Div {
+        let searching = self.server.as_ref().is_some_and(|s| s.task.is_some());
+        let filtered = self.filtered || self.rhai.is_some();
+        let (total, has_proxy, has_older) = {
+            let t = self.traffic.read(cx);
+            let total = t.total.max(t.rows.len() as u64);
+            let has_proxy =
+                !searching && total > 0 && filtered && t.rows.iter().any(|r| r.o == "proxy");
+            (total, has_proxy, t.older.is_some())
+        };
+        let state = proxy_empty_state(searching, total, has_proxy, has_older, filtered);
+        let title = match state {
+            ProxyEmptyState::Searching => {
+                return widgets::empty("Searching…", "Checking recorded exchanges in kaged.", cx);
+            }
+            ProxyEmptyState::Filtered => {
+                let clear = self.on_clear_filter.clone();
+                let unread = match &self.server {
+                    Some(s) => s.next.is_some().then_some(
+                        "No request searched so far matches the filter. Load more searches further back.",
+                    ),
+                    None => has_older.then_some(
+                        "The filter hides every request loaded so far. Load older ones, or tick All history to search them all.",
+                    ),
+                };
+                return widgets::empty(
+                    "No matching requests",
+                    unread.unwrap_or("Every recorded request is hidden by the current filter."),
+                    cx,
+                )
+                .when_some(clear, |el, clear| {
+                    el.child(
+                        widgets::button((self.id, 10usize), "Clear filter", cx)
+                            .primary()
+                            .on_click(move |_, window, cx| clear(window, cx)),
+                    )
+                });
+            }
+            ProxyEmptyState::NoRequests => "No requests captured yet",
+            ProxyEmptyState::NoProxiedRequests => "No proxied requests yet",
+        };
+        widgets::empty(
+            title,
+            "Open the browser through the proxy, or point another client at the proxy address. Imported and tool traffic is listed in Target and Logger.",
+            cx,
+        )
+        .child(
+            h_flex()
+                .flex_wrap()
+                .justify_center()
+                .gap_2()
+                .child(
+                    widgets::button((self.id, 11usize), "Open browser", cx)
+                        .primary()
+                        .icon(IconName::Globe)
+                        .on_click(dispatch(OpenBrowser)),
+                )
+                .child(
+                    widgets::button((self.id, 12usize), "Copy proxy address", cx)
+                        .icon(IconName::Copy)
+                        .disabled(self.copy_task.is_some())
+                        .on_click(cx.listener(|pane, _, window, cx| {
+                            pane.copy_proxy_address(window, cx)
+                        })),
+                )
+                .child(
+                    widgets::button((self.id, 13usize), "Import HAR…", cx)
+                        .on_click(dispatch(ImportHar)),
+                ),
+        )
+    }
 }
 
 impl Render for HistoryPane {
@@ -3123,6 +3280,8 @@ impl Render for HistoryPane {
         }
         let height = window.viewport_size().height;
         let width = window.viewport_size().width;
+        let show_proxy_empty =
+            self.id == "proxy-history" && self.table.read(cx).delegate().len() == 0;
         v_flex()
             .size_full()
             .min_h_0()
@@ -3151,16 +3310,45 @@ impl Render for HistoryPane {
                                             .flex_1()
                                             .min_h_0()
                                             .key_context("KageHistoryTable")
-                                            .child(
+                                            .child(if show_proxy_empty {
+                                                self.proxy_empty_view(cx).into_any_element()
+                                            } else {
                                                 grid::table(&self.table, cx)
-                                                    .accessibility_label("HTTP history"),
-                                            ),
+                                                    .accessibility_label("HTTP history")
+                                                    .into_any_element()
+                                            }),
                                     )
                                     .child(self.footer(cx)),
                             ),
                     )
                     .child(resizable_panel().child(self.detail(width, cx))),
             )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProxyEmptyState {
+    Searching,
+    Filtered,
+    NoRequests,
+    NoProxiedRequests,
+}
+
+fn proxy_empty_state(
+    searching: bool,
+    total: u64,
+    has_proxy: bool,
+    has_older: bool,
+    filtered: bool,
+) -> ProxyEmptyState {
+    if searching {
+        ProxyEmptyState::Searching
+    } else if total == 0 {
+        ProxyEmptyState::NoRequests
+    } else if filtered && (has_proxy || has_older) {
+        ProxyEmptyState::Filtered
+    } else {
+        ProxyEmptyState::NoProxiedRequests
     }
 }
 
@@ -3406,6 +3594,22 @@ mod tests {
     }
 
     #[test]
+    fn snippet_args_include_version_when_present() {
+        assert_eq!(
+            snippet_args("x1", Snippet::Curl, None),
+            json!({"id": "x1", "format": "curl"})
+        );
+        assert_eq!(
+            snippet_args("x1", Snippet::Python, Some("original")),
+            json!({"id": "x1", "format": "python", "version": "original"})
+        );
+        assert_eq!(
+            snippet_args("x1", Snippet::Raw, Some("original")),
+            json!({"id": "x1", "format": "http", "version": "original"})
+        );
+    }
+
+    #[test]
     fn delete_ids_prefers_selected_id_over_stale_row_index() {
         let rs = rows(1, 4);
         // Display order after sorting: [r4, r2, r3, r1]
@@ -3633,5 +3837,36 @@ mod tests {
         assert_eq!(host_list(&hosts(1)), "h0");
         assert_eq!(host_list(&hosts(2)), "h0 and h1");
         assert_eq!(host_list(&hosts(5)), "h0, h1, h2 and 2 more");
+    }
+
+    #[test]
+    fn proxy_empty_state_ignores_filters_when_no_proxy_rows_exist() {
+        assert_eq!(
+            proxy_empty_state(true, 10, true, false, true),
+            ProxyEmptyState::Searching
+        );
+        assert_eq!(
+            proxy_empty_state(false, 0, false, false, true),
+            ProxyEmptyState::NoRequests
+        );
+        // Only non-proxy traffic exists and everything is loaded.
+        assert_eq!(
+            proxy_empty_state(false, 3, false, false, true),
+            ProxyEmptyState::NoProxiedRequests
+        );
+        // A proxied row is hidden by the active filter (including default MIME filter).
+        assert_eq!(
+            proxy_empty_state(false, 3, true, false, true),
+            ProxyEmptyState::Filtered
+        );
+        // Older unloaded rows might contain proxy traffic hidden by the filter.
+        assert_eq!(
+            proxy_empty_state(false, 5001, false, true, true),
+            ProxyEmptyState::Filtered
+        );
+        assert_eq!(
+            proxy_empty_state(false, 3, true, false, false),
+            ProxyEmptyState::NoProxiedRequests
+        );
     }
 }

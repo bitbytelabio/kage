@@ -138,7 +138,8 @@ image = { version = "0.25", default-features = false }
 # CBOR / COSE for the software passkey authenticator (kage-vault).
 ciborium = "0.2"
 coset = "0.4"
-# Test-only: QR encoder and the WebAuthn RP verifier used as an oracle.
+# QR code of a WireGuard device's config (kage-desktop); also in kage-vault's tests, with the
+# WebAuthn RP verifier used as an oracle.
 qrcode = { version = "0.15", default-features = false, features = ["image"] }
 webauthn-rs-core = "0.6"
 # kage-shardx (forked ShardX launcher): engine download, archives, OS calls.

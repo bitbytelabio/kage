@@ -5,13 +5,13 @@ use gpui::{prelude::*, *};
 
 use super::{
     Desktop,
-    browser::BrowserView,
+    browser::{BrowserView, WindowMode},
     collaborator::CollaboratorView,
     comparer::ComparerView,
     decoder::DecoderView,
     discover::DiscoverView,
     identity::IdentityView,
-    intruder::IntruderView,
+    intruder::{IntruderView, SavedAttack},
     issue_defs::IssueDefsView,
     live::{Job, ScopeInfo},
     logger::LoggerView,
@@ -42,6 +42,21 @@ pub(super) const DETACHABLE: [Tool; 13] = [
     Tool::Discover,
     Tool::Scripts,
 ];
+
+/// Work a closing detached window hands back to the main window.
+pub(super) enum Reattached {
+    Repeater(Vec<SavedTab>),
+    Intruder(Vec<SavedAttack>),
+}
+
+impl Reattached {
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::Repeater(tabs) => tabs.is_empty(),
+            Self::Intruder(attacks) => attacks.is_empty(),
+        }
+    }
+}
 
 /// One tool view, whichever tool it is.
 #[derive(Clone)]
@@ -321,11 +336,13 @@ impl ToolEntity {
         }
     }
 
-    /// A Repeater view's tabs, as saved; empty for other tools.
-    pub(super) fn repeater_tabs(&self, cx: &App) -> Vec<SavedTab> {
+    /// Tabs or attacks a closing detached window hands back to the main window; `None` for
+    /// other tools.
+    pub(super) fn reattach_items(&self, cx: &App) -> Option<Reattached> {
         match self {
-            Self::Repeater(v) => v.read(cx).saved_tabs(cx),
-            _ => Vec::new(),
+            Self::Repeater(v) => Some(Reattached::Repeater(v.read(cx).saved_tabs(cx))),
+            Self::Intruder(v) => Some(Reattached::Intruder(v.read(cx).saved_attacks(cx))),
+            _ => None,
         }
     }
 
@@ -340,6 +357,11 @@ impl ToolEntity {
             Self::Decoder(v) => v.update(cx, |v, cx| v.add(handoff, window, cx)),
             Self::Identity(v) => v.update(cx, |v, cx| v.open_authz(handoff, window, cx)),
             Self::Discover(v) => v.update(cx, |v, cx| v.open(handoff, window, cx)),
+            Self::Scripts(v) => {
+                if let Handoff::Exchange { id, .. } = handoff {
+                    v.update(cx, |v, cx| v.suggest_exchange(id, window, cx));
+                }
+            }
             _ => (),
         }
     }
@@ -472,12 +494,13 @@ impl Views {
         for e in self.entities() {
             e.reset(window, cx);
         }
-        self.issue_defs.update(cx, |v, cx| v.reset(cx));
+        self.issue_defs.update(cx, |v, cx| v.reset(window, cx));
     }
 
-    /// "Open browser": starts the default browser profile.
-    pub(super) fn open_browser(&self, window: &mut Window, cx: &mut App) {
-        self.browser.update(cx, |v, cx| v.open_default(window, cx));
+    /// "Open browser": starts the default browser profile in the requested window mode.
+    pub(super) fn open_browser(&self, mode: WindowMode, window: &mut Window, cx: &mut App) {
+        self.browser
+            .update(cx, |v, cx| v.open_default(mode, window, cx));
     }
 
     pub(super) fn show_intercept(&self, window: &mut Window, cx: &mut App) {
@@ -548,6 +571,12 @@ impl Views {
         self.repeater.update(cx, |v, cx| v.activate(ix, window, cx));
     }
 
+    /// Shows the results of the attack `job` in Intruder.
+    pub(super) fn open_job(&self, job: &Job, window: &mut Window, cx: &mut App) {
+        self.intruder
+            .update(cx, |v, cx| v.open_job(job, window, cx));
+    }
+
     /// Writes the Repeater tabs not saved yet (quit).
     pub(super) fn flush_repeater(&self, cx: &mut App) {
         self.repeater.update(cx, |v, cx| v.flush(cx));
@@ -558,15 +587,54 @@ impl Views {
         self.intruder.update(cx, |v, cx| v.flush(cx));
     }
 
-    /// The main Repeater shows the tabs of a Repeater window that closed.
-    pub(super) fn repeater_adopt(&self, tabs: Vec<SavedTab>, window: &mut Window, cx: &mut App) {
-        self.repeater.update(cx, |v, cx| v.adopt(tabs, window, cx));
+    /// Capture on Save As, before the temporary project closes. A failed copy must
+    /// leave the user's windows alone.
+    pub(super) fn tabs_for_copy(
+        &self,
+        detached: &[super::Detached],
+        cx: &App,
+    ) -> (
+        Option<super::repeater::SavedTabs>,
+        Option<super::intruder::SavedAttacks>,
+    ) {
+        let mut tabs = Vec::new();
+        let mut attacks = Vec::new();
+        for window in detached {
+            match window.view.reattach_items(cx) {
+                Some(Reattached::Repeater(items)) => tabs.extend(items),
+                Some(Reattached::Intruder(items)) => attacks.extend(items),
+                None => (),
+            }
+        }
+        (
+            self.repeater.read(cx).snapshot_for_copy(tabs, cx),
+            self.intruder.read(cx).snapshot_for_copy(attacks, cx),
+        )
     }
 
-    /// The main Repeater saves the tabs of a Repeater window closed with no window to show
-    /// them in (quit, project switch).
-    pub(super) fn repeater_adopt_unshown(&self, tabs: Vec<SavedTab>, cx: &mut App) {
-        self.repeater.update(cx, |v, cx| v.adopt_unshown(tabs, cx));
+    /// The main window shows items handed back by a detached window that closed.
+    pub(super) fn adopt(&self, items: Reattached, window: &mut Window, cx: &mut App) {
+        match items {
+            Reattached::Repeater(tabs) => {
+                self.repeater.update(cx, |v, cx| v.adopt(tabs, window, cx))
+            }
+            Reattached::Intruder(attacks) => self
+                .intruder
+                .update(cx, |v, cx| v.adopt(attacks, window, cx)),
+        }
+    }
+
+    /// The main window saves items handed back by a detached window closed with no window to
+    /// show them in (quit, project switch).
+    pub(super) fn adopt_unshown(&self, items: Reattached, cx: &mut App) {
+        match items {
+            Reattached::Repeater(tabs) => {
+                self.repeater.update(cx, |v, cx| v.adopt_unshown(tabs, cx))
+            }
+            Reattached::Intruder(attacks) => self
+                .intruder
+                .update(cx, |v, cx| v.adopt_unshown(attacks, cx)),
+        }
     }
 
     /// The default browser profile changed (Intercept's Hold menu marks it).

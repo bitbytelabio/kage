@@ -21,6 +21,7 @@ use super::super::{
     field, fill,
     grid::{self, Grid, GridRow},
     live,
+    remote::Site,
     shared::{self, Debounce, Items, ToolEvent},
     widgets,
 };
@@ -780,8 +781,14 @@ impl Render for SecretsPanel {
         let list = if self.secrets.is_empty() {
             widgets::empty(
                 "No secrets",
-                "Store tokens, cookies or tool keys (fumi.token, 2captcha.api_key, …) with New secret…. Enter an account above to list its secrets.",
+                "Store tokens, cookies or tool keys (fumi.token, 2captcha.api_key, …). Enter an account above to list its secrets.",
                 cx,
+            )
+            .child(
+                widgets::button("secret-empty-new", "New secret…", cx)
+                    .primary()
+                    .disabled(self.form)
+                    .on_click(cx.listener(|view, _, window, cx| view.new_secret(window, cx))),
             )
             .into_any_element()
         } else {
@@ -800,6 +807,11 @@ impl Render for SecretsPanel {
                 el.child(widgets::banner(e, t.danger))
             })
             .when_some(self.key_file.clone(), |el, f| {
+                let site = cx.global::<shared::Shared>().site.as_ref();
+                let f = match site.and_then(Site::host) {
+                    Some(host) => format!("{f} on {host}"),
+                    None => f,
+                };
                 el.child(widgets::banner(
                     format!(
                         "Vault sealed. Key file: {f} (keep it: values cannot be read without it)"
@@ -935,7 +947,7 @@ mod tests {
                 runtime: handle,
                 api: None,
                 generation: 0,
-                data: None,
+                site: None,
                 metrics,
                 ui_size: prefs.ui_size,
             });

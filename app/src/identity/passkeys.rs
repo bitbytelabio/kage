@@ -754,8 +754,21 @@ impl Render for PasskeysPanel {
         let list = if self.items.is_empty() {
             widgets::empty(
                 "No passkeys",
-                "Create a software passkey for an account (New…) or import an exported one.",
+                "Create a software passkey for an account or import an exported one.",
                 cx,
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        widgets::button("pk-empty-new", "New…", cx)
+                            .primary()
+                            .on_click(cx.listener(|v, _, w, cx| v.open_form(Form::New, w, cx))),
+                    )
+                    .child(
+                        widgets::button("pk-empty-import", "Import…", cx)
+                            .on_click(cx.listener(|v, _, w, cx| v.open_form(Form::Import, w, cx))),
+                    ),
             )
             .into_any_element()
         } else {

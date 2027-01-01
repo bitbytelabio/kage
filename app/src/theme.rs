@@ -44,8 +44,8 @@ pub(super) struct TextStyle {
 
 /// Secondary metadata: status bar, counters, captions under controls.
 pub(super) const CAPTION: TextStyle = TextStyle {
-    size: 11.,
-    line: 14.,
+    size: 12.,
+    line: 16.,
 };
 /// Dense rows (event log, issue lists).
 pub(super) const CALLOUT: TextStyle = TextStyle {

@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use super::super::{
     field, fill,
     grid::{self, Grid, GridRow},
-    shared::{self, Debounce, Items, ToolEvent},
+    remote::{Site, Via},
+    shared::{self, Debounce, Items, Picked, ToolEvent},
     theme::{TITLE, Typeset},
     widgets,
 };
@@ -200,6 +201,8 @@ pub(in crate::desktop) struct AccountsPanel {
     /// Import SATO: open, its file fields (`SATO_FILES` order), key and task.
     sato: bool,
     sato_files: Vec<Entity<InputState>>,
+    /// The files copied to another machine for these fields.
+    sato_copies: [Option<Picked>; SATO_FILES.len()],
     sato_key: Entity<InputState>,
     sato_task: Entity<InputState>,
     file_task: Option<Task<()>>,
@@ -281,7 +284,7 @@ impl AccountsPanel {
                     view.detail = None;
                     view.form = None;
                     view.otp_edit = false;
-                    view.sato = false;
+                    view.close_sato(window, cx);
                     view.confirm_delete = None;
                     for f in view.otp_fields.clone() {
                         fill(&f, "", window, cx);
@@ -347,6 +350,7 @@ impl AccountsPanel {
                 .iter()
                 .map(|(_, label)| field(label, window, cx))
                 .collect(),
+            sato_copies: Default::default(),
             sato_key: secret_field(
                 "secret.key path or the key (default SATO_SECRET_KEY)",
                 window,
@@ -382,8 +386,7 @@ impl AccountsPanel {
         self.confirm_delete = None;
         self.form = None;
         self.otp_edit = false;
-        self.sato = false;
-        self.file_task = None;
+        self.close_sato(window, cx);
         self.debounce.cancel();
         for f in self
             .inputs()
@@ -742,29 +745,44 @@ impl AccountsPanel {
 
     /// Picks a SATO CSV inside the project (DR-3) into file field `i`.
     fn pick_sato(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(data) = cx.global::<shared::Shared>().data.clone() else {
-            return;
-        };
-        let root = super::super::net_settings::project_root(&data);
-        self.file_task = Some(shared::pick_path(
+        let site = cx.global::<shared::Shared>().site.as_ref();
+        let remote = site.is_some_and(|s| s.host().is_some());
+        self.file_task = Some(shared::pick_import_file(
             window,
             cx,
-            "Choose",
-            move |view: &mut Self, path, window, cx| {
+            move |view: &mut Self, picked, window, cx| {
                 view.file_task = None;
-                let Some(path) = path else {
-                    return;
-                };
-                match super::super::net_settings::project_relative(&root, &path) {
-                    Ok(rel) => {
+                match picked {
+                    // Closed meanwhile: dropping the file removes its copy.
+                    Ok(Some(_)) if !view.sato => {}
+                    Ok(Some(picked)) => {
                         if let Some(f) = view.sato_files.get(i) {
-                            fill(f, rel, window, cx);
+                            fill(f, picked.path().to_owned(), window, cx);
+                        }
+                        if remote && let Some(copy) = view.sato_copies.get_mut(i) {
+                            *copy = Some(picked);
                         }
                     }
+                    Ok(None) => {}
                     Err(e) => view.fail(e, cx),
                 }
             },
         ));
+    }
+
+    /// Closes Import SATO. The files hold credentials, so their copies on another machine are
+    /// removed.
+    fn close_sato(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sato = false;
+        self.file_task = None;
+        for (copy, f) in self.sato_copies.iter_mut().zip(&self.sato_files) {
+            // The field would go on naming the removed file.
+            if let Some(copy) = copy.take()
+                && f.read(cx).value().trim() == copy.path()
+            {
+                fill(f, "", window, cx);
+            }
+        }
     }
 
     fn import_sato(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -792,8 +810,8 @@ impl AccountsPanel {
         self.action(
             "vault.import",
             args,
-            |view, reply, _, cx| {
-                view.sato = false;
+            |view, reply, window, cx| {
+                view.close_sato(window, cx);
                 cx.emit(ToolEvent::Info(format!("SATO import: {reply}")));
             },
             window,
@@ -803,6 +821,18 @@ impl AccountsPanel {
 
     fn sato_panel(&self, cx: &Context<Self>) -> Div {
         let busy = self.action_task.is_some();
+        let site = cx.global::<shared::Shared>().site.as_ref();
+        let files = match site.and_then(Site::via) {
+            None => "Files must be inside the project folder.".to_owned(),
+            Some(Via::Ssh(ssh)) => format!(
+                "Chosen files are copied to {} for the import and removed after it.",
+                ssh.host
+            ),
+            Some(Via::Port(_)) => {
+                "Enter paths inside the project folder on the other machine: a control port carries no files."
+                    .to_owned()
+            }
+        };
         v_flex()
             .gap_3()
             .child(
@@ -812,7 +842,7 @@ impl AccountsPanel {
                     .child(widgets::help_text(
                         "sato-help",
                         "SATO import",
-                        "Files must be inside the project folder. Existing account names are skipped.",
+                        format!("{files} Existing account names are skipped."),
                     )),
             )
             .children(SATO_FILES.iter().zip(&self.sato_files).enumerate().map(
@@ -856,8 +886,8 @@ impl AccountsPanel {
                     )
                     .child(
                         widgets::button("sato-cancel", "Cancel", cx).on_click(cx.listener(
-                            |view, _, _, cx| {
-                                view.sato = false;
+                            |view, _, window, cx| {
+                                view.close_sato(window, cx);
                                 cx.notify();
                             },
                         )),
@@ -941,7 +971,7 @@ impl AccountsPanel {
             mailbox: false,
         });
         self.otp_edit = false;
-        self.sato = false;
+        self.close_sato(window, cx);
         self.confirm_delete = None;
         for f in self.inputs() {
             fill(&f, "", window, cx);
@@ -955,7 +985,7 @@ impl AccountsPanel {
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(a) = self.detail.clone() else { return };
         self.otp_edit = false;
-        self.sato = false;
+        self.close_sato(window, cx);
         self.confirm_delete = None;
         let values = [
             (&self.f_target, a.target),
@@ -1107,9 +1137,11 @@ impl AccountsPanel {
             .child(
                 widgets::button("account-sato", "Import SATO…", cx)
                     .ghost()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.sato = !view.sato;
+                    .on_click(cx.listener(|view, _, window, cx| {
                         if view.sato {
+                            view.close_sato(window, cx);
+                        } else {
+                            view.sato = true;
                             view.form = None;
                             view.otp_edit = false;
                             view.confirm_delete = None;
@@ -1482,8 +1514,16 @@ impl Render for AccountsPanel {
                         .child(resizable_panel().child(if self.accounts.is_empty() {
                             widgets::empty(
                                 "No accounts",
-                                "Create a test account with New account…; its password, OTP seed and recovery codes stay in the project's vault.",
+                                "Create a test account; its password, OTP seed and recovery codes stay in the project's vault.",
                                 cx,
+                            )
+                            .child(
+                                widgets::button("account-empty-new", "New account…", cx)
+                                    .primary()
+                                    .disabled(self.form.is_some())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.new_account(window, cx)
+                                    })),
                             )
                             .into_any_element()
                         } else {

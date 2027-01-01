@@ -1,3 +1,4 @@
+use super::connection::{ConnectError, Endpoint};
 use super::*;
 use gpui::{
     base::SelectableText,
@@ -132,6 +133,19 @@ fn level_color(level: Level, cx: &App) -> Hsla {
     }
 }
 
+/// What ssh or the other machine printed, under the sentence that explains it.
+pub(super) fn ssh_output(text: &str, cx: &App) -> Div {
+    let t = cx.theme();
+    div()
+        .mt_1()
+        .max_h(px(96.))
+        .overflow_hidden()
+        .font_family(t.mono_font_family.clone())
+        .text_size(t.mono_font_size)
+        .text_color(t.muted_foreground)
+        .child(text.to_owned())
+}
+
 pub(super) fn dot(color: Hsla) -> Div {
     div().flex_none().size(px(7.)).rounded_full().bg(color)
 }
@@ -232,10 +246,7 @@ impl Desktop {
         let mut title = TitleBar::new().h(self.metrics.title).pr_2();
         if let Some(overlay) = self.overlay {
             let name = match overlay {
-                Overlay::Launcher if self.launcher.step == launcher::Step::Configuration => {
-                    "Step 2 of 2"
-                }
-                Overlay::Launcher => "Step 1 of 2",
+                Overlay::Launcher => "Projects",
                 Overlay::Palette => "Command Palette",
                 Overlay::Settings => "Settings",
                 Overlay::Health => "Daemon details",
@@ -285,7 +296,7 @@ impl Desktop {
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
                             "{} — Kage Proxy v{}",
-                            project::display_name(project),
+                            project.title(),
                             env!("CARGO_PKG_VERSION")
                         )),
                 )
@@ -317,19 +328,23 @@ impl Desktop {
             ConnectionState::Connecting => ("Connecting…", t.info),
             ConnectionState::Connected => ("Connected", t.success),
             ConnectionState::Reconnecting => ("Reconnecting…", t.warning),
+            ConnectionState::Blocked(ConnectError::Stopped) => ("Stopped", t.muted_foreground),
             ConnectionState::Blocked(_) => ("Blocked", t.danger),
         }
     }
 
     fn banner(&self) -> Option<String> {
-        match self.connection.state {
-            ConnectionState::Reconnecting if self.connection.info.is_none() => {
-                Some("Waiting for kaged…".into())
-            }
-            ConnectionState::Reconnecting => {
-                Some("Connection to kaged lost — reconnecting automatically…".into())
-            }
-            ConnectionState::Blocked(err) => Some(err.message()),
+        let host = self.connection.host();
+        match &self.connection.state {
+            ConnectionState::Reconnecting => Some(match (host, &self.connection.problem) {
+                (Some(host), Some(problem)) => format!(
+                    "No connection to {host} — reconnecting automatically. {}",
+                    problem.message(Some(host))
+                ),
+                _ if self.connection.info.is_none() => "Waiting for kaged…".into(),
+                _ => "Connection to kaged lost — reconnecting automatically…".into(),
+            }),
+            ConnectionState::Blocked(err) => Some(err.message(host)),
             _ => None,
         }
     }
@@ -381,7 +396,7 @@ impl Desktop {
             })
             .child(
                 div()
-                    .w(px(110.))
+                    .w(px(128.))
                     .flex_none()
                     .text_color(t.foreground)
                     .child(label),
@@ -406,7 +421,7 @@ impl Desktop {
             .bg(t.table_head)
             .child(
                 div()
-                    .w(px(110.))
+                    .w(px(128.))
                     .flex_none()
                     .border_r_1()
                     .border_color(t.input)
@@ -446,36 +461,75 @@ impl Desktop {
                         .mb_2()
                         .p_3()
                         .bg(color.alpha(0.13))
-                        .child(banner),
+                        .child(banner)
+                        .children(
+                            self.connection
+                                .problem
+                                .as_ref()
+                                .and_then(ConnectError::detail)
+                                .map(|detail| ssh_output(detail, cx)),
+                        ),
                 )
             })
             .child(self.property_head(cx))
-            .when_some(self.connection.project.as_ref(), |el, path| {
+            .when_some(self.connection.project.as_ref(), |el, site| {
+                let note = match site.ssh() {
+                    None => "The CLI and the app then share traffic live.".to_owned(),
+                    Some(ssh) => format!(
+                        "Run it in a terminal on {}. The CLI there and the app then share traffic live.",
+                        ssh.host
+                    ),
+                };
                 el.child(self.property_row(
                     0,
                     "Project",
-                    self.copy_value("path", "Copy path", path.display().to_string(), cx),
+                    self.copy_value("path", "Copy path", site.data().display().to_string(), cx),
                     cx,
                 ))
+                .children(
+                    site.host()
+                        .map(|host| self.property_row(1, "Machine", host.to_owned(), cx)),
+                )
+                .child(self.property_row(
+                    1,
+                    "Use in terminal",
+                    self.copy_value(
+                        "cli-env",
+                        "Copy terminal command",
+                        site.cli_command(),
+                        cx,
+                    ),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py_1()
+                        .text_color(t.muted_foreground)
+                        .child(note),
+                )
             })
             .when_some(self.connection.info.as_ref(), |el, info| {
-                el.child(self.property_row(1, "Proxy", info.proxy_addr.clone(), cx))
-                    .child(self.property_row(2, "PID", info.pid.to_string(), cx))
-                    .child(self.property_row(3, "Version", info.version.clone(), cx))
-                    .child(self.property_row(4, "Protocol", info.protocol.to_string(), cx))
-                    .child(self.property_row(5, "Mode", info.mode.clone(), cx))
+                el.child(self.property_row(2, "Proxy", info.proxy_addr.clone(), cx))
+                    .child(self.property_row(3, "PID", info.pid.to_string(), cx))
+                    .child(self.property_row(4, "Version", info.version.clone(), cx))
+                    .child(self.property_row(5, "Protocol", info.protocol.to_string(), cx))
+                    .child(self.property_row(6, "Mode", info.mode.clone(), cx))
                     .child(self.property_row(
-                        6,
+                        7,
                         "Socket",
                         self.copy_value(
                             "socket",
                             "Copy socket path",
-                            info.socket.display().to_string(),
+                            match &info.endpoint {
+                                Endpoint::Socket(path) => path.display().to_string(),
+                                Endpoint::Port { addr, .. } => addr.clone(),
+                            },
                             cx,
                         ),
                         cx,
                     ))
-                    .child(self.property_row(7, "Uptime", self.uptime.clone(), cx))
+                    .child(self.property_row(8, "Uptime", self.uptime.clone(), cx))
             })
     }
 
@@ -485,12 +539,30 @@ impl Desktop {
             return None;
         }
         let t = cx.theme();
-        let color = if self.connection.state == ConnectionState::Connected {
-            t.success
+        let connected = self.connection.state == ConnectionState::Connected;
+        let (state_word, color) = if connected {
+            ("connected", t.success)
         } else {
-            t.muted_foreground
+            ("disconnected", t.muted_foreground)
         };
         let addr = info.proxy_addr.trim_start_matches("http://").to_owned();
+        let site = self.connection.project.as_ref();
+        let place = match site.and_then(Site::host) {
+            None => String::new(),
+            Some(host) => format!(" on {host}"),
+        };
+        // The address is one of the other machine: what this one needs is the tunnel to it.
+        let copied = match site.and_then(Site::ssh) {
+            Some(ssh) => format!("ssh -N -L {addr}:{addr} {}", ssh.host),
+            None => addr.clone(),
+        };
+        let what = if copied == addr {
+            "click to copy"
+        } else {
+            "click to copy the ssh command that makes it reachable from here"
+        };
+        let tooltip = format!("Proxy listener{place} ({state_word}) — {what}");
+        let a11y = format!("Proxy listener {addr}{place}, {state_word}: {what}.");
         Some(
             Button::new("proxy")
                 .xsmall()
@@ -498,12 +570,15 @@ impl Desktop {
                 .rounded_full()
                 .px_2()
                 .bg(t.secondary)
-                .tooltip("Proxy listener — click to copy")
-                .accessibility_label("Copy proxy listener address")
+                .tooltip(tooltip)
+                .accessibility_label(a11y)
                 .child(dot(color))
-                .child(addr.clone())
+                .child(format!("{addr}{place}"))
+                .when(!connected, |b| {
+                    b.child(div().text_color(t.muted_foreground).child("· offline"))
+                })
                 .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(addr.clone()))
+                    cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
                 }),
         )
     }
@@ -862,7 +937,6 @@ impl Desktop {
         let Some(mut api) = self.api.clone() else {
             return;
         };
-        let generation = self.connection.generation;
         let job = self.runtime.spawn(async move {
             for id in ids {
                 let mut args = fields.clone();
@@ -874,9 +948,6 @@ impl Desktop {
         self.triage_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update_in(cx, |app, window, cx| {
-                if app.connection.generation != generation {
-                    return;
-                }
                 app.triage_task = None;
                 match result {
                     Ok(()) => {
@@ -1490,14 +1561,51 @@ impl Desktop {
                     .text_color(cx.theme().warning)
                     .children(warning.map(str::to_owned)),
             )
-            .children(self.connection.project.as_ref().map(|path| {
-                let full = path.display().to_string();
+            .when_some(self.har_import_active.as_ref(), |el, active| {
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .child(meta(cx).child(format!("Importing {}…", active.name)))
+                        .child(
+                            Button::new("cancel-traffic-import")
+                                .xsmall()
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.cancel_import_traffic(cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.import_spec.active_name.as_ref(), |el, name| {
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .child(meta(cx).child(format!("Importing {name}…")))
+                        .child(
+                            Button::new("cancel-spec-import")
+                                .xsmall()
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.cancel_import_spec(cx);
+                                })),
+                        ),
+                )
+            })
+            .children(self.connection.project.as_ref().map(|site| {
                 Button::new("project")
                     .xsmall()
                     .ghost()
-                    .icon(IconName::Folder)
-                    .label(project::display_name(path))
-                    .tooltip(full)
+                    .icon(if site.host().is_some() {
+                        IconName::Globe
+                    } else {
+                        IconName::Folder
+                    })
+                    .label(site.title())
+                    .tooltip(site.place())
                     .on_click(dispatch(SwitchProject))
             }))
             .child({

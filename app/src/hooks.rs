@@ -1,7 +1,7 @@
 //! Scripts › Hooks: Rhai tamper hooks that rewrite live traffic (`hook.*`, active) and live taps
 //! that only report matches to the Event log (`tap.*`, passive).
 
-use std::rc::Rc;
+use std::{collections::VecDeque, rc::Rc};
 
 use gpui::{
     component::{
@@ -19,14 +19,17 @@ use gpui::{
     prelude::*,
     *,
 };
-use kage_hook::examples::EXAMPLES;
+use kage_hook::{Program, examples::EXAMPLES};
+use kage_rewrite::form::{DIRECTIONS, SCOPES};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
     field, fill,
     grid::{self, Grid, GridRow},
-    highlight, rhai_filter,
+    highlight,
+    identity::confirm_box,
+    rhai_filter,
     shared::{self, Debounce, Items},
     theme::{CAPTION, Typeset},
     widgets::{self, Help},
@@ -79,7 +82,37 @@ struct HookList {
 #[derive(Default, Deserialize)]
 struct HookMeta {
     #[serde(default)]
+    active: Option<bool>,
+    #[serde(default)]
     local_rpc: Option<LocalRpc>,
+}
+
+/// Counts live and errored hooks and formats the summary line shown above the hook table.
+fn hook_summary_line(hooks: &[Hook], active: Option<bool>) -> (String, usize, usize) {
+    let total = hooks.len();
+    let enabled = hooks.iter().filter(|h| h.enabled).count();
+    let errors = hooks
+        .iter()
+        .filter(|h| h.load_error.is_some() || h.last_error.is_some())
+        .count();
+    let line = if total == 0 {
+        "No hooks configured".to_owned()
+    } else if errors > 0 {
+        let noun = if errors == 1 { "error" } else { "errors" };
+        format!("{enabled} of {total} live · {errors} {noun}")
+    } else if active == Some(false) && enabled > 0 {
+        format!("{enabled} of {total} enabled · inactive")
+    } else {
+        format!("{enabled} of {total} live")
+    };
+    (line, enabled, errors)
+}
+
+/// The load error of hook `id` in a `hook.add`/`hook.set` reply, which lists those of every hook.
+fn reply_load_error(reply: &Value, id: Option<i64>) -> Option<String> {
+    reply["hook_load_errors"][id?.to_string()]
+        .as_str()
+        .map(str::to_owned)
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -123,6 +156,8 @@ struct HookMatchers {
     body_regex: String,
     resp_headers: Vec<Value>,
     resp_body_regex: String,
+    direction: String,
+    scope: String,
 }
 
 /// Header matchers as the `Name` / `Name: regex` lines `hook.add` takes.
@@ -150,11 +185,23 @@ struct MatcherArgs {
     body_regex: String,
     resp_header: Vec<String>,
     resp_body_regex: String,
+    direction: String,
+    scope: String,
 }
 
 impl HookMatchers {
     fn summary(&self) -> String {
         let mut parts = Vec::new();
+        match self.scope.as_str() {
+            "in" => parts.push("in scope".to_owned()),
+            "out" => parts.push("out of scope".to_owned()),
+            _ => (),
+        }
+        match self.direction.as_str() {
+            "c2s" => parts.push("to server".to_owned()),
+            "s2c" => parts.push("to client".to_owned()),
+            _ => (),
+        }
         if !self.headers.is_empty() {
             parts.push(format!(
                 "headers {}",
@@ -233,6 +280,16 @@ fn add_matchers(args: &mut Value, phase: &str, m: &MatcherArgs, update: bool) {
     text(args, "host", &m.host);
     many(args, "methods", &m.methods, true);
     text(args, "url_regex", &m.url_regex);
+    text(args, "scope", &m.scope);
+    text(
+        args,
+        "direction",
+        if phase == "ws_message" {
+            &m.direction
+        } else {
+            ""
+        },
+    );
     many(args, "status", &m.status, phase == "response");
     many(args, "header", &m.headers, true);
     // WebSocket hooks match the handshake only: no body.
@@ -337,6 +394,9 @@ pub(super) struct HooksView {
     hook_table: Entity<TableState<Grid>>,
     /// The hook the editor shows (`None`: a new one).
     editing: Option<i64>,
+    /// Counts what the editor was filled with: a save that returns after the user moved on
+    /// must not name what it shows now.
+    form: u64,
     name: Entity<InputState>,
     phase: usize,
     priority: Entity<InputState>,
@@ -345,13 +405,16 @@ pub(super) struct HooksView {
     url_regex: Entity<InputState>,
     status: Entity<InputState>,
     note: Entity<InputState>,
-    /// Matchers: header lines, body regexes.
+    /// Matchers: header lines, body regexes, scope, WebSocket direction.
     req_headers: Entity<EditorState>,
     body_regex: Entity<InputState>,
     resp_headers: Entity<EditorState>,
     resp_body_regex: Entity<InputState>,
+    scope: usize,
+    direction: usize,
     test_seq: Entity<InputState>,
     test_summary: Option<String>,
+    test_error: Option<String>,
     enabled: bool,
     source: Entity<EditorState>,
     test_open: bool,
@@ -361,16 +424,26 @@ pub(super) struct HooksView {
     test_result: Entity<EditorState>,
     taps: Vec<Tap>,
     tap_table: Entity<TableState<Grid>>,
+    selected_tap: Option<i64>,
     tap_name: Entity<InputState>,
     tap_filter: Entity<EditorState>,
     tap_rate: Entity<InputState>,
+    /// Hook waiting for delete confirmation.
+    confirm_delete: Option<i64>,
+    /// Tap waiting for delete confirmation.
+    confirm_rm_tap: Option<i64>,
+    /// `hook.ls`; separate so refreshing never disables Save or cancels a mutation.
+    hooks_list_task: Option<Task<()>>,
     task: Option<Task<()>>,
+    queue: VecDeque<(&'static str, Value)>,
     taps_task: Option<Task<()>>,
     /// `tap.ls`; separate so a refresh never cancels an add or remove.
     taps_list_task: Option<Task<()>>,
     test_task: Option<Task<()>>,
     taps_debounce: Debounce,
     error: Option<String>,
+    /// `hook.ls` meta: whether the proxy has compiled hooks installed.
+    hooks_active: Option<bool>,
     /// `hook.ls` meta: the `--hook-rpc` bridge, once read.
     local_rpc: Option<Option<LocalRpc>>,
     _subscriptions: Vec<Subscription>,
@@ -393,60 +466,105 @@ pub(super) fn code_editor<V: 'static>(
 
 impl HooksView {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let hook_view = cx.weak_entity();
         let hook_table = grid::state(
             Grid::new(&[
-                ("Enabled", 70.),
+                ("Enabled", 92.),
                 ("Priority", 70.),
                 ("Name", 160.),
                 ("Phase", 130.),
                 ("When", 220.),
                 ("Error", 220.),
-            ]),
+            ])
+            .menu(Rc::new(move |key, menu, _, cx| {
+                let Some((id, enabled)) = hook_view
+                    .upgrade()
+                    .and_then(|v| v.read(cx).hooks.get(key).map(|h| (h.id, h.enabled)))
+                else {
+                    return menu;
+                };
+                let toggle_view = hook_view.clone();
+                let delete_view = hook_view.clone();
+                menu.item(
+                    PopupMenuItem::new(if enabled { "Turn off" } else { "Turn on" }).on_click(
+                        move |_, window, cx| {
+                            let _ = toggle_view
+                                .update(cx, |v, cx| v.toggle_hook(id, !enabled, window, cx));
+                        },
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new("Delete…")
+                        .danger()
+                        .on_click(move |_, _, cx| {
+                            let _ = delete_view.update(cx, |v, cx| {
+                                v.confirm_delete = Some(id);
+                                cx.notify();
+                            });
+                        }),
+                )
+            })),
             window,
             cx,
         );
         let view = cx.weak_entity();
-        let tap_table =
-            grid::state(
-                Grid::new(&[
-                    ("Name", 140.),
-                    ("Filter", 320.),
-                    ("Per min", 70.),
-                    ("Matched", 80.),
-                    ("Suppressed", 90.),
-                    ("Errors", 70.),
-                ])
-                .menu(Rc::new(move |key, menu, _, cx| {
-                    let Some(id) = view
-                        .upgrade()
-                        .and_then(|v| v.read(cx).taps.get(key).map(|t| t.id))
-                    else {
-                        return menu;
-                    };
-                    let view = view.clone();
-                    menu.item(PopupMenuItem::new("Remove").danger().on_click(
-                        move |_, window, cx| {
-                            let _ = view.update(cx, |v, cx| v.remove_tap(id, window, cx));
-                        },
-                    ))
-                })),
-                window,
-                cx,
-            );
+        let tap_table = grid::state(
+            Grid::new(&[
+                ("Name", 140.),
+                ("Filter", 320.),
+                ("Per min", 70.),
+                ("Matched", 80.),
+                ("Suppressed", 90.),
+                ("Errors", 70.),
+            ])
+            .menu(Rc::new(move |key, menu, _, cx| {
+                let Some(id) = view
+                    .upgrade()
+                    .and_then(|v| v.read(cx).taps.get(key).map(|t| t.id))
+                else {
+                    return menu;
+                };
+                let view = view.clone();
+                menu.item(
+                    PopupMenuItem::new("Remove…")
+                        .danger()
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |v, cx| {
+                                v.confirm_rm_tap = Some(id);
+                                cx.notify();
+                            });
+                        }),
+                )
+            })),
+            window,
+            cx,
+        );
         let source = code_editor("rhai", window, cx);
         source.update(cx, |e, cx| e.set_value(template("request"), window, cx));
         let tap_filter = code_editor("rhai", window, cx);
-        let subscriptions = vec![cx.subscribe_in(
-            &hook_table,
-            window,
-            |view, table, e: &TableEvent, window, cx| {
-                if let TableEvent::SelectRow(ix) = e
-                    && let Some(key) = table.read(cx).delegate().key(*ix)
-                {
-                    view.load_hook(key, window, cx);
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &hook_table,
+                window,
+                |view, table, e: &TableEvent, window, cx| {
+                    if let TableEvent::SelectRow(ix) = e
+                        && let Some(key) = table.read(cx).delegate().key(*ix)
+                    {
+                        view.load_hook(key, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(&tap_table, window, |view, table, e: &TableEvent, _, cx| {
+                if let TableEvent::SelectRow(ix) = e {
+                    view.selected_tap = table
+                        .read(cx)
+                        .delegate()
+                        .key(*ix)
+                        .and_then(|k| view.taps.get(k).map(|t| t.id));
+                    cx.notify();
                 }
-            },
-        )];
+            }),
+        ];
         let tap_rate = field("120", window, cx);
         fill(&tap_rate, "120", window, cx);
         Self {
@@ -454,6 +572,7 @@ impl HooksView {
             hooks: Vec::new(),
             hook_table,
             editing: None,
+            form: 0,
             name: field("Name", window, cx),
             phase: 0,
             priority: field("0", window, cx),
@@ -466,8 +585,11 @@ impl HooksView {
             body_regex: field("Request body regex", window, cx),
             resp_headers: widgets::lines_field("Header or Header: regex, one per line", window, cx),
             resp_body_regex: field("Response body regex", window, cx),
+            scope: 0,
+            direction: 0,
             test_seq: field("Message seq", window, cx),
             test_summary: None,
+            test_error: None,
             enabled: true,
             source,
             test_open: false,
@@ -477,15 +599,21 @@ impl HooksView {
             test_result: code_editor("json", window, cx),
             taps: Vec::new(),
             tap_table,
+            selected_tap: None,
             tap_name: field("Name", window, cx),
             tap_filter,
             tap_rate,
+            confirm_delete: None,
+            confirm_rm_tap: None,
+            hooks_list_task: None,
             task: None,
+            queue: VecDeque::new(),
             taps_task: None,
             taps_list_task: None,
             test_task: None,
             taps_debounce: Debounce::default(),
             error: None,
+            hooks_active: None,
             local_rpc: None,
             _subscriptions: subscriptions,
         }
@@ -496,17 +624,67 @@ impl HooksView {
         self.refresh_taps(window, cx);
     }
 
+    /// Opens the Tamper hooks tab on a new hook populated from `source` (for example from a
+    /// saved `hook` snippet).
+    pub(super) fn load_source(
+        &mut self,
+        name: String,
+        source: String,
+        note: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab = 0;
+        self.new_hook(window, cx);
+        fill(&self.name, name, window, cx);
+        fill(&self.note, note, window, cx);
+        self.source
+            .update(cx, |e, cx| e.set_value(source, window, cx));
+        cx.notify();
+    }
+
+    /// Opens the Tamper hooks dry-run panel filled in with exchange `id`.
+    pub(super) fn suggest_exchange(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.tab = 0;
+        self.test_open = true;
+        if self.test_exchange.read(cx).value().trim() != trimmed {
+            self.test_task = None;
+            self.test_summary = None;
+            self.test_error = None;
+            self.test_result
+                .update(cx, |e, cx| e.set_value("", window, cx));
+        }
+        fill(&self.test_exchange, id, window, cx);
+        cx.notify();
+    }
+
     pub(super) fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hooks.clear();
         self.taps.clear();
+        self.selected_tap = None;
+        self.confirm_delete = None;
+        self.confirm_rm_tap = None;
+        self.hooks_list_task = None;
         self.task = None;
+        self.queue.clear();
         self.taps_task = None;
         self.taps_list_task = None;
         self.test_task = None;
         self.taps_debounce.cancel();
         self.error = None;
+        self.hooks_active = None;
         self.local_rpc = None;
         self.test_summary = None;
+        self.test_error = None;
         self.test_from_server = false;
         for input in [
             &self.test_exchange,
@@ -516,6 +694,7 @@ impl HooksView {
         ] {
             fill(input, "", window, cx);
         }
+        fill(&self.tap_rate, "120", window, cx);
         self.test_result
             .update(cx, |e, cx| e.set_value("", window, cx));
         self.tap_filter
@@ -533,17 +712,25 @@ impl HooksView {
     }
 
     fn refresh_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.task = Some(shared::request(
+        self.hooks_list_task = Some(shared::request(
             window,
             cx,
             false,
             "hook.ls",
             json!({"source": true}),
             |view: &mut Self, result: Result<HookList, String>, _, cx| {
-                view.task = None;
+                view.hooks_list_task = None;
                 match result {
                     Ok(list) => {
                         view.hooks = list.items;
+                        // Deleted elsewhere: the editor keeps the script, to save as a new hook.
+                        if view
+                            .editing
+                            .is_some_and(|id| view.hooks.iter().all(|h| h.id != id))
+                        {
+                            view.editing = None;
+                        }
+                        view.hooks_active = list.meta.active;
                         view.local_rpc = Some(list.meta.local_rpc);
                     }
                     Err(e) => view.error = Some(e),
@@ -563,7 +750,15 @@ impl HooksView {
             |view: &mut Self, result: Result<Items<Tap>, String>, _, cx| {
                 view.taps_list_task = None;
                 match result {
-                    Ok(list) => view.taps = list.items,
+                    Ok(list) => {
+                        view.taps = list.items;
+                        if view
+                            .selected_tap
+                            .is_some_and(|id| view.taps.iter().all(|t| t.id != id))
+                        {
+                            view.selected_tap = None;
+                        }
+                    }
                     Err(e) => view.error = Some(e),
                 }
                 view.update_tables(cx);
@@ -581,10 +776,17 @@ impl HooksView {
                     .iter()
                     .find(|(_, p)| *p == h.phase)
                     .map_or(h.phase.as_str(), |(l, _)| l);
+                let has_error = h.load_error.is_some() || h.last_error.is_some();
+                let status = match (h.enabled, has_error) {
+                    (true, true) => "On · Error",
+                    (true, false) => "On",
+                    (false, true) => "Off · Error",
+                    (false, false) => "Off",
+                };
                 GridRow::new(
                     i,
                     [
-                        if h.enabled { "✓" } else { "" }.to_owned(),
+                        status.to_owned(),
                         h.priority.to_string(),
                         h.name.clone(),
                         phase.to_owned(),
@@ -602,10 +804,8 @@ impl HooksView {
             .and_then(|id| self.hooks.iter().position(|h| h.id == id));
         self.hook_table.update(cx, |t, cx| {
             t.delegate_mut().set_rows(hooks);
-            match selected.and_then(|key| t.delegate().index_of(key)) {
-                Some(ix) => t.set_selected_row(ix, cx),
-                None => cx.notify(),
-            }
+            let row = selected.and_then(|key| t.delegate().index_of(key));
+            grid::sync_selection(t, row, cx);
         });
         let taps: Vec<GridRow> = self
             .taps
@@ -625,9 +825,15 @@ impl HooksView {
                 )
             })
             .collect();
+        let tap_selected = self
+            .selected_tap
+            .and_then(|id| self.taps.iter().position(|t| t.id == id));
         self.tap_table.update(cx, |t, cx| {
             t.delegate_mut().set_rows(taps);
-            cx.notify();
+            match tap_selected.and_then(|key| t.delegate().index_of(key)) {
+                Some(ix) => t.set_selected_row(ix, cx),
+                None => cx.notify(),
+            }
         });
         cx.notify();
     }
@@ -655,8 +861,16 @@ impl HooksView {
 
     fn new_hook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = None;
+        self.form += 1;
+        self.confirm_delete = None;
         self.phase = 0;
+        self.scope = 0;
+        self.direction = 0;
         self.enabled = true;
+        self.test_summary = None;
+        self.test_error = None;
+        self.test_result
+            .update(cx, |e, cx| e.set_value("", window, cx));
         for input in [
             &self.name,
             &self.host,
@@ -701,7 +915,22 @@ impl HooksView {
             return;
         }
         self.editing = Some(h.id);
+        self.form += 1;
+        self.confirm_delete = None;
+        self.error = None;
+        self.test_summary = None;
+        self.test_error = None;
+        self.test_result
+            .update(cx, |e, cx| e.set_value("", window, cx));
         self.phase = PHASES.iter().position(|(_, p)| *p == h.phase).unwrap_or(0);
+        self.scope = SCOPES
+            .iter()
+            .position(|(_, s)| *s == h.matchers.scope)
+            .unwrap_or(0);
+        self.direction = DIRECTIONS
+            .iter()
+            .position(|(_, d)| *d == h.matchers.direction)
+            .unwrap_or(0);
         self.enabled = h.enabled;
         let values = [
             (&self.name, h.name.clone()),
@@ -735,14 +964,27 @@ impl HooksView {
         cx.notify();
     }
 
-    fn mutate(
+    fn run_ops(
         &mut self,
-        f: &'static str,
-        args: Value,
+        calls: impl IntoIterator<Item = (&'static str, Value)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.error = None;
+        self.queue.extend(calls);
+        if self.task.is_none() {
+            self.next_op(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn next_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((f, args)) = self.queue.pop_front() else {
+            self.refresh_hooks(window, cx);
+            return;
+        };
+        let target_id = args["id"].as_i64();
+        let form = self.form;
         self.task = Some(shared::request(
             window,
             cx,
@@ -753,18 +995,71 @@ impl HooksView {
                 view.task = None;
                 match result {
                     Ok(v) => {
+                        let id = v["id"].as_i64().or(target_id);
                         match f {
-                            "hook.add" => view.editing = v["id"].as_i64(),
-                            "hook.rm" => view.new_hook(window, cx),
+                            "hook.add" if view.form == form => view.editing = v["id"].as_i64(),
+                            "hook.rm" => {
+                                if view.editing == target_id {
+                                    view.new_hook(window, cx);
+                                }
+                            }
+                            "hook.set" => {
+                                if let Some(enabled) = v["hook"]["enabled"].as_bool()
+                                    && view.editing == id
+                                {
+                                    view.enabled = enabled;
+                                }
+                            }
                             _ => (),
                         }
+                        if matches!(f, "hook.add" | "hook.set")
+                            && let Some(msg) = reply_load_error(&v, id)
+                        {
+                            view.error = Some(format!(
+                                "Saved, but the hook failed to load: {msg}. Fix the script and save, or turn the hook off."
+                            ));
+                        }
+                        view.next_op(window, cx);
+                    }
+                    Err(e) => {
+                        view.queue.clear();
+                        view.error = Some(e);
                         view.refresh_hooks(window, cx);
                     }
-                    Err(e) => view.error = Some(e),
                 }
             },
         ));
-        cx.notify();
+    }
+
+    fn mutate(
+        &mut self,
+        f: &'static str,
+        args: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_ops([(f, args)], window, cx);
+    }
+
+    fn toggle_hook(&mut self, id: i64, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.mutate(
+            "hook.set",
+            json!({"id": id, "enabled": enabled}),
+            window,
+            cx,
+        );
+    }
+
+    fn disable_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let calls: Vec<(&'static str, Value)> = self
+            .hooks
+            .iter()
+            .filter(|h| h.enabled)
+            .map(|h| ("hook.set", json!({"id": h.id, "enabled": false})))
+            .collect();
+        if !calls.is_empty() {
+            self.run_ops(calls, window, cx);
+        }
     }
 
     /// The editor's current matcher fields.
@@ -784,6 +1079,8 @@ impl HooksView {
             body_regex: text(&self.body_regex),
             resp_header: widgets::field_lines(&self.resp_headers, cx),
             resp_body_regex: text(&self.resp_body_regex),
+            direction: DIRECTIONS[self.direction].1.to_owned(),
+            scope: SCOPES[self.scope].1.to_owned(),
         }
     }
 
@@ -805,6 +1102,15 @@ impl HooksView {
             name = format!("{} hook", self.phase_value());
         }
         let source = self.source.read(cx).value().to_string();
+        if self.enabled
+            && let Err(e) = Program::compile(self.phase_value(), source.as_bytes())
+        {
+            self.error = Some(format!(
+                "Hook compile error: {e}. Fix the script or uncheck Enabled to save as a draft."
+            ));
+            cx.notify();
+            return;
+        }
         let matchers = self.matcher_args(cx);
         let mut args = hook_args(
             &name,
@@ -826,16 +1132,15 @@ impl HooksView {
         self.mutate(f, args, window, cx);
     }
 
-    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.editing {
-            self.mutate("hook.rm", json!({"id": id}), window, cx);
-        }
+    fn delete_id(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
+        self.mutate("hook.rm", json!({"id": id}), window, cx);
     }
 
     fn run_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let from = self.test_exchange.read(cx).value().trim().to_owned();
         if from.is_empty() {
-            self.error = Some("Enter the exchange to test on".into());
+            self.test_error = Some("Enter the exchange to test on".into());
             cx.notify();
             return;
         }
@@ -846,7 +1151,7 @@ impl HooksView {
                 seq => match seq.parse::<i64>() {
                     Ok(n) => Some(n),
                     Err(_) => {
-                        self.error = Some("Seq must be a whole number".into());
+                        self.test_error = Some("Seq must be a whole number".into());
                         cx.notify();
                         return;
                     }
@@ -868,10 +1173,10 @@ impl HooksView {
             ws,
         );
         self.test_summary = None;
-        self.error = None;
+        self.test_error = None;
         self.test_result
             .update(cx, |e, cx| e.set_value("Running…", window, cx));
-        self.test_task = Some(shared::request(
+        self.test_task = Some(shared::request_abortable(
             window,
             cx,
             true,
@@ -884,7 +1189,10 @@ impl HooksView {
                         view.test_summary = Some(test_summary(&v));
                         serde_json::to_string_pretty(&v).unwrap_or_default()
                     }
-                    Err(e) => e,
+                    Err(e) => {
+                        view.test_error = Some(e.clone());
+                        e
+                    }
                 };
                 view.test_result
                     .update(cx, |e, cx| e.set_value(text, window, cx));
@@ -902,10 +1210,10 @@ impl HooksView {
         }
         let rate = self.tap_rate.read(cx).value().trim().to_owned();
         let per_minute = match rate.parse::<i64>() {
-            Ok(n) if n > 0 => n,
+            Ok(n) if (1..=10_000).contains(&n) => n,
             _ if rate.is_empty() => 120,
             _ => {
-                self.error = Some("Per minute must be a positive whole number".into());
+                self.error = Some("Per minute must be a whole number from 1 to 10000".into());
                 cx.notify();
                 return;
             }
@@ -919,6 +1227,7 @@ impl HooksView {
     }
 
     fn remove_tap(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_rm_tap = None;
         self.tap_call("tap.rm", json!({"id": id}), window, cx);
     }
 
@@ -955,9 +1264,44 @@ impl HooksView {
     }
 
     fn hook_editor(&self, cx: &mut Context<Self>) -> Div {
+        let t = cx.theme();
         let phase = self.phase_value();
         let busy = self.task.is_some();
         let labels: Vec<SharedString> = PHASES.iter().map(|(l, _)| (*l).into()).collect();
+        let scope_labels: Vec<SharedString> = SCOPES.iter().map(|(l, _)| (*l).into()).collect();
+        let dir_labels: Vec<SharedString> = DIRECTIONS.iter().map(|(l, _)| (*l).into()).collect();
+        let selected_hook = self
+            .editing
+            .and_then(|id| self.hooks.iter().find(|h| h.id == id));
+        let hook_error = selected_hook
+            .and_then(|h| h.load_error.as_deref().or(h.last_error.as_deref()))
+            .map(|e| {
+                format!("{e} — fix the script and save, or turn the hook off to stop errors on live traffic.")
+            });
+        let confirm = self.confirm_delete.map(|id| {
+            let name = self
+                .hooks
+                .iter()
+                .find(|h| h.id == id)
+                .map_or_else(|| format!("#{id}"), |h| h.name.clone());
+            confirm_box(
+                format!("Delete hook \u{201c}{name}\u{201d}?"),
+                "This hook stops running on live traffic and its script is deleted.",
+                widgets::button("hook-rm-cancel", "Cancel", cx).on_click(cx.listener(
+                    |v, _, _, cx| {
+                        v.confirm_delete = None;
+                        cx.notify();
+                    },
+                )),
+                widgets::button("hook-rm-confirm", "Delete", cx)
+                    .danger()
+                    .disabled(busy)
+                    .on_click(cx.listener(move |v, _, window, cx| v.delete_id(id, window, cx))),
+                cx,
+            )
+        });
+        let rpc_on = matches!(self.local_rpc, Some(Some(_)));
+        let test_running = self.test_task.is_some();
         let row = |label: &'static str, input: &Entity<InputState>, w: f32| {
             h_flex()
                 .gap_2()
@@ -1037,11 +1381,31 @@ impl HooksView {
                             .ghost()
                             .on_click(cx.listener(|v, _, window, cx| v.new_hook(window, cx))),
                     )
+                    .when_some(selected_hook, |el, h| {
+                        let id = h.id;
+                        let live = h.enabled;
+                        el.child(
+                            widgets::button(
+                                "hook-toggle",
+                                if live { "Turn off" } else { "Turn on" },
+                                cx,
+                            )
+                            .ghost()
+                            .disabled(busy)
+                            .tooltip("Change the live state of this hook immediately")
+                            .on_click(cx.listener(
+                                move |v, _, window, cx| v.toggle_hook(id, !live, window, cx),
+                            )),
+                        )
+                    })
                     .child(
-                        widgets::button("hook-delete", "Delete", cx)
+                        widgets::button("hook-delete", "Delete…", cx)
                             .ghost()
                             .disabled(busy || self.editing.is_none())
-                            .on_click(cx.listener(|v, _, window, cx| v.delete(window, cx))),
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.confirm_delete = v.editing;
+                                cx.notify();
+                            })),
                     )
                     .child(
                         widgets::button("hook-save", "Save", cx)
@@ -1050,6 +1414,8 @@ impl HooksView {
                             .on_click(cx.listener(|v, _, window, cx| v.save(window, cx))),
                     ),
             )
+            .children(confirm)
+            .when_some(hook_error, |el, e| el.child(widgets::banner(e, t.danger)))
             .child(
                 v_flex()
                     .flex_none()
@@ -1062,6 +1428,7 @@ impl HooksView {
                     .child(field("Name", &self.name))
                     .child(
                         h_flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(widgets::prop_label("Phase", cx))
                             .child(widgets::choice_list(
@@ -1071,7 +1438,7 @@ impl HooksView {
                                 cx,
                                 |v: &mut Self, i, window, cx| v.set_phase(i, window, cx),
                             ))
-                            .child(div().w_4())
+                            .child(div().w_2())
                             .child(widgets::label("Priority", cx))
                             .child(div().w(px(80.)).child(widgets::input(
                                 &self.priority,
@@ -1090,6 +1457,36 @@ impl HooksView {
                             ),
                     )
                     .child(caption("Match"))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(widgets::prop_label("Scope", cx))
+                            .child(widgets::choice_list(
+                                "hook-scope",
+                                scope_labels,
+                                self.scope,
+                                cx,
+                                |v: &mut Self, i, _, cx| {
+                                    v.scope = i;
+                                    cx.notify();
+                                },
+                            ))
+                            .when(phase == "ws_message", |el| {
+                                el.child(div().w_2())
+                                    .child(widgets::label("Direction", cx))
+                                    .child(widgets::choice_list(
+                                        "hook-direction",
+                                        dir_labels,
+                                        self.direction,
+                                        cx,
+                                        |v: &mut Self, i, _, cx| {
+                                            v.direction = i;
+                                            cx.notify();
+                                        },
+                                    ))
+                            }),
+                    )
                     .child(field("Host", &self.host))
                     .child(field("Methods", &self.methods))
                     .when(phase == "response", |el| {
@@ -1112,7 +1509,7 @@ impl HooksView {
                     .flex_1()
                     .min_h(px(160.))
                     .border_1()
-                    .border_color(cx.theme().border)
+                    .border_color(t.border)
                     .rounded(px(4.))
                     .overflow_hidden()
                     .child(
@@ -1123,13 +1520,25 @@ impl HooksView {
                     ),
             )
             .child(
-                Checkbox::new("hook-test-open")
-                    .label("Test panel")
-                    .checked(self.test_open)
-                    .on_click(cx.listener(|v, on: &bool, _, cx| {
-                        v.test_open = *on;
-                        cx.notify();
-                    })),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Checkbox::new("hook-test-open")
+                            .label("Test panel")
+                            .checked(self.test_open)
+                            .on_click(cx.listener(|v, on: &bool, _, cx| {
+                                v.test_open = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.test_open && rpc_on, |el| {
+                        el.child(
+                            div()
+                                .typeset(CAPTION)
+                                .text_color(t.muted_foreground)
+                                .child("Dry runs redact credentials and throw on local_rpc()."),
+                        )
+                    }),
             )
             .when(self.test_open, |el| {
                 el.child(
@@ -1152,18 +1561,35 @@ impl HooksView {
                         })
                         .child(
                             widgets::button("hook-test-run", "Run test", cx)
-                                .disabled(self.test_task.is_some())
+                                .loading(test_running)
+                                .disabled(test_running)
                                 .on_click(cx.listener(|v, _, window, cx| v.run_test(window, cx))),
                         )
+                        .when(test_running, |el| {
+                            el.child(
+                                widgets::button("hook-test-cancel", "Cancel", cx)
+                                    .ghost()
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.test_task = None;
+                                        v.test_result.update(cx, |e, cx| {
+                                            e.set_value("Cancelled.", window, cx)
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .when_some(self.test_summary.clone(), |el, s| {
                             el.child(widgets::label(s, cx))
                         }),
                 )
+                .when_some(self.test_error.clone(), |el, e| {
+                    el.child(widgets::banner(e, t.danger))
+                })
                 .child(
                     div()
                         .h(px(180.))
                         .border_1()
-                        .border_color(cx.theme().border)
+                        .border_color(t.border)
                         .rounded(px(4.))
                         .overflow_hidden()
                         .child(
@@ -1178,30 +1604,68 @@ impl HooksView {
     }
 
     fn hooks_tab(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
         let width = window.viewport_size().width;
-        h_resizable("hooks-split")
+        let busy = self.task.is_some();
+        let (summary, enabled_count, error_count) =
+            hook_summary_line(&self.hooks, self.hooks_active);
+        let left = v_flex()
+            .size_full()
             .child(
-                resizable_panel()
-                    .size(width * 0.4)
-                    .child(if self.hooks.is_empty() {
-                        widgets::empty(
-                            "No tamper hooks",
-                            "Hooks are Rhai scripts that rewrite live requests, responses and WebSocket messages.",
-                            cx,
+                widgets::toolbar(cx)
+                    .child(widgets::badge(
+                        summary,
+                        if error_count > 0 {
+                            t.danger
+                        } else if enabled_count > 0 {
+                            t.success
+                        } else {
+                            t.muted_foreground
+                        },
+                    ))
+                    .child(div().flex_1())
+                    .when(enabled_count > 0, |el| {
+                        el.child(
+                            widgets::button("hooks-disable-all", "Disable all", cx)
+                                .ghost()
+                                .disabled(busy)
+                                .on_click(cx.listener(|v, _, window, cx| {
+                                    v.disable_all(window, cx)
+                                })),
                         )
-                        .into_any_element()
-                    } else {
-                        grid::table(&self.hook_table, cx)
-                            .accessibility_label("Tamper hooks")
-                            .into_any_element()
-                    }),
+                    })
+                    .child(
+                        widgets::button("hooks-refresh", "Refresh", cx)
+                            .ghost()
+                            .disabled(self.hooks_list_task.is_some())
+                            .on_click(cx.listener(|v, _, window, cx| v.refresh_hooks(window, cx))),
+                    ),
             )
+            .child(div().flex_1().min_h_0().child(if self.hooks.is_empty() {
+                widgets::empty(
+                    "No tamper hooks",
+                    "Hooks are Rhai scripts that rewrite live requests, responses and WebSocket messages.",
+                    cx,
+                )
+                .child(
+                    widgets::button("hook-empty-example", "Load example", cx)
+                        .primary()
+                        .on_click(cx.listener(|v, _, window, cx| v.load_example(0, window, cx))),
+                )
+                .into_any_element()
+            } else {
+                grid::table(&self.hook_table, cx)
+                    .accessibility_label("Tamper hooks")
+                    .into_any_element()
+            }));
+        h_resizable("hooks-split")
+            .child(resizable_panel().size(width * 0.4).child(left))
             .child(
                 resizable_panel().child(
                     div()
                         .size_full()
                         .border_l_1()
-                        .border_color(cx.theme().border)
+                        .border_color(t.border)
                         .child(self.hook_editor(cx)),
                 ),
             )
@@ -1209,6 +1673,29 @@ impl HooksView {
     }
 
     fn taps_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.taps_task.is_some();
+        let confirm = self.confirm_rm_tap.map(|id| {
+            let name = self
+                .taps
+                .iter()
+                .find(|t| t.id == id)
+                .map_or_else(|| format!("#{id}"), |t| t.name.clone());
+            div().px_3().pb_2().child(confirm_box(
+                format!("Remove tap \u{201c}{name}\u{201d}?"),
+                "This tap stops reporting matches to the Event log.",
+                widgets::button("tap-rm-cancel", "Cancel", cx).on_click(cx.listener(
+                    |v, _, _, cx| {
+                        v.confirm_rm_tap = None;
+                        cx.notify();
+                    },
+                )),
+                widgets::button("tap-rm-confirm", "Remove", cx)
+                    .danger()
+                    .disabled(busy)
+                    .on_click(cx.listener(move |v, _, window, cx| v.remove_tap(id, window, cx))),
+                cx,
+            ))
+        });
         v_flex()
             .size_full()
             .child(
@@ -1218,6 +1705,7 @@ impl HooksView {
                     .p_3()
                     .child(
                         h_flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(widgets::prop_label("Name", cx))
                             .child(div().w(px(180.)).child(widgets::input(&self.tap_name, "Name", cx)))
@@ -1230,8 +1718,24 @@ impl HooksView {
                             .child(
                                 widgets::button("tap-add", "Add", cx)
                                     .primary()
-                                    .disabled(self.taps_task.is_some())
+                                    .disabled(busy)
                                     .on_click(cx.listener(|v, _, window, cx| v.add_tap(window, cx))),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                widgets::button("tap-remove", "Remove…", cx)
+                                    .ghost()
+                                    .disabled(busy || self.selected_tap.is_none())
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.confirm_rm_tap = v.selected_tap;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                widgets::button("tap-refresh", "Refresh", cx)
+                                    .ghost()
+                                    .disabled(self.taps_list_task.is_some())
+                                    .on_click(cx.listener(|v, _, window, cx| v.refresh_taps(window, cx))),
                             ),
                     )
                     .child(
@@ -1261,6 +1765,7 @@ impl HooksView {
                     )
 
             )
+            .children(confirm)
             .child(
                 div()
                     .flex_1()
@@ -1272,6 +1777,16 @@ impl HooksView {
                             "No live taps",
                             "A tap reports each exchange its filter matches to the Event log, without changing traffic.",
                             cx,
+                        )
+                        .child(
+                            widgets::button("tap-empty-example", "Try 5xx example", cx)
+                                .primary()
+                                .on_click(cx.listener(|v, _, window, cx| {
+                                    fill(&v.tap_name, "5xx-errors", window, cx);
+                                    v.tap_filter
+                                        .update(cx, |e, cx| e.set_value("f.status >= 500", window, cx));
+                                    cx.notify();
+                                })),
                         )
                         .into_any_element()
                     } else {
@@ -1434,5 +1949,61 @@ mod tests {
         assert!(ws_test.get("body_regex").is_none());
         assert_eq!(ws_test["seq"], 7);
         assert_eq!(ws_test["from_server"], true);
+
+        let scoped = MatcherArgs {
+            scope: "in".into(),
+            direction: "s2c".into(),
+            ..MatcherArgs::default()
+        };
+        let scoped_ws = hook_args("h", "ws_message", "src", 0, true, "", &scoped, true);
+        assert_eq!(scoped_ws["scope"], "in");
+        assert_eq!(scoped_ws["direction"], "s2c");
+        let scoped_req = hook_args("h", "request", "src", 0, true, "", &scoped, true);
+        assert_eq!(scoped_req["scope"], "in");
+        assert_eq!(
+            scoped_req["direction"], "",
+            "moving off ws_message clears direction"
+        );
+        let m_summary: HookMatchers =
+            serde_json::from_value(json!({"scope": "in", "direction": "c2s"})).unwrap();
+        assert_eq!(m_summary.summary(), "in scope · to server");
+    }
+
+    #[test]
+    fn hook_summary_and_load_error_helpers() {
+        let mk = |enabled: bool, err: Option<&str>| Hook {
+            enabled,
+            load_error: err.map(str::to_owned),
+            ..Hook::default()
+        };
+        assert_eq!(
+            hook_summary_line(&[], None),
+            ("No hooks configured".into(), 0, 0)
+        );
+        assert_eq!(
+            hook_summary_line(&[mk(true, None), mk(false, None)], Some(true)),
+            ("1 of 2 live".into(), 1, 0)
+        );
+        assert_eq!(
+            hook_summary_line(&[mk(true, None)], Some(false)),
+            ("1 of 1 enabled · inactive".into(), 1, 0)
+        );
+        assert_eq!(
+            hook_summary_line(&[mk(true, Some("parse")), mk(false, None)], Some(true)),
+            ("1 of 2 live · 1 error".into(), 1, 1)
+        );
+        assert_eq!(
+            reply_load_error(
+                &json!({"hook_load_errors": {"7": "missing entry", "8": "other"}}),
+                Some(7)
+            ),
+            Some("missing entry".into())
+        );
+        assert_eq!(
+            reply_load_error(&json!({"hook_load_errors": {"8": "other"}}), Some(7)),
+            None,
+            "another hook's error is not this one's"
+        );
+        assert_eq!(reply_load_error(&json!({}), Some(7)), None);
     }
 }

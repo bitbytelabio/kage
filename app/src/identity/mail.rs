@@ -978,8 +978,14 @@ impl Render for MailPanel {
         let body: AnyElement = if self.boxes.is_empty() {
             widgets::empty(
                 "No mailboxes",
-                "Create one with New mailbox; fumi needs a token (Settings › Mail & Captcha, or the fumi.token secret).",
+                "Create a mailbox; fumi needs a token (Settings › Mail & Captcha, or the fumi.token secret).",
                 cx,
+            )
+            .child(
+                widgets::button("mail-empty-new", "New mailbox", cx)
+                    .primary()
+                    .disabled(self.action_task.is_some())
+                    .on_click(cx.listener(|view, _, window, cx| view.new_mailbox(window, cx))),
             )
             .into_any_element()
         } else {
@@ -1001,6 +1007,17 @@ impl Render for MailPanel {
                                     "No messages",
                                     "Mail sent to the address shows here. Check mail polls the provider.",
                                     cx,
+                                )
+                                .child(
+                                    widgets::button("mail-empty-check", "Check mail", cx)
+                                        .primary()
+                                        .disabled(
+                                            self.check_task.is_some()
+                                                || self.selected_box.is_none(),
+                                        )
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.check_mail(window, cx)
+                                        })),
                                 )
                                 .into_any_element()
                             } else {

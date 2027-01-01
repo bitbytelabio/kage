@@ -1,6 +1,8 @@
 //! Browser: the project's ShardX browser profiles (fingerprint, state, default), ShardBrowser
 //! style, and "Open browser".
 
+use std::path::PathBuf;
+
 use gpui::{
     base::SelectableText,
     component::{
@@ -9,6 +11,7 @@ use gpui::{
         checkbox::Checkbox,
         h_flex, h_resizable,
         input::{Editor, EditorState, InputEvent, InputState},
+        menu::{PopupMenu, PopupMenuItem},
         resizable_panel,
         table::{TableEvent, TableState},
         v_flex,
@@ -23,6 +26,7 @@ use super::{
     events, field, fill,
     grid::{self, Grid, GridRow},
     highlight, live,
+    remote::{self, Site},
     shared::{self, Debounce, Items, ToolEvent},
     shell::dot,
     theme::{TITLE, Typeset},
@@ -94,13 +98,236 @@ fn cookie_cells(c: &Value) -> [String; 8] {
     ]
 }
 
+/// Which window mode a browser start or open requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WindowMode {
+    /// Leave the profile's stored setting unchanged.
+    ProfileDefault,
+    /// Show a visible browser window (`headed: true`).
+    Headed,
+    /// Run without a visible window (`headless: true`).
+    Headless,
+}
+
+impl WindowMode {
+    const OPEN_LABELS: &'static [&'static str] = &["Profile default", "Headed", "Headless"];
+
+    fn from_open_index(ix: usize) -> Self {
+        match ix {
+            1 => Self::Headed,
+            2 => Self::Headless,
+            _ => Self::ProfileDefault,
+        }
+    }
+
+    fn open_index(self) -> usize {
+        match self {
+            Self::ProfileDefault => 0,
+            Self::Headed => 1,
+            Self::Headless => 2,
+        }
+    }
+
+    fn apply(self, args: &mut Value) {
+        match self {
+            Self::ProfileDefault => {}
+            Self::Headed => args["headed"] = json!(true),
+            Self::Headless => args["headless"] = json!(true),
+        }
+    }
+}
+
+/// Tri-state launch option whose `Default` omits the key from `browser.start`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TriOption {
+    #[default]
+    Default,
+    On,
+    Off,
+}
+
+impl TriOption {
+    const LABELS: &'static [&'static str] = &["Default", "On", "Off"];
+
+    fn from_index(ix: usize) -> Self {
+        match ix {
+            1 => Self::On,
+            2 => Self::Off,
+            _ => Self::Default,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Default => 0,
+            Self::On => 1,
+            Self::Off => 2,
+        }
+    }
+
+    fn as_bool(self) -> Option<bool> {
+        match self {
+            Self::Default => None,
+            Self::On => Some(true),
+            Self::Off => Some(false),
+        }
+    }
+}
+
+/// The running window state reported by `browser.ls`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RunningWindow {
+    Headed,
+    Headless,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Persistent default window preference for `browser.set`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultWindow {
+    Headed,
+    Headless,
+}
+
+impl DefaultWindow {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Headed => "headed",
+            Self::Headless => "headless",
+        }
+    }
+
+    fn apply(self, args: &mut Value) {
+        match self {
+            Self::Headed => args["headed"] = json!(true),
+            Self::Headless => args["headless"] = json!(true),
+        }
+    }
+}
+
+/// "Open browser": the profile, the `browser.start` reply and notes for the Event log, or the
+/// profile and why it did not start.
+type OpenOutcome = Result<(String, Value, Vec<String>), (String, String)>;
+
+/// Actionable fix offered alongside a `browser.start` error banner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StartErrorFix {
+    RestartHeaded(String),
+    InstallEngine,
+}
+
+/// Warning text shown before stopping and restarting a running browser profile.
+pub(super) fn restart_warning(recording: Option<bool>) -> &'static str {
+    match recording {
+        Some(true) => {
+            "The running browser will stop and start again. Session-only cookies and the active login recording will be lost."
+        }
+        Some(false) => {
+            "The running browser will stop and start again. Session-only cookies are lost."
+        }
+        None => {
+            "The running browser will stop and start again. Session-only cookies and any active login recording will be lost."
+        }
+    }
+}
+
+fn window_pref_items(
+    menu: PopupMenu,
+    view: WeakEntity<BrowserView>,
+    name: String,
+    pref_is_headless: bool,
+) -> PopupMenu {
+    let (v1, n1) = (view.clone(), name.clone());
+    menu.item(
+        PopupMenuItem::new("Always start headed")
+            .checked(!pref_is_headless)
+            .on_click(move |_, window, cx| {
+                let n = n1.clone();
+                let _ = v1.update(cx, |v, cx| {
+                    v.set_window_pref(n, DefaultWindow::Headed, window, cx)
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Always start headless")
+            .checked(pref_is_headless)
+            .on_click(move |_, window, cx| {
+                let n = name.clone();
+                let _ = view.update(cx, |v, cx| {
+                    v.set_window_pref(n, DefaultWindow::Headless, window, cx)
+                });
+            }),
+    )
+}
+
+fn start_args(
+    name: &str,
+    mode: WindowMode,
+    restart: bool,
+    geo_auto: TriOption,
+    widevine: TriOption,
+) -> Value {
+    let mut args = json!({"name": name});
+    mode.apply(&mut args);
+    if restart {
+        args["restart"] = json!(true);
+    }
+    if let Some(v) = geo_auto.as_bool() {
+        args["geo_auto"] = json!(v);
+    }
+    if let Some(v) = widevine.as_bool() {
+        args["widevine"] = json!(v);
+    }
+    args
+}
+
+/// Adds `https://` when `raw` has no scheme, rejecting non-http(s) schemes.
+fn complete_url(raw: &str) -> Result<String, &'static str> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("Enter an http(s) URL.");
+    }
+    if let Some((scheme, _)) = url.split_once("://") {
+        if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+            return Ok(url.to_owned());
+        }
+        return Err("Enter an http(s) URL.");
+    }
+    Ok(format!("https://{url}"))
+}
+
+fn open_args(name: &str, url: &str, mode: WindowMode) -> Value {
+    let mut args = json!({"name": name, "url": url});
+    mode.apply(&mut args);
+    args
+}
+
+pub(super) fn start_error_fix(err: &str, profile: Option<&str>) -> Option<StartErrorFix> {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("already running headless") {
+        return profile.map(|name| StartErrorFix::RestartHeaded(name.to_owned()));
+    }
+    if lower.contains("engine")
+        && (lower.contains("install") || lower.contains("download") || lower.contains("missing"))
+    {
+        return Some(StartErrorFix::InstallEngine);
+    }
+    None
+}
+
 /// A `browser.ls` row.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 struct Profile {
     name: String,
     state: String,
+    /// What a running browser actually has (`headed`, `headless`, or `None` when stopped).
+    window: Option<RunningWindow>,
     pid: Option<i64>,
+    /// Whether `browser.record_start` has an active login recording for this profile.
+    recording: bool,
     account: String,
     tag: String,
     headless: bool,
@@ -113,6 +340,36 @@ struct Profile {
 impl Profile {
     fn running(&self) -> bool {
         self.state == "running"
+    }
+
+    /// The running browser's window state, if known.
+    fn running_window(&self) -> Option<RunningWindow> {
+        if !self.running() {
+            return None;
+        }
+        match self.window {
+            Some(w @ (RunningWindow::Headed | RunningWindow::Headless)) => Some(w),
+            Some(RunningWindow::Unknown) | None => None,
+        }
+    }
+
+    /// The Window table cell: the running browser's window, else the profile's setting (the
+    /// State column tells which).
+    fn window_cell(&self) -> &'static str {
+        let (setting, running) = self.window_facts();
+        if self.running() { running } else { setting }
+    }
+
+    /// `(setting, running)` window facts shown in the Overview panel.
+    fn window_facts(&self) -> (&'static str, &'static str) {
+        let setting = if self.headless { "Headless" } else { "Headed" };
+        let current = match self.running_window() {
+            Some(RunningWindow::Headed) => "Headed",
+            Some(RunningWindow::Headless) => "Headless",
+            Some(RunningWindow::Unknown) | None if self.running() => "Unknown",
+            Some(RunningWindow::Unknown) | None => "Not running",
+        };
+        (setting, current)
     }
 }
 
@@ -153,9 +410,24 @@ fn type_label(fp: Option<&Fp>) -> &'static str {
     }
 }
 
-/// The Event log line for a `browser.start` reply.
-fn started_line(name: &str, started: &Value, tagged: bool) -> String {
-    let mut line = format!("Browser profile {name} running (pid {})", started["pid"]);
+/// The machine the browsers run on, when it is not this one.
+pub(super) fn remote_host(cx: &App) -> Option<String> {
+    let site = cx.global::<shared::Shared>().site.as_ref();
+    site.and_then(Site::host).map(str::to_owned)
+}
+
+/// The Event log line for a `browser.start` reply; `host` is [`remote_host`].
+fn started_line(name: &str, started: &Value, tagged: bool, host: Option<&str>) -> String {
+    let window = match started["headless"].as_bool() {
+        Some(true) => " (headless)",
+        Some(false) => " (headed)",
+        None => "",
+    };
+    let place = host.map(|h| format!(" on {h}")).unwrap_or_default();
+    let mut line = format!(
+        "Browser profile {name} running{window}{place} (pid {})",
+        started["pid"]
+    );
     if tagged {
         line.push_str(&format!(", traffic tagged profile-{name}"));
     }
@@ -183,10 +455,17 @@ pub(super) struct BrowserView {
     /// The profile being opened by "Open browser".
     opening: Option<String>,
     error: Option<String>,
+    error_fix: Option<StartErrorFix>,
     /// Why the last `browser.ls` failed; cleared by the next successful one.
     list_error: Option<String>,
     /// The profile whose deletion waits for confirmation.
     confirm_delete: Option<String>,
+    /// The profile and target window waiting for restart confirmation.
+    confirm_restart: Option<(String, WindowMode)>,
+    launch_open: bool,
+    launch_geo_auto: TriOption,
+    launch_widevine: TriOption,
+    open_window: WindowMode,
     url: Entity<InputState>,
     form_name: Entity<InputState>,
     form: Option<Form>,
@@ -217,7 +496,8 @@ pub(super) struct BrowserView {
     cdp_page: bool,
     console_out: Entity<EditorState>,
     shot_full: bool,
-    shot: Option<String>,
+    /// The last screenshot, a file of this machine.
+    shot: Option<PathBuf>,
     webauthn: [bool; 3],
     webauthn_reply: Option<Value>,
     /// The Engine… card: `browser.engine_check`, and the install options.
@@ -255,6 +535,7 @@ impl BrowserView {
                 ("Type", 80.),
                 ("Screen", 100.),
                 ("State", 90.),
+                ("Window", 130.),
                 ("PID", 70.),
                 ("Account", 120.),
                 ("Created", 150.),
@@ -275,6 +556,7 @@ impl BrowserView {
                     view.selected = Some(p.name.clone());
                     view.form = None;
                     view.confirm_delete = None;
+                    view.confirm_restart = None;
                     view.clear_inspect(window, cx);
                     if SECTIONS.get(view.section) == Some(&"WebAuthn") {
                         view.load_passkeys(window, cx);
@@ -307,8 +589,14 @@ impl BrowserView {
             open_task: None,
             opening: None,
             error: None,
+            error_fix: None,
             list_error: None,
             confirm_delete: None,
+            confirm_restart: None,
+            launch_open: false,
+            launch_geo_auto: TriOption::Default,
+            launch_widevine: TriOption::Default,
+            open_window: WindowMode::ProfileDefault,
             url,
             form_name,
             form: None,
@@ -560,12 +848,40 @@ impl BrowserView {
             "browser.shot",
             true,
             json!({"full": self.shot_full}),
-            |view: &mut Self, v: Value, _, _| {
-                view.shot = v["path"].as_str().map(str::to_owned);
+            |view: &mut Self, v: Value, window, cx| {
+                view.shot = None;
+                if let Some(path) = v["path"].as_str() {
+                    view.show_shot(path.to_owned(), window, cx);
+                }
             },
             window,
             cx,
         );
+    }
+
+    /// Shows the screenshot kaged wrote to `path`, copied here first from another machine.
+    fn show_shot(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(site) = cx.global::<shared::Shared>().site.clone() else {
+            return;
+        };
+        let place = match site.host() {
+            Some(host) => format!("{path} on {host}"),
+            None => path.clone(),
+        };
+        self.inspect_task = Some(shared::spawn(
+            window,
+            cx,
+            move |_| remote::fetch(site, path.into()),
+            move |view: &mut Self, result, _, _| {
+                view.inspect_task = None;
+                match result {
+                    Ok(here) => view.shot = Some(here),
+                    Err(e) => {
+                        view.inspect_error = Some(format!("{e} The screenshot is {place}."));
+                    }
+                }
+            },
+        ));
     }
 
     /// The passkeys of the selected profile's linked vault account.
@@ -706,8 +1022,14 @@ impl BrowserView {
         self.open_task = None;
         self.opening = None;
         self.error = None;
+        self.error_fix = None;
         self.list_error = None;
         self.confirm_delete = None;
+        self.confirm_restart = None;
+        self.launch_open = false;
+        self.launch_geo_auto = TriOption::Default;
+        self.launch_widevine = TriOption::Default;
+        self.open_window = WindowMode::ProfileDefault;
         self.form = None;
         self.debounce.cancel();
         self.section = 0;
@@ -779,12 +1101,13 @@ impl BrowserView {
                         type_label(fp).to_owned(),
                         fp.map(|f| f.screen.clone()).unwrap_or_default(),
                         p.state.clone(),
+                        p.window_cell().to_owned(),
                         p.pid.map(|p| p.to_string()).unwrap_or_default(),
                         p.account.clone(),
                         events::local_time(p.created, "%b %-d %H:%M"),
                     ],
                 )
-                .sort_key(9, p.created)
+                .sort_key(10, p.created)
             })
             .collect();
         let prev = self.selected.clone();
@@ -801,6 +1124,7 @@ impl BrowserView {
         {
             self.form = None;
             self.confirm_delete = None;
+            self.confirm_restart = None;
             self.clear_inspect(window, cx);
             if next.is_some() && SECTIONS.get(self.section) == Some(&"WebAuthn") {
                 self.load_passkeys(window, cx);
@@ -830,7 +1154,9 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let profile = args["name"].as_str().map(str::to_owned);
         self.error = None;
+        self.error_fix = None;
         self.action_task = Some(shared::request(
             window,
             cx,
@@ -845,6 +1171,9 @@ impl BrowserView {
                         view.refresh(window, cx);
                     }
                     Err(e) => {
+                        if matches!(f, "browser.start" | "browser.open") {
+                            view.error_fix = start_error_fix(&e, profile.as_deref());
+                        }
                         view.error = Some(e.clone());
                         cx.emit(ToolEvent::Error(e));
                     }
@@ -854,19 +1183,60 @@ impl BrowserView {
         cx.notify();
     }
 
-    fn start(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        // Without `headed` the daemon uses the profile's own headless setting.
-        let args = json!({"name": name});
+    fn start(
+        &mut self,
+        name: String,
+        mode: WindowMode,
+        restart: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_restart = None;
+        let args = start_args(
+            &name,
+            mode,
+            restart,
+            self.launch_geo_auto,
+            self.launch_widevine,
+        );
+        let host = remote_host(cx);
         self.action(
             "browser.start",
             args,
-            move |_, started, cx| cx.emit(ToolEvent::Info(started_line(&name, &started, false))),
+            move |_, started, cx| {
+                let line = started_line(&name, &started, false, host.as_deref());
+                cx.emit(ToolEvent::Info(line));
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn set_window_pref(
+        &mut self,
+        name: String,
+        pref: DefaultWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut args = json!({"name": name});
+        pref.apply(&mut args);
+        let mode_label = pref.as_str();
+        self.action(
+            "browser.set",
+            args,
+            move |_, _, cx| {
+                cx.emit(ToolEvent::Info(format!(
+                    "Profile {name} will always start {mode_label}"
+                )))
+            },
             window,
             cx,
         );
     }
 
     fn stop(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_restart = None;
         self.action(
             "browser.stop",
             json!({"name": name}),
@@ -893,6 +1263,7 @@ impl BrowserView {
 
     fn delete(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_delete = None;
+        self.confirm_restart = None;
         self.action(
             "browser.rm",
             json!({"name": name}),
@@ -914,13 +1285,20 @@ impl BrowserView {
         if self.action_task.is_some() {
             return;
         }
-        let url = self.url.read(cx).value().trim().to_owned();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            self.error = Some("Enter an http(s) URL.".into());
-            cx.notify();
-            return;
+        let raw = self.url.read(cx).value().to_owned();
+        let url = match complete_url(&raw) {
+            Ok(url) => url,
+            Err(e) => {
+                self.error = Some(e.into());
+                self.error_fix = None;
+                cx.notify();
+                return;
+            }
+        };
+        if url != raw.trim() {
+            fill(&self.url, url.clone(), window, cx);
         }
-        let args = json!({"name": name, "url": url});
+        let args = open_args(&name, &url, self.open_window);
         self.action(
             "browser.open",
             args,
@@ -930,13 +1308,40 @@ impl BrowserView {
         );
     }
 
+    fn apply_error_fix(&mut self, fix: StartErrorFix, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        self.error_fix = None;
+        match fix {
+            StartErrorFix::InstallEngine => self.engine_check(window, cx),
+            StartErrorFix::RestartHeaded(name) => {
+                let known = self.profiles.iter().any(|p| p.name == name);
+                if self.selected.as_ref() != Some(&name) {
+                    // The cookies, storage and screenshot shown are another profile's.
+                    self.clear_inspect(window, cx);
+                    self.selected = Some(name.clone());
+                }
+                self.form = None;
+                self.confirm_delete = None;
+                self.section = 0;
+                self.confirm_restart = Some((name, WindowMode::Headed));
+                if known {
+                    // Moves the table's selection along.
+                    self.rebuild_table(None, cx);
+                } else {
+                    self.refresh(window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
     // MARK: New profile
 
     fn new_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form = Some(Form {
             os: 0,
             device: 0,
-            headed: true,
+            headed: remote_host(cx).is_none(),
             account: 0,
         });
         self.accounts_task = Some(shared::spawn(
@@ -952,6 +1357,7 @@ impl BrowserView {
             },
         ));
         self.confirm_delete = None;
+        self.confirm_restart = None;
         fill(&self.form_name, "", window, cx);
         self.form_name.update(cx, |s, cx| s.focus(window, cx));
         if self.templates.is_empty() && self.templates_task.is_none() {
@@ -1035,17 +1441,29 @@ impl BrowserView {
     /// Starts the default profile through the proxy (Burp's "Open browser"). The engine and
     /// the profile are set up on first use; a legacy `desktop` profile that claims a phone is
     /// replaced by a macOS one once.
-    pub(super) fn open_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// On another machine the browser starts headless whatever `mode` is: a window would open
+    /// where the user is not. The Browser tab's menu still opens one there.
+    pub(super) fn open_default(
+        &mut self,
+        mode: WindowMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.open_task.is_some() {
             return;
         }
+        let host = remote_host(cx);
+        let here = host.is_none();
+        let mode = if here { mode } else { WindowMode::Headless };
         let default = self.default.clone();
         self.error = None;
+        self.error_fix = None;
         self.opening = Some(default.clone());
         self.open_task = Some(shared::spawn(
             window,
             cx,
-            |mut api| async move {
+            move |mut api| async move {
                 async fn list(api: &mut live::Api) -> Result<Vec<Profile>, String> {
                     Ok(
                         live::call::<Items<Profile>>(api, true, "browser.ls", json!({}))
@@ -1054,7 +1472,7 @@ impl BrowserView {
                     )
                 }
                 let fresh =
-                    json!({"name": BROWSER_PROFILE, "platform": DEFAULT_PLATFORM, "headed": true});
+                    json!({"name": BROWSER_PROFILE, "platform": DEFAULT_PLATFORM, "headed": here});
                 let mut notes = Vec::new();
                 let profiles = list(&mut api).await?;
                 let name = if profiles.iter().any(|p| p.name == default) {
@@ -1097,30 +1515,41 @@ impl BrowserView {
                         return Err(e);
                     }
                 }
-                let started = live::call::<Value>(
-                    &mut api,
-                    false,
-                    "browser.start",
-                    json!({"name": name, "headed": true}),
-                )
-                .await?;
-                Ok((name, started, notes))
+                let args = start_args(&name, mode, false, TriOption::Default, TriOption::Default);
+                match live::call::<Value>(&mut api, false, "browser.start", args).await {
+                    Ok(started) => Ok(Ok((name, started, notes))),
+                    Err(e) => Ok(Err((name, e))),
+                }
             },
-            |view: &mut Self, result: Result<(String, Value, Vec<String>), String>, window, cx| {
+            move |view: &mut Self, result: Result<OpenOutcome, String>, window, cx| {
                 view.open_task = None;
                 view.opening = None;
                 match result {
-                    Ok((name, started, notes)) => {
+                    Ok(Ok((name, started, notes))) => {
                         for note in notes {
                             cx.emit(ToolEvent::Info(note));
                         }
-                        cx.emit(ToolEvent::Info(started_line(&name, &started, true)));
+                        let line = started_line(&name, &started, true, host.as_deref());
+                        cx.emit(ToolEvent::Info(line));
                         view.refresh(window, cx);
                     }
+                    Ok(Err((name, e))) => {
+                        let fix = start_error_fix(&e, Some(&name));
+                        let show_browser = matches!(fix, Some(StartErrorFix::RestartHeaded(_)));
+                        view.error_fix = fix;
+                        let msg = format!("Cannot open the browser: {e}");
+                        cx.emit(ToolEvent::Error(msg.clone()));
+                        view.error = Some(msg);
+                        view.refresh(window, cx);
+                        if show_browser {
+                            cx.emit(ToolEvent::Show(super::preferences::Tool::Browser));
+                        }
+                    }
                     Err(e) => {
-                        let e = format!("Cannot open the browser: {e}");
-                        cx.emit(ToolEvent::Error(e.clone()));
-                        view.error = Some(e);
+                        view.error_fix = start_error_fix(&e, None);
+                        let msg = format!("Cannot open the browser: {e}");
+                        cx.emit(ToolEvent::Error(msg.clone()));
+                        view.error = Some(msg);
                     }
                 }
             },
@@ -1129,6 +1558,56 @@ impl BrowserView {
     }
 
     // MARK: Rendering
+
+    fn confirm_restart_card(
+        &self,
+        restart_name: String,
+        mode: WindowMode,
+        recording: Option<bool>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = cx.theme();
+        let busy = self.action_task.is_some();
+        let target_word = if mode == WindowMode::Headed {
+            "headed"
+        } else {
+            "headless"
+        };
+        v_flex()
+            .gap_2()
+            .p_3()
+            .rounded(t.radius)
+            .border_1()
+            .border_color(t.warning.alpha(0.6))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                "Restart \u{201c}{restart_name}\u{201d} {target_word}?"
+            )))
+            .child(
+                div()
+                    .text_color(t.muted_foreground)
+                    .child(restart_warning(recording)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        widgets::button("browser-restart-cancel", "Cancel", cx).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                view.confirm_restart = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        widgets::button("browser-restart-confirm", "Restart", cx)
+                            .danger()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.start(restart_name.clone(), mode, true, window, cx)
+                            })),
+                    ),
+            )
+    }
 
     fn toolbar(&self, cx: &Context<Self>) -> Div {
         let running = self.profiles.iter().filter(|p| p.running()).count();
@@ -1256,39 +1735,190 @@ impl BrowserView {
                     ),
             )
             .child(widgets::prop(
-                "Window",
-                if p.headless { "Headless" } else { "Headed" }.to_owned(),
+                "Default window",
+                p.window_facts().0.to_owned(),
                 cx,
             ))
-            .child(widgets::prop("Account", p.account.clone(), cx))
+            .child(widgets::prop(
+                "Running window",
+                p.window_facts().1.to_owned(),
+                cx,
+            ))
+            .child(widgets::prop(
+                "Account",
+                if p.account.is_empty() {
+                    "—".to_owned()
+                } else {
+                    p.account.clone()
+                },
+                cx,
+            ))
             .child(widgets::prop("Created", created, cx))
             .child(widgets::prop(
                 "PID",
-                p.pid.map(|p| p.to_string()).unwrap_or_default(),
+                p.pid.map_or_else(|| "—".to_owned(), |p| p.to_string()),
                 cx,
             ));
-        let (start, stop, default, delete) =
-            (name.clone(), name.clone(), name.clone(), name.clone());
+        let (default, delete) = (name.clone(), name.clone());
+        let pref_is_headless = p.headless;
+        let run_control = if running {
+            let stop_name = name.clone();
+            let restart_name = name.clone();
+            let view = cx.weak_entity();
+            let pref_name = name.clone();
+            let (label, tip, target, menu_label) = match p.running_window() {
+                Some(RunningWindow::Headed) => (
+                    "Restart headless",
+                    "Stop and start again without a window (session-only cookies are lost)",
+                    Some(WindowMode::Headless),
+                    "Window default",
+                ),
+                Some(RunningWindow::Headless) => (
+                    "Restart headed",
+                    "Stop and start again with a window (session-only cookies are lost)",
+                    Some(WindowMode::Headed),
+                    "Window default",
+                ),
+                Some(RunningWindow::Unknown) | None => (
+                    "Restart",
+                    "Stop and start again (session-only cookies are lost)",
+                    None,
+                    "Restart window options",
+                ),
+            };
+            let click_target = target.unwrap_or(if pref_is_headless {
+                WindowMode::Headless
+            } else {
+                WindowMode::Headed
+            });
+            let restart_btn = widgets::split_button(
+                "browser-restart",
+                widgets::button("browser-restart-run", label, cx)
+                    .icon(IconName::RefreshCw)
+                    .disabled(busy)
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.confirm_delete = None;
+                        view.confirm_restart = Some((restart_name.clone(), click_target));
+                        cx.notify();
+                    })),
+                false,
+                menu_label,
+                busy,
+                move |mut menu, _, _| {
+                    if target.is_none() {
+                        let (v1, n1) = (view.clone(), pref_name.clone());
+                        let (v2, n2) = (view.clone(), pref_name.clone());
+                        menu = menu
+                            .item(
+                                PopupMenuItem::new("Restart headed").on_click(move |_, _, cx| {
+                                    let n = n1.clone();
+                                    let _ = v1.update(cx, |v, cx| {
+                                        v.confirm_delete = None;
+                                        v.confirm_restart = Some((n, WindowMode::Headed));
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .item(PopupMenuItem::new("Restart headless").on_click(
+                                move |_, _, cx| {
+                                    let n = n2.clone();
+                                    let _ = v2.update(cx, |v, cx| {
+                                        v.confirm_delete = None;
+                                        v.confirm_restart = Some((n, WindowMode::Headless));
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .separator();
+                    }
+                    window_pref_items(menu, view.clone(), pref_name.clone(), pref_is_headless)
+                },
+                cx,
+            );
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .child(
+                    widgets::button("browser-stop", "Stop", cx)
+                        .icon(IconName::Square)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.stop(stop_name.clone(), window, cx)
+                        })),
+                )
+                .child(restart_btn)
+                .into_any_element()
+        } else {
+            let start_name = name.clone();
+            let menu_name = name.clone();
+            let view = cx.weak_entity();
+            let host = remote_host(cx);
+            let start_mode = if host.is_some() {
+                WindowMode::Headless
+            } else {
+                WindowMode::ProfileDefault
+            };
+            let start_label = if host.is_some() || pref_is_headless {
+                "Start (Headless)"
+            } else {
+                "Start (Headed)"
+            };
+            let start_tip: SharedString = match &host {
+                Some(host) => format!("Start without a window on {host}").into(),
+                None if pref_is_headless => {
+                    "Start with this profile's default window (Headless)".into()
+                }
+                None => "Start with this profile's default window (Headed)".into(),
+            };
+            let headed_label: SharedString = match &host {
+                Some(host) => format!("Open a window on {host}").into(),
+                None => "Start headed".into(),
+            };
+            widgets::split_button(
+                "browser-start",
+                widgets::button("browser-start-run", start_label, cx)
+                    .primary()
+                    .icon(IconName::Play)
+                    .disabled(busy)
+                    .tooltip(start_tip)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.start(start_name.clone(), start_mode, false, window, cx)
+                    })),
+                true,
+                "Start window options",
+                busy,
+                move |menu, _, _| {
+                    let (v1, n1) = (view.clone(), menu_name.clone());
+                    let (v2, n2) = (view.clone(), menu_name.clone());
+                    let menu = menu
+                        .item(PopupMenuItem::new(headed_label.clone()).on_click(
+                            move |_, window, cx| {
+                                let n = n1.clone();
+                                let _ = v1.update(cx, |v, cx| {
+                                    v.start(n, WindowMode::Headed, false, window, cx)
+                                });
+                            },
+                        ))
+                        .item(PopupMenuItem::new("Start headless").on_click(
+                            move |_, window, cx| {
+                                let n = n2.clone();
+                                let _ = v2.update(cx, |v, cx| {
+                                    v.start(n, WindowMode::Headless, false, window, cx)
+                                });
+                            },
+                        ))
+                        .separator();
+                    window_pref_items(menu, view.clone(), menu_name.clone(), pref_is_headless)
+                },
+                cx,
+            )
+            .into_any_element()
+        };
         let actions = h_flex()
             .flex_wrap()
             .gap_2()
-            .child(
-                widgets::button("browser-start", "Start", cx)
-                    .primary()
-                    .icon(IconName::Play)
-                    .disabled(running || busy)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.start(start.clone(), window, cx)
-                    })),
-            )
-            .child(
-                widgets::button("browser-stop", "Stop", cx)
-                    .icon(IconName::Square)
-                    .disabled(!running || busy)
-                    .on_click(
-                        cx.listener(move |view, _, window, cx| view.stop(stop.clone(), window, cx)),
-                    ),
-            )
+            .child(run_control)
             .child(
                 widgets::button("browser-default", "Set as default", cx)
                     .icon(IconName::Star)
@@ -1307,10 +1937,96 @@ impl BrowserView {
                     .icon(IconName::Delete)
                     .disabled(busy)
                     .on_click(cx.listener(move |view, _, _, cx| {
+                        view.confirm_restart = None;
                         view.confirm_delete = Some(delete.clone());
                         cx.notify();
                     })),
             );
+        let launch_options = v_flex()
+            .gap_2()
+            .child(
+                h_flex().child(
+                    widgets::button("browser-launch-options", "Launch options", cx)
+                        .ghost()
+                        .icon(if self.launch_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.launch_open = !view.launch_open;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when(self.launch_open, |el| {
+                el.child(
+                    v_flex()
+                        .gap_3()
+                        .p_3()
+                        .rounded(t.radius)
+                        .border_1()
+                        .border_color(t.border)
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .justify_between()
+                                        .child("Match timezone and locale to the egress IP")
+                                        .child(widgets::choice(
+                                            "browser-geo-auto",
+                                            TriOption::LABELS,
+                                            self.launch_geo_auto.index(),
+                                            cx,
+                                            |view: &mut Self, i, _, cx| {
+                                                view.launch_geo_auto = TriOption::from_index(i);
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(t.muted_foreground)
+                                        .child("Makes one direct lookup of the egress IP to resolve automatic timezone and locale."),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .justify_between()
+                                        .child("Widevine")
+                                        .child(widgets::choice(
+                                            "browser-widevine",
+                                            TriOption::LABELS,
+                                            self.launch_widevine.index(),
+                                            cx,
+                                            |view: &mut Self, i, _, cx| {
+                                                view.launch_widevine = TriOption::from_index(i);
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(t.muted_foreground)
+                                        .child("Default follows config.browser.widevine."),
+                                ),
+                        ),
+                )
+            });
+        let confirm_restart = self
+            .confirm_restart
+            .as_ref()
+            .filter(|(n, _)| n == &p.name)
+            .cloned()
+            .map(|(restart_name, mode)| {
+                self.confirm_restart_card(restart_name, mode, Some(p.recording), cx)
+            });
         let confirm = (self.confirm_delete.as_ref() == Some(&p.name)).then(|| {
             let rm = name.clone();
             v_flex()
@@ -1362,6 +2078,16 @@ impl BrowserView {
                             .min_w_0()
                             .child(widgets::input(&self.url, "URL", cx)),
                     )
+                    .child(widgets::choice(
+                        "browser-open-window",
+                        WindowMode::OPEN_LABELS,
+                        self.open_window.open_index(),
+                        cx,
+                        |view: &mut Self, i, _, cx| {
+                            view.open_window = WindowMode::from_open_index(i);
+                            cx.notify();
+                        },
+                    ))
                     .child(
                         widgets::button("browser-open", "Open", cx)
                             .disabled(busy)
@@ -1389,7 +2115,9 @@ impl BrowserView {
                 .gap_4()
                 .child(props)
                 .child(actions)
+                .children(confirm_restart)
                 .children(confirm)
+                .child(launch_options)
                 .child(open)
         } else if !running {
             v_flex().gap_2().child(
@@ -1594,7 +2322,9 @@ impl BrowserView {
                         ),
                 )
                 .when_some(self.shot.clone(), |el, path| {
-                    let (copy, reveal) = (path.clone(), path.clone());
+                    let reveal = path.clone();
+                    let shown = path.display().to_string();
+                    let copy = shown.clone();
                     el.child(
                         div()
                             .w_full()
@@ -1604,7 +2334,7 @@ impl BrowserView {
                             .border_color(t.border)
                             .overflow_hidden()
                             .child(
-                                img(std::path::PathBuf::from(&path))
+                                img(path)
                                     .size_full()
                                     .object_fit(ObjectFit::Contain),
                             ),
@@ -1612,7 +2342,7 @@ impl BrowserView {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().truncate().child(path))
+                            .child(div().flex_1().min_w_0().truncate().child(shown))
                             .child(
                                 widgets::button("browser-shot-copy", "Copy path", cx)
                                     .ghost()
@@ -1627,7 +2357,7 @@ impl BrowserView {
                                     cx,
                                 )
                                     .ghost()
-                                    .on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&reveal))),
+                                    .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
                             ),
                     )
                 }),
@@ -1889,7 +2619,10 @@ impl BrowserView {
             })
             .child(
                 Checkbox::new("browser-headed")
-                    .label("Show a window")
+                    .label(match remote_host(cx) {
+                        Some(host) => format!("Show a window on {host}"),
+                        None => "Show a window".to_owned(),
+                    })
                     .checked(form.headed)
                     .on_click(cx.listener(|view, checked: &bool, _, cx| {
                         if let Some(f) = &mut view.form {
@@ -1927,6 +2660,22 @@ impl BrowserView {
 impl Render for BrowserView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
+        let selected_name = self.selected_profile().map(|p| p.name.as_str());
+        let floating_confirm = self
+            .confirm_restart
+            .as_ref()
+            .filter(|(n, _)| self.form.is_some() || selected_name != Some(n.as_str()))
+            .cloned()
+            .map(|(restart_name, mode)| {
+                let recording = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.name == restart_name)
+                    .map(|p| p.recording);
+                self.confirm_restart_card(restart_name, mode, recording, cx)
+                    .mx_3()
+                    .my_2()
+            });
         let side = match (&self.form, self.selected_profile()) {
             (Some(form), _) => self.form(form, cx),
             (None, Some(p)) => self.detail(p, cx),
@@ -1936,11 +2685,39 @@ impl Render for BrowserView {
         };
         widgets::island(cx)
             .child(self.toolbar(cx))
+            .when_some(remote_host(cx), |el, host| {
+                let text = format!("Browsers of this project run on {host}.");
+                el.child(widgets::label(text, cx).px_3().py_1())
+            })
             .when(self.engine_open, |el| el.child(self.engine_card(cx)))
             .when_some(self.list_error.clone(), |el, e| {
                 el.child(widgets::banner(e, t.danger))
             })
-            .when_some(self.error.clone(), |el, e| el.child(widgets::banner(e, t.danger)))
+            .when_some(self.error.clone(), |el, e| {
+                let fix = self.error_fix.clone();
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .gap_2()
+                        .items_center()
+                        .pr_2()
+                        .child(div().flex_1().min_w_0().child(widgets::banner(e, t.danger)))
+                        .when_some(fix, |row, fix| {
+                            let label = match &fix {
+                                StartErrorFix::RestartHeaded(_) => "Restart headed",
+                                StartErrorFix::InstallEngine => "Open Engine…",
+                            };
+                            row.child(
+                                widgets::button("browser-error-fix", label, cx).on_click(
+                                    cx.listener(move |view, _, window, cx| {
+                                        view.apply_error_fix(fix.clone(), window, cx)
+                                    }),
+                                ),
+                            )
+                        }),
+                )
+            })
+            .children(floating_confirm)
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("browser-split")
@@ -2000,5 +2777,131 @@ mod tests {
         assert_eq!(cells[4], "✓");
         assert_eq!(cells[5], "");
         assert_eq!(cells[7], "Session");
+    }
+
+    #[test]
+    fn window_mode_and_launch_option_args() {
+        assert_eq!(
+            start_args(
+                "alice",
+                WindowMode::ProfileDefault,
+                false,
+                TriOption::Default,
+                TriOption::Default
+            ),
+            json!({"name": "alice"})
+        );
+        assert_eq!(
+            start_args(
+                "alice",
+                WindowMode::Headed,
+                false,
+                TriOption::On,
+                TriOption::Off
+            ),
+            json!({"name": "alice", "headed": true, "geo_auto": true, "widevine": false})
+        );
+        assert_eq!(
+            start_args(
+                "alice",
+                WindowMode::Headless,
+                true,
+                TriOption::Off,
+                TriOption::On
+            ),
+            json!({"name": "alice", "headless": true, "restart": true, "geo_auto": false, "widevine": true})
+        );
+        assert_eq!(
+            open_args("alice", "https://a.test", WindowMode::ProfileDefault),
+            json!({"name": "alice", "url": "https://a.test"})
+        );
+        assert_eq!(
+            open_args("alice", "https://a.test", WindowMode::Headless),
+            json!({"name": "alice", "url": "https://a.test", "headless": true})
+        );
+        assert_eq!(
+            open_args("alice", "https://a.test", WindowMode::Headed),
+            json!({"name": "alice", "url": "https://a.test", "headed": true})
+        );
+    }
+
+    #[test]
+    fn url_scheme_completion() {
+        assert_eq!(
+            complete_url("example.com"),
+            Ok("https://example.com".into())
+        );
+        assert_eq!(
+            complete_url("  localhost:8080/app  "),
+            Ok("https://localhost:8080/app".into())
+        );
+        assert_eq!(
+            complete_url("http://a.test/login"),
+            Ok("http://a.test/login".into())
+        );
+        assert_eq!(complete_url("https://a.test"), Ok("https://a.test".into()));
+        assert!(complete_url("").is_err());
+        assert!(complete_url("ftp://a.test").is_err());
+    }
+
+    #[test]
+    fn profile_window_facts_and_error_fixes() {
+        let p = Profile {
+            name: "work".into(),
+            state: "running".into(),
+            window: Some(RunningWindow::Headed),
+            headless: true,
+            ..Default::default()
+        };
+        assert_eq!(p.window_facts(), ("Headless", "Headed"));
+        assert_eq!(p.window_cell(), "Headed", "what runs, not the setting");
+        let stopped = Profile {
+            state: "stopped".into(),
+            window: None,
+            headless: true,
+            ..Default::default()
+        };
+        assert_eq!(stopped.window_facts(), ("Headless", "Not running"));
+        assert_eq!(stopped.window_cell(), "Headless");
+        assert_eq!(
+            start_error_fix(
+                "browser profile work is already running headless",
+                Some("work")
+            ),
+            Some(StartErrorFix::RestartHeaded("work".into()))
+        );
+        assert_eq!(
+            start_error_fix("browser engine is missing: run install", Some("work")),
+            Some(StartErrorFix::InstallEngine)
+        );
+        assert_eq!(start_error_fix("network timeout", Some("work")), None);
+        assert_eq!(
+            started_line("work", &json!({"pid": 42, "headless": false}), false, None),
+            "Browser profile work running (headed) (pid 42)"
+        );
+        assert_eq!(
+            started_line(
+                "work",
+                &json!({"pid": 42, "headless": true}),
+                false,
+                Some("box")
+            ),
+            "Browser profile work running (headless) on box (pid 42)"
+        );
+        assert!(
+            restart_warning(Some(true)).contains("active login recording"),
+            "warning must mention active recording when recording is true"
+        );
+        assert!(
+            !restart_warning(Some(false)).contains("recording"),
+            "warning should not mention recording when none is active"
+        );
+        assert!(
+            restart_warning(None).contains("any active login recording"),
+            "warning must mention possible recording when profile state is stale"
+        );
+        let rec: Profile = serde_json::from_value(json!({"name": "work", "recording": true}))
+            .expect("Profile must deserialize recording flag");
+        assert!(rec.recording, "recording flag should deserialize as true");
     }
 }

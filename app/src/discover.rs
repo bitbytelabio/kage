@@ -31,7 +31,7 @@ use super::{
 };
 
 const TABS: [&str; 2] = ["Crawl", "Content discovery"];
-const PREFIX: &str = "discover:";
+pub(super) const PREFIX: &str = "discover:";
 const MARKER: &str = "KAGEFUZZ";
 /// The extension position when words come from a bundled or hosted list.
 const EXT_MARKER: &str = "KAGEEXT";
@@ -1323,7 +1323,7 @@ impl Render for DiscoverView {
                                                 .child(widgets::help_text(
                                                     "discover-results-help",
                                                     "Results",
-                                                    "Double-click a row to open it in Repeater.",
+                                                    "Double-click a row to send it to Repeater.",
                                                 )),
                                         )
                                         .when_some(selected_error, |el, e| {

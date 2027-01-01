@@ -452,7 +452,7 @@ impl GlobalSearch {
             .child(
                 widgets::button(
                     ElementId::Name(format!("gs-{key}-rep-{i}").into()),
-                    "Open in Repeater",
+                    "Send to Repeater",
                     cx,
                 )
                 .ghost()

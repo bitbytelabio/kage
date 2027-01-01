@@ -44,6 +44,8 @@ pub(super) struct Event {
     pub message: String,
 }
 
+const MAX_EVENTS: usize = 500;
+
 #[derive(Default)]
 pub(super) struct Events {
     pub rows: VecDeque<Event>,
@@ -64,7 +66,7 @@ impl Events {
         at: i64,
         message: impl Into<String>,
     ) {
-        if self.rows.len() == 500 {
+        while self.rows.len() >= MAX_EVENTS {
             self.rows.pop_front();
         }
         self.sequence += 1;
@@ -91,15 +93,18 @@ impl Events {
     }
 
     pub(super) fn filtered(&self, level: Option<Level>, search: &str) -> Vec<usize> {
-        let needle = search.to_lowercase();
+        let needle = search.trim();
+        let lower = (!needle.is_ascii()).then(|| needle.to_lowercase());
+        let matches = |hay: &str| match &lower {
+            None => kage_query::url::contains_ci(hay, needle),
+            Some(low) => hay.to_lowercase().contains(low.as_str()),
+        };
         self.rows
             .iter()
             .enumerate()
             .filter_map(|(i, e)| {
                 (level.is_none_or(|l| l == e.level)
-                    && (needle.is_empty()
-                        || e.message.to_lowercase().contains(&needle)
-                        || e.kind.to_lowercase().contains(&needle)))
+                    && (needle.is_empty() || matches(&e.message) || matches(&e.kind)))
                 .then_some(i)
             })
             .collect()
@@ -130,7 +135,9 @@ mod tests {
         assert!(!log.unread);
         log.push(Level::Info, "HTTP-Proxy", "started");
         assert_eq!(log.filtered(None, "http-proxy"), [1]);
-        assert_eq!(log.filtered(None, "PROXY"), [1]);
+        assert_eq!(log.filtered(None, "  PROXY  "), [1]);
+        log.push(Level::Info, "note", "Café header");
+        assert_eq!(log.filtered(None, "café"), [2]);
     }
 
     #[test]

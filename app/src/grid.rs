@@ -236,6 +236,20 @@ pub(super) fn state<D: TableDelegate, V: 'static>(
     cx.new(|cx| TableState::new(delegate, window, cx).col_movable(false))
 }
 
+/// Shows `row` as the selected one (`None`: no row). `set_selected_row` emits `SelectRow` as a
+/// click does, so the owner hears of it only when the selection changes.
+pub(super) fn sync_selection<D: TableDelegate>(
+    t: &mut TableState<D>,
+    row: Option<usize>,
+    cx: &mut Context<TableState<D>>,
+) {
+    match row {
+        Some(ix) if t.selected_row() != Some(ix) => t.set_selected_row(ix, cx),
+        None if t.selected_row().is_some() => t.clear_selection(cx),
+        _ => cx.notify(),
+    }
+}
+
 /// The table element, rows at the density's height.
 pub(super) fn table<D: TableDelegate>(state: &Entity<TableState<D>>, cx: &App) -> DataTable<D> {
     use gpui::component::Sizable as _;

@@ -9,8 +9,8 @@ use super::{events, grid::GridRow, message::Part, versions::EditedBy};
 pub(super) const COLS: [(&str, f32); 7] = [
     ("#", 56.),
     ("Direction", 110.),
-    ("Type", 70.),
-    ("Edited", 130.),
+    ("Type", 120.),
+    ("Edited", 150.),
     ("Length", 80.),
     ("Time", 80.),
     ("Message", 600.),
@@ -71,6 +71,8 @@ pub(super) struct WsPage {
 #[serde(default)]
 pub(super) struct WsPageMeta {
     pub total: i64,
+    /// Recorded frames excluding `meta` recording-limit notes.
+    pub messages: i64,
     pub next: Option<i64>,
     /// Rows the page read (filters may keep fewer).
     pub scanned: i64,
@@ -104,7 +106,13 @@ pub(super) fn preview(m: &WsMsg) -> String {
     let mut out: String = chars
         .by_ref()
         .take(200)
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     if chars.next().is_some() || m.clipped {
         out.push('…');
@@ -133,13 +141,17 @@ fn type_label(m: &WsMsg) -> String {
     label
 }
 
-/// The Edited cell.
+/// The Edited cell, including whether a sensitive rule masked the stored payload.
 pub(super) fn edited_label(m: &WsMsg) -> &'static str {
-    match (m.edited, m.dropped) {
-        (true, true) => "✎ Edited ✕ Dropped",
-        (true, false) => "✎ Edited",
-        (false, true) => "✕ Dropped",
-        (false, false) => "",
+    match (m.edited, m.dropped, m.masked) {
+        (true, true, true) => "✎ Edited ✕ Dropped · Masked",
+        (true, true, false) => "✎ Edited ✕ Dropped",
+        (true, false, true) => "✎ Edited · Masked",
+        (true, false, false) => "✎ Edited",
+        (false, true, true) => "✕ Dropped · Masked",
+        (false, true, false) => "✕ Dropped",
+        (false, false, true) => "Masked",
+        (false, false, false) => "",
     }
 }
 
@@ -187,7 +199,7 @@ mod tests {
             clipped,
             ..WsMsg::default()
         };
-        assert_eq!(preview(&text("a\nb\rc", false)), "a b c");
+        assert_eq!(preview(&text("a\nb\rc\td", false)), "a b c d");
         assert_eq!(preview(&text("hi", true)), "hi…");
         let long = "é".repeat(250);
         let p = preview(&text(&long, false));
@@ -224,5 +236,33 @@ mod tests {
             serde_json::from_str(r#"{"items":[],"meta":{"total":10,"scanned":10}}"#)
                 .expect("ws page without errors field");
         assert_eq!(no_errors.meta.errors, 0);
+        assert_eq!(no_errors.meta.messages, 0);
+
+        let with_messages: WsPage =
+            serde_json::from_str(r#"{"items":[],"meta":{"total":12,"messages":10,"scanned":12}}"#)
+                .expect("ws page with messages field");
+        assert_eq!(with_messages.meta.total, 12);
+        assert_eq!(with_messages.meta.messages, 10);
+    }
+
+    #[test]
+    fn edited_label_surfaces_masked_frames() {
+        let msg = |edited, dropped, masked| WsMsg {
+            edited,
+            dropped,
+            masked,
+            ..WsMsg::default()
+        };
+        assert_eq!(edited_label(&msg(false, false, false)), "");
+        assert_eq!(edited_label(&msg(true, false, false)), "✎ Edited");
+        assert_eq!(edited_label(&msg(false, true, false)), "✕ Dropped");
+        assert_eq!(edited_label(&msg(true, true, false)), "✎ Edited ✕ Dropped");
+        assert_eq!(edited_label(&msg(false, false, true)), "Masked");
+        assert_eq!(edited_label(&msg(true, false, true)), "✎ Edited · Masked");
+        assert_eq!(edited_label(&msg(false, true, true)), "✕ Dropped · Masked");
+        assert_eq!(
+            edited_label(&msg(true, true, true)),
+            "✎ Edited ✕ Dropped · Masked"
+        );
     }
 }

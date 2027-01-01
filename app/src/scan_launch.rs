@@ -21,9 +21,8 @@ use serde_json::{Value, json};
 use super::{
     field, fill, identity,
     intruder::Personas,
-    net_settings::{project_relative, project_root},
     preferences::Tool,
-    shared::{self, Shared, ToolEvent},
+    shared::{self, ToolEvent},
     widgets,
 };
 
@@ -398,31 +397,21 @@ impl ScanLauncher {
 
     /// Picks a check file or folder inside the project (DR-3).
     fn pick_checks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(data) = cx.global::<Shared>().data.clone() else {
-            return;
-        };
-        let root = project_root(&data);
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose".into()),
-        });
-        self.picker = Some(cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update_in(cx, |view, window, cx| {
-                match project_relative(&root, &path) {
-                    Ok(rel) => fill(&view.checks, rel, window, cx),
+        self.picker = Some(shared::pick_project_path(
+            window,
+            cx,
+            "Choose",
+            true,
+            |view: &mut Self, picked, window, cx| {
+                view.picker = None;
+                match picked {
+                    // A copy stays: the scan reads it after it starts.
+                    Ok(Some(picked)) => fill(&view.checks, picked.keep(), window, cx),
+                    Ok(None) => {}
                     Err(e) => view.error = Some(e),
                 }
-                cx.notify();
-            });
-        }));
+            },
+        ));
     }
 }
 

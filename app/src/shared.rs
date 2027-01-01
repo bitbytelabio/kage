@@ -11,9 +11,12 @@ use tokio::runtime::Handle;
 
 use super::{
     live::{self, Api},
+    net_settings,
     preferences::{InterceptPrefs, Tool},
+    remote::{self, Site, Via},
     repeater::SavedTab,
     theme::Metrics,
+    transfer,
     websocket::WsHandoff,
 };
 
@@ -22,12 +25,20 @@ pub(super) struct Shared {
     pub api: Option<Api>,
     /// The connection generation of `api`; results of an older one are dropped.
     pub generation: u64,
-    pub data: Option<PathBuf>,
+    /// The open project.
+    pub site: Option<Site>,
     pub metrics: Metrics,
     pub ui_size: f32,
 }
 
 impl Global for Shared {}
+
+impl Shared {
+    /// Where the app's own files of the project are ([`Site::files`]).
+    pub(super) fn files(&self) -> Option<PathBuf> {
+        self.site.as_ref().and_then(Site::files)
+    }
+}
 
 /// What one tool hands another ("Send to …").
 #[derive(Clone, Debug, PartialEq)]
@@ -257,7 +268,7 @@ where
 }
 
 /// Aborts the tokio task when dropped.
-struct AbortOnDrop(tokio::task::AbortHandle);
+pub(super) struct AbortOnDrop(pub tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -693,6 +704,126 @@ pub(super) fn pick_path<V: 'static>(
     })
 }
 
+/// A file or folder of the project, as the functions of kaged take one. A copy made for it on
+/// another machine is removed when this is dropped.
+pub(super) struct Picked {
+    path: String,
+    staged: Option<transfer::Staged>,
+}
+
+impl Picked {
+    /// The path, for a setting that keeps naming the file: a copy stays.
+    pub(super) fn keep(self) -> String {
+        if let Some(staged) = self.staged {
+            staged.keep();
+        }
+        self.path
+    }
+
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+/// Asks for a file of the project (or a folder, with `directories`), relative to the project
+/// folder. For a project on another machine the file is one of this computer, copied there.
+/// `done` gets `Ok(None)` when cancelled.
+pub(super) fn pick_project_path<V: 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    prompt: &str,
+    directories: bool,
+    done: impl FnOnce(&mut V, Result<Option<Picked>, String>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()> {
+    pick_project_entry(window, cx, prompt, Pick::Setting { directories }, done)
+}
+
+pub(super) fn pick_import_file<V: 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    done: impl FnOnce(&mut V, Result<Option<Picked>, String>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()> {
+    pick_project_entry(window, cx, "Choose", Pick::Import, done)
+}
+
+enum Pick {
+    Setting { directories: bool },
+    Import,
+}
+
+fn pick_project_entry<V: 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    prompt: &str,
+    pick: Pick,
+    done: impl FnOnce(&mut V, Result<Option<Picked>, String>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()> {
+    let shared = cx.global::<Shared>();
+    let (site, runtime) = (shared.site.clone(), shared.runtime.clone());
+    let choice = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: matches!(pick, Pick::Setting { directories: true }),
+        multiple: false,
+        prompt: Some(prompt.to_owned().into()),
+    });
+    cx.spawn_in(window, async move |this, cx| {
+        let result = match choice.await {
+            Ok(Ok(Some(paths))) => match (paths.into_iter().next(), site) {
+                (Some(path), Some(site)) => {
+                    let job = runtime.spawn(project_path(site, path, pick));
+                    let _abort = AbortOnDrop(job.abort_handle());
+                    job.await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r)
+                        .map(Some)
+                }
+                (Some(_), None) => Err("Open a project first.".to_owned()),
+                (None, _) => Ok(None),
+            },
+            Ok(Ok(None)) | Err(_) => Ok(None),
+            Ok(Err(e)) => Err(e.to_string()),
+        };
+        let _ = this.update_in(cx, |view, window, cx| {
+            done(view, result, window, cx);
+            cx.notify();
+        });
+    })
+}
+
+/// What [`pick_project_path`] makes of the picked `path`.
+async fn project_path(site: Site, path: PathBuf, pick: Pick) -> Result<Picked, String> {
+    let root = net_settings::project_root(site.data());
+    match site.via() {
+        None => tokio::task::spawn_blocking(move || net_settings::project_relative(&root, &path))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|path| Picked { path, staged: None }),
+        Some(Via::Port(port)) => Err(remote::no_copies(port)),
+        Some(Via::Ssh(ssh)) => {
+            if path.is_dir() {
+                return Err(format!(
+                    "Choose one file: a folder is not copied to {}.",
+                    ssh.host
+                ));
+            }
+            let staged = match pick {
+                Pick::Setting { .. } => transfer::stage(site.clone(), path).await?,
+                Pick::Import => transfer::stage_import(site.clone(), path).await?,
+            };
+            let path = staged
+                .path
+                .strip_prefix(&root)
+                .unwrap_or(&staged.path)
+                .to_string_lossy()
+                .into_owned();
+            Ok(Picked {
+                path,
+                staged: Some(staged),
+            })
+        }
+    }
+}
+
 /// `name` with every character outside `[A-Za-z0-9._-]` replaced by `_` and no leading dot:
 /// a name `file.put` takes.
 pub(super) fn hosted_name(name: &str) -> String {
@@ -870,6 +1001,22 @@ impl Debounce {
         self.task = None;
         self.pending.set(false);
     }
+}
+
+/// The globals a view's test window needs: no daemon, and the local project `data`.
+#[cfg(test)]
+pub(super) fn init_test(runtime: Handle, data: Option<PathBuf>, cx: &mut gpui::App) {
+    gpui_kit::init(cx);
+    let prefs = super::preferences::Preferences::default();
+    let metrics = super::theme::apply(&prefs, None, &[], cx);
+    cx.set_global(Shared {
+        runtime,
+        api: None,
+        generation: 0,
+        site: data.map(Site::Local),
+        metrics,
+        ui_size: prefs.ui_size,
+    });
 }
 
 #[cfg(test)]
