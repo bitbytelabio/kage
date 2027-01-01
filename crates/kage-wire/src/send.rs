@@ -487,7 +487,8 @@ async fn h2_exchange(
                     "frame exceeds max frame size".to_owned(),
                 ));
             }
-            let Some(f) = frame::parse(&mut buf) else {
+            let Some(f) = frame::parse(&mut buf).map_err(|e| WireError::Protocol(e.to_string()))?
+            else {
                 break;
             };
             let reply = h2_frame(&mut st, f, &mut decoder, &mut partial, max_response)?;

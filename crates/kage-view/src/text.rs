@@ -1,6 +1,7 @@
 //! Text shaping for agent output.
 
 use std::fmt::Write as _;
+use std::io;
 
 use regex::Regex;
 
@@ -94,8 +95,72 @@ pub fn one_line(s: &str, max: usize) -> String {
     out
 }
 
+/// Bytes shown on either side of each match when a matching line exceeds [`WRAP_WIDTH`].
+const GREP_WINDOW_SIDE: usize = 120;
+
+fn floor_char(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn write_grep_context_line(out: &mut String, line: &str) {
+    if line.len() <= WRAP_WIDTH {
+        out.push_str(line);
+        return;
+    }
+    let end = floor_char(line, 2 * GREP_WINDOW_SIDE);
+    out.push_str(&line[..end]);
+    out.push('…');
+}
+
+fn write_grep_match_line(out: &mut String, line: &str, re: &Regex) {
+    if line.len() <= WRAP_WIDTH {
+        out.push_str(line);
+        return;
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for m in re.find_iter(line) {
+        let s = floor_char(line, m.start().saturating_sub(GREP_WINDOW_SIDE));
+        let e = ceil_char(line, m.end().saturating_add(GREP_WINDOW_SIDE));
+        if let Some(last) = ranges.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            ranges.push((s, e));
+        }
+    }
+    if ranges.is_empty() {
+        write_grep_context_line(out, line);
+        return;
+    }
+    for (k, &(s, e)) in ranges.iter().enumerate() {
+        if k == 0 && s > 0 {
+            out.push('…');
+        } else if k > 0 {
+            out.push_str(" … ");
+        }
+        out.push_str(&line[s..e]);
+        if k + 1 == ranges.len() && e < line.len() {
+            out.push('…');
+        }
+    }
+}
+
 /// The lines of `text` matching `re`, each with `ctx` lines of context, numbered from 1.
-/// Gaps between groups print as `--`. Returns `(rendered, matches)`.
+/// Gaps between groups print as `--`. Lines over [`WRAP_WIDTH`] bytes show windows around
+/// each match (or a clipped prefix for context lines). Returns `(rendered, matches)`.
 pub fn grep_lines(text: &str, re: &Regex, ctx: usize) -> (String, usize) {
     let lines: Vec<&str> = text.lines().collect();
     let hits: Vec<usize> = lines
@@ -118,12 +183,15 @@ pub fn grep_lines(text: &str, re: &Regex, ctx: usize) -> (String, usize) {
             None => start,
         };
         for (i, line) in lines.iter().enumerate().take(end + 1).skip(from) {
-            let sep = if i == h || hits.binary_search(&i).is_ok() {
-                ':'
+            let is_hit = i == h || hits.binary_search(&i).is_ok();
+            let sep = if is_hit { ':' } else { '-' };
+            let _ = write!(out, "{}{sep}", i + 1);
+            if is_hit {
+                write_grep_match_line(&mut out, line, re);
             } else {
-                '-'
-            };
-            let _ = writeln!(out, "{}{sep}{line}", i + 1);
+                write_grep_context_line(&mut out, line);
+            }
+            out.push('\n');
         }
         last_end = Some(last_end.map_or(end, |le| le.max(end)));
     }
@@ -145,14 +213,50 @@ pub fn parse_range(s: &str) -> Option<(u64, u64)> {
     (b > a).then_some((a, b - a))
 }
 
-/// `body` pretty-printed when it is a JSON object or array, else `None`.
+/// 8 MiB: the longest text [`pretty_json`] makes. Indentation can make 2 MiB of nested arrays
+/// 250 MiB long.
+const PRETTY_JSON_MAX: usize = 4 * crate::pretty::PRETTY_MAX;
+
+/// Takes [`PRETTY_JSON_MAX`] bytes, then fails.
+struct Capped(Vec<u8>);
+
+impl io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0.len() + buf.len() > PRETTY_JSON_MAX {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `body` pretty-printed when it is a JSON object or array, else `None`; also `None` when that
+/// would be longer than 8 MiB.
 pub fn pretty_json(body: &str) -> Option<String> {
     let t = body.trim_start();
     if !(t.starts_with('{') || t.starts_with('[')) {
         return None;
     }
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    serde_json::to_string_pretty(&v).ok()
+    let mut out = Capped(Vec::new());
+    serde_json::to_writer_pretty(&mut out, &v).ok()?;
+    String::from_utf8(out.0).ok()
+}
+
+/// What [`grep_lines`] should search of `body` with `re`: its pretty form, so that a match in one
+/// long line shows with the fields around it. `None`, to search `body` as it came, when it is no
+/// JSON or has more matches that way: `"a":1` is `"a": 1` in the pretty form, and key order,
+/// escapes and long numbers change too.
+pub fn pretty_for_grep(body: &str, re: &Regex) -> Option<String> {
+    if body.len() > crate::pretty::PRETTY_MAX {
+        return None;
+    }
+    let matches = |text: &str| -> usize { text.lines().map(|l| re.find_iter(l).count()).sum() };
+    pretty_json(body).filter(|pretty| matches(pretty) >= matches(body))
 }
 
 /// The length of the longest run of byte `b` in `s`, 0 when `s` has none.
@@ -222,6 +326,66 @@ mod tests {
         let (out, n) = grep_lines(text, &re, 1);
         assert_eq!(n, 2);
         assert_eq!(out, "2-b\n3:needle\n4-c\n--\n7-f\n8:needle2\n");
+    }
+    #[test]
+    fn grep_windows_long_line_around_match() {
+        let line = format!(
+            "{}prevCall();secretToken42();nextCall(){}",
+            "var a=1;".repeat(200),
+            "var b=2;".repeat(200)
+        );
+        assert!(line.len() > WRAP_WIDTH);
+        let re = Regex::new("secretToken42").unwrap();
+        let (out, n) = grep_lines(&line, &re, 0);
+        assert_eq!(n, 1);
+        assert!(out.starts_with("1:…"), "{out}");
+        assert!(out.ends_with("…\n"), "{out}");
+        assert!(
+            out.contains("prevCall();secretToken42();nextCall()"),
+            "{out}"
+        );
+        assert!(out.len() <= WRAP_WIDTH, "len={}", out.len());
+    }
+
+    #[test]
+    fn grep_separates_and_merges_windows_on_long_utf8_line() {
+        let line = format!(
+            "{}éALPHAé{}éBETAé{}éGAMMAé{}",
+            "x".repeat(400),
+            "y".repeat(40),
+            "z".repeat(400),
+            "é".repeat(300)
+        );
+        let re = Regex::new("ALPHA|BETA|GAMMA").unwrap();
+        let (out, n) = grep_lines(&line, &re, 0);
+        assert_eq!(n, 1);
+        assert!(
+            out.contains("ALPHA") && out.contains("BETA") && out.contains("GAMMA"),
+            "{out}"
+        );
+        assert_eq!(out.matches(" … ").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn grep_clips_long_context_line() {
+        let text = format!("{}\nneedle\n", "c".repeat(1000));
+        let re = Regex::new("needle").unwrap();
+        let (out, n) = grep_lines(&text, &re, 1);
+        assert_eq!(n, 1);
+        let first = out.lines().next().unwrap();
+        assert!(first.starts_with("1-") && first.ends_with('…'), "{first}");
+        assert!(first.len() < 300, "{first}");
+        assert!(out.contains("\n2:needle\n"), "{out}");
+    }
+
+    #[test]
+    fn deeply_nested_json_is_not_blown_up() {
+        let nested = |items: usize| {
+            let (open, close) = ("[".repeat(120), "]".repeat(120));
+            format!("{open}{}1{close}", "1,".repeat(items))
+        };
+        assert!(pretty_json(&nested(10)).is_some());
+        assert_eq!(pretty_json(&nested(500_000)), None);
     }
 
     #[test]

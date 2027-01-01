@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn h3_fingerprint_names_what_quic_presents() {
-        let chrome = crate::profile_fingerprint("chrome-158-windows").expect("embedded profile");
+        let chrome = crate::profile_fingerprint("chrome-159-windows").expect("embedded profile");
         assert_eq!(
             h3_fingerprint(&chrome).map(|f| f.id),
             Some(chrome.id.clone())

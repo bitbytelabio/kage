@@ -1112,7 +1112,7 @@ async fn https_mitm_h2_redials_after_upstream_goaway() {
 
 struct ThresholdAddon {
     response_hooks: Mutex<Vec<(String, bool, usize)>>,
-    stream_mod_paths: Mutex<Vec<(String, bool)>>,
+    stream_mod_paths: Mutex<Vec<(String, bool, Option<usize>)>>,
 }
 
 impl Addon for ThresholdAddon {
@@ -1130,10 +1130,16 @@ impl Addon for ThresholdAddon {
     }
 
     fn stream_response_modifier(&self, flow: &Flow, body: BodyStream) -> BodyStream {
-        self.stream_mod_paths
-            .lock()
-            .unwrap()
-            .push((flow.request.url.path().to_owned(), flow.stream));
+        let len = flow
+            .response
+            .as_ref()
+            .and_then(|r| r.body.as_ref())
+            .map(Vec::len);
+        self.stream_mod_paths.lock().unwrap().push((
+            flow.request.url.path().to_owned(),
+            flow.stream,
+            len,
+        ));
         body
     }
 }
@@ -1203,12 +1209,12 @@ async fn stream_large_bodies_exact_5mib_threshold() {
 
     let stream_mods = addon.stream_mod_paths.lock().unwrap().clone();
     assert!(
-        stream_mods.contains(&("/exact".to_owned(), true)),
+        stream_mods.contains(&("/exact".to_owned(), true, None)),
         "exact 5MiB must switch flow.stream = true: {stream_mods:?}"
     );
     assert!(
-        !stream_mods.contains(&("/below".to_owned(), true)),
-        "5MiB-1 must stay buffered (flow.stream = false): {stream_mods:?}"
+        stream_mods.contains(&("/below".to_owned(), false, Some(below_size))),
+        "5MiB-1 must stay buffered and visible to addons: {stream_mods:?}"
     );
 
     proxy.close();

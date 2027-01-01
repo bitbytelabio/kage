@@ -1,6 +1,7 @@
-//! HTTP helpers shared by kage crates: HTTP/1 header-name canonicalization, a stateless HPACK
-//! encoder ([`hpack`]) and editable HTTP/1 message text ([`msg`]: parsing, wire form, "Copy
-//! as" snippets, Intruder `§` markers and parameter, header and cookie edits).
+//! HTTP helpers shared by kage crates: HTTP/1 header-name canonicalization, body and chunk
+//! lengths ([`framing`]), the data of padded HTTP/2 frames ([`h2`]), a stateless HPACK encoder
+//! ([`hpack`]) and editable HTTP/1 message text ([`msg`]: parsing, wire form, "Copy as" snippets,
+//! Intruder `§` markers and parameter, header and cookie edits).
 //!
 //! Persisted and wire header maps key their entries by the Title-Case form of the header
 //! name (`content-type` becomes `Content-Type`), so lookups and stored data agree on one
@@ -9,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 pub mod coding;
+pub mod framing;
+pub mod h2;
 pub mod hpack;
 pub mod msg;
 

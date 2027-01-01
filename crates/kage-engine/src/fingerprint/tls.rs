@@ -64,7 +64,9 @@ fn group_name(id: u16) -> Option<&'static str> {
         0x0018 => "P-384",
         0x0019 => "P-521",
         0x001d => "X25519",
+        0x11eb => "SecP256r1MLKEM768",
         0x11ec => "X25519MLKEM768",
+        0x11ed => "SecP384r1MLKEM1024",
         0x6399 => "X25519Kyber768Draft00",
         0xfe32 => "P256Kyber768Draft00",
         0x0202 => "MLKEM1024",
@@ -80,7 +82,9 @@ fn key_share(id: u16) -> Option<KeyShare> {
         0x0018 => KeyShare::P384,
         0x0019 => KeyShare::P521,
         0x001d => KeyShare::X25519,
+        0x11eb => KeyShare::P256_MLKEM768,
         0x11ec => KeyShare::X25519_MLKEM768,
+        0x11ed => KeyShare::P384_MLKEM1024,
         0x6399 => KeyShare::X25519_KYBER768_DRAFT00,
         0xfe32 => KeyShare::P256_KYBER768_DRAFT00,
         0x0202 => KeyShare::MLKEM1024,
@@ -681,6 +685,16 @@ mod tests {
         ] {
             assert_reproduced(raw, ja4).await;
         }
+    }
+
+    #[tokio::test]
+    async fn nist_mlkem_groups_and_key_shares_are_mirrored() {
+        let mut client = HelloSpec::parse_records(CHROME_158).expect("fixture");
+        client.supported_groups = vec![0x11eb, 0x11ed, 0x001d, 0x0017];
+        client.key_share_groups = vec![0x11eb, 0x11ed];
+        let up = mirrored(&client).await;
+        assert_eq!(non_grease(&up.supported_groups), client.supported_groups);
+        assert_eq!(non_grease(&up.key_share_groups), client.key_share_groups);
     }
 
     async fn assert_reproduced(raw: &[u8], ja4: &str) {

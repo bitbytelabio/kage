@@ -1,10 +1,12 @@
 //! Target scope primitives for kage embedders: normalized targets ([`Target`]), reserved
-//! addresses, `host:port` parsing, the DNS [`Resolver`] with its [`ResolveCache`], and the
-//! [`ScopeGate`] trait through which an embedder's policy routes every connection.
+//! addresses, `host:port` parsing, the DNS [`Resolver`] with its [`ResolveCache`], the names in
+//! DNS messages ([`dns_name`]), and the [`ScopeGate`] trait through which an embedder's policy
+//! routes every connection.
 
 #![forbid(unsafe_code)]
 
 mod addr;
+pub mod dns_name;
 mod gate;
 mod ip;
 mod reserved;

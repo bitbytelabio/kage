@@ -7,6 +7,7 @@ use bytes::BytesMut;
 use quinn::crypto::{HeaderKey as _, PacketKey as _};
 
 use super::keys::{self, Aead, HeaderKey, PacketKey, QuicVersion};
+use super::packet_number;
 use crate::varint;
 
 const MAX_DATAGRAMS: usize = 16;
@@ -40,6 +41,7 @@ struct Started {
     first_len: u16,
     packet_key: PacketKey,
     header_key: HeaderKey,
+    /// At most [`varint::MAX`], as [`packet_number::decode`] asks.
     largest_pn: Option<u64>,
 }
 
@@ -113,22 +115,6 @@ fn parse_long_header(pkt: &[u8]) -> Option<LongHeader<'_>> {
         pn_offset,
         packet_len,
     })
-}
-
-/// RFC 9000 §A.3 packet number decoding.
-fn decode_pn(largest: Option<u64>, truncated: u64, pn_len: usize) -> u64 {
-    let expected = largest.map_or(0, |l| l + 1);
-    let win = 1u64 << (pn_len * 8);
-    let hwin = win / 2;
-    let mask = win - 1;
-    let candidate = (expected & !mask) | truncated;
-    if candidate + hwin <= expected && candidate < (1 << 62) - win {
-        candidate + win
-    } else if candidate > expected + hwin && candidate >= win {
-        candidate - win
-    } else {
-        candidate
-    }
 }
 
 enum Frames {
@@ -216,12 +202,8 @@ impl InitialParser {
         }
         started.header_key.decrypt(pn_offset, &mut buf);
         let pn_len = usize::from(buf[0] & 0x03) + 1;
-        let mut truncated = 0u64;
-        for b in &buf[pn_offset..pn_offset + pn_len] {
-            truncated = (truncated << 8) | u64::from(*b);
-        }
-        let pn = decode_pn(started.largest_pn, truncated, pn_len);
         let header_len = pn_offset + pn_len;
+        let pn = packet_number::decode(started.largest_pn, &buf[pn_offset..header_len])?;
         let mut payload = BytesMut::from(&buf[header_len..]);
         started
             .packet_key
@@ -261,9 +243,11 @@ impl InitialParser {
                     else {
                         return Frames::Bad;
                     };
-                    let Some(end) = off.checked_add(len).filter(|e| *e <= MAX_CRYPTO) else {
+                    // Neither is above `varint::MAX`, so the sum fits.
+                    let end = off + len;
+                    if end > MAX_CRYPTO {
                         return Frames::Bad;
-                    };
+                    }
                     let Some(data) = p.get(..len as usize) else {
                         return Frames::Bad;
                     };
@@ -335,12 +319,6 @@ impl InitialParser {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pn_decoding_rfc9000_example() {
-        assert_eq!(decode_pn(Some(0xa82f30ea), 0x9b32, 2), 0xa82f9b32);
-        assert_eq!(decode_pn(None, 2, 4), 2);
-    }
 
     #[test]
     fn random_bytes_are_not_quic() {

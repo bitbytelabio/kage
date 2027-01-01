@@ -4,15 +4,16 @@
 //! an optional leading UTF-8 BOM, strips at most one leading ASCII space after `:`, drops
 //! empty-data events, defaults event type to `"message"`, and fires `sse_end` on EOF or drop.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::SystemTime;
 
 use bytes::Bytes;
 use futures_util::Stream;
-
-use tokio::sync::mpsc;
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
 
 use crate::addon::{Addon, BodyStream};
 use crate::error::ProxyError;
@@ -21,12 +22,6 @@ use crate::flow::{Flow, SseEvent};
 /// Maximum buffered bytes for a single incomplete SSE event before discarding until the next
 /// blank line.
 pub const MAX_SSE_BUFFER: usize = 8 << 20;
-
-/// Bounded per-stream SSE hook queue capacity.
-const SSE_HOOK_QUEUE_CAP: usize = 512;
-
-/// Maximum events dispatched in a single `spawn_blocking` batch.
-const SSE_HOOK_BATCH_MAX: usize = 64;
 
 /// Incremental WHATWG §9.2.6 SSE parser with a hard [`MAX_SSE_BUFFER`] cap.
 #[derive(Debug)]
@@ -242,123 +237,117 @@ pub fn parse_sse_event(text: &str) -> SseEvent {
     event
 }
 
-/// Wraps a streaming SSE response body, forwarding raw chunks verbatim while dispatching
-/// `Addon::sse_message` and `Addon::sse_end` sequentially via an async task that only borrows
-/// Tokio's blocking pool while callbacks are actively executing.
+/// What a body yields: a chunk, an error or its end.
+type Yielded = Option<Result<Bytes, ProxyError>>;
+
+/// Wraps a streaming SSE response body and forwards its chunks verbatim. `Addon::sse_message`
+/// runs for the events a chunk completes before the chunk goes on, as it does for a WebSocket
+/// message: addons miss no event, and a slow one holds up its own stream and fills no queue.
+/// `Addon::sse_end` runs after the last event, also when the client leaves.
 pub(crate) struct SseBodyStream {
     inner: BodyStream,
     parser: SseParser,
-    hook_tx: Option<mpsc::Sender<SseEvent>>,
+    flow: Arc<Flow>,
+    addons: Arc<[Arc<dyn Addon>]>,
+    /// The hooks running on the blocking pool, and what the stream yields once they are done.
+    running: Option<(JoinHandle<()>, Yielded)>,
     ended: bool,
+    rt: Handle,
 }
 
 impl SseBodyStream {
     pub(crate) fn new(inner: BodyStream, flow: Arc<Flow>, addons: Vec<Arc<dyn Addon>>) -> Self {
-        let hook_tx = if addons.is_empty() && flow.sse.is_none() {
-            None
-        } else {
-            let (tx, mut rx) = mpsc::channel::<SseEvent>(SSE_HOOK_QUEUE_CAP);
-            let addons: Arc<[Arc<dyn Addon>]> = Arc::from(addons);
-            tokio::spawn(async move {
-                while let Some(first) = rx.recv().await {
-                    let mut batch = Vec::with_capacity(1);
-                    batch.push(first);
-                    while batch.len() < SSE_HOOK_BATCH_MAX {
-                        match rx.try_recv() {
-                            Ok(ev) => batch.push(ev),
-                            Err(_) => break,
-                        }
-                    }
-                    let flow_b = Arc::clone(&flow);
-                    let addons_b = Arc::clone(&addons);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        for ev in batch {
-                            if let Some(sse) = &flow_b.sse {
-                                sse.add_event(ev);
-                            }
-                            for addon in addons_b.iter() {
-                                addon.sse_message(&flow_b);
-                            }
-                        }
-                    })
-                    .await;
-                }
-                // Channel closed on EOF, error, or Drop: always fire `sse_end`.
-                let _ = tokio::task::spawn_blocking(move || {
-                    for addon in addons.iter() {
-                        addon.sse_end(&flow);
-                    }
-                })
-                .await;
-            });
-            Some(tx)
-        };
         Self {
             inner,
             parser: SseParser::new(),
-            hook_tx,
+            flow,
+            addons: addons.into(),
+            running: None,
             ended: false,
+            rt: Handle::current(),
         }
     }
 
-    fn emit_event(&self, ev: SseEvent) {
-        if let Some(tx) = &self.hook_tx {
-            let _ = tx.try_send(ev);
+    /// Logs `events` on the flow and shows them to the addons, then the end of the stream when it
+    /// has `ended`.
+    fn hooks(&self, events: Vec<SseEvent>) -> impl FnOnce() + Send + 'static {
+        let (flow, addons) = (Arc::clone(&self.flow), Arc::clone(&self.addons));
+        let ended = self.ended;
+        move || {
+            for ev in events {
+                if let Some(sse) = &flow.sse {
+                    sse.add_event(ev);
+                }
+                for addon in addons.iter() {
+                    if catch_unwind(AssertUnwindSafe(|| addon.sse_message(&flow))).is_err() {
+                        tracing::error!("an addon panicked on a server-sent event");
+                    }
+                }
+            }
+            if ended {
+                for addon in addons.iter() {
+                    if catch_unwind(AssertUnwindSafe(|| addon.sse_end(&flow))).is_err() {
+                        tracing::error!("an addon panicked at the end of an event stream");
+                    }
+                }
+            }
         }
-    }
-
-    fn finish(&mut self) {
-        if self.ended {
-            return;
-        }
-        self.ended = true;
-        if let Some(ev) = self.parser.flush() {
-            self.emit_event(ev);
-        }
-        // Dropping `hook_tx` closes the channel so the async consumer fires `sse_end`
-        // unconditionally even if the bounded queue was full.
-        self.hook_tx.take();
     }
 }
 
 impl Stream for SseBodyStream {
     type Item = Result<Bytes, ProxyError>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.ended {
-            return Poll::Ready(None);
-        }
-        match self.inner.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(chunk))) => {
-                if !chunk.is_empty() {
-                    let events = self.parser.feed(&chunk);
-                    for ev in events {
-                        self.emit_event(ev);
-                    }
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Yielded> {
+        let this = &mut *self;
+        loop {
+            if let Some((hooks, _)) = &mut this.running {
+                // A hook that panicked does not hold back the chunk.
+                let _ = ready!(Pin::new(hooks).poll(cx));
+                return Poll::Ready(this.running.take().and_then(|(_, item)| item));
+            }
+            if this.ended {
+                return Poll::Ready(None);
+            }
+            let item = ready!(this.inner.as_mut().poll_next(cx));
+            let events = if let Some(Ok(chunk)) = &item {
+                let events = this.parser.feed(chunk);
+                if events.is_empty() {
+                    return Poll::Ready(item);
                 }
-                Poll::Ready(Some(Ok(chunk)))
-            }
-            Poll::Ready(Some(Err(err))) => {
-                self.finish();
-                Poll::Ready(Some(Err(err)))
-            }
-            Poll::Ready(None) => {
-                self.finish();
-                Poll::Ready(None)
-            }
+                events
+            } else {
+                this.ended = true;
+                this.parser.flush().into_iter().collect()
+            };
+            this.running = Some((this.rt.spawn_blocking(this.hooks(events)), item));
         }
     }
 }
 
 impl Drop for SseBodyStream {
     fn drop(&mut self) {
-        self.finish();
+        // Hooks that are running finish on their own.
+        if self.ended {
+            return;
+        }
+        self.ended = true;
+        let tail = self.parser.flush();
+        let last = self.hooks(tail.into_iter().collect());
+        let running = self.running.take();
+        self.rt.spawn(async move {
+            if let Some((hooks, _)) = running {
+                let _ = hooks.await;
+            }
+            let _ = tokio::task::spawn_blocking(last).await;
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt as _;
+
     use super::*;
 
     #[test]
@@ -376,5 +365,107 @@ mod tests {
         assert_eq!(evs[1].data, "\nb");
         let tail = p.flush().expect("tail");
         assert_eq!(tail.data, "tail");
+    }
+    /// Notes what the hooks were called for.
+    #[derive(Default)]
+    struct Seen {
+        log: std::sync::Mutex<Vec<String>>,
+        ended: tokio::sync::Notify,
+        /// The event it panics on.
+        panics_on: &'static str,
+    }
+
+    impl Seen {
+        fn log(&self) -> Vec<String> {
+            self.log.lock().expect("log").clone()
+        }
+    }
+
+    impl Addon for Seen {
+        fn sse_message(&self, flow: &Flow) {
+            // Slower than the chunks come.
+            std::thread::sleep(std::time::Duration::from_micros(100));
+            let sse = flow.sse.as_ref().expect("an event stream");
+            let data = sse
+                .events
+                .lock()
+                .expect("events")
+                .last()
+                .expect("one")
+                .data
+                .clone();
+            assert_ne!(data, self.panics_on);
+            self.log.lock().expect("log").push(data);
+        }
+
+        fn sse_end(&self, _flow: &Flow) {
+            self.log.lock().expect("log").push("end".to_owned());
+            self.ended.notify_one();
+        }
+    }
+
+    fn stream(addon: &Arc<Seen>, chunks: Vec<String>, open: bool) -> SseBodyStream {
+        use crate::connection::{ClientConn, ConnContext};
+        use crate::flow::{FlowRequest, Headers, SseData};
+        let conn = Arc::new(ConnContext::new(Arc::new(ClientConn::new(None))));
+        let request = FlowRequest::new(
+            "GET".into(),
+            "https://sse.test/feed".parse().expect("uri"),
+            "HTTP/1.1".into(),
+            Headers::new(),
+            "sse.test".into(),
+        );
+        let mut flow = Flow::new(conn, request);
+        flow.sse = Some(Arc::new(SseData::new()));
+        let chunks = futures_util::stream::iter(chunks.into_iter().map(|c| Ok(Bytes::from(c))));
+        let inner: BodyStream = if open {
+            Box::pin(chunks.chain(futures_util::stream::pending()))
+        } else {
+            Box::pin(chunks)
+        };
+        SseBodyStream::new(
+            inner,
+            Arc::new(flow),
+            vec![Arc::clone(addon) as Arc<dyn Addon>],
+        )
+    }
+
+    #[tokio::test]
+    async fn addons_see_every_event_of_a_burst_before_the_client_does() {
+        let addon = Arc::new(Seen::default());
+        let burst: String = (0..2000).map(|i| format!("data: {i}\n\n")).collect();
+        let mut s = stream(&addon, vec![burst.clone(), "data: tail".to_owned()], false);
+        let first = s.next().await.expect("open").expect("chunk");
+        assert_eq!(first, burst);
+        let mut want: Vec<String> = (0..2000).map(|i| i.to_string()).collect();
+        assert_eq!(addon.log(), want);
+        assert_eq!(s.next().await.expect("open").expect("chunk"), "data: tail");
+        assert!(s.next().await.is_none());
+        want.extend(["tail".to_owned(), "end".to_owned()]);
+        assert_eq!(addon.log(), want);
+        drop(s);
+        assert_eq!(addon.log().len(), want.len(), "it ends once");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_or_an_addon_that_panics_does_not_lose_the_end() {
+        let addon = Arc::new(Seen {
+            panics_on: "bad",
+            ..Seen::default()
+        });
+        let chunks = [
+            "data: a\n\n",
+            "data: bad\n\ndata: next\n\n",
+            "data: b\n\ndata: cut",
+        ];
+        let mut s = stream(&addon, chunks.map(str::to_owned).to_vec(), true);
+        for chunk in &chunks[..2] {
+            assert_eq!(s.next().await.expect("open").expect("chunk"), chunk);
+        }
+        // Dropped while the hooks of the last chunk run.
+        assert!(futures_util::poll!(s.next()).is_pending());
+        drop(s);
+        addon.ended.notified().await;
+        assert_eq!(addon.log(), ["a", "next", "b", "cut", "end"]);
     }
 }

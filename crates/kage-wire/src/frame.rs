@@ -1,5 +1,7 @@
 //! HTTP/2 frame headers (RFC 9113 section 4.1) and the frames the client writes.
 
+use kage_http::h2::fragment;
+
 pub const DATA: u8 = 0;
 pub const HEADERS: u8 = 1;
 // PRIORITY (2) frames are ignored.
@@ -57,72 +59,36 @@ fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A DATA or HEADERS frame too short for the padding and priority fields its flags announce. The
+/// receiver must close the connection (RFC 9113 section 6.1): a skipped header block leaves the
+/// HPACK table out of step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the server sent an HTTP/2 frame with bad padding; try HTTP/1.1")]
+pub struct BadPadding;
+
 /// Takes one whole frame off the front of `buf`, if there is one.
-pub fn parse(buf: &mut Vec<u8>) -> Option<Frame> {
-    if buf.len() < 9 {
-        return None;
-    }
-    let len = next_len(buf)?;
-    if buf.len() < 9 + len {
-        return None;
-    }
+pub fn parse(buf: &mut Vec<u8>) -> Result<Option<Frame>, BadPadding> {
+    let Some(len) = next_len(buf).filter(|len| buf.len() >= 9 + len) else {
+        return Ok(None);
+    };
     let kind = buf[3];
     let flags = buf[4];
     let stream = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) & 0x7fff_ffff;
     let mut payload: Vec<u8> = buf.drain(..9 + len).skip(9).collect();
     if matches!(kind, DATA | HEADERS) {
-        let mut start = 0;
-        let mut end = payload.len();
-        if flags & PADDED != 0 {
-            let Some(&pad) = payload.first() else {
-                payload.clear();
-                return Some(Frame {
-                    kind,
-                    flags,
-                    stream,
-                    payload,
-                    wire_len: len,
-                });
-            };
-            start = 1;
-            let pad = usize::from(pad);
-            if start + pad > end {
-                payload.clear();
-                return Some(Frame {
-                    kind,
-                    flags,
-                    stream,
-                    payload,
-                    wire_len: len,
-                });
-            }
-            end -= pad;
-        }
-        if kind == HEADERS && flags & PRIORITY_FLAG != 0 {
-            if start + 5 > end {
-                payload.clear();
-                return Some(Frame {
-                    kind,
-                    flags,
-                    stream,
-                    payload,
-                    wire_len: len,
-                });
-            }
-            start += 5;
-        }
-        payload = payload
-            .get(start..end)
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default();
+        let padded = flags & PADDED != 0;
+        let priority = kind == HEADERS && flags & PRIORITY_FLAG != 0;
+        let (start, end) = fragment(&payload, padded, priority).ok_or(BadPadding)?;
+        payload.truncate(end);
+        payload.drain(..start);
     }
-    Some(Frame {
+    Ok(Some(Frame {
         kind,
         flags,
         stream,
         payload,
         wire_len: len,
-    })
+    }))
 }
 
 /// Payload length of the frame at the front of `buf`, once its header has arrived.
@@ -208,24 +174,24 @@ mod tests {
             5,
         ]);
         buf.extend_from_slice(&[1, 0, 0, 0, 0, 9, b'x', 0]);
-        let f = parse(&mut buf).unwrap();
+        let f = parse(&mut buf).unwrap().unwrap();
         assert_eq!(
             (f.kind, f.stream, f.payload.as_slice(), f.has(END_STREAM)),
             (DATA, 3, &b"hi"[..], true)
         );
-        let f = parse(&mut buf).unwrap();
+        let f = parse(&mut buf).unwrap().unwrap();
         assert_eq!(
             (f.kind, f.stream, f.payload.as_slice()),
             (HEADERS, 5, &b"x"[..])
         );
         assert!(buf.is_empty());
-        assert_eq!(parse(&mut buf), None);
+        assert_eq!(parse(&mut buf), Ok(None));
     }
 
     #[test]
     fn splits_headers_into_continuations() {
         let mut buf = headers(1, b"abcde", true, 2);
-        let kinds: Vec<(u8, u8, usize)> = std::iter::from_fn(|| parse(&mut buf))
+        let kinds: Vec<(u8, u8, usize)> = std::iter::from_fn(|| parse(&mut buf).unwrap())
             .map(|f| (f.kind, f.flags, f.payload.len()))
             .collect();
         assert_eq!(

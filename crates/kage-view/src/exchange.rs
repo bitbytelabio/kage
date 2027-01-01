@@ -6,7 +6,9 @@ use regex::Regex;
 
 use crate::handle::Handle;
 use crate::redact::redact_head;
-use crate::text::{DEFAULT_CLIP, MAX_CLIP, WRAP_WIDTH, clip, fence, grep_lines, pretty_json, wrap};
+use crate::text::{
+    DEFAULT_CLIP, MAX_CLIP, WRAP_WIDTH, clip, fence, grep_lines, pretty_for_grep, pretty_json, wrap,
+};
 
 /// Which side of an exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,15 +151,18 @@ pub fn render_exchange(v: &ExchangeView, o: &ViewOptions) -> String {
             body.push('\n');
         } else if !pv.body.is_empty() {
             let ct = kage_charset::head_content_type(&pv.head);
-            if o.grep.is_some() {
+            let whole = pv.body_offset == 0 && pv.body.len() as u64 >= pv.body_total;
+            if let Some(re) = &o.grep {
                 body = if pv.body_offset == 0 {
                     kage_charset::decode(ct, &pv.body)
                 } else {
                     kage_charset::decode_part(ct, &pv.body)
                 }
                 .into_owned();
+                if whole && let Some(p) = pretty_for_grep(&body, re) {
+                    body = p;
+                }
             } else {
-                let whole = pv.body_offset == 0 && pv.body.len() as u64 >= pv.body_total;
                 let pretty = if whole {
                     std::str::from_utf8(&pv.body)
                         .ok()
@@ -326,6 +331,66 @@ mod tests {
         let body = br#"{"a":1,"b":[1,2]}"#;
         let out = render_exchange(&view(body, body.len() as u64), &ViewOptions::default());
         assert!(out.contains("\"a\": 1"));
+    }
+    #[test]
+    fn grep_in_one_line_json_pretty_prints_and_shows_match() {
+        let items: Vec<String> = (0..400)
+            .map(|i| format!(r#"{{"id":{i},"name":"item{i}"}}"#))
+            .collect();
+        let body = format!("[{}]", items.join(","));
+        assert!(body.len() > DEFAULT_CLIP);
+        let mut v = view(body.as_bytes(), body.len() as u64);
+        v.resp.as_mut().unwrap().head = "HTTP 200\nContent-Type: application/json".into();
+        let o = ViewOptions {
+            grep: Some(Regex::new("item399").unwrap()),
+            context: 1,
+            ..ViewOptions::default()
+        };
+        let out = render_exchange(&v, &o);
+        assert!(out.contains("resp grep matches=1"), "{out}");
+        assert!(out.contains("\"name\": \"item399\""), "{out}");
+        assert!(out.contains("\"id\": 399"), "{out}");
+        assert!(!out.contains("item0"), "{out}");
+    }
+
+    /// Regression: `"a":1` is `"a": 1` when pretty-printed, and was not found.
+    #[test]
+    fn grep_finds_json_as_it_was_sent_and_as_it_is_shown() {
+        let body = br#"{"url":"https:\/\/a.t","admin":true,"id":12345678901234567890123}"#;
+        for (re, line) in [
+            (r#""admin":true"#, r#""admin":true"#),
+            (r#""admin": true"#, r#"  "admin": true"#),
+            (r"https:\\/\\/a", r#""url":"https:\/\/a.t""#),
+            ("12345678901234567890123", "12345678901234567890123"),
+        ] {
+            let o = ViewOptions {
+                grep: Some(Regex::new(re).unwrap()),
+                ..ViewOptions::default()
+            };
+            let out = render_exchange(&view(body, body.len() as u64), &o);
+            assert!(out.contains("resp grep matches=1"), "{re}: {out}");
+            assert!(out.contains(line), "{re}: {out}");
+        }
+    }
+
+    #[test]
+    fn grep_in_one_line_script_shows_match_with_surroundings() {
+        let pad = "var x=1;".repeat(2000);
+        let body =
+            format!("{pad}const before_ctx=1;const token=\"needle99\";const after_ctx=2;{pad}");
+        let mut v = view(body.as_bytes(), body.len() as u64);
+        v.resp.as_mut().unwrap().head = "HTTP 200\nContent-Type: application/javascript".into();
+        let o = ViewOptions {
+            grep: Some(Regex::new("needle99").unwrap()),
+            context: 0,
+            ..ViewOptions::default()
+        };
+        let out = render_exchange(&v, &o);
+        assert!(out.contains("resp grep matches=1"), "{out}");
+        assert!(out.contains("before_ctx"), "{out}");
+        assert!(out.contains("needle99"), "{out}");
+        assert!(out.contains("after_ctx"), "{out}");
+        assert!(out.lines().all(|l| l.len() <= WRAP_WIDTH), "{out}");
     }
 
     #[test]

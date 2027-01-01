@@ -589,7 +589,7 @@ async fn serve_h3(oracle: Arc<Oracle>, inc: quinn::Incoming) {
                 raw,
                 hello,
                 spec,
-                h3: h3_capture.as_ref().and_then(ClientSpec::from_capture),
+                h3: h3_spec(h3_capture.as_ref()),
             });
             let (parts, body) = req.into_parts();
             let _ = body.collect().await;
@@ -598,6 +598,14 @@ async fn serve_h3(oracle: Arc<Oracle>, inc: quinn::Incoming) {
             let _ = respond.send(resp).await;
         });
     }
+}
+
+fn h3_spec(capture: Option<&ClientH3Capture>) -> Option<ClientSpec> {
+    // A forced SETTINGS-only capture lacks request headers; from_capture would fill default
+    // pseudo_order and huffman=false.
+    capture
+        .filter(|c| !c.first_fields.is_empty())
+        .and_then(ClientSpec::from_capture)
 }
 
 #[cfg(test)]
@@ -625,6 +633,110 @@ mod tests {
         let ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6 Mobile/15E148 Safari/604.1";
         assert_eq!(profile_id(android), "chrome-160-android");
         assert_eq!(profile_id(ios), "safari-26-ios");
+    }
+
+    #[test]
+    fn empty_h3_capture_is_ignored_until_complete_one_arrives() {
+        let out = std::env::temp_dir().join(format!("kage-oracle-h3-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let oracle = Oracle {
+            port: 4433,
+            out: Some(out.clone()),
+            events: tx,
+            entries: Mutex::default(),
+            initials: Mutex::default(),
+        };
+        let ip: IpAddr = "127.0.0.1".parse().expect("ip");
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0";
+        let control = vec![0x00, 0x04, 0x02, 0x01, 0x00];
+        let incomplete = ClientH3Capture {
+            control: control.clone(),
+            uni_types: vec![0x00],
+            first_fields: Vec::new(),
+            literal_huffman: false,
+        };
+        let complete = ClientH3Capture {
+            control,
+            uni_types: vec![0x00],
+            first_fields: vec![
+                ":method".into(),
+                ":authority".into(),
+                ":scheme".into(),
+                ":path".into(),
+            ],
+            literal_huffman: true,
+        };
+        assert!(
+            h3_spec(Some(&incomplete)).is_none(),
+            "SETTINGS-only capture without first_fields must not produce a default H3 spec"
+        );
+        let tcp = TcpCapture {
+            raw: Vec::new(),
+            hello: HelloSpec::default(),
+            h2: None,
+        };
+        let spec = QuicSpec {
+            version: 1,
+            dcid_len: 8,
+            scid_len: 0,
+            initial_datagram_size: 1250,
+            transport_params: Vec::new(),
+        };
+        oracle.merge(
+            ip,
+            ua,
+            Some(tcp),
+            Some(QuicCapture {
+                raw: Vec::new(),
+                hello: HelloSpec::default(),
+                spec: spec.clone(),
+                h3: h3_spec(Some(&incomplete)),
+            }),
+        );
+        let profile_path = out.join("edge-159-windows.json");
+        assert!(
+            !profile_path.exists(),
+            "incomplete H3 capture must not write {}",
+            profile_path.display()
+        );
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            !events.iter().any(|ev| ev.starts_with("done ")),
+            "incomplete H3 capture must not emit done, got {events:?}"
+        );
+
+        oracle.merge(
+            ip,
+            ua,
+            None,
+            Some(QuicCapture {
+                raw: Vec::new(),
+                hello: HelloSpec::default(),
+                spec,
+                h3: h3_spec(Some(&complete)),
+            }),
+        );
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.iter().any(|ev| ev == "done edge-159-windows"),
+            "complete H3 capture must emit done, got {events:?}"
+        );
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(&profile_path).expect("profile written"))
+                .expect("valid json");
+        let _ = std::fs::remove_dir_all(&out);
+        assert_eq!(
+            saved["quic"]["h3"]["pseudo_order"],
+            json!([":method", ":authority", ":scheme", ":path"])
+        );
+        assert_eq!(saved["quic"]["h3"]["huffman"], json!(true));
     }
 
     /// The `|`-separated identity segment starting with `tag`.

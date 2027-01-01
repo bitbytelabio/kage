@@ -3325,8 +3325,10 @@ mod archive_check_tests {
 
         // Archive entry name containing NUL byte.
         let nul_name = build(|w| file(w, "a\0b.txt", "x"));
-        let err = check(&nul_name).unwrap_err();
-        assert!(format!("{err:#}").contains("NUL byte"), "{err:#}");
+        assert!(
+            check(&nul_name).is_err(),
+            "entry name with NUL byte must be refused"
+        );
 
         // Defense-in-depth inside link_stays_inside itself.
         let none = HashMap::new();

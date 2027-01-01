@@ -41,11 +41,22 @@ pub fn extension(path: &str) -> &str {
 
 /// Whether `hay` contains `needle` ignoring ASCII case (no allocation).
 pub fn contains_ci(hay: &str, needle: &str) -> bool {
-    needle.is_empty()
-        || hay
-            .as_bytes()
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    let nb = needle.as_bytes();
+    let Some(&first) = nb.first() else {
+        return true;
+    };
+    let hb = hay.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let lo = first.to_ascii_lowercase();
+    let hi = first.to_ascii_uppercase();
+    let end = hb.len() - nb.len() + 1;
+    let rest = &nb[1..];
+    hb[..end]
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| (b == lo || b == hi) && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(rest))
 }
 
 /// `reNumeric` (`^\d+$`, ASCII digits).
@@ -171,6 +182,44 @@ mod tests {
         assert!(contains_ci("http://A.test/Login", "a.TEST/log"));
         assert!(contains_ci("x", ""));
         assert!(!contains_ci("ab", "abc"));
+    }
+
+    #[test]
+    fn contains_ci_matches_naive_scan() {
+        let naive = |h: &str, n: &str| {
+            n.is_empty()
+                || h.as_bytes()
+                    .windows(n.len())
+                    .any(|w| w.eq_ignore_ascii_case(n.as_bytes()))
+        };
+        let hays = [
+            "",
+            "a",
+            "AaAaB",
+            "https://Example.COM/api/v1/café?x=1",
+            "zzzzzzzzzzzzzNeedle",
+            "日本語テストAbC",
+        ];
+        let needles = [
+            "",
+            "a",
+            "A",
+            "aab",
+            "example.com",
+            "CAFÉ",
+            "café",
+            "needle",
+            "NEEDLE!",
+            "テストabc",
+            "é?x=1",
+            "zzzzzzzzzzzzzneedle",
+            "https://example.com/api/v1/café?x=10",
+        ];
+        for h in hays {
+            for n in needles {
+                assert_eq!(contains_ci(h, n), naive(h, n), "hay={h:?} needle={n:?}");
+            }
+        }
     }
 
     #[test]

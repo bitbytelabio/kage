@@ -516,6 +516,15 @@ impl StatusRange {
     }
 }
 
+/// The inclusive ranges a status filter names: `404`, `4xx`, `>=400`, `400-403`, or several of
+/// them with commas. `None` when it names nothing or anything else.
+#[must_use]
+pub fn status_ranges(filter: &str) -> Option<Vec<(i32, i32)>> {
+    let parts = filter.split([',', '|']).filter(|s| !s.trim().is_empty());
+    let ranges = parts.map(|s| StatusRange::parse(s).map(|r| (r.lo, r.hi)));
+    ranges.collect::<Option<Vec<_>>>().filter(|r| !r.is_empty())
+}
+
 /// A `len:` comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Len {
@@ -880,8 +889,9 @@ fn looks_like_regex(v: &str) -> bool {
         || [".*", ".+", r"\/", r"\d"].iter().any(|s| v.contains(s))
 }
 
-/// `host:` values are part of `name[:port]`: the host of a URL, `*.a.test` as `.a.test`.
-fn host_value(v: &str) -> Result<String, String> {
+/// The part of `name[:port]` a `host:` value looks for: of a URL its host, of `*.a.test` the
+/// `.a.test`. The error says what to write instead.
+pub fn host_value(v: &str) -> Result<String, String> {
     let rest = v.split_once("://").map_or(v, |(_, rest)| rest);
     let name = rest.strip_suffix('/').unwrap_or(rest).trim_matches('*');
     if name.contains(['/', '?', '#', '*', '^', '$', '\\', '(', '+']) {

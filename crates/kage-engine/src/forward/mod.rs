@@ -21,7 +21,7 @@ pub(crate) use response::{build_client_response, empty_response, proxy_auth_requ
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use http::{Request, Response, StatusCode, Version};
@@ -612,12 +612,17 @@ pub(crate) async fn forward_flow(
         for addon in &addons {
             s = addon.stream_request_modifier(&flow, s);
         }
-        let mut collected = Vec::new();
+        // A body of one chunk, as it is unless an addon splits it, is not copied.
+        let mut collected = BytesMut::new();
         let mut exceeded = false;
         while let Some(item) = s.next().await {
             match item {
                 Ok(chunk) => {
-                    collected.extend_from_slice(&chunk);
+                    if collected.is_empty() {
+                        collected = chunk.into();
+                    } else {
+                        collected.extend_from_slice(&chunk);
+                    }
                     if collected.len() >= core.stream_large_bodies {
                         exceeded = true;
                         break;
@@ -632,11 +637,15 @@ pub(crate) async fn forward_flow(
         if exceeded {
             let shared = buffered_req_trailers.map(|t| Arc::new(std::sync::Mutex::new(Some(t))));
             (
-                stream_to_http_body_with_trailers(prepend_stream(collected, s), shared, None),
+                stream_to_http_body_with_trailers(
+                    prepend_stream(collected.into(), s),
+                    shared,
+                    None,
+                ),
                 None,
             )
         } else {
-            let body = Bytes::from(collected);
+            let body = collected.freeze();
             (
                 full_body_with_trailers(body.clone(), buffered_req_trailers),
                 Some(body),
@@ -815,14 +824,9 @@ pub(crate) async fn forward_flow(
     }
 
     // 9. Wrap SSE stream and apply StreamResponseModifier.
-    let resp_meta = flow
-        .response
-        .clone()
-        .unwrap_or_else(|| FlowResponse::new(status_code, Headers::new()));
     let method = flow.request.method.clone();
-    let flow = Arc::new(flow);
-
-    let (final_stream, stream_done_guard) = if let Some(mut s) = resp_stream {
+    let (resp_meta, final_stream, stream_done_guard) = if let Some(mut s) = resp_stream {
+        let flow = Arc::new(flow);
         if is_sse {
             s = Box::pin(SseBodyStream::new(s, Arc::clone(&flow), addons.clone()));
         }
@@ -831,19 +835,18 @@ pub(crate) async fn forward_flow(
         }
         // Move FlowDoneGuard into the returned streaming body so `flow.done()` fires only when
         // the stream actually ends or drops.
-        (Some(s), done_guard.take())
+        (flow.response.clone(), Some(s), done_guard.take())
     } else {
-        // A buffered response still runs `stream_response_modifier`, with an empty stream:
-        // addons ignore it when `flow.stream` is false, and every response sees the hook.
+        // Addons see the buffered body on the flow, then it goes to the client without a copy.
         for addon in &addons {
             let _ = addon.stream_response_modifier(&flow, Box::pin(futures_util::stream::empty()));
         }
-        (None, None)
+        (flow.response, None, None)
     };
 
     build_client_response(
         &method,
-        resp_meta,
+        resp_meta.unwrap_or_else(|| FlowResponse::new(status_code, Headers::new())),
         final_stream,
         resp_stream_trailers,
         stream_done_guard,

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use kage_http::hpack;
-use kage_wire::{Endpoint, dial, frame, send_h1, send_h2};
+use kage_wire::{Endpoint, WireError, dial, frame, send_h1, send_h2};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -63,7 +63,7 @@ async fn send_h2_sends_uppercase_header_verbatim() {
                 preface_seen = true;
             }
             let mut found = None;
-            while let Some(f) = frame::parse(&mut buf) {
+            while let Some(f) = frame::parse(&mut buf).expect("padding") {
                 if f.kind == frame::HEADERS {
                     found = Some(
                         loona_hpack::Decoder::new()
@@ -104,6 +104,90 @@ async fn send_h2_sends_uppercase_header_verbatim() {
             .any(|(n, v)| n.as_slice() == b"X-Upper" && v.as_slice() == b"Value"),
         "server saw {got:?}"
     );
+}
+
+/// Answers one request on a fresh connection with `reply` and returns the request bytes
+/// received in the first read.
+async fn reply_once(reply: Vec<u8>) -> (Endpoint, tokio::task::JoinHandle<Vec<u8>>) {
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = ln.local_addr().expect("addr").port();
+    let server = tokio::spawn(async move {
+        let (mut s, _) = ln.accept().await.expect("accept");
+        let mut got = vec![0u8; 4096];
+        let n = s.read(&mut got).await.expect("read request");
+        got.truncate(n);
+        s.write_all(&reply).await.expect("write reply");
+        // Keep the socket open until the client is done.
+        let _ = s.read(&mut [0u8; 64]).await;
+        got
+    });
+    let ep = Endpoint::parse(&format!("http://127.0.0.1:{port}")).expect("endpoint");
+    (ep, server)
+}
+
+#[tokio::test]
+async fn send_h1_sends_a_signed_length_and_accepts_none() {
+    let request: &[u8] = b"POST / HTTP/1.1\r\nHost: h.test\r\nContent-Length: +3\r\n\r\nabc";
+    for (head, body, want) in [
+        (
+            "Content-Length: +2",
+            "ok",
+            "can't parse content length \"+2\"",
+        ),
+        (
+            "Transfer-Encoding: chunked",
+            "+2\r\nok\r\n0\r\n\r\n",
+            "can't parse chunk size \"+2\"",
+        ),
+    ] {
+        let reply = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n{body}").into_bytes();
+        let (ep, server) = reply_once(reply).await;
+        let io = dial(&ep, None, None, &insecure(), T).await.expect("dial");
+        let err = send_h1(io, request, false, T, 1 << 20)
+            .await
+            .expect_err("a signed length is no length");
+        assert!(
+            matches!(&err, WireError::Protocol(m) if m == want),
+            "{head}: {err}"
+        );
+        assert_eq!(server.await.expect("server"), request);
+    }
+}
+
+#[tokio::test]
+async fn send_h2_fails_on_bad_padding() {
+    let block = hpack::encode(&[(&b":status"[..], &b"200"[..])]);
+    let padded = |kind: u8, flags: u8| {
+        let mut f = vec![0, 0, 3, kind, frame::PADDED | flags, 0, 0, 0, 1];
+        // Three padding octets announced, two left.
+        f.extend_from_slice(&[3, b'h', b'i']);
+        f
+    };
+    let replies = [
+        padded(frame::HEADERS, frame::END_HEADERS | frame::END_STREAM),
+        [
+            frame::headers(1, &block, false, 16_384),
+            padded(frame::DATA, frame::END_STREAM),
+        ]
+        .concat(),
+    ];
+    let fields = vec![
+        (b":method".to_vec(), b"GET".to_vec()),
+        (b":scheme".to_vec(), b"http".to_vec()),
+        (b":authority".to_vec(), b"h.test".to_vec()),
+        (b":path".to_vec(), b"/".to_vec()),
+    ];
+    for reply in replies {
+        let (ep, _server) = reply_once([frame::settings(&[]), reply].concat()).await;
+        let io = dial(&ep, None, None, &insecure(), T).await.expect("dial");
+        let err = send_h2(io, &fields, b"", T, 1 << 20)
+            .await
+            .expect_err("bad padding is a connection error");
+        assert!(
+            matches!(&err, WireError::Protocol(m) if m.contains("padding")),
+            "{err}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -196,7 +280,7 @@ async fn send_h2_body_larger_than_default_window_does_not_deadlock() {
                 preface_seen = true;
             }
             let mut done = false;
-            while let Some(f) = frame::parse(&mut buf) {
+            while let Some(f) = frame::parse(&mut buf).expect("padding") {
                 if f.kind == frame::DATA && f.stream == 1 {
                     received += f.payload.len();
                     if f.has(frame::END_STREAM) {

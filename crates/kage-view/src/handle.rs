@@ -62,6 +62,38 @@ impl Kind {
             _ => return None,
         })
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Exchange => "an exchange",
+            Kind::Intercept => "a held intercept item",
+            Kind::Job => "a job",
+            Kind::Oast => "an OAST probe",
+            Kind::Mail => "a mailbox",
+            Kind::Account => "an account",
+            Kind::Issue => "an issue",
+            Kind::Profile => "a browser profile",
+            Kind::Session => "a session",
+            Kind::Output => "spilled exec output",
+        }
+    }
+
+    /// The command that shows the object `id` of `project`, the current one when `None`.
+    fn hint(self, project: Option<&str>, id: &str) -> String {
+        let kage = project.map_or_else(|| "kage".to_owned(), |p| format!("kage --project {p}"));
+        match self {
+            Kind::Exchange => format!("{kage} show {id}"),
+            Kind::Intercept => format!("{kage} icpt show {id}"),
+            Kind::Job => format!("{kage} job show {id}"),
+            Kind::Oast => format!("{kage} oast ls"),
+            Kind::Mail => format!("{kage} mail ls"),
+            Kind::Account => format!("{kage} account show {id}"),
+            Kind::Issue => format!("{kage} issue show {id}"),
+            Kind::Profile => format!("{kage} browser ls"),
+            Kind::Session => format!("{kage} session ls"),
+            Kind::Output => format!("{kage} show kage://out/{id}"),
+        }
+    }
 }
 
 /// A parsed `kage://` handle.
@@ -85,6 +117,14 @@ pub enum HandleError {
     NotHandle(String),
     #[error("unknown handle kind {kind:?} in {raw}")]
     UnknownKind { kind: String, raw: String },
+    #[error("{raw} is {} (hint: {})", .got.label(), .got.hint(.project.as_deref(), .id))]
+    WrongKind {
+        raw: String,
+        got: Kind,
+        want: Kind,
+        project: Option<String>,
+        id: String,
+    },
     #[error("handle {0} has no id")]
     NoId(String),
     #[error("bad range in {0} (want ?range=A:B)")]
@@ -114,9 +154,12 @@ impl Handle {
         if raw.starts_with("kage://") {
             let h: Handle = raw.parse()?;
             if h.kind != kind {
-                return Err(HandleError::UnknownKind {
-                    kind: h.kind.as_str().to_owned(),
+                return Err(HandleError::WrongKind {
                     raw: raw.to_owned(),
+                    got: h.kind,
+                    want: kind,
+                    project: h.project,
+                    id: h.id,
                 });
             }
             return Ok(h);
@@ -245,8 +288,31 @@ mod tests {
     #[test]
     fn bare_ids_and_errors() {
         assert_eq!(Handle::id_of("1-2", Kind::Exchange).unwrap().id, "1-2");
-        assert!(Handle::id_of("kage://job/1", Kind::Exchange).is_err());
-        assert!("kage://nope/1".parse::<Handle>().is_err());
+        assert_eq!(
+            Handle::id_of("kage://iss/1", Kind::Exchange)
+                .unwrap_err()
+                .to_string(),
+            "kage://iss/1 is an issue (hint: kage issue show 1)"
+        );
+        assert_eq!(
+            Handle::id_of("kage://job/7", Kind::Exchange)
+                .unwrap_err()
+                .to_string(),
+            "kage://job/7 is a job (hint: kage job show 7)"
+        );
+        assert_eq!(
+            Handle::id_of("kage://@projB/iss/9", Kind::Exchange)
+                .unwrap_err()
+                .to_string(),
+            "kage://@projB/iss/9 is an issue (hint: kage --project projB issue show 9)"
+        );
+        assert!(
+            "kage://nope/1"
+                .parse::<Handle>()
+                .unwrap_err()
+                .to_string()
+                .contains("unknown handle kind \"nope\"")
+        );
         assert!("kage://ex".parse::<Handle>().is_err());
     }
 }

@@ -13,6 +13,7 @@ use http2::frame::{
     Priorities, Priority, PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency,
     StreamId,
 };
+use kage_http::h2::fragment;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::Instant;
 
@@ -303,29 +304,19 @@ fn wire_priority(b: &[u8]) -> WirePriority {
 }
 
 fn parse_headers(spec: &mut H2Spec, flags: u8, payload: &[u8]) {
-    let mut block = payload;
-    let mut pad = 0usize;
-    if flags & FLAG_PADDED != 0 {
-        let Some((&p, rest)) = block.split_first() else {
-            return;
-        };
-        pad = usize::from(p);
-        block = rest;
-    }
-    if flags & FLAG_PRIORITY != 0 {
-        if block.len() < 5 {
-            return;
-        }
-        spec.headers_priority = Some(wire_priority(&block[..5]));
-        block = &block[5..];
-    }
-    let Some(block) = block.get(..block.len().saturating_sub(pad)) else {
+    let priority = flags & FLAG_PRIORITY != 0;
+    // Bad padding adds nothing to the spec: the HTTP/2 server that gets the same bytes next
+    // closes the connection over it.
+    let Some((start, end)) = fragment(payload, flags & FLAG_PADDED != 0, priority) else {
         return;
     };
+    if priority {
+        spec.headers_priority = Some(wire_priority(&payload[start - 5..start]));
+    }
     // A header block continued in CONTINUATION frames fails to decode at the cut; the
     // pseudo-headers come first, so the names decoded before that are kept.
     let mut decoder = loona_hpack::Decoder::new();
-    let _ = decoder.decode_with_cb(block, |name, _| {
+    let _ = decoder.decode_with_cb(&payload[start..end], |name, _| {
         if name.len() >= 2 && name[0] == b':' && name[1..].iter().all(|b| b.is_ascii_graphic()) {
             spec.pseudo_order
                 .push(String::from_utf8_lossy(&name).into_owned());
@@ -359,6 +350,28 @@ mod tests {
             CHROME_158_H2.starts_with(&raw),
             "tap only returns bytes it read"
         );
+    }
+
+    #[test]
+    fn padded_headers_keep_priority_and_order() {
+        // Priority fields, then `:method: GET`, `:scheme: https`, `:path: /` and two padding
+        // octets.
+        let rest = [0x80, 0, 0, 3, 9, 0x82, 0x87, 0x84, 0, 0];
+        let parse = |pad: u8| {
+            let mut spec = H2Spec::default();
+            let payload = [&[pad][..], &rest].concat();
+            parse_headers(&mut spec, FLAG_PADDED | FLAG_PRIORITY, &payload);
+            spec
+        };
+        let spec = parse(2);
+        let priority = WirePriority {
+            dependency: 3,
+            weight: 9,
+            exclusive: true,
+        };
+        assert_eq!(spec.headers_priority, Some(priority));
+        assert_eq!(spec.pseudo_order, [":method", ":scheme", ":path"]);
+        assert_eq!(parse(6), H2Spec::default());
     }
 
     /// Client-controlled values outside what HTTP/2 allows must not reach `http2`'s asserts.

@@ -4,6 +4,7 @@ use std::io::{self, Read};
 use std::time::{Duration, Instant};
 
 use kage_http::coding::{Coding, codings, mid_range};
+use kage_http::framing::number;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::bytes::find;
@@ -291,10 +292,10 @@ pub async fn read_response(
         let mut parsed_cl: Option<usize> = None;
         for raw_cl in cls {
             for part in raw_cl.split(|&b| b == b',') {
-                let n: usize = std::str::from_utf8(part.trim_ascii())
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| ReadError::Protocol("can't parse content length".to_owned()))?;
+                let text = part.trim_ascii();
+                let n = number(text, /* hex= */ false)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| bad_length("content length", text))?;
                 if let Some(prev) = parsed_cl
                     && prev != n
                 {
@@ -337,6 +338,19 @@ pub async fn read_response(
     })
 }
 
+/// The error for a length that is not plain digits. It quotes the value, as the response that
+/// holds it is not shown; a long one is no length at all, and its start may be half a secret.
+fn bad_length(what: &str, text: &[u8]) -> ReadError {
+    ReadError::Protocol(if text.len() > 32 {
+        format!(
+            "can't parse {what}: {} bytes that are no number",
+            text.len()
+        )
+    } else {
+        format!("can't parse {what} \"{}\"", text.escape_ascii())
+    })
+}
+
 async fn read_chunked(
     reader: &mut ResponseReader,
     head_len: usize,
@@ -358,10 +372,9 @@ async fn read_chunked(
             .next()
             .unwrap_or_default()
             .trim_ascii();
-        let size = std::str::from_utf8(size_text)
-            .ok()
-            .and_then(|s| usize::from_str_radix(s, 16).ok())
-            .ok_or_else(|| ReadError::Protocol("can't parse chunk size".to_owned()))?;
+        let size = number(size_text, /* hex= */ true)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| bad_length("chunk size", size_text))?;
         reader.buf.drain(..end);
         if size == 0 {
             break;
@@ -550,6 +563,23 @@ mod tests {
         let resp = read(&mut r, false).await.unwrap();
         assert_eq!(resp.body, b"abcde");
         assert_eq!(r.buf, b"NEXT");
+    }
+
+    /// A cut value reads like the whole one, and nobody who looks for the whole one finds it.
+    #[tokio::test]
+    async fn a_bad_length_is_quoted_whole_or_not_at_all() {
+        for (size, want) in [
+            ("+2", "can't parse chunk size \"+2\""),
+            (
+                r#"{"token":"sk_live_show_secret_0123456789"}"#,
+                "can't parse chunk size: 42 bytes that are no number",
+            ),
+        ] {
+            let data = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\n");
+            let mut r = reader_for(data.into_bytes(), false).await;
+            let err = read(&mut r, false).await.expect_err("no chunk size");
+            assert_matches!(err, ReadError::Protocol(m) if m == want);
+        }
     }
 
     #[tokio::test]
