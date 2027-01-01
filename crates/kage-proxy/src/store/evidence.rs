@@ -130,6 +130,79 @@ impl Traffic {
         Ok(Some(view))
     }
 
+    /// Reads only the request side of exchange `id`: its head and body (cut at `max_body`), with
+    /// `truncated` reporting whether the *request* body was cut at `max_body` or its blob is
+    /// missing. The response body is neither read nor decoded.
+    pub fn scan_request_view(&self, id: &str, max_body: usize) -> Result<Option<ScanView>> {
+        self.flush();
+        let row = self.db.query_row(
+            "SELECT e.url,e.method,e.status,e.content_type,e.url_template,b.req_head,b.req_body,b.req_blob,e.req_len\nFROM exchanges e JOIN exchange_bodies b ON b.id=e.id WHERE e.id=?",
+            params![id],
+            |r| {
+                Ok((
+                    row_string(r, 0)?,
+                    row_string(r, 1)?,
+                    r.get::<_, Option<i32>>(2)?.unwrap_or(0),
+                    row_string(r, 3)?,
+                    row_string(r, 4)?,
+                    row_string(r, 5)?,
+                    row_bytes(r, 6)?,
+                    row_opt_string(r, 7)?,
+                    r.get::<_, Option<i64>>(8)?.unwrap_or(-1),
+                ))
+            },
+        );
+        let (
+            url,
+            method,
+            status,
+            content_type,
+            url_template,
+            req_head,
+            mut req_body,
+            req_blob,
+            req_len,
+        ) = match row {
+            Ok(v) => v,
+            Err(DbError::NoRows) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let mut truncated = false;
+        if let Some(hash) = req_blob.filter(|hash| !hash.is_empty()) {
+            req_body = match self.open_blob(&hash) {
+                Ok((file, size)) => {
+                    let mut out = Vec::new();
+                    let _ = file.take(max_body as u64).read_to_end(&mut out);
+                    truncated |= i64::try_from(out.len()).unwrap_or(i64::MAX) < size;
+                    truncated |= req_len >= 0 && (out.len() as i64) < req_len;
+                    out
+                }
+                Err(_) => {
+                    truncated = true;
+                    Vec::new()
+                }
+            };
+        } else {
+            truncated |= req_body.len() > max_body;
+            req_body.truncate(max_body);
+            truncated |= req_len >= 0 && (req_body.len() as i64) < req_len;
+        }
+        Ok(Some(ScanView {
+            url,
+            method,
+            status,
+            content_type,
+            url_template,
+            duration_ms: 0,
+            req_head,
+            req_body,
+            resp_head: String::new(),
+            resp_body: Vec::new(),
+            truncated,
+            release: None,
+        }))
+    }
+
     /// [`Self::scan_view`] with the bodies as stored, and whether `id` is a stream: the messages
     /// of one are missing in its view, which `truncated` does not tell.
     pub(crate) fn stored_view(
@@ -573,5 +646,68 @@ fn split_legacy_evidence<R: Read>(r: R) -> Result<(String, BufReader<R>)> {
         if n == 0 {
             return Ok((head, b));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_request_view_reads_only_the_request_and_reports_its_truncation() {
+        let dir = std::env::temp_dir().join(format!(
+            "kage-scan-request-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let traffic =
+            Traffic::open(&dir, crate::TrafficOptions::new("127.0.0.1:0")).expect("open traffic");
+        let inline = traffic
+            .record_raw(crate::RawExchange {
+                method: "POST".into(),
+                url: "https://app.test/form".into(),
+                status: 200,
+                request_body: b"a=1".to_vec(),
+                response_body: vec![b'x'; 128 * 1024],
+                ..crate::RawExchange::default()
+            })
+            .expect("record");
+        let view = traffic
+            .scan_request_view(&inline, 32)
+            .expect("read")
+            .expect("exchange");
+        assert_eq!(view.method, "POST");
+        assert_eq!(view.url, "https://app.test/form");
+        assert_eq!(view.status, 200);
+        assert_eq!(view.req_body, b"a=1");
+        assert!(
+            !view.truncated,
+            "a large response does not mark the request truncated"
+        );
+        assert!(view.resp_body.is_empty() && view.resp_head.is_empty());
+
+        let cut = traffic
+            .record_raw(crate::RawExchange {
+                method: "POST".into(),
+                url: "https://app.test/form".into(),
+                status: 200,
+                request_body: vec![b'a'; 64],
+                ..crate::RawExchange::default()
+            })
+            .expect("record");
+        let view = traffic
+            .scan_request_view(&cut, 16)
+            .expect("read")
+            .expect("exchange");
+        assert!(view.truncated, "a cut request body is reported");
+        assert_eq!(view.req_body.len(), 16);
+        assert!(
+            traffic
+                .scan_request_view("no-such-exchange", 16)
+                .expect("read")
+                .is_none()
+        );
+        drop(traffic);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
