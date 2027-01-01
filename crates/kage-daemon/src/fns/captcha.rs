@@ -46,7 +46,8 @@ async fn two_captcha(cx: &Cx, key: &str) -> Result<TwoCaptcha, CallError> {
 
 fn solve_err(e: SolveError) -> CallError {
     match e {
-        SolveError::Unsupported(m) => CallError::usage(m),
+        SolveError::Unsupported(m) => CallError::usage(m)
+            .with_hint("check type/kind and required options with kage ref captcha.solve"),
         SolveError::Api { ref code, .. } if code == "ERROR_ZERO_BALANCE" => {
             CallError::budget(e.to_string()).with_hint("top up the 2Captcha balance")
         }
@@ -172,12 +173,14 @@ async fn widgets(cx: &Cx, a: &Args<'_>) -> Result<(Vec<Widget>, String), CallErr
         let (html, url) = super::browser::page_html(cx, &p).await?;
         return Ok((detect(&html), url));
     }
-    let raw = a
-        .str("from")
-        .or_else(|| a.str("target"))
-        .ok_or_else(|| CallError::usage("pass an exchange (--from ID) or --profile NAME"))?;
+    let raw = a.str("from").or_else(|| a.str("target")).ok_or_else(|| {
+        CallError::usage("pass an exchange (--from ID) or --profile NAME")
+            .with_hint("e.g. kage captcha detect ID or --profile alice")
+    })?;
     let id = Handle::id_of(&raw, Kind::Exchange)
-        .map_err(|e| CallError::usage(e.to_string()))?
+        .map_err(|e| {
+            CallError::usage(e.to_string()).with_hint("pass an exchange id or kage://ex/ID")
+        })?
         .id;
     let d = Arc::clone(&cx.d);
     tokio::task::spawn_blocking(move || -> Result<_, CallError> {
@@ -210,10 +213,11 @@ fn inject_js(kind: &str, token: &str) -> String {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("captcha.detect", Effect::Reads)
-            .doc("Captcha widgets (reCAPTCHA v2/v3/Enterprise, Turnstile, FunCaptcha, GeeTest v4, MTCaptcha, Friendly, Yandex, hCaptcha) with their sitekeys, in a recorded response or a running profile's page.")
+            .doc("Detects captcha widgets and sitekeys in a recorded response or running browser profile. Finds reCAPTCHA v2/v3/Enterprise, Turnstile, FunCaptcha, GeeTest v4, MTCaptcha, Friendly, Yandex and hCaptcha; returns {items, meta: {url, total}}.")
             .opt_arg("from", "string", "exchange id or handle")
             .returns("map")
-            .opts(&[("profile", "string", "a running browser profile")]),
+            .example(r#"captcha.detect(ex.id).items"#)
+            .opts(&[("profile", "string", "running browser profile name")]),
         |cx: Cx, v| async move {
             let a = Args::new("captcha.detect", &v);
             let (w, url) = widgets(&cx, &a).await?;
@@ -222,23 +226,38 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("captcha.solve", Effect::Sends)
-            .doc("Solves a captcha with 2Captcha (key: config captcha.api_key, secret 2captcha.api_key or KAGE_2CAPTCHA_KEY). Token captchas: --type/--sitekey/--url, or detected from --from (exchange) or --profile (live page; --inject puts the token into the page's form). Image captchas: --image FILE|base64 with --kind normal|text|grid|coordinates|rotate|boundingbox|drawaround|audio. Counted per day against config captcha.cap (exit 7 beyond).")
+            .doc("Solves a token or image captcha via 2Captcha. Key: config captcha.api_key, secret 2captcha.api_key or KAGE_2CAPTCHA_KEY. Counts against daily config captcha.cap and session captcha.max_solves (exit 7); returns {task_id, cost, kind, url, solution, token?, today, cap, injected?}.")
             .returns("map")
+            .example(r#"captcha.solve(#{from: ex.id, profile: "alice", inject: true}).token"#)
             .opts(&[
-                ("type", "string", "recaptcha, recaptcha-v3, turnstile, funcaptcha, geetest, mtcaptcha, friendly, yandex"),
-                ("sitekey", "string", "site key"),
-                ("url", "string", "page URL"),
+                ("type", "string", "token captcha type (hcaptcha is unsupported by 2Captcha)"),
+                ("sitekey", "string", "site key (with type and url)"),
+                ("url", "string", "page URL (with type and sitekey)"),
                 ("action", "string", "reCAPTCHA v3 / Turnstile action"),
                 ("enterprise", "bool", "reCAPTCHA Enterprise"),
                 ("invisible", "bool", "invisible reCAPTCHA"),
                 ("user_agent", "string", "user agent for UA-bound tasks"),
-                ("from", "string", "exchange to detect the widget in"),
+                ("from", "string", "exchange id/handle to detect widget in"),
                 ("profile", "string", "running profile to detect in (and inject into)"),
-                ("inject", "bool", "with profile: set the token in the page"),
-                ("image", "file_or_text", "image captcha: file path or base64"),
+                ("inject", "bool", "with profile: set solved token in the page form"),
+                ("image", "file_or_text", "image/audio file (<= 4 MiB) or base64 (not needed for kind=text)"),
                 ("kind", "string", "image kind (default normal)"),
-                ("comment", "string", "image instructions / text question"),
-            ]),
+                ("comment", "string", "instructions or question (required for text, grid, boundingbox, drawaround)"),
+            ])
+            .enum_values(
+                "type",
+                &[
+                    "recaptcha",
+                    "recaptcha-v3",
+                    "turnstile",
+                    "funcaptcha",
+                    "geetest",
+                    "mtcaptcha",
+                    "friendly",
+                    "yandex",
+                ],
+            )
+            .enum_values("kind", IMAGE_KINDS),
         |cx: Cx, v| async move {
             let a = Args::new("captcha.solve", &v);
             // Validate all arguments and build the task BEFORE reserving caps or spending budget.
@@ -275,13 +294,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let (w, url) = if let Some(t) = a.str("type") {
                     let w = Widget {
                         kind: t,
-                        sitekey: a.req_str("sitekey")?,
+                        sitekey: a
+                            .req_str("sitekey")
+                            .map_err(|e| e.with_hint("pass sitekey with type and url, or omit type and use from/profile"))?,
                         enterprise: a.bool("enterprise")?,
                         invisible: a.bool("invisible")?,
                         action: a.str_or("action", ""),
                         api_host: String::new(),
                     };
-                    (w, a.req_str("url")?)
+                    (
+                        w,
+                        a.req_str("url")
+                            .map_err(|e| e.with_hint("pass url with type and sitekey"))?,
+                    )
                 } else {
                     let (mut ws, url) = widgets(&cx, &a).await?;
                     if ws.is_empty() {
@@ -390,21 +415,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("captcha.report", Effect::Sends)
-            .doc("Tells 2Captcha whether the site accepted a solution (refunds wrong ones).")
+            .doc("Reports to 2Captcha whether a solution was accepted (refunds wrong ones). Returns {task_id, reported}.")
             .arg("task_id", "int", "task id from captcha.solve")
             .arg("correct", "bool", "whether the site accepted it")
-            .returns("map"),
+            .returns("map")
+            .example(r#"captcha.report(12345678, false)"#),
         |cx: Cx, v| async move {
             let a = Args::new("captcha.report", &v);
             let id = a
                 .i64("task_id")?
                 .filter(|&n| n > 0)
                 .and_then(|n| u64::try_from(n).ok())
-                .ok_or_else(|| CallError::usage("task_id must be a positive integer"))?;
+                .ok_or_else(|| {
+                    CallError::usage("task_id must be a positive integer")
+                        .with_hint("pass task_id returned by captcha.solve")
+                })?;
             if a.get("correct").is_none()
                 || matches!(a.get("correct"), Some(Value::String(s)) if s.trim().is_empty())
             {
-                return Err(CallError::usage("correct must be a boolean"));
+                return Err(CallError::usage("correct must be a boolean")
+                    .with_hint("pass true if accepted or false to report bad"));
             }
             let correct = a.bool("correct")?;
             let d = Arc::clone(&cx.d);
@@ -433,9 +463,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("captcha.usage", Effect::Reads)
-            .doc("Captcha usage: solves, failures and reports per session and in total, today's count against the cap, and (with `balance`) the 2Captcha balance.")
+            .doc("Reports captcha solves, failures and reports per session and against today's cap. With balance=true, also queries the 2Captcha balance (sends); returns {items, meta: {solved, failed, reports, today, cap, kinds, configured, balance?}}.")
             .returns("map")
-            .opts(&[("balance", "bool", "ask 2Captcha for the balance")])
+            .example(r#"captcha.usage(#{balance: true}).meta"#)
+            .opts(&[("balance", "bool", "also query the 2Captcha balance (sends)")])
             .escalates("balance", Effect::Sends),
         |cx: Cx, v| async move {
             let a = Args::new("captcha.usage", &v);

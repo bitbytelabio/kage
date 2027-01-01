@@ -175,11 +175,13 @@ pub(crate) struct DnsOverrideConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ListenerConfig {
-    /// reverse, tcp_reverse, quic_reverse, transparent, transparent_udp, dns or socks5.
+    /// reverse, tcp_reverse, quic_reverse, transparent, transparent_udp, dns, socks5 or
+    /// wireguard.
     pub kind: String,
     /// `ip:port`.
     pub listen: String,
-    /// Reverse kinds: where clients go.
+    /// Reverse kinds: where clients go. wireguard: the `host[:port]` devices dial (default: this
+    /// computer's address).
     pub target: String,
     /// dns: the resolver asked (default: the system's).
     pub upstream: String,

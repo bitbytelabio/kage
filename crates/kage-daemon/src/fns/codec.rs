@@ -12,9 +12,10 @@ use crate::daemon::Cx;
 fn input(a: &Args<'_>) -> Result<Vec<u8>, CallError> {
     let data = a.req_text("data")?;
     if a.bool("b64")? {
-        STANDARD
-            .decode(data.trim())
-            .map_err(|e| CallError::usage(format!("data is not base64: {e}")))
+        STANDARD.decode(data.trim()).map_err(|e| {
+            CallError::usage(format!("data is not base64: {e}"))
+                .with_hint("pass valid base64 or drop b64=true")
+        })
     } else {
         Ok(data.into_bytes())
     }
@@ -56,11 +57,16 @@ fn recipe_fn(
                 let data = input(&a)?;
                 let recipe = v.get("recipe").cloned().unwrap_or(Value::Null);
                 if !recipe.is_array() {
-                    return Err(CallError::usage("recipe must be an array"));
+                    return Err(CallError::usage("recipe must be an array").with_hint(
+                        "pass helper names from `kage codec ops`, e.g. [\"base64_encode\"]",
+                    ));
                 }
                 let out =
                     kage_hook::codec_api::run_recipe_with(&data, &recipe, reverse, allow_compress)
-                        .map_err(|e| CallError::usage(format!("{name}: {e}")))?;
+                        .map_err(|e| {
+                            CallError::usage(format!("{name}: {e}"))
+                                .with_hint("check helper names and arg order with `kage codec ops`")
+                        })?;
                 let (data, binary) = output(out);
                 Ok(json!({"data": data, "binary": binary}))
             })
@@ -71,7 +77,8 @@ fn recipe_fn(
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("codec.ops", Effect::Reads)
-            .doc("The helpers a codec.bake / codec.unbake recipe may name: {items:[{name, data_arg, params:[{name, kind}], min_args}]}; params lists the step's arguments in call order (kind bytes, string, int, bool or map; `data` is the piped value), data_arg is the data's position among them (0 = first; keys, patterns and IVs come before it) and min_args the fewest it takes (later parameters are optional). A recipe step [name, args…] gives every parameter but data.")
+            .doc("Lists helpers a codec.bake / codec.unbake recipe may call. Returns {meta: {total}, items: [{name, data_arg, params: [{name, kind}], min_args}]}; a step [name, args…] passes every parameter except data (at index data_arg).")
+            .example(r#"codec.ops().items.filter(|o| o.name.starts_with("base64"))"#)
             .returns("map"),
         |_cx: Cx, _v| async move {
             let items: Vec<Value> = kage_hook::codec_api::recipe_ops()
@@ -86,9 +93,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("codec.decode", Effect::Reads)
-            .doc("Smart decode: peels encoding layers (gzip, percent, HTML entities, unicode escapes, base64/base64url, hex, …; at most 8) and returns {data, recipe, binary}. `codec.bake(encoded, recipe)` with the reverse recipe re-encodes.")
-            .arg("data", "string", "the input (text, or base64 with b64)")
-            .opts(&[("b64", "bool", "data is base64")])
+            .doc("Peels up to 8 encoding layers (gzip, percent, HTML entities, unicode escapes, base64/base64url, hex, …). Returns {data, recipe, binary} (binary as {\"$b64\": …}); codec.bake with the reverse recipe re-encodes.")
+            .arg("data", "string", "input (text, or base64 with b64=true; ≤ 1 MiB)")
+            .opts(&[("b64", "bool", "decode data as base64 (default false)")])
             .returns("map")
             .example(r#"codec.decode("JTNDYSUzRQ==")"#),
         |cx: Cx, v| {
@@ -96,7 +103,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("codec.decode", &v);
                 let data = input(&a)?;
                 if data.len() > 1 << 20 {
-                    return Err(CallError::usage("data over 1 MiB"));
+                    return Err(CallError::usage("data over 1 MiB")
+                        .with_hint("trim data to at most 1 MiB (1048576 bytes)"));
                 }
                 let (out, recipe) = kage_hook::codec_api::smart_decode(&data);
                 let (data, binary) = output(out);
@@ -120,10 +128,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("codec.script", Effect::Reads)
-            .doc("Runs a Rhai transform on data in the hook sandbox: a script defining fn transform(input), or a body over input (text, or a blob when not UTF-8). Every hook codec helper is available (base64_decode, url_encode, jwt_decode, bake, hmac_sha256_hex, aes_*, …). Returns {data, binary}; 2 s at most.")
+            .doc("Runs a Rhai transform on data in the hook sandbox (≤ 2 s). Pass fn transform(input) or an expression over input (text, or blob when non-UTF-8); hook codec helpers (base64_decode, jwt_decode, hmac_sha256_hex, aes_*, …) are in scope. Returns {data, binary}.")
             .arg("script", "string", "Rhai source")
-            .arg("data", "string", "the input (text, or base64 with b64)")
-            .opts(&[("b64", "bool", "data is base64")])
+            .arg("data", "string", "input (text, or base64 with b64=true)")
+            .opts(&[("b64", "bool", "decode data as base64 (default false)")])
             .returns("map")
             .example(r#"codec.script("input.to_upper()", "hi")"#),
         |cx: Cx, v| {
@@ -136,7 +144,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     &data,
                     allow_compress,
                 )
-                .map_err(|e| CallError::usage(format!("codec.script: {e}")))?;
+                .map_err(|e| {
+                    CallError::usage(format!("codec.script: {e}")).with_hint(
+                        "check examples with `kage codec script_examples` or helpers with `kage codec ops`",
+                    )
+                })?;
                 let (data, binary) = output(out);
                 Ok(json!({"data": data, "binary": binary}))
             })
@@ -144,7 +156,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("codec.script_examples", Effect::Reads)
-            .doc("Example Decoder scripts for codec.script: {items:[{name, source}]}.")
+            .doc("Lists bundled Decoder script examples for codec.script. Returns {items: [{name, source}]}.")
+            .example(r#"codec.script_examples().items.map(|e| e.name)"#)
             .returns("map"),
         |_cx: Cx, _v| async move {
             let items: Vec<Value> = kage_hook::codec_api::SCRIPT_EXAMPLES

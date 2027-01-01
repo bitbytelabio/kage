@@ -34,6 +34,7 @@ fn header_pairs(a: &Args<'_>) -> Result<Vec<(String, String)>, CallError> {
                 .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
                 .ok_or_else(|| {
                     CallError::usage(format!("header {h:?} must look like `Name: value`"))
+                        .with_hint("format each entry as \"Name: value\"")
                 })
         })
         .collect()
@@ -113,9 +114,10 @@ fn validate_persona(
     persona: Option<&str>,
 ) -> Result<(), CallError> {
     if let Some(p) = persona {
-        sessions
-            .snapshot(p)
-            .ok_or_else(|| CallError::not_found(format!("persona {p}")))?;
+        sessions.snapshot(p).ok_or_else(|| {
+            CallError::not_found(format!("persona {p}"))
+                .with_hint("list personas with `kage persona ls`")
+        })?;
     }
     Ok(())
 }
@@ -196,7 +198,10 @@ fn grpc_schema_effect(v: &Value) -> Effect {
 }
 
 fn wire_of(a: &Args<'_>) -> Result<Wire, CallError> {
-    Wire::from_str(&a.str_or("wire", "grpc")).map_err(CallError::usage)
+    Wire::from_str(&a.str_or("wire", "grpc")).map_err(|e| {
+        CallError::usage(e)
+            .with_hint("pass wire: \"grpc\", \"grpc-web\", \"grpc-web-text\" or \"connect\"")
+    })
 }
 
 type Admitted = (Arc<crate::pools::Pool>, String, crate::pools::Permit);
@@ -356,7 +361,10 @@ fn encoding_of(a: &Args<'_>) -> Result<Option<Compression>, CallError> {
     a.str("encoding")
         .map(|e| {
             Compression::parse(&e).ok_or_else(|| {
-                CallError::usage(format!("unknown encoding {e} (gzip, deflate, zstd)"))
+                CallError::usage(format!(
+                    "unknown encoding {e} (identity, gzip, deflate, zstd)"
+                ))
+                .with_hint("pass encoding: \"gzip\", \"deflate\", \"zstd\" or omit")
             })
         })
         .transpose()
@@ -364,12 +372,20 @@ fn encoding_of(a: &Args<'_>) -> Result<Option<Compression>, CallError> {
 
 pub(super) fn register(r: &mut Registry<Cx>) {
     let common: &[(&str, &str, &str)] = &[
-        ("headers", "array", "`Name: value` request headers"),
+        (
+            "headers",
+            "array",
+            "array of \"Name: value\" request headers",
+        ),
         ("persona", "string", "send as this persona (cookies, auth)"),
-        ("timeout", "int", "seconds per request (default 30)"),
+        (
+            "timeout",
+            "int",
+            "seconds per request (default 30, range 1-600)",
+        ),
     ];
     let mut query_opts = vec![
-        ("variables", "map", "variables"),
+        ("variables", "map", "variables map (or JSON object string)"),
         ("operation_name", "string", "operation name"),
         (
             "transport",
@@ -381,12 +397,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("graphql.query", Effect::Sends)
             .takes_secrets()
-            .doc("Sends one GraphQL operation as the session (recorded, origin api; scope, pacer and budget apply). Returns {status, data, errors, x} (x absent when the proxy did not record it).")
-            .example("graphql.query(\"https://t/graphql\", \"{ me { id } }\")")
+            .doc("Sends one GraphQL operation as the session (recorded, origin api; scope, pacer and budget apply). Returns {status, data, errors, errors_truncated, truncated, x?} (x omitted if unrecorded).")
+            .example("graphql.query(\"https://t.com/graphql\", \"query($id: ID!) { user(id: $id) { name } }\", #{variables: #{id: \"1\"}})")
             .arg("url", "string", "GraphQL endpoint")
-            .arg("query", "string", "the operation")
+            .arg("query", "string", "GraphQL operation")
             .returns("map")
-            .opts(&query_opts),
+            .opts(&query_opts)
+            .enum_values("transport", &["post-json", "get", "post-form", "batch"]),
         |cx: Cx, v| async move {
             let a = Args::new("graphql.query", &v);
             let url = a.req_str("url")?;
@@ -394,11 +411,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             op.variables = match a.get("variables") {
                 None | Some(Value::Null) => None,
                 // A JSON object written as text (CLI, MCP clients that stringify).
-                Some(Value::String(s)) => Some(serde_json::from_str(s).map_err(|e| CallError::usage(format!("variables: {e}")))?),
+                Some(Value::String(s)) => Some(serde_json::from_str(s).map_err(|e| {
+                    CallError::usage(format!("variables: {e}"))
+                        .with_hint("pass a JSON object map, e.g. variables: #{id: \"1\"}")
+                })?),
                 Some(v) => Some(v.clone()),
             };
             op.operation_name = a.str("operation_name");
-            let tr = GqlTransport::from_str(&a.str_or("transport", "post-json")).map_err(CallError::usage)?;
+            let tr = GqlTransport::from_str(&a.str_or("transport", "post-json")).map_err(|e| {
+                CallError::usage(e)
+                    .with_hint("pass transport: \"post-json\", \"get\", \"post-form\" or \"batch\"")
+            })?;
             let req = build_request(&url, &header_pairs(&a)?, tr, &[op]).map_err(CallError::usage)?;
             let t = transport(&cx, &a)?;
             let reply = send(&t, req).await.map_err(|e| gate_or(&t.gate_err, e))?;
@@ -422,7 +445,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("graphql.introspect", Effect::Sends)
             .takes_secrets()
-            .doc("Runs the introspection query with bypass variants (newline after __schema, GET, form) until one answers. Returns {used, attempts, summary, sdl}; import=true adds every operation to history for repeater, intruder and scan.")
+            .doc("Runs GraphQL introspection with bypass variants (newline after __schema, GET, form) until one answers. Returns {used, attempts, summary?, sdl?, imported?, schema?}; import=true adds every operation to history.")
+            .example(r#"graphql.introspect("https://t.com/graphql", #{import: true}).summary"#)
             .arg("url", "string", "GraphQL endpoint")
             .returns("map")
             .opts(&introspect_opts),
@@ -459,7 +483,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("graphql.fingerprint", Effect::Sends)
             .takes_secrets()
-            .doc("Identifies the GraphQL engine from its validation errors (at most 8 requests).")
+            .doc("Identifies the GraphQL engine from validation errors (at most 8 requests).")
+            .example(r#"graphql.fingerprint("https://t.com/graphql", #{persona: "alice"})"#)
             .arg("url", "string", "GraphQL endpoint")
             .returns("map")
             .opts(common),
@@ -482,24 +507,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             "string",
             "grpc (default), grpc-web, grpc-web-text or connect",
         ),
-        ("headers", "array", "`Name: value` metadata"),
-        ("timeout", "int", "seconds (default 30)"),
-        ("http3", "bool", "over HTTP/3 (https only)"),
+        ("headers", "array", "array of \"Name: value\" metadata"),
+        ("timeout", "int", "seconds (default 30, range 1-600)"),
+        ("http3", "bool", "use HTTP/3 (https only, default false)"),
     ];
     let mut ls_opts = vec![(
         "descriptor_set",
         "path",
-        "a FileDescriptorSet (or base64 FileDescriptorProto lines) inside the project: lists its services offline",
+        "FileDescriptorSet (or base64 FileDescriptorProto lines) inside the project for offline listing",
     )];
     ls_opts.extend_from_slice(grpc_common);
     r.register(
         FnDesc::new("grpc.ls", Effect::Sends)
             .dynamic_effect(grpc_schema_effect)
             .takes_secrets()
-            .doc("Services and methods through server reflection (each reflection RPC is paced, counted against the budget and recorded, origin api), or offline from a descriptor_set. Returns {services: [{name, methods}], recorded, schema}.")
+            .doc("Lists gRPC services and methods via server reflection (recorded, origin api) or offline from descriptor_set. Returns {services: [{name, methods?}], recorded, schema} (max 50 services).")
+            .example(r#"grpc.ls("https://t.com:443", #{wire: "grpc-web"}).services"#)
             .opt_arg("endpoint", "string", "https://host:port")
             .returns("map")
-            .opts(&ls_opts),
+            .opts(&ls_opts)
+            .enum_values("wire", &["grpc", "grpc-web", "grpc-web-text", "connect"]),
         |cx: Cx, v| async move {
             let a = Args::new("grpc.ls", &v);
             let endpoint = match (a.str("endpoint"), a.str("descriptor_set")) {
@@ -512,7 +539,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         .collect();
                     return Ok(json!({"services": services, "recorded": 0, "schema": "descriptor_set"}));
                 }
-                _ => return Err(CallError::usage("pass exactly one of endpoint or descriptor_set")),
+                _ => {
+                    return Err(CallError::usage("pass exactly one of endpoint or descriptor_set")
+                        .with_hint("pass endpoint: \"https://host:443\" or descriptor_set: \"api.pb\""));
+                }
             };
             let wire = wire_of(&a)?;
             let metadata = header_pairs(&a)?;
@@ -572,23 +602,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         (
             "encoding",
             "string",
-            "compress request messages: gzip, deflate or zstd (grpc-encoding); compressed replies always decode",
+            "compress request: identity, gzip, deflate or zstd (replies always decode)",
         ),
     ];
     call_opts.extend_from_slice(grpc_common);
     r.register(
         FnDesc::new("grpc.call", Effect::Sends)
             .takes_secrets()
-            .doc("Calls a gRPC, gRPC-Web or Connect method with a JSON message (types from reflection or descriptor_set). Recorded as origin api (request and response bodies as sent); scope, pacer and budget apply. Returns {grpc_status, grpc_status_name, messages, trailers, x, …}.")
+            .doc("Calls a gRPC, gRPC-Web or Connect method with a JSON message (types from reflection or descriptor_set). Recorded as origin api under scope, pacer and budget; returns {grpc_status, grpc_status_name, messages, trailers, x, …}.")
             .example("grpc.call(\"https://t:443\", \"acme.v1.Users/Get\", #{message: #{id: 7}})")
             .arg("endpoint", "string", "https://host:port")
             .arg("method", "string", "pkg.Service/Method")
             .returns("map")
-            .opts(&call_opts),
+            .opts(&call_opts)
+            .enum_values("wire", &["grpc", "grpc-web", "grpc-web-text", "connect"])
+            .enum_values("encoding", &["identity", "gzip", "deflate", "zstd"]),
         |cx: Cx, v| async move {
             let a = Args::new("grpc.call", &v);
             let endpoint = a.req_str("endpoint")?;
-            let path = normalize_path(&a.req_str("method")?).map_err(CallError::usage)?;
+            let path = normalize_path(&a.req_str("method")?)
+                .map_err(|e| CallError::usage(e).with_hint("format method as pkg.Service/Method"))?;
             let wire = wire_of(&a)?;
             let metadata = header_pairs(&a)?;
             let compression = encoding_of(&a)?.unwrap_or(Compression::Identity);
@@ -662,10 +695,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("grpc.describe", Effect::Sends)
             .dynamic_effect(grpc_schema_effect)
             .takes_secrets()
-            .doc("The proto of a symbol (service, pkg.Svc/Method, message or enum), from server reflection or a descriptor set. Each reflection RPC is paced, counted against the budget and recorded (origin api). Returns {symbol, proto, schema}.")
+            .doc("Renders the proto definition of a service, method, message or enum from reflection or descriptor_set. Reflection RPCs are recorded (origin api); returns {symbol, proto, schema}.")
+            .example(r#"grpc.describe("acme.v1.Users", #{endpoint: "https://t.com:443"}).proto"#)
             .arg("symbol", "string", "service, pkg.Svc/Method, message or enum")
             .returns("map")
-            .opts(&describe_opts),
+            .opts(&describe_opts)
+            .enum_values("wire", &["grpc", "grpc-web", "grpc-web-text", "connect"]),
         |cx: Cx, v| async move {
             let a = Args::new("grpc.describe", &v);
             let symbol = a.req_str("symbol")?;
@@ -690,7 +725,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 _ => {
                     return Err(CallError::usage(
                         "grpc.describe: pass endpoint (server reflection) or descriptor_set",
-                    ));
+                    )
+                    .with_hint("pass endpoint: \"https://host:443\" or descriptor_set: \"api.pb\""));
                 }
             };
             let proto = kage_api::grpc::schema::render(&pool, &symbol).map_err(CallError::usage)?;
@@ -699,16 +735,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("grpc.decode", Effect::Reads)
-            .doc("Decodes a gRPC body (frames with their trailers, or one bare message) to JSON, without the network; typed with descriptor_set and message_type.")
+            .doc("Decodes a gRPC body (frames with trailers, or one bare message) to JSON offline. Pass descriptor_set and message_type for typed output.")
+            .example(r#"grpc.decode(#{hex: "00000000020807", descriptor_set: "api.pb", message_type: "acme.v1.User"})"#)
             .returns("map")
             .opts(&[
-                ("base64", "string", "the body, base64 (or gRPC-Web text)"),
-                ("hex", "string", "the body, hex"),
-                ("descriptor_set", "path", "schema file (inside the project)"),
-                ("message_type", "string", "message type for a typed decode, e.g. acme.v1.Order"),
-                ("bare", "bool", "one bare message even when it looks framed"),
-                ("encoding", "string", "the body's grpc-encoding: gzip, deflate or zstd"),
-            ]),
+                ("base64", "string", "body as base64 or gRPC-Web text"),
+                ("hex", "string", "body as hex (optional 0x prefix)"),
+                ("descriptor_set", "path", "schema file inside the project"),
+                ("message_type", "string", "message type for typed decode (e.g. acme.v1.Order)"),
+                ("bare", "bool", "decode as one bare message even if framed (default false)"),
+                ("encoding", "string", "body grpc-encoding: identity, gzip, deflate or zstd"),
+            ])
+            .enum_values("encoding", &["identity", "gzip", "deflate", "zstd"]),
         |cx: Cx, v| async move {
             use base64::Engine as _;
             let a = Args::new("grpc.decode", &v);
@@ -716,18 +754,29 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 (Some(b), None) => kage_api::grpc::frame::text_decode(b.as_bytes()).or_else(|_| {
                     base64::engine::general_purpose::STANDARD
                         .decode(b.trim())
-                        .map_err(|e| CallError::usage(format!("invalid base64: {e}")))
+                        .map_err(|e| {
+                            CallError::usage(format!("invalid base64: {e}"))
+                                .with_hint("pass valid base64/gRPC-Web text or use hex")
+                        })
                 })?,
                 (None, Some(h)) => {
                     let clean: String = h.chars().filter(|c| !c.is_whitespace()).collect();
-                    hex::decode(clean.trim_start_matches("0x"))
-                        .map_err(|e| CallError::usage(format!("invalid hex: {e}")))?
+                    hex::decode(clean.trim_start_matches("0x")).map_err(|e| {
+                        CallError::usage(format!("invalid hex: {e}"))
+                            .with_hint("pass hex bytes (optional 0x prefix)")
+                    })?
                 }
-                _ => return Err(CallError::usage("one of base64 or hex is required")),
+                _ => {
+                    return Err(CallError::usage("one of base64 or hex is required")
+                        .with_hint("pass either base64 or hex (not both)"));
+                }
             };
             let pool = match (a.str("descriptor_set"), a.str("message_type")) {
                 (Some(path), _) => Some(descriptor_pool_async(&cx, path).await?),
-                (None, Some(_)) => return Err(CallError::usage("message_type requires descriptor_set")),
+                (None, Some(_)) => {
+                    return Err(CallError::usage("message_type requires descriptor_set")
+                        .with_hint("add descriptor_set: \"api.pb\" or drop message_type"));
+                }
                 (None, None) => None,
             };
             let message_type = a.str("message_type");
@@ -740,21 +789,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         (
             "wordlist",
             "path",
-            "candidate names, one per line (inside the project)",
+            "candidate names file, one per line (inside the project, ≤ 64 MiB)",
         ),
-        ("words", "array", "extra candidate names"),
-        ("max_requests", "int", "request cap (default 300)"),
+        ("words", "array", "array of extra candidate names"),
+        (
+            "max_requests",
+            "int",
+            "request cap (default 300, range 1-100000)",
+        ),
         (
             "max_depth",
             "int",
-            "levels below the root types (default 2)",
+            "levels below root types (default 2, range 0-10)",
         ),
     ];
     recover_opts.extend_from_slice(common);
     r.register(
         FnDesc::new("graphql.recover", Effect::Sends)
             .takes_secrets()
-            .doc("Recovers the schema from field suggestions when introspection is off (each probe sent as the session: recorded, scope, pacer and budget apply). Returns {roots, requests_used, complete, fields_found, types, sdl, error}.")
+            .doc("Recovers a GraphQL schema from field suggestions when introspection is disabled. Each probe obeys scope, pacer and budget; returns {roots, requests_used, complete, fields_found, types, sdl, error}.")
+            .example(r#"graphql.recover("https://t.com/graphql", #{words: ["user", "users", "me"], max_requests: 50}).sdl"#)
             .arg("url", "string", "GraphQL endpoint")
             .returns("map")
             .opts(&recover_opts),
@@ -767,7 +821,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 candidates.extend(String::from_utf8_lossy(&bytes).lines().map(str::to_owned));
             }
             if candidates.is_empty() {
-                return Err(CallError::usage("wordlist or words is required"));
+                return Err(CallError::usage("wordlist or words is required")
+                    .with_hint("pass words: [\"user\", \"me\"] or wordlist: \"names.txt\""));
             }
             let cfg = kage_api::graphql::recover::RecoverConfig {
                 candidates,

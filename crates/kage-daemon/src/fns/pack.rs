@@ -147,32 +147,39 @@ fn export(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         (Some(o), false) => PackOut::Confined(o),
         (None, true) => PackOut::Inline,
         _ => {
-            return Err(CallError::usage(
-                "pack.export needs out PATH or inline=true",
-            ));
+            return Err(
+                CallError::usage("pack.export needs out PATH or inline=true")
+                    .with_hint("pass out: \"site.kpack\" or inline: true"),
+            );
         }
     };
     let mut ids: Vec<String> = a.strings("exchanges");
     for i in &mut ids {
         *i = kage_view::Handle::id_of(i, kage_view::Kind::Exchange)
-            .map_err(|e| CallError::usage(e.to_string()))?
+            .map_err(|e| {
+                CallError::usage(e.to_string())
+                    .with_hint("pass exchange ids or kage://ex/<id> handles from `kage ls`")
+            })?
             .id;
     }
     let mut issue_ids: Vec<i64> = Vec::new();
     for raw in a.strings("issue_ids") {
-        let h = kage_view::Handle::id_of(&raw, kage_view::Kind::Issue)
-            .map_err(|e| CallError::usage(e.to_string()))?;
-        issue_ids.push(
-            h.id.parse()
-                .map_err(|_| CallError::usage(format!("bad issue id {raw:?}")))?,
-        );
+        let h = kage_view::Handle::id_of(&raw, kage_view::Kind::Issue).map_err(|e| {
+            CallError::usage(e.to_string())
+                .with_hint("pass issue ids or kage://iss/<id> handles from `kage issue ls`")
+        })?;
+        issue_ids.push(h.id.parse().map_err(|_| {
+            CallError::usage(format!("bad issue id {raw:?}"))
+                .with_hint("list issue ids with `kage issue ls`")
+        })?);
     }
     let secrets = a.bool("include_secrets")?;
     let passphrase = a.str("passphrase");
     if secrets && passphrase.as_deref().is_none_or(str::is_empty) {
         return Err(CallError::usage(
             "--include-secrets needs --passphrase (e.g. --passphrase @file or @-)",
-        ));
+        )
+        .with_hint("pass passphrase (use @file or @- on the CLI) or drop include_secrets"));
     }
     let all = a.bool("all")?;
     let spec = ExportSpec {
@@ -328,7 +335,8 @@ pub(crate) fn export_to(
                     return Err(CallError::usage(format!(
                         "pack is {} bytes, more than the {MAX_INLINE_PACK} inline limit; use out",
                         buf.len()
-                    )));
+                    ))
+                    .with_hint("pass out: \"site.kpack\" to write a file instead"));
                 }
                 json!({"pack": null, "data": STANDARD.encode(buf), "manifest": manifest})
             }
@@ -383,7 +391,8 @@ pub(crate) fn backup_now(d: &Daemon) -> Result<PathBuf, CallError> {
             return Err(CallError::usage(format!(
                 "{} is a symbolic link; backups are written to a real directory",
                 dir.display()
-            )));
+            ))
+            .with_hint("replace the symlink with a real directory"));
         }
         // A second backup within the same second gets a suffix.
         let stamp = now();
@@ -459,18 +468,22 @@ fn read_entry<R: Read + Seek>(
 }
 
 fn open_pack<R: Read + Seek>(src: R) -> Result<(zip::ZipArchive<R>, Value), CallError> {
-    let mut z =
-        zip::ZipArchive::new(src).map_err(|e| CallError::usage(format!("not a .kpack: {e}")))?;
-    let m: Value = serde_json::from_slice(
-        &read_entry(&mut z, "manifest.json")?
-            .ok_or_else(|| CallError::usage("no manifest.json in the pack"))?,
-    )
-    .map_err(io)?;
+    let mut z = zip::ZipArchive::new(src).map_err(|e| {
+        CallError::usage(format!("not a .kpack: {e}"))
+            .with_hint("pass a .kpack archive created by `kage pack export`")
+    })?;
+    let m: Value =
+        serde_json::from_slice(&read_entry(&mut z, "manifest.json")?.ok_or_else(|| {
+            CallError::usage("no manifest.json in the pack")
+                .with_hint("inspect the file with `kage pack show PATH`")
+        })?)
+        .map_err(io)?;
     if m["kind"] != "kage-pack" || m["version"].as_i64().unwrap_or(0) > PACK_VERSION {
         return Err(CallError::usage(format!(
             "unsupported pack (kind {}, version {})",
             m["kind"], m["version"]
-        )));
+        ))
+        .with_hint("inspect the archive with `kage pack show PATH`"));
     }
     Ok((z, m))
 }
@@ -483,15 +496,18 @@ fn import(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         }
         (None, Some(b)) => {
             if b.len() as u64 > MAX_INLINE_PACK / 3 * 4 + 4 {
-                return Err(CallError::usage("data: more than the inline pack limit"));
+                return Err(CallError::usage("data: more than the inline pack limit")
+                    .with_hint("write the archive to a file and pass file: \"site.kpack\""));
             }
-            let raw = STANDARD
-                .decode(b.trim())
-                .map_err(|_| CallError::usage("data: not base64"))?;
+            let raw = STANDARD.decode(b.trim()).map_err(|_| {
+                CallError::usage("data: not base64")
+                    .with_hint("pass base64 data from `pack.export` with inline=true")
+            })?;
             let (z, m) = open_pack(Cursor::new(raw))?;
             import_from(cx, a, z, m)
         }
-        _ => Err(CallError::usage("pack.import needs file PATH or data")),
+        _ => Err(CallError::usage("pack.import needs file PATH or data")
+            .with_hint("pass file: \"site.kpack\" or base64 data")),
     }
 }
 
@@ -685,27 +701,29 @@ fn entry_names<R: Read + Seek>(z: &zip::ZipArchive<R>) -> Vec<String> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("pack.export", Effect::Mutates)
-            .doc("Writes a .kpack: exchanges (by host and/or id), issues, scope rules and account metadata. Secret material (passwords, seeds, passkey keys, recovery codes) only with include_secrets, age-encrypted to `passphrase` (use @file or @- to keep it off the command line).")
-            .opt_arg("out", "path", "the .kpack file to write (inside the project)")
+            .doc("Writes a .kpack archive of exchanges, issues, scope rules and account metadata. Account secrets need include_secrets=true and passphrase (age-encrypted); returns {pack, manifest} (or {pack: null, data, manifest} with inline=true).")
+            .example(r#"pack.export("t.kpack", #{hosts: ["t.com"], issues: true, scope: true})"#)
+            .opt_arg("out", "path", "destination .kpack path inside the project (omit with inline=true)")
             .returns("map")
             .opts(&[
-                ("inline", "bool", "return the pack as base64 `data` instead of writing a file (≤ 16 MiB)"),
-                ("all", "bool", "every recorded exchange"),
-                ("hosts", "array", "exchanges of these hosts"),
-                ("exchanges", "array", "exchange ids"),
-                ("issues", "bool", "all issues (of `hosts` when given)"),
-                ("issue_ids", "array", "these issues"),
-                ("accounts", "array", "account names"),
-                ("scope", "bool", "the scope rules"),
-                ("include_secrets", "bool", "account secrets, encrypted"),
-                ("passphrase", "string", "passphrase for the secrets"),
-                ("label", "string", "a note in the manifest"),
+                ("inline", "bool", "return base64 data instead of writing a file (≤ 16 MiB, default false)"),
+                ("all", "bool", "include every recorded exchange, and with issues=true every issue (default false)"),
+                ("hosts", "array", "exchanges (and issues when issues=true) of these hosts"),
+                ("exchanges", "array", "exchange ids or handles"),
+                ("issues", "bool", "include issues (scoped to hosts when given, default false)"),
+                ("issue_ids", "array", "specific issue ids or handles"),
+                ("accounts", "array", "account names (metadata unless include_secrets=true)"),
+                ("scope", "bool", "include scope rules (default false)"),
+                ("include_secrets", "bool", "include encrypted account secrets (default false)"),
+                ("passphrase", "string", "passphrase for secrets (use @file or @- on the CLI)"),
+                ("label", "string", "note stored in the manifest"),
             ]),
         |cx: Cx, v| blocking(cx, move |cx| export(&cx, &Args::new("pack.export", &v))),
     );
     r.register(
         FnDesc::new("pack.backup", Effect::Mutates)
-            .doc("Backs the project up now: every recorded exchange, the issues and the scope rules (no accounts or secrets) to <project>/backups/kage-<unix>.kpack; only the newest backup.keep stay. kage.toml backup.interval_min runs it on a timer while traffic changes.")
+            .doc("Backs up every exchange, issue and scope rule (no accounts or secrets) to <project>/backups/kage-<unix>.kpack. Keeps the newest backup.keep files (kage.toml backup.interval_min runs it automatically); returns {out}.")
+            .example(r#"pack.backup().out"#)
             .returns("map"),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
@@ -716,17 +734,23 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("pack.import", Effect::Mutates)
-            .doc("Imports a .kpack: missing exchanges, new issues, accounts that do not exist yet (never overwritten; source pack:<project>), scope rules with `scope`, and secrets with the pack's `passphrase`.")
-            .opt_arg("file", "path", ".kpack file (inside the project)")
+            .doc("Imports a .kpack archive without overwriting existing accounts. Adds missing exchanges, new issues, metadata (source pack:<project>), scope rules when scope=true, and secrets with passphrase; returns {source, exchanges, issues, accounts, skipped, scope_rules, note?}.")
+            .example(r#"pack.import("t.kpack", #{scope: true})"#)
+            .opt_arg("file", "path", ".kpack path inside the project (omit with data)")
             .returns("map")
-            .opts(&[("data", "string", "the pack as base64 (pack.export inline)"), ("passphrase", "string", "passphrase of the secrets"), ("scope", "bool", "merge the pack's scope rules")]),
+            .opts(&[
+                ("data", "string", "base64 archive from pack.export inline (≤ 16 MiB)"),
+                ("passphrase", "string", "passphrase to decrypt secrets.age"),
+                ("scope", "bool", "merge the pack's scope rules (default false)"),
+            ]),
         |cx: Cx, v| blocking(cx, move |cx| import(&cx, &Args::new("pack.import", &v))),
     );
     r.register(
         FnDesc::new("pack.show", Effect::Reads)
-            .doc("A .kpack's manifest and entries, without importing (manifest.secrets: whether pack.import needs a passphrase).")
-            .opt_arg("file", "path", ".kpack file (inside the project)")
-            .opts(&[("data", "string", "the pack as base64 instead of file")])
+            .doc("Shows a .kpack archive's manifest and entry names without importing. Returns {manifest, entries}; manifest.secrets tells whether pack.import needs a passphrase.")
+            .example(r#"pack.show("t.kpack").manifest"#)
+            .opt_arg("file", "path", ".kpack path inside the project (omit with data)")
+            .opts(&[("data", "string", "base64 archive instead of file (≤ 16 MiB)")])
             .returns("map"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -737,14 +761,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         Ok(json!({"manifest": m, "entries": entry_names(&z)}))
                     }
                     (None, Some(data)) => {
-                        let raw = STANDARD.decode(data.trim()).map_err(|_| CallError::usage("data is not base64"))?;
+                        let raw = STANDARD.decode(data.trim()).map_err(|_| {
+                            CallError::usage("data is not base64")
+                                .with_hint("pass valid base64 from `pack.export` with inline=true")
+                        })?;
                         if raw.len() as u64 > MAX_INLINE_PACK {
-                            return Err(CallError::usage(format!("data: at most {MAX_INLINE_PACK} bytes")));
+                            return Err(CallError::usage(format!("data: at most {MAX_INLINE_PACK} bytes"))
+                                .with_hint("write the archive to a file and pass file: \"site.kpack\""));
                         }
                         let (z, m) = open_pack(Cursor::new(raw))?;
                         Ok(json!({"manifest": m, "entries": entry_names(&z)}))
                     }
-                    _ => Err(CallError::usage("pass file or data")),
+                    _ => Err(CallError::usage("pass file or data")
+                        .with_hint("pass file: \"site.kpack\" or base64 data")),
                 }
             })
         },

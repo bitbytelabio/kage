@@ -182,12 +182,277 @@ where
 
 #[cfg(test)]
 mod tests {
+    use kage_script::FnDesc;
     use serde_json::json;
+
+    fn skip_string(b: &[u8], i: &mut usize) {
+        let quote = b[*i];
+        *i += 1;
+        while *i < b.len() {
+            if b[*i] == b'\\' {
+                *i = (*i + 2).min(b.len());
+            } else if b[*i] == quote {
+                *i += 1;
+                return;
+            } else {
+                *i += 1;
+            }
+        }
+    }
+
+    fn skip_comment(b: &[u8], i: &mut usize) -> bool {
+        if b[*i..].starts_with(b"//") {
+            while *i < b.len() && b[*i] != b'\n' {
+                *i += 1;
+            }
+            true
+        } else if b[*i..].starts_with(b"/*") {
+            *i += 2;
+            while *i + 1 < b.len() && !b[*i..].starts_with(b"*/") {
+                *i += 1;
+            }
+            *i = (*i + 2).min(b.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_trivia(b: &[u8], i: &mut usize, skip_commas: bool) {
+        while *i < b.len() {
+            if b[*i].is_ascii_whitespace() || (skip_commas && b[*i] == b',') {
+                *i += 1;
+            } else if !skip_comment(b, i) {
+                break;
+            }
+        }
+    }
+
+    fn call_args(src: &str, open: usize) -> Result<(Vec<&str>, usize), String> {
+        let b = src.as_bytes();
+        let mut i = open + 1;
+        let mut start = i;
+        let (mut parens, mut brackets, mut braces) = (0usize, 0usize, 0usize);
+        let mut args = Vec::new();
+        while i < b.len() {
+            if matches!(b[i], b'"' | b'\'' | b'`') {
+                skip_string(b, &mut i);
+                continue;
+            }
+            if skip_comment(b, &mut i) {
+                continue;
+            }
+            match b[i] {
+                b'(' => parens += 1,
+                b'[' => brackets += 1,
+                b'{' => braces += 1,
+                b']' => brackets = brackets.saturating_sub(1),
+                b'}' => braces = braces.saturating_sub(1),
+                b',' if parens == 0 && brackets == 0 && braces == 0 => {
+                    let arg = src[start..i].trim();
+                    if !arg.is_empty() {
+                        args.push(arg);
+                    }
+                    start = i + 1;
+                }
+                b')' if parens == 0 && brackets == 0 && braces == 0 => {
+                    let arg = src[start..i].trim();
+                    if !arg.is_empty() {
+                        args.push(arg);
+                    }
+                    return Ok((args, i + 1));
+                }
+                b')' => parens = parens.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+        Err("unclosed '('".to_owned())
+    }
+
+    fn map_keys(map_src: &str) -> Result<Vec<&str>, String> {
+        let inner = map_src
+            .strip_prefix("#{")
+            .and_then(|s| s.strip_suffix('}'))
+            .ok_or_else(|| format!("not a map literal: {map_src}"))?;
+        let b = inner.as_bytes();
+        let mut i = 0;
+        let mut keys = Vec::new();
+        loop {
+            skip_trivia(b, &mut i, true);
+            if i >= b.len() {
+                break;
+            }
+            let key = if b[i] == b'"' {
+                let start = i + 1;
+                skip_string(b, &mut i);
+                let end = i.saturating_sub(1).max(start);
+                &inner[start..end]
+            } else {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if i == start {
+                    return Err(format!("expected map key near {:?}", &inner[i..]));
+                }
+                &inner[start..i]
+            };
+            keys.push(key);
+            skip_trivia(b, &mut i, false);
+            if b.get(i) != Some(&b':') {
+                return Err(format!("expected ':' after key {key:?} in {map_src}"));
+            }
+            i += 1;
+            let (mut parens, mut brackets, mut braces) = (0usize, 0usize, 0usize);
+            while i < b.len() {
+                if matches!(b[i], b'"' | b'\'' | b'`') {
+                    skip_string(b, &mut i);
+                    continue;
+                }
+                if skip_comment(b, &mut i) {
+                    continue;
+                }
+                match b[i] {
+                    b'(' => parens += 1,
+                    b')' => parens = parens.saturating_sub(1),
+                    b'[' => brackets += 1,
+                    b']' => brackets = brackets.saturating_sub(1),
+                    b'{' => braces += 1,
+                    b'}' => braces = braces.saturating_sub(1),
+                    b',' if parens == 0 && brackets == 0 && braces == 0 => {
+                        i += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        Ok(keys)
+    }
+
+    fn check_example_calls(desc: &FnDesc, problems: &mut Vec<String>) {
+        let src = desc.example;
+        let b = src.as_bytes();
+        let needle = desc.name.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if matches!(b[i], b'"' | b'\'' | b'`') {
+                skip_string(b, &mut i);
+                continue;
+            }
+            if skip_comment(b, &mut i) {
+                continue;
+            }
+            let prev_ok =
+                i == 0 || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'.'));
+            if prev_ok && b[i..].starts_with(needle) {
+                let mut open = i + needle.len();
+                while open < b.len() && b[open].is_ascii_whitespace() {
+                    open += 1;
+                }
+                if b.get(open) == Some(&b'(') {
+                    match call_args(src, open) {
+                        Ok((args, end)) => {
+                            if args.len() > desc.params.len() {
+                                problems.push(format!(
+                                    "{}: example passes {} args, max is {} ({src})",
+                                    desc.name,
+                                    args.len(),
+                                    desc.params.len()
+                                ));
+                            }
+                            for (param, arg) in desc.params.iter().zip(&args) {
+                                if param.flatten {
+                                    if arg.starts_with("#{") && arg.ends_with('}') {
+                                        match map_keys(arg) {
+                                            Ok(keys) => {
+                                                for k in keys {
+                                                    if !desc.options.iter().any(|(o, _, _)| *o == k)
+                                                    {
+                                                        problems.push(format!(
+                                                            "{}: example passes undeclared option `{k}` ({src})",
+                                                            desc.name
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => problems.push(format!(
+                                                "{}: could not parse options map: {e}",
+                                                desc.name
+                                            )),
+                                        }
+                                    }
+                                } else if arg.starts_with("#{")
+                                    && arg.ends_with('}')
+                                    && !matches!(param.ty, "map" | "any")
+                                {
+                                    problems.push(format!(
+                                        "{}: example passes map literal to non-map parameter `{}` ({})",
+                                        desc.name, param.name, param.ty
+                                    ));
+                                }
+                            }
+                            i = end;
+                            continue;
+                        }
+                        Err(e) => {
+                            problems.push(format!("{}: {e} in example {src}", desc.name));
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
 
     #[test]
     fn browser_eval_and_cdp_are_reveals() {
         assert!(super::is_reveal("browser.eval", &json!({})));
         assert!(super::is_reveal("browser.cdp", &json!({})));
         assert!(!super::is_reveal("browser.ls", &json!({})));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_listed_function_has_a_valid_example() {
+        let td = super::http::test_support::TestDaemon::new("fn-examples");
+        let descs: Vec<FnDesc> = super::build().descs().cloned().collect();
+        let d = std::sync::Arc::clone(&td.cx.d);
+        let exec_cx = td.cx.clone();
+        let problems = tokio::task::spawn_blocking(move || {
+            let opts = kage_script::engine::ExecOptions::default();
+            let print: std::sync::Arc<dyn Fn(String) + Send + Sync> = std::sync::Arc::new(|_| {});
+            let mut problems = Vec::new();
+            for desc in &descs {
+                if desc.example.is_empty() {
+                    problems.push(format!("{}: missing .example(...)", desc.name));
+                    continue;
+                }
+                let mut state = kage_script::engine::SessionState::default();
+                let src = format!("return;\n{}", desc.example);
+                if let Err(e) = d.engine.exec(
+                    &mut state,
+                    exec_cx.clone(),
+                    &src,
+                    &opts,
+                    std::sync::Arc::clone(&print),
+                ) {
+                    problems.push(format!(
+                        "{}: example failed to compile ({}): {} — {}",
+                        desc.name, e.code, e.message, desc.example
+                    ));
+                }
+                check_example_calls(desc, &mut problems);
+            }
+            problems
+        })
+        .await
+        .expect("join");
+        assert!(
+            problems.is_empty(),
+            "function example problems:\n{}",
+            problems.join("\n")
+        );
     }
 }

@@ -112,12 +112,14 @@ fn used_by(d: &Daemon, n: &NetConfig, name: &str) -> Option<String> {
 fn conf_path(d: &Daemon, name: &str) -> Result<PathBuf, CallError> {
     if !valid_wireguard_upstream_name(name) {
         let name = name.to_owned();
-        return Err(CallError::usage(
-            WireGuardError::InvalidUpstreamName { name }.to_string(),
-        ));
+        return Err(
+            CallError::usage(WireGuardError::InvalidUpstreamName { name }.to_string())
+                .with_hint("use 1-64 chars of [a-z0-9._-], starting with a letter or digit"),
+        );
     }
     let dir = dir(&d.config).ok_or_else(|| {
         CallError::runtime("no per-user config directory (set HOME or KAGE_CONFIG_DIR)")
+            .with_hint("set HOME or KAGE_CONFIG_DIR")
     })?;
     Ok(dir.join(format!("{name}.conf")))
 }
@@ -147,9 +149,10 @@ fn rm(cx: &Cx, name: &str) -> Result<Value, CallError> {
     // The missing settings may use the tunnel.
     cx.d.config.check_complete()?;
     if !path.exists() {
-        return Err(CallError::not_found(format!(
-            "no WireGuard tunnel {name:?}"
-        )));
+        return Err(
+            CallError::not_found(format!("no WireGuard tunnel {name:?}"))
+                .with_hint("kage net wg ls"),
+        );
     }
     if let Some(setting) = used_by(&cx.d, &cx.d.config.raw().net, name) {
         return Err(
@@ -167,9 +170,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("net.wg_add", Effect::Mutates)
             .idempotent()
-            .doc("Stores a WireGuard tunnel (a wg-quick config with one peer) that upstream settings can use as wireguard://NAME: net.upstream, net.route_add and kaged's --upstream. Tunnels are kept in ~/.kage/wireguard and shared by every project; one of the same name is replaced. PostUp and the other commands of the config are never run. Two programs connected with the same config push each other off the VPN server. Returns the tunnels as net.wg_ls does.")
-            .arg("name", "string", "tunnel name: 1-64 characters of a-z, 0-9, . _ -")
-            .arg("conf", "string", "wg-quick config text (CLI: @wg0.conf)")
+            .doc("Stores a single-peer wg-quick config for use as wireguard://NAME in net.upstream, net.route_add, or kaged --upstream. Kept in ~/.kage/wireguard (0600, shared across projects); replaces any tunnel of the same name. PostUp and other config commands never run; two clients sharing one config disconnect each other. Returns net.wg_ls().")
+            .example(r#"net.wg_add("corp", "[Interface]\nPrivateKey = <key>\nAddress = 10.7.0.2/32\n\n[Peer]\nPublicKey = <pub>\nEndpoint = vpn.t.com:51820\nAllowedIPs = 0.0.0.0/0\n")"#)
+            .arg("name", "string", "1-64 chars of a-z, 0-9, . _ -, starting with a-z or 0-9")
+            .arg("conf", "string", "wg-quick config text (≤ 16 KiB; CLI: @wg0.conf)")
             .returns("map"),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
@@ -183,7 +187,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("net.wg_rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Deletes a WireGuard tunnel for every project. Refused while net.upstream or net.routes of this project uses it; in other projects the traffic that needs it fails.")
+            .doc("Deletes a WireGuard tunnel for every project. Refused while net.upstream or net.routes in this project uses it. Returns net.wg_ls().")
+            .example(r#"net.wg_rm("corp")"#)
             .arg("name", "string", "tunnel name")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -196,7 +201,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("net.wg_ls", Effect::Reads)
-            .doc("WireGuard tunnels: name, endpoint, state (idle: connects on first use; connecting, up, down), last_handshake_secs, rx_bytes, tx_bytes, connections, error (why it is down). meta.warnings names the stored configs that cannot be used. Never shows a config.")
+            .doc("Lists stored WireGuard tunnels without exposing configs. Returns {items: [{name, endpoint, state (idle|connecting|up|down), last_handshake_secs, rx_bytes, tx_bytes, connections, error}], meta: {total, warnings}}.")
+            .example(r#"net.wg_ls().items"#)
             .returns("map"),
         |cx: Cx, _v| async move {
             super::blocking(cx, |cx| {

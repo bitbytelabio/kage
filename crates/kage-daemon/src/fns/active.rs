@@ -48,9 +48,10 @@ fn require_persona(
     persona: Option<&str>,
 ) -> Result<(), CallError> {
     if let Some(p) = persona {
-        sessions
-            .snapshot(p)
-            .ok_or_else(|| CallError::not_found(format!("persona {p}")))?;
+        sessions.snapshot(p).ok_or_else(|| {
+            CallError::not_found(format!("persona {p}"))
+                .with_hint("list personas with `kage persona ls`")
+        })?;
     }
     Ok(())
 }
@@ -90,9 +91,10 @@ fn point_item(
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("scan.points", Effect::Reads)
-            .doc("Insertion points of a recorded request: path ids, query, injectable headers, cookies, form, JSON leaves, XML element text, attribute and CDATA values (SOAP too), multipart fields and nested JSON/XML values (plain or base64), as {id, kind, name, value}. Feed an id to scan.probe.")
+            .doc("Lists insertion points of a recorded request (path ids, query, headers, cookies, form, JSON/XML/multipart and nested values). Returns {items: [{id, kind, name, value, json_string?}], headers, meta: {total}}; feed an id to scan.probe.")
+            .example(r#"scan.points(ex.id, #{persona: "alice"}).items.map(|p| p.id)"#)
             .arg("ex", "string", "exchange id or handle")
-            .opts(&[("persona", "string", "apply this persona before extracting points/headers")])
+            .opts(&[("persona", "string", "apply this persona before extracting points and headers")])
             .returns("map"),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
@@ -147,22 +149,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("scan.probe", Effect::Sends)
             .takes_secrets()
-            .doc("Re-sends a recorded request with `payload` written into insertion point `point` (encoded for its place unless raw=true; empty point = unchanged), or with its body replaced (body, content_type). Recorded as origin scanner (hidden from site map and passive scan); placeholders such as {{oast}} expand, so blind hits correlate to the probe. Shapes apply in order: body, point, method/path, del_header, set_header. Returns {status, ms, len, headers, body (≤ 256 KiB), x, url}.")
+            .doc("Re-sends a recorded request with payload injected into point (encoded unless raw=true; empty point sends unchanged) or body replaced. Recorded as origin scanner; {{oast}} and {{mail:*}} expand, and shapes apply in order: body, point, method/path, del_header, set_header. Returns {status, ms, len, headers, body (≤ 256 KiB), x, url}.")
             .example("let r = scan.probe(ex.id, \"query:id\", \"'\"); r.status")
             .arg("ex", "string", "exchange id or handle")
             .opt_arg("point", "string", "insertion point id from scan.points (empty: none)")
-            .opt_arg("payload", "string", "the payload")
+            .opt_arg("payload", "string", "payload text")
             .returns("map")
             .opts(&[
-                ("raw", "bool", "write the payload as is"),
-                ("body", "string", "replace the whole body instead"),
-                ("content_type", "string", "with body: the new Content-Type"),
-                ("method", "string", "replace the method"),
-                ("path", "string", "replace the request target (path and query, as written)"),
-                ("set_header", "array", "`Name: value` headers to set (replace or add; Host too)"),
+                ("raw", "bool", "write payload unencoded (default false)"),
+                ("body", "string", "replace the whole request body (\"\" empties it)"),
+                ("content_type", "string", "with body: new Content-Type header"),
+                ("method", "string", "replace HTTP method"),
+                ("path", "string", "replace request target (path and query, as written)"),
+                ("set_header", "array", "array of \"Name: value\" headers to set (Host allowed)"),
                 ("del_header", "array", "header names to remove"),
                 ("persona", "string", "send as this persona"),
-                ("timeout", "int", "seconds (default 30)"),
+                ("timeout", "int", "seconds (default 30, range 1-300)"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("scan.probe", &v);
@@ -278,32 +280,38 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("scan.url_bypass", Effect::Reads)
-            .doc("URL validation bypass payloads from PortSwigger's URL cheat sheet: prefix + payload + suffix with <attacker> and <allowed> replaced (kept verbatim when not given). Returns {items: [{id, list, payload, description, tags}], lists, meta: {total}}; total counts matches before max.")
+            .doc("Returns URL validation bypass payloads from PortSwigger's URL cheat sheet with <attacker> and <allowed> substituted. Returns {items: [{id, list, payload, description, tags}], lists, meta: {total}} (total counts matches before max).")
             .example("scan.url_bypass(\"domain-allow-list-bypass\", #{tag: \"URL\", attacker: \"evil.example\", allowed: \"shop.example\", scheme: \"https://\", max: 10}).items")
-            .opt_arg("list", "string", "a list name from `lists`, or all (default)")
+            .opt_arg("list", "string", "list name from `lists`, or all (default)")
             .returns("map")
             .opts(&[
-                ("tag", "string", "URL, HOST or CORS: only payloads carrying it"),
+                ("tag", "string", "URL, HOST, CORS or any (default any): only payloads carrying it"),
                 ("attacker", "string", "replaces <attacker>"),
                 ("allowed", "string", "replaces <allowed>"),
-                ("scheme", "string", "prepended to payloads without a prefix of their own (e.g. https://)"),
-                ("max", "int", "at most this many, in list order"),
-            ]),
+                ("scheme", "string", "prepended when a payload has no prefix (e.g. https://)"),
+                ("max", "int", "max payloads in list order (default unlimited, ≥ 1)"),
+            ])
+            .enum_values("tag", &["URL", "HOST", "CORS", "any"]),
         |_cx: Cx, v| async move {
             use kage_scan::url_bypass;
             let a = Args::new("scan.url_bypass", &v);
             let list = a.str_or("list", "all");
-            let tag = url_bypass::tag(&a.str_or("tag", ""))
-                .ok_or_else(|| CallError::usage("tag is URL, HOST or CORS"))?;
+            let tag = url_bypass::tag(&a.str_or("tag", "")).ok_or_else(|| {
+                CallError::usage("tag is URL, HOST or CORS")
+                    .with_hint("pass tag: \"URL\", \"HOST\" or \"CORS\" (or omit)")
+            })?;
             let attacker = a.str("attacker");
             let allowed = a.str("allowed");
             let scheme = a.str_or("scheme", "");
             let max = a.i64_or("max", i64::MAX)?;
             if max < 1 {
-                return Err(CallError::usage("max must be at least 1"));
+                return Err(CallError::usage("max must be at least 1")
+                    .with_hint("pass max >= 1 (or omit for all)"));
             }
             let matches: Vec<_> = url_bypass::select(&list, tag)
-                .map_err(CallError::usage)?
+                .map_err(|e| {
+                    CallError::usage(e).with_hint("pass \"all\" or omit list to inspect `lists`")
+                })?
                 .collect();
             let items: Vec<Value> = matches
                 .iter()
@@ -327,35 +335,39 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("scan.xss_cheatsheet", Effect::Reads)
-            .doc("Vectors from PortSwigger's XSS cheat sheet. Returns {items: [{category, description, code, browsers, interaction, tag, event, context, hash, url, content_type, version, type, csp, setup}], categories, tags, meta: {total}}; tags lists the matches' element names, most vectors first; total counts matches before max.")
+            .doc("Returns XSS vectors from PortSwigger's cheat sheet filtered by browser, element, event or context. Returns {items: [{category, description, code, browsers, interaction, tag, event, context, hash, url, content_type, version, type, csp, setup}], categories, tags, meta: {total}} (total counts matches before max).")
             .example("scan.xss_cheatsheet(\"events\", #{browser: \"chrome\", interaction: false, tag: \"svg\", max: 5}).items")
-            .opt_arg("category", "string", "a category from `categories`, or all (default)")
+            .opt_arg("category", "string", "category from `categories`, or all (default)")
             .returns("map")
             .opts(&[
-                ("browser", "string", "chrome, firefox, safari or edge: only vectors working there"),
-                ("interaction", "bool", "false: only vectors that run without user interaction"),
-                ("hash", "bool", "false: only vectors that need no URL fragment"),
+                ("browser", "string", "chrome, firefox, safari, edge or any (default any)"),
+                ("interaction", "bool", "false: only vectors needing no user interaction"),
+                ("hash", "bool", "false: only vectors needing no URL fragment"),
                 ("tag", "string", "events: only vectors on this element"),
                 ("event", "string", "events: only this handler (e.g. onerror)"),
-                ("context", "string", "only vectors for this injection context (e.g. js_string_single, attribute_double)"),
-                ("version", "string", "e.g. 1.4.7 or 2: AngularJS/Vue vectors for that version"),
+                ("context", "string", "injection context (e.g. js_string_single, attribute_double)"),
+                ("version", "string", "AngularJS/Vue version (e.g. 1.4.7 or 2)"),
                 ("type", "string", "AngularJS/Vue: reflected or dom"),
                 ("csp", "bool", "AngularJS/Vue: whether the vector works under CSP"),
-                ("max", "int", "at most this many, in category order"),
-            ]),
+                ("max", "int", "max vectors in category order (default unlimited, ≥ 1)"),
+            ])
+            .enum_values("browser", &["chrome", "firefox", "safari", "edge", "any"])
+            .enum_values("type", &["reflected", "dom"]),
         |_cx: Cx, v| async move {
             use kage_scan::xss_cheatsheet::{self, Filter};
             let a = Args::new("scan.xss_cheatsheet", &v);
             let category = a.str_or("category", "all");
             // Absent → no filter; present → its value.
             let opt_bool = |k: &str| a.get(k).is_some().then(|| a.bool(k)).transpose();
-            let browsers = xss_cheatsheet::browser(&a.str_or("browser", ""))
-                .ok_or_else(|| CallError::usage("browser is chrome, firefox, safari, edge or any"))?;
+            let browsers = xss_cheatsheet::browser(&a.str_or("browser", "")).ok_or_else(|| {
+                CallError::usage("browser is chrome, firefox, safari, edge or any")
+                    .with_hint("pass chrome, firefox, safari, edge or any")
+            })?;
             let version = match a.str("version") {
-                Some(s) => Some(
-                    xss_cheatsheet::version(&s)
-                        .ok_or_else(|| CallError::usage("version is like 1.4.7 or 2"))?,
-                ),
+                Some(s) => Some(xss_cheatsheet::version(&s).ok_or_else(|| {
+                    CallError::usage("version is like 1.4.7 or 2")
+                        .with_hint("pass a dotted version like \"1.4.7\" or major like \"2\"")
+                })?),
                 None => None,
             };
             let (tag, event, context, kind) =
@@ -373,10 +385,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             };
             let max = a.i64_or("max", i64::MAX)?;
             if max < 1 {
-                return Err(CallError::usage("max must be at least 1"));
+                return Err(CallError::usage("max must be at least 1")
+                    .with_hint("pass max >= 1 (or omit for all)"));
             }
             let matches: Vec<_> = xss_cheatsheet::select(&category, filter)
-                .map_err(CallError::usage)?
+                .map_err(|e| {
+                    CallError::usage(e)
+                        .with_hint("pass \"all\" or omit category to inspect `categories`")
+                })?
                 .collect();
             let items: Vec<Value> = matches
                 .iter()
@@ -414,6 +430,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_bypass_accepts_any_tag() {
+        let mut r = Registry::new();
+        register(&mut r);
+        let d = r.get("scan.url_bypass").expect("scan.url_bypass");
+        assert!(d.check_args(&json!({"tag": "any"})).is_ok());
+        assert!(d.check_args(&json!({"tag": "ANY"})).is_ok());
+        let normalized = d.normalize_enums(json!({"tag": "ANY"}));
+        assert_eq!(normalized["tag"], "any");
+        assert_eq!(kage_scan::url_bypass::tag("any"), Some(0));
+        let err = d
+            .check_args(&json!({"tag": "INVALID"}))
+            .expect_err("unknown tag rejected");
+        assert_eq!(err.code, "usage");
+    }
 
     #[test]
     fn empty_body_arg_drops_the_post_body_on_get() {

@@ -797,10 +797,11 @@ async fn end_recording(cx: &Cx, profile: &str) -> Option<Recording> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("browser.record_start", Effect::Sends)
-            .doc("Records a login in a fresh context of the profile: opens `url` (headed by default) and records clicks, form fills, selects, checkboxes and Enter presses with stable selectors, plus a wait for each navigation. With `account`, typed values equal to its password, username, email or current TOTP become {{acct:…}} placeholders; other password fields go into the vault. browser.record_stop turns it into a persona's browser login.")
-            .arg("name", "string", "profile name")
-            .arg("url", "string", "the login page")
+            .doc("Starts recording a login in a fresh context of a profile (headed by default). Captures clicks, fills, selects, checkboxes, Enter presses and navigations; matching `account` values become {{acct:…}} placeholders and other passwords are vaulted. Returns {profile, recording}.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
+            .arg("url", "string", "login page URL")
             .returns("map")
+            .example(r#"browser.record_start("alice", "https://t.com/login", #{account: "alice"})"#)
             .opts(&[
                 ("account", "string", "vault account whose values become placeholders"),
                 ("headed", "bool", "show the window (default true)"),
@@ -816,7 +817,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             profile_of(&cx.d, &name)?;
             if lock(&cx.d.recordings).contains_key(&name) {
                 return Err(CallError::usage(format!("profile {name} is already recording"))
-                    .with_hint(format!("kage browser record_stop {name}")));
+                    .with_hint(format!("kage browser record stop {name}")));
             }
             check_headed_conflict(&cx.d, &name, Some(headed))?;
             if !account.is_empty() {
@@ -916,28 +917,31 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.record_show", Effect::Reads)
-            .doc("The steps a recording holds so far (placeholders, never typed secrets).")
-            .arg("name", "string", "profile name")
-            .returns("map"),
+            .doc("Shows steps captured by an active recording (placeholders only, never typed secrets). Returns {profile, url, steps}.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
+            .returns("map")
+            .example(r#"browser.record_show("alice").steps"#),
         |cx: Cx, v| async move {
             let a = Args::new("browser.record_show", &v);
             let name = profile_arg(&a)?;
             let m = lock(&cx.d.recordings);
-            let rec = m
-                .get(&name)
-                .ok_or_else(|| CallError::not_found(format!("profile {name} is not recording")))?;
+            let rec = m.get(&name).ok_or_else(|| {
+                CallError::not_found(format!("profile {name} is not recording"))
+                    .with_hint(format!("kage browser record start {name} URL"))
+            })?;
             Ok(json!({"profile": name, "url": *lock(&rec.last_url), "steps": *lock(&rec.steps)}))
         },
     );
     r.register(
         FnDesc::new("browser.record_stop", Effect::Mutates)
-            .doc("Ends a recording and returns it as a browser login {profile, steps, success_url, …}; with `persona` it becomes that persona's refresh macro (indicators and refresh statuses kept) and the recording's account is linked to it.")
-            .arg("name", "string", "profile name")
+            .doc("Stops a recording and returns {profile, persona, login}. With `persona`, saves it as that persona's refresh macro (keeping indicators and refresh_on) and links the recording's account.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
             .returns("map")
+            .example(r#"browser.record_stop("alice", #{persona: "alice", success_url: "/dashboard"})"#)
             .opts(&[
                 ("persona", "string", "persona whose refresh macro this becomes"),
-                ("success_url", "string", "the logged-in URL contains this (default: the final URL's path)"),
-                ("success_selector", "string", "a selector of the logged-in page"),
+                ("success_url", "string", "substring the logged-in URL must match (default: final URL path)"),
+                ("success_selector", "string", "CSS selector on the logged-in page"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.record_stop", &v);
@@ -948,6 +952,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let m = lock(&cx.d.recordings);
                 let rec = m.get(&name).ok_or_else(|| {
                     CallError::not_found(format!("profile {name} is not recording"))
+                        .with_hint(format!("kage browser record start {name} URL"))
                 })?;
                 (
                     lock(&rec.last_url).clone(),
@@ -978,7 +983,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 success_selector: a.str("success_selector").unwrap_or_default(),
                 ..BrowserLogin::default()
             };
-            login.validate().map_err(CallError::usage)?;
+            login.validate().map_err(|e| {
+                CallError::usage(e)
+                    .with_hint("check recorded steps with kage browser record show and pass success_url")
+            })?;
             let persona = a.str("persona");
             if let Some(key) = &persona {
                 super::persona::set_browser_login(&cx.d, key, login.clone())?;

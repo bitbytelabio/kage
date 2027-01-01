@@ -235,18 +235,21 @@ fn run(d: &Daemon, events: &[ExchangeEvent]) {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("tap.add", Effect::Mutates)
-            .doc("Adds a live Rhai filter over recorded traffic: each new exchange (proxied, replayed, intruder…) that the filter returns true for emits a `tap` event to this session (kage watch --type tap). The filter sees `f` (f.method, f.url, f.host, f.path, f.query, f.status, f.content_type, f.origin, f.tag, f.req_headers, f.resp_headers; f.req_body/f.resp_body are loaded only when the source mentions them) and the hook stdlib. Taps end with the session.")
+            .doc("Adds a live Rhai filter over recorded traffic that emits `tap` events to this session (`kage watch --type tap`). Sees `f` (method, url, host, path, query, status, content_type, origin, tag, req_headers, resp_headers; req_body/resp_body ≤ 1 MiB loaded only when referenced) with a 50 ms budget and the hook stdlib. Taps end with the session. Returns the tap map.")
             .example("tap.add(\"f.status >= 500 || f.resp_body.contains(\\\"Traceback\\\")\", #{name: \"errors\"})")
             .arg("filter", "string", "Rhai expression or fn filter(f)")
             .returns("map")
             .opts(&[
                 ("name", "string", "label in events (default tap-<id>)"),
-                ("per_minute", "int", "events per minute before the rest are only counted (default 120)"),
+                ("per_minute", "int", "events/min before suppressing (1-10000, default 120)"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("tap.add", &v);
             let src = a.req_str("filter")?;
-            let filter = Filter::compile(&src).map_err(|e| CallError::usage(format!("filter: {e}")))?;
+            let filter = Filter::compile(&src).map_err(|e| {
+                CallError::usage(format!("filter: {e}"))
+                    .with_hint("pass a Rhai expression over `f`, e.g. f.status >= 500")
+            })?;
             let id = cx.d.taps.next.fetch_add(1, Ordering::Relaxed) + 1;
             let t = Tap {
                 id,
@@ -267,7 +270,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("tap.ls", Effect::Reads)
-            .doc("Live taps of every session with their match, suppressed and error counts.")
+            .doc("Lists live taps across all sessions with matched, suppressed, and error counts. Returns {items, meta: {total}}.")
+            .example(r#"tap.ls().items"#)
             .returns("map"),
         |cx: Cx, _v| async move {
             let items: Vec<Value> =
@@ -285,21 +289,25 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("tap.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Removes a tap.")
+            .doc("Removes a live tap by id. Returns {removed}.")
+            .example(r#"tap.rm(1)"#)
             .arg("id", "int", "tap id")
             .returns("map"),
         |cx: Cx, v| async move {
             let a = Args::new("tap.rm", &v);
-            let id = u64::try_from(
-                a.i64("id")?
-                    .ok_or_else(|| CallError::usage("tap.rm: missing argument `id`"))?,
-            )
-            .map_err(|_| CallError::usage("bad tap id"))?;
+            let id = u64::try_from(a.i64("id")?.ok_or_else(|| {
+                CallError::usage("tap.rm: missing argument `id`")
+                    .with_hint("list ids with: kage tap ls")
+            })?)
+            .map_err(|_| {
+                CallError::usage("bad tap id")
+                    .with_hint("pass a non-negative integer id from kage tap ls")
+            })?;
             let mut list = cx.d.taps.list.lock().unwrap_or_else(|e| e.into_inner());
             let before = list.len();
             list.retain(|t| t.id != id);
             if list.len() == before {
-                return Err(CallError::not_found(format!("no tap {id}")));
+                return Err(CallError::not_found(format!("no tap {id}")).with_hint("kage tap ls"));
             }
             Ok(json!({"removed": id}))
         },

@@ -57,9 +57,9 @@ const MATCH_OPTS: &[(&str, &str, &str)] = &[
     (
         "direction",
         "string",
-        "ws_message: c2s or s2c (default both)",
+        "ws_message (rewrite only): c2s or s2c (default both)",
     ),
-    ("scope", "string", "in or out (default any)"),
+    ("scope", "string", "rewrite only: in or out (default any)"),
 ];
 
 /// The per-instance key of sensitive-value fingerprints in traces.
@@ -130,7 +130,7 @@ fn get_hook(d: &Daemon, id: i64) -> Result<HookDef, CallError> {
         )
         .optional()
         .map_err(db_err)?
-        .ok_or_else(|| CallError::not_found(format!("no hook {id}")))
+        .ok_or_else(|| CallError::not_found(format!("no hook {id}")).with_hint("kage hook ls"))
 }
 
 /// Compiles the stored rules and hooks and installs them on the proxy; returns the load error
@@ -233,7 +233,10 @@ fn recorded_ws_message(
             // As its sender sent it: what the rule or hook saw.
             .stream_message_at(&h.id, seq, kage_proxy::Version::Original)
             .map_err(proxy_err)?
-            .ok_or_else(|| CallError::not_found(format!("no message {seq}")))?;
+            .ok_or_else(|| {
+                CallError::not_found(format!("no message {seq}"))
+                    .with_hint("list message seqs with: kage ws messages ID")
+            })?;
     let binary = m.encoding == "base64";
     let mut body = if binary {
         base64::Engine::decode(
@@ -274,6 +277,7 @@ fn ws_test_input(a: &Args<'_>, ws: bool) -> Result<Option<WsInput>, CallError> {
     }
     let message = a.text("message").ok_or_else(|| {
         CallError::usage("a ws_message rule needs seq (a recorded message) or message")
+            .with_hint("pass seq (recorded message number) or message")
     })?;
     Ok(Some(WsInput::Typed {
         message,
@@ -312,9 +316,10 @@ fn actions_of(a: &Args<'_>, read: ReadLocal<'_>) -> Result<Vec<Action>, CallErro
         sensitive,
     };
     for h in a.strings("set_header") {
-        let (n, v) = h
-            .split_once(':')
-            .ok_or_else(|| CallError::usage(format!("set_header {h:?}: use `Name: value`")))?;
+        let (n, v) = h.split_once(':').ok_or_else(|| {
+            CallError::usage(format!("set_header {h:?}: use `Name: value`"))
+                .with_hint("pass \"Name: value\", e.g. \"X-Test: 1\"")
+        })?;
         out.push(act(kage_rewrite::ACTION_SET_HEADER, n.trim(), "", v.trim()));
     }
     for n in a.strings("del_header") {
@@ -343,7 +348,8 @@ fn actions_of(a: &Args<'_>, read: ReadLocal<'_>) -> Result<Vec<Action>, CallErro
                 None => {
                     return Err(CallError::usage(format!(
                         "in must be body, url or header:Name, got {t:?}"
-                    )));
+                    ))
+                    .with_hint("pass in: \"body\", \"url\", or \"header:Name\""));
                 }
             },
         };
@@ -351,7 +357,8 @@ fn actions_of(a: &Args<'_>, read: ReadLocal<'_>) -> Result<Vec<Action>, CallErro
     }
     let canned = match (a.str("map_local"), a.text("respond_body")) {
         (Some(_), Some(_)) => {
-            return Err(CallError::usage("map_local and respond_body are exclusive"));
+            return Err(CallError::usage("map_local and respond_body are exclusive")
+                .with_hint("pass either map_local or respond_body, not both"));
         }
         (Some(path), None) => Some((read(&path)?, content_type_of(&path))),
         (None, Some(text)) => Some((text.into_bytes(), kage_mime::TEXT_UTF8)),
@@ -524,9 +531,11 @@ fn hook_json(d: &Daemon, h: &HookDef, load_err: Option<&String>, with_source: bo
 
 pub(super) fn id_arg(a: &Args<'_>) -> Result<i64, CallError> {
     let raw = a.req_str("id")?;
-    raw.trim()
-        .parse()
-        .map_err(|_| CallError::usage(format!("{}: id must be a number, got {raw:?}", a.func)))
+    raw.trim().parse().map_err(|_| {
+        let cmd = a.func.split('.').next().unwrap_or_default();
+        CallError::usage(format!("{}: id must be a number, got {raw:?}", a.func))
+            .with_hint(format!("list ids with: kage {cmd} ls"))
+    })
 }
 
 /// `s` with every byte that is not printable ASCII (a mask's `‹ ›` and spaces) percent-encoded.
@@ -588,7 +597,8 @@ fn input_of(
         {
             Ok(b) if (b.data.len() as u64) < b.total => Err(CallError::usage(
                 "rewrite.test: body over 4 MiB; test against a smaller exchange",
-            )),
+            )
+            .with_hint("pick an exchange with body <= 4 MiB")),
             Ok(b) => {
                 let Some(pairs) = mask_pairs.as_ref().filter(|p| !p.is_empty()) else {
                     return Ok(b.data);
@@ -736,7 +746,9 @@ fn hook_from_args(a: &Args<'_>, base: Option<HookDef>) -> Result<HookDef, CallEr
         h.source = s;
     }
     if let Some(p) = a.i64("priority")? {
-        h.priority = i32::try_from(p).map_err(|_| CallError::usage("priority out of range"))?;
+        h.priority = i32::try_from(p).map_err(|_| {
+            CallError::usage("priority out of range").with_hint("pass a 32-bit signed integer")
+        })?;
     }
     if a.get("enabled").is_some() {
         h.enabled = a.bool("enabled")?;
@@ -858,7 +870,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("rewrite.ls", Effect::Reads)
-            .doc("Match/replace rules on live proxied traffic (and `http.send --hooks`), in execution order, with each rule's last run-time error and load error. Sensitive action values and respond bodies over 1 KiB are shown as placeholders.")
+            .doc("Lists live match/replace rules in execution order with last_error and load_error. Sensitive action values and respond bodies > 1 KiB show as placeholders. Returns {items, meta: {total, active}}.")
+            .example(r#"rewrite.ls().items"#)
             .returns("map"),
         |cx: Cx, _v| async move {
             blocking(cx, |cx| {
@@ -873,10 +886,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("rewrite.add", Effect::Mutates)
-            .doc("Adds a match/replace rule applied live to proxied traffic. Matchers combine with AND; actions run in a fixed order (method/URL, delete header, set/replace header, body, status). Shortcuts: --set-header 'Name: v', --del-header Name, --replace RE --with T --in body|url|header:Name, --set-body, --set-status, --set-method, --set-path, --map-local FILE / --respond-body TEXT (answer without contacting the target; --status-code, --content-type), --map-remote http(s)://host[:port]; or --actions JSON / --rule JSON. Every application is traced per exchange (rewrite.trace).")
+            .doc("Adds a live match/replace rule (AND matchers; actions run in order: method/URL, del_header, set/replace header, body, status). Use shortcuts (set_header, del_header, replace+with+in, set_body, set_status, set_method, set_path, map_local/respond_body with status_code/content_type, map_remote) or full actions/rule maps. Changes are traced per exchange (rewrite.trace). Returns {id, rule}.")
             .example("rewrite.add(#{name: \"no-csp\", phase: \"response\", host: \"*.example.com\", del_header: [\"Content-Security-Policy\"]})")
             .returns("map")
-            .opts(add_opts),
+            .opts(add_opts)
+            .enum_values("phase", &[PHASE_REQUEST, PHASE_RESPONSE, PHASE_WS_MESSAGE])
+            .enum_values("direction", &["c2s", "s2c"])
+            .enum_values("scope", &["in", "out"]),
         |cx: Cx, v| async move {
             blocking(cx, move |cx| {
                 let a = Args::new("rewrite.add", &v);
@@ -901,15 +917,24 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("rewrite.set", Effect::Mutates)
             .idempotent()
-            .doc("Edits a rule: enable/disable it, change its priority, name or note, or replace it whole with --rule JSON (a `<sensitive>`/`<N bytes>` value kept from rewrite.ls keeps the stored value).")
+            .doc("Edits a rule's enabled, priority, name, or note, or replaces it whole with rule (keeping stored values behind `<sensitive>`/`<N bytes>` placeholders from rewrite.ls). Returns {id, rule}.")
+            .example(r#"rewrite.set(3, #{enabled: false})"#)
             .arg("id", "int", "rule id")
             .returns("map")
-            .opts(&[("enabled", "bool", ""), ("priority", "int", ""), ("name", "string", ""), ("note", "string", ""), ("rule", "map", "replacement rule")]),
+            .opts(&[
+                ("enabled", "bool", "enable or disable the rule"),
+                ("priority", "int", "execution order; lower runs first"),
+                ("name", "string", "rule name"),
+                ("note", "string", "free text"),
+                ("rule", "map", "replacement rule"),
+            ]),
         |cx: Cx, v| async move {
             blocking(cx, move |cx| {
                 let a = Args::new("rewrite.set", &v);
                 let id = id_arg(&a)?;
-                let mut rule = load_rules(&cx.d)?.into_iter().find(|r| r.id == id).ok_or_else(|| CallError::not_found(format!("no rule {id}")))?;
+                let mut rule = load_rules(&cx.d)?.into_iter().find(|r| r.id == id).ok_or_else(|| {
+                    CallError::not_found(format!("no rule {id}")).with_hint("kage rewrite ls")
+                })?;
                 if let Some(r) = a.get("rule") {
                     let mut new: RewriteRule = serde_json::from_value(r.clone()).map_err(|e| CallError::usage(format!("rule: {e}")))?;
                     // An edit of what rewrite.ls showed keeps the values it hid.
@@ -917,7 +942,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     if let Some(i) = placeholder_action(&new) {
                         return Err(CallError::usage(format!(
                             "rule: actions[{i}] holds the placeholder rewrite.ls shows, and the action or where it applies changed: re-enter its value"
-                        )));
+                        ))
+                        .with_hint("replace the placeholder with the action's actual value"));
                     }
                     new.id = id;
                     rule = new;
@@ -950,7 +976,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("rewrite.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Deletes a rule (its past trace lines stay).")
+            .doc("Deletes a rewrite rule by id (past trace lines stay). Returns {removed}.")
+            .example(r#"rewrite.rm(3)"#)
             .arg("id", "int", "rule id")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -963,7 +990,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         .execute("DELETE FROM rewrite_rules WHERE id=?", params![id])
                         .map_err(db_err)?;
                 if n == 0 {
-                    return Err(CallError::not_found(format!("no rule {id}")));
+                    return Err(
+                        CallError::not_found(format!("no rule {id}")).with_hint("kage rewrite ls")
+                    );
                 }
                 cx.d.rewrite_errors.forget(id);
                 let mut out = json!({"removed": id});
@@ -976,16 +1005,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("rewrite.test", Effect::Reads)
             .escalates("reveal", Effect::Mutates)
-            .doc("Dry-runs one rule (a stored --id, or an inline rule from the rewrite.add options) on a recorded exchange, enabled or not: what it would change and its trace. Nothing is sent or stored.")
+            .doc("Dry-runs a stored rule (id) or inline rule against a recorded exchange (max 4 MiB body). Credential headers are redacted and vault values masked unless reveal=true (audited). Sends and stores nothing. Returns {phase, changed, trace, …}.")
+            .example(r#"rewrite.test(ex.id, #{id: 3})"#)
             .arg("from", "string", "exchange id or handle")
             .returns("map")
-            .opts(test_opts),
+            .opts(test_opts)
+            .enum_values("phase", &[PHASE_REQUEST, PHASE_RESPONSE, PHASE_WS_MESSAGE])
+            .enum_values("direction", &["c2s", "s2c"])
+            .enum_values("scope", &["in", "out"]),
         |cx: Cx, v| async move {
             blocking(cx, move |cx| {
                 let a = Args::new("rewrite.test", &v);
                 let mut rule = if a.get("id").is_some() {
                     let id = id_arg(&a)?;
-                    load_rules(&cx.d)?.into_iter().find(|r| r.id == id).ok_or_else(|| CallError::not_found(format!("no rule {id}")))?
+                    load_rules(&cx.d)?.into_iter().find(|r| r.id == id).ok_or_else(|| {
+                        CallError::not_found(format!("no rule {id}")).with_hint("kage rewrite ls")
+                    })?
                 } else {
                     let mut v2 = v.clone();
                     if v2.get("name").is_none() && v2.get("rule").is_none() {
@@ -995,7 +1030,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     if let Some(i) = placeholder_action(&rule) {
                         return Err(CallError::usage(format!(
                             "rule: actions[{i}] holds the placeholder rewrite.ls shows, not its value; pass id to test the stored rule"
-                        )));
+                        ))
+                        .with_hint("pass id of the stored rule, or replace the placeholder value"));
                     }
                     rule
                 };
@@ -1037,14 +1073,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("rewrite.trace", Effect::Reads)
-            .doc("The rewrite trace of an exchange: every line of a rule, a hook, Intercept (edit or drop, naming the field) or a request guard, in order (applied, skipped with a reason, or error), with the clipped new values of rules and hooks.")
+            .doc("Lists an exchange's rewrite trace in order: rules, hooks, Intercept edits/drops, and request guards (applied, skipped with reason, or error). Returns {items, meta: {total}}.")
+            .example(r#"rewrite.trace(ex.id).items"#)
             .arg("id", "string", "exchange id or handle")
             .returns("map"),
         |cx: Cx, v| async move {
             blocking(cx, move |cx| {
                 let a = Args::new("rewrite.trace", &v);
                 let h = Handle::id_of(&a.req_str("id")?, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
-                let items = cx.d.traffic.rewrite_trace(&h.id).map_err(proxy_err)?;
+                // For scripts too: no later mask finds a value the clipping cut in two.
+                let pairs = (!cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
+                let items = cx
+                    .d
+                    .traffic
+                    .rewrite_trace_masked(&h.id, pairs.as_deref())
+                    .map_err(proxy_err)?;
                 Ok(json!({"items": items, "meta": {"total": items.len()}}))
             })
             .await
@@ -1063,10 +1106,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             "string",
             "Rhai source defining on_request(req) / on_response(req, resp) / on_ws_message(req, msg); @file reads a file",
         ),
-        ("priority", "int", "lower runs first"),
-        ("enabled", "bool", ""),
+        ("priority", "int", "lower runs first (default 0)"),
+        ("enabled", "bool", "enable or disable the hook"),
         ("disabled", "bool", "store it disabled"),
-        ("note", "string", ""),
+        ("note", "string", "free text"),
     ];
     hook_opts.extend_from_slice(MATCH_OPTS);
     let hook_opts: &'static [(&'static str, &'static str, &'static str)] =
@@ -1074,9 +1117,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("hook.ls", Effect::Reads)
-            .doc("Rhai tamper hooks on live traffic: request, response and ws_message phases, with last run-time and load errors.")
+            .doc("Lists Rhai tamper hooks (request, response, ws_message) with last_error and load_error. Returns {items, meta: {total, active, local_rpc}}.")
+            .example(r#"hook.ls(#{source: true}).items"#)
             .returns("map")
-            .opts(&[("source", "bool", "include sources")]),
+            .opts(&[("source", "bool", "include sources (default false)")]),
         |cx: Cx, v| async move {
             blocking(cx, move |cx| {
                 let a = Args::new("hook.ls", &v);
@@ -1092,10 +1136,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("hook.add", Effect::Mutates)
-            .doc("Adds a Rhai tamper hook run on live traffic (fail-open, 100 ms per phase; kaged --hook-rpc adds its timeout). request: fn on_request(req); response: fn on_response(req, resp); ws_message: fn on_ws_message(req, msg) — msg.body (blob) / msg.body_text (read/write), msg.direction (\"c2s\"/\"s2c\"), msg.kind (\"text\"/\"binary\"), msg.drop() — on every WebSocket message. Matchers narrow which flows run it. The hook stdlib (codecs, hashes, HMAC, AES, ChaCha20-Poly1305, HKDF, RSA, ECDSA, Ed25519, JWT, TOTP, raw protobuf, regex, JSON) is available; local_rpc(method, params) reaches the operator's helper when kaged runs with --hook-rpc.")
+            .doc("Adds a live Rhai tamper hook (fail-open, 100 ms per phase; --hook-rpc adds its timeout). Phases: fn on_request(req), fn on_response(req, resp), fn on_ws_message(req, msg) (msg.body, msg.body_text, msg.direction, msg.kind, msg.drop()). Includes the hook stdlib (codecs, crypto, JWT, TOTP, protobuf, regex, JSON); local_rpc(method, params) needs kaged --hook-rpc. direction and scope matchers are rule-only (rejected). Returns {id, hook}.")
             .example("hook.add(#{name: \"sign\", source: \"fn on_request(req) { req.set_header(\\\"X-Sig\\\", hmac_sha256_hex(\\\"k\\\", req.body_text)); }\"})")
             .returns("map")
-            .opts(hook_opts),
+            .opts(hook_opts)
+            .enum_values("phase", &[PHASE_REQUEST, PHASE_RESPONSE, PHASE_WS_MESSAGE]),
         |cx: Cx, v| async move {
             blocking(cx, move |cx| {
                 let a = Args::new("hook.add", &v);
@@ -1122,10 +1167,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("hook.set", Effect::Mutates)
             .idempotent()
-            .doc("Edits a hook: enable/disable, priority, name, note, matchers or source (a new source bumps its version).")
+            .doc("Edits a hook's enabled, priority, name, note, matchers, phase, or source (new source bumps version). direction and scope matchers are rule-only (rejected). Returns {id, hook}.")
+            .example(r#"hook.set(2, #{enabled: false})"#)
             .arg("id", "int", "hook id")
             .returns("map")
-            .opts(hook_opts),
+            .opts(hook_opts)
+            .enum_values("phase", &[PHASE_REQUEST, PHASE_RESPONSE, PHASE_WS_MESSAGE]),
         |cx: Cx, v| async move {
             blocking(cx, move |cx| {
                 let a = Args::new("hook.set", &v);
@@ -1149,7 +1196,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("hook.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Deletes a hook.")
+            .doc("Deletes a tamper hook by id. Returns {removed}.")
+            .example(r#"hook.rm(2)"#)
             .arg("id", "int", "hook id")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -1162,7 +1210,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         .execute("DELETE FROM tamper_hooks WHERE id=?", params![id])
                         .map_err(db_err)?;
                 if n == 0 {
-                    return Err(CallError::not_found(format!("no hook {id}")));
+                    return Err(
+                        CallError::not_found(format!("no hook {id}")).with_hint("kage hook ls")
+                    );
                 }
                 let mut out = json!({"removed": id});
                 reload_json(&cx.d, &mut out)?;
@@ -1173,7 +1223,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("hook.test", Effect::Reads)
-            .doc("Dry-runs one hook (stored --id, or inline --phase/--source) on a recorded exchange: request/response hooks on its request or response, ws_message hooks on --message (or stored message --seq of a WebSocket exchange). Credential headers are redacted and vault values masked unless reveal (audited). Returns what changed and the trace; nothing is sent or stored, so local_rpc throws instead of calling the --hook-rpc helper.")
+            .doc("Dry-runs a stored hook (id) or inline hook (phase, source) against a recorded exchange (max 4 MiB body; ws_message uses message or seq). Credential headers are redacted and vault values masked unless reveal=true (audited); local_rpc throws instead of calling --hook-rpc. direction and scope matchers are rule-only (rejected). Returns {phase, changed, trace, …}.")
+            .example(r#"hook.test(ex.id, #{id: 2})"#)
             .arg("from", "string", "exchange id or handle")
             .returns("map")
             .opts(&[
@@ -1182,10 +1233,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("source", "string", "inline: Rhai source"),
                 ("message", "string", "ws_message: the message text"),
                 ("seq", "int", "ws_message: a stored message of the exchange"),
-                ("from_server", "bool", "ws_message: the message comes from the server"),
+                ("from_server", "bool", "ws_message: the message comes from the server (default false)"),
                 ("reveal", "bool", "feed unredacted credential headers and unmasked vault values (audited)"),
             ])
             .opts(MATCH_OPTS)
+            .enum_values("phase", &[PHASE_REQUEST, PHASE_RESPONSE, PHASE_WS_MESSAGE])
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             blocking(cx, move |cx| {

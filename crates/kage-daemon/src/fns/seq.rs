@@ -29,7 +29,10 @@ fn extract_of(a: &Args<'_>) -> Result<Extract, CallError> {
         a.str("pointer"),
         a.str("regex").as_deref(),
     )
-    .map_err(CallError::usage)
+    .map_err(|e| {
+        CallError::usage(e)
+            .with_hint("pass one of cookie, header, pointer or regex (e.g. cookie: \"SESSIONID\")")
+    })
 }
 
 /// Whether `seq.analyze` reads its tokens out of recorded traffic (not `tokens` or a `job`).
@@ -116,7 +119,8 @@ pub(crate) fn start_job(
     if let Some(p) = &persona
         && cx.d.traffic.sessions().snapshot(p).is_none()
     {
-        return Err(CallError::not_found(format!("persona {p}")));
+        return Err(CallError::not_found(format!("persona {p}"))
+            .with_hint("list personas with `kage persona ls`"));
     }
     let rate = Some(super::jobs::rps(cx, &a)?);
     let job = crate::jobs::Resume::or_new(resume, || {
@@ -235,21 +239,21 @@ pub(crate) fn start_job(
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("seq.analyze", Effect::Reads)
-            .doc("Sequencer: how random a sample of tokens is. Character level (per-position entropy, chi-square uniformity), bit level (per-bit count and transition tests at 1 %: the passing bits are the effective entropy; hex and base64 decode exactly), FIPS 140-2 monobit/poker/runs/long-run on 20 000-bit blocks, duplicates and counters. Tokens come from `tokens`, a sequencer `job`, or recorded responses (--from/--ids/--host with --cookie/--header/--pointer/--regex). Collect live samples with `job start sequencer`.")
+            .doc("Analyzes token randomness (character entropy, effective bit entropy, FIPS 140-2, duplicates and counters). Sources: tokens, a sequencer job, or recorded responses (from/ids/host + extractor); collect live samples with job.start kind=\"sequencer\". Returns rating, entropy_bits, tests and scanned? (redacted for recorded tokens outside scripts or under vault.reveal=never).")
             .example("seq.analyze(#{host: \"app.example\", cookie: \"SESSIONID\", limit: 500})")
             .returns("map")
             .opts(&[
-                ("tokens", "array", "the tokens (or one newline/comma-separated string)"),
-                ("job", "string", "a sequencer job's tokens"),
-                ("from", "string", "recorded exchange id(s) to extract from"),
-                ("ids", "array", "recorded exchange ids"),
+                ("tokens", "array", "token array (or one newline/comma-separated string)"),
+                ("job", "string", "sequencer job id or kage://job/<id>"),
+                ("from", "string", "exchange id(s) to extract tokens from"),
+                ("ids", "array", "array of recorded exchange ids"),
                 ("host", "string", "recent exchanges of this host"),
-                ("limit", "int", "with host: exchanges (default 100, max 1000)"),
-                ("cookie", "string", "token = this Set-Cookie value"),
-                ("header", "string", "token = this response header"),
-                ("pointer", "string", "token = this JSON pointer in the body (/a/b or a.b)"),
-                ("regex", "string", "token = group 1 (else the match) in the cookie/header/body"),
-                ("full", "bool", "every position, not only failing ones"),
+                ("limit", "int", "with host: max exchanges (default 100, range 1-1000)"),
+                ("cookie", "string", "extract this Set-Cookie value"),
+                ("header", "string", "extract this response header"),
+                ("pointer", "string", "extract this JSON pointer (/a/b or a.b)"),
+                ("regex", "string", "extract group 1 (else whole match) from cookie/header/body"),
+                ("full", "bool", "include passing positions, not only failing ones (default false)"),
             ])
             .dynamic_effect(|v| if reads_traffic(v) { Effect::Mutates } else { Effect::Reads }),
         |cx: Cx, v| async move {

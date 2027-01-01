@@ -77,7 +77,8 @@ fn timeout_of(a: &Args<'_>) -> Result<u64, CallError> {
     if timeout < 0 {
         return Err(CallError::usage(format!(
             "timeout must be >= 0 seconds (0 = until released), got {timeout}"
-        )));
+        ))
+        .with_hint("pass timeout >= 0 (0 waits until released)"));
     }
     Ok(timeout.unsigned_abs())
 }
@@ -203,10 +204,12 @@ fn annotate_error(e: kage_proxy::AnnotateError, id: u64) -> CallError {
     match e {
         kage_proxy::AnnotateError::NotHeld => CallError::not_found(format!(
             "no held item {id} (forwarded, dropped or timed out)"
-        )),
+        ))
+        .with_hint("kage icpt ls lists held items"),
         kage_proxy::AnnotateError::WebSocket => CallError::usage(
             "a held WebSocket message has no exchange of its own: annotate its connection (history.annotate)",
-        ),
+        )
+        .with_hint("annotate its connection with: kage history annotate ID --hl COLOR --note TEXT"),
     }
 }
 
@@ -219,15 +222,17 @@ fn fwd_headers(v: Option<&Value>) -> Result<Option<Vec<(String, String)>>, CallE
             CallError::usage(format!(
                 "headers: {h} is not [name, value] or \"Name: value\""
             ))
+            .with_hint("pass [[\"Name\", \"value\"]] or [\"Name: value\"]")
         })
     };
     match v {
         None => Ok(None),
         Some(Value::Array(hs)) => hs.iter().map(one).collect::<Result<_, _>>().map(Some),
         Some(line @ Value::String(_)) => one(line).map(|h| Some(vec![h])),
-        Some(other) => Err(CallError::usage(format!(
-            "headers must be an array, got {other}"
-        ))),
+        Some(other) => Err(
+            CallError::usage(format!("headers must be an array, got {other}"))
+                .with_hint("pass an array of [name, value] pairs or \"Name: value\" lines"),
+        ),
     }
 }
 
@@ -257,7 +262,10 @@ fn fwd_status(a: &Args<'_>) -> Result<Option<u16>, CallError> {
             u16::try_from(s)
                 .ok()
                 .filter(|c| (100..=999).contains(c))
-                .ok_or_else(|| CallError::usage(format!("status must be 100 to 999, got {s}")))
+                .ok_or_else(|| {
+                    CallError::usage(format!("status must be 100 to 999, got {s}"))
+                        .with_hint("pass an integer HTTP status from 100 to 999")
+                })
         })
         .transpose()
 }
@@ -265,10 +273,16 @@ fn fwd_status(a: &Args<'_>) -> Result<Option<u16>, CallError> {
 fn find(cx: &Cx, a: &Args<'_>) -> Result<std::sync::Arc<InterceptItem>, CallError> {
     let raw = a.req_str("id")?;
     let id: u64 = Handle::id_of(&raw, Kind::Intercept)
-        .map_err(|e| CallError::usage(e.to_string()))?
+        .map_err(|e| {
+            CallError::usage(e.to_string())
+                .with_hint("pass a numeric id or kage://ic/ID from kage icpt ls")
+        })?
         .id
         .parse()
-        .map_err(|_| CallError::usage("intercept id must be a number"))?;
+        .map_err(|_| {
+            CallError::usage("intercept id must be a number")
+                .with_hint("pass a numeric id or kage://ic/ID from kage icpt ls")
+        })?;
     cx.d.traffic
         .intercept()
         .items()
@@ -278,6 +292,7 @@ fn find(cx: &Cx, a: &Args<'_>) -> Result<std::sync::Arc<InterceptItem>, CallErro
             CallError::not_found(format!(
                 "no held item {id} (forwarded, dropped or timed out)"
             ))
+            .with_hint("kage icpt ls lists held items")
         })
 }
 
@@ -286,19 +301,28 @@ fn find(cx: &Cx, a: &Args<'_>) -> Result<std::sync::Arc<InterceptItem>, CallErro
 fn phase_rules(a: &Args<'_>) -> Result<PhaseRules, CallError> {
     let scope = a.str_or("scope", "in");
     if scope != "in" && scope != "all" {
-        return Err(CallError::usage(format!(
-            "scope must be in or all, got {scope:?}"
-        )));
+        return Err(
+            CallError::usage(format!("scope must be in or all, got {scope:?}"))
+                .with_hint("pass scope: \"in\" or \"all\""),
+        );
     }
     let url_regex = a
         .str("url_regex")
-        .map(|r| Regex::new(&r).map_err(|e| CallError::usage(format!("url_regex: {e}"))))
+        .map(|r| {
+            Regex::new(&r).map_err(|e| {
+                CallError::usage(format!("url_regex: {e}"))
+                    .with_hint("fix the regular expression syntax")
+            })
+        })
         .transpose()?;
     let ws_from_client = match a.str_or("ws_dir", "").as_str() {
         "" => None,
         "c2s" => Some(true),
         "s2c" => Some(false),
-        _ => return Err(CallError::usage("ws_dir must be c2s or s2c")),
+        _ => {
+            return Err(CallError::usage("ws_dir must be c2s or s2c")
+                .with_hint("pass ws_dir: \"c2s\" or \"s2c\""));
+        }
     };
     let filter = a
         .str("filter")
@@ -337,11 +361,19 @@ fn rules_arg(v: &Value, key: &str) -> Result<Option<PhaseRules>, CallError> {
             parsed = serde_json::from_str::<Value>(s)
                 .ok()
                 .filter(Value::is_object)
-                .ok_or_else(|| CallError::usage(format!("{key} must be an object")))?;
+                .ok_or_else(|| {
+                    CallError::usage(format!("{key} must be an object")).with_hint(
+                        "pass a map with keys: scope, host, skip_host, methods, url_regex, filter, ws_dir",
+                    )
+                })?;
             &parsed
         }
         Some(o @ Value::Object(_)) => o,
-        Some(_) => return Err(CallError::usage(format!("{key} must be an object"))),
+        Some(_) => {
+            return Err(CallError::usage(format!("{key} must be an object")).with_hint(
+                "pass a map with keys: scope, host, skip_host, methods, url_regex, filter, ws_dir",
+            ));
+        }
     };
     if let Some(map) = obj.as_object()
         && let Some(bad) = map.keys().find(|k| !PHASE_RULE_KEYS.contains(&k.as_str()))
@@ -349,7 +381,8 @@ fn rules_arg(v: &Value, key: &str) -> Result<Option<PhaseRules>, CallError> {
         return Err(CallError::usage(format!(
             "{key}.{bad} is not a matcher; use {}",
             PHASE_RULE_KEYS.join(", ")
-        )));
+        ))
+        .with_hint(format!("allowed keys: {}", PHASE_RULE_KEYS.join(", "))));
     }
     phase_rules(&Args::new("icpt.on", obj)).map(Some)
 }
@@ -384,7 +417,8 @@ fn owner_from(tag: &str, a: &Args<'_>, v: &Value) -> Result<Owner, CallError> {
             if !matches!(p.as_str(), "request" | "response" | "ws") {
                 return Err(CallError::usage(format!(
                     "phases: request, response or ws, got {p:?}"
-                )));
+                ))
+                .with_hint("pass any of \"request\", \"response\", \"ws\""));
             }
         }
         let has = |p: &str| phases.iter().any(|x| x == p);
@@ -443,14 +477,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("icpt.on", Effect::Mutates)
             .idempotent()
-            .doc("Starts holding this session's traffic (its agent tag) for review: only in-scope URLs unless scope=all. `sources` adds other tags (\"\" = untagged human traffic, a trailing * matches a prefix: profile-* = every browser profile). Narrow with host, methods, url_regex and a Rhai `filter` over `f` (f.method, f.host, f.path, f.query, f.url, f.req_headers, f.req_body, f.status, f.resp_headers, f.resp_body, f.phase, f.ws_text, f.ws_from_client…; e.g. `f.method == \"POST\" && f.path.starts_with(\"/api/\")`); skip_host never holds those hosts. Holds requests by default; responses=true and websocket=true (or phases) add responses and WebSocket messages. Held items emit `held` events and are forwarded unchanged after `timeout` seconds (0 = until released).")
+            .doc("Holds this session's traffic (its agent tag, in-scope unless scope=\"all\") for review. Add tags via sources (\"\" = untagged, trailing * = prefix); narrow with host, skip_host, methods, url_regex, ws_dir, or a Rhai filter over `f`. Holds requests by default; add responses=true, websocket=true, or phases. Held items emit `held` events and auto-forward unchanged after timeout seconds (0 = never). Returns the active owner settings.")
             .example("icpt.on(#{methods: [\"POST\"], filter: \"f.path.starts_with(\\\"/api/\\\")\", websocket: true})")
             .returns("map")
             .opts(&[
                 ("sources", "array", "tags to hold (default: this session's tag); \"\" = untagged, trailing * = prefix"),
-                ("responses", "bool", "hold responses too"),
-                ("websocket", "bool", "hold WebSocket messages too"),
-                ("phases", "array", "instead of the flags: any of request, response, ws"),
+                ("responses", "bool", "hold responses too (default false)"),
+                ("websocket", "bool", "hold WebSocket messages too (default false)"),
+                ("phases", "array", "instead of flags: any of request, response, ws"),
                 ("host", "array", "only these hosts (exact or *.suffix)"),
                 ("skip_host", "array", "never these hosts (exact or *.suffix); wins over host"),
                 ("methods", "array", "only these methods"),
@@ -458,10 +492,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 ("filter", "string", "only flows this Rhai expression (or fn filter(f)) returns true for"),
                 ("timeout", "int", "seconds until forwarded unchanged (default 120; 0 = forever)"),
                 ("scope", "string", "in (default) or all"),
-                ("ws_dir", "string", "WebSocket messages: only c2s (to the server) or s2c (to the client); default both"),
+                ("ws_dir", "string", "WebSocket messages: c2s or s2c (default both)"),
                 ("response_rules", "map", "matchers for held responses (scope, host, skip_host, methods, url_regex, filter); absent: same as requests"),
                 ("ws_rules", "map", "matchers for held WebSocket messages (scope, host, skip_host, methods, url_regex, filter, ws_dir); absent: same as requests"),
             ])
+            .enum_values("scope", &["in", "all"])
             .enum_values("ws_dir", &["c2s", "s2c"]),
         |cx: Cx, v| async move {
             let a = Args::new("icpt.on", &v);
@@ -475,7 +510,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("icpt.off", Effect::Mutates)
             .idempotent()
-            .doc("Stops this session's holding; its held items are forwarded unchanged.")
+            .doc("Stops holding traffic for this session and forwards its held items unchanged (items also held by other sessions stay held). Returns {on, held}.")
+            .example(r#"icpt.off()"#)
             .returns("map"),
         |cx: Cx, _v| async move {
             cx.d.icpt
@@ -490,7 +526,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("icpt.ls", Effect::Reads)
-            .doc("Held items (requests, responses and WebSocket messages), oldest first, plus this session's intercept settings.")
+            .doc("Lists held requests, responses, and WebSocket messages oldest first, plus this session's intercept settings. Returns {items, meta: {total, settings}}.")
+            .example(r#"icpt.ls().items"#)
             .returns("map"),
         |cx: Cx, _v| async move {
             let ic = cx.d.traffic.intercept();
@@ -501,10 +538,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("icpt.show", Effect::Reads)
-            .doc("A held item as raw HTTP (or a WebSocket message) in an untrusted fence (credential headers redacted unless reveal; vault values masked unless vault.reveal=always).")
+            .doc("Shows a held item as fenced raw HTTP (body truncated to 8192 chars) or a WebSocket message. Credential headers are redacted unless reveal=true (audited); vault values are masked unless vault.reveal=always. Returns {text}.")
+            .example(r#"icpt.show("3")"#)
             .arg("id", "string", "item id or kage://ic/ handle")
             .returns("map")
-            .opts(&[("reveal", "bool", "show credential headers")])
+            .opts(&[("reveal", "bool", "show credential headers unredacted (audited, default false)")])
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("icpt.show", &v);
@@ -550,10 +588,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("icpt.get", Effect::Reads)
-            .doc("A held item as structured fields for editing: method, url, status, headers [[name, value]], the whole body (body_base64: base64 text); dir and binary for a WebSocket message. Credential headers redacted unless reveal (audited); vault values masked unless vault.reveal=always.")
+            .doc("Returns a held item as structured fields for editing: {id, h, phase, tag, method, url, status, headers, body, body_base64} (plus dir, binary for WebSocket; encoding, hl, note if set). Credential headers are redacted unless reveal=true (audited); vault values are masked unless vault.reveal=always.")
+            .example(r#"icpt.get("3").body"#)
             .arg("id", "string", "item id or kage://ic/ handle")
             .returns("map")
-            .opts(&[("reveal", "bool", "credential headers unredacted (audited)")])
+            .opts(&[("reveal", "bool", "credential headers unredacted (audited, default false)")])
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("icpt.get", &v);
@@ -624,16 +663,30 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("icpt.fwd", Effect::Sends)
             .takes_secrets()
-            .doc("Forwards a held item, optionally edited: method, url (requests), status (responses), headers (replaces all, [[name, value]]), body. A WebSocket message takes body (body_base64 for binary) only. Placeholders expand.")
+            .doc("Forwards a held item with optional edits (method, url, status 100-999, headers replacing all, body/body_base64). WebSocket items accept body/body_base64 only. Placeholders added by the edit expand. Returns {forwarded, edited, intercept_response} (plus oast if probes were created).")
+            .example(r#"icpt.fwd("3", #{body: "{\"role\":\"user\"}", intercept_response: true})"#)
             .arg("id", "string", "item id or handle")
             .returns("map")
-            .opts(&[("method", "string", ""), ("url", "string", ""), ("status", "int", ""), ("headers", "array", "[[name, value]] or \"Name: value\" lines (replaces all; [] sends none)"), ("body", "string", ""), ("body_base64", "bool", "body is base64"), ("intercept_response", "bool", "a held request: also hold its response for this session, even when responses are not held"), ("keep_length", "bool", "keep the Content-Length you typed (else kaged sets it to the body)"), ("reencode", "bool", "compress an edited body with its original Content-Encoding (else it goes out decoded)")]),
+            .opts(&[
+                ("method", "string", "new request method"),
+                ("url", "string", "new request URL"),
+                ("status", "int", "new response status (100-999)"),
+                ("headers", "array", "[[name, value]] or \"Name: value\" lines (replaces all; [] sends none)"),
+                ("body", "string", "new body text (or base64 if body_base64=true)"),
+                ("body_base64", "bool", "body is standard base64 (default false)"),
+                ("intercept_response", "bool", "held request only: hold its response for this session (default false)"),
+                ("keep_length", "bool", "keep typed Content-Length instead of recalculating (default false)"),
+                ("reencode", "bool", "recompress edited body with original Content-Encoding (default false)"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("icpt.fwd", &v);
             let i = find(&cx, &a)?;
             let hold_response = if a.bool("intercept_response")? {
                 if i.phase != InterceptPhase::Request {
-                    return Err(CallError::usage("intercept_response applies to held requests only"));
+                    return Err(
+                        CallError::usage("intercept_response applies to held requests only")
+                            .with_hint("omit intercept_response for responses and WebSocket messages"),
+                    );
                 }
                 let timeout_secs = cx
                     .d
@@ -642,7 +695,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&cx.s.id)
                     .map(|o| o.timeout_secs)
-                    .ok_or_else(|| CallError::usage("intercept is off for this session; icpt.on first"))?;
+                    .ok_or_else(|| {
+                        CallError::usage("intercept is off for this session; icpt.on first")
+                            .with_hint("enable intercept first: kage icpt on")
+                    })?;
                 Some(Hold {
                     timeout_secs,
                     owners: BTreeSet::from([cx.s.id.clone()]),
@@ -651,11 +707,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 None
             };
             if i.phase == InterceptPhase::Ws && ["method", "url", "status", "headers"].iter().any(|k| a.get(k).is_some()) {
-                return Err(CallError::usage("a WebSocket message takes a body edit only"));
+                return Err(
+                    CallError::usage("a WebSocket message takes a body edit only")
+                        .with_hint("pass body (and body_base64 for binary) only"),
+                );
             }
             let (keep_length, reencode) = (a.bool("keep_length")?, a.bool("reencode")?);
             if i.phase == InterceptPhase::Ws && (keep_length || reencode) {
-                return Err(CallError::usage("keep_length and reencode apply to HTTP messages"));
+                return Err(
+                    CallError::usage("keep_length and reencode apply to HTTP messages")
+                        .with_hint("omit keep_length and reencode for WebSocket messages"),
+                );
             }
             let edited = ["method", "url", "status", "headers", "body"].iter().any(|k| a.get(k).is_some());
             let mut made = Vec::new();
@@ -668,7 +730,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if body_base64 && let Some(b) = &raw_body {
                     base64::engine::general_purpose::STANDARD
                         .decode(b.trim())
-                        .map_err(|_| CallError::usage("body is not valid base64"))?;
+                        .map_err(|_| {
+                            CallError::usage("body is not valid base64")
+                                .with_hint("encode body as standard base64 or pass body_base64: false")
+                        })?;
                 }
                 let raw_url = a.str("url");
                 let mut texts: Vec<&str> = raw_url.iter().map(String::as_str).collect();
@@ -730,26 +795,6 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if let Some(u) = &url {
                     crate::egress::check(&cx, u).await?;
                 }
-                // A request goes where its Host says too: an edited Host is checked like a URL.
-                if i.phase == InterceptPhase::Request
-                    && let Some(hs) = &headers
-                    && crate::egress::enforced(&cx.d, &cx.s)
-                {
-                    let target = url.as_deref().unwrap_or(&i.url);
-                    let parsed = url::Url::parse(target)
-                        .map_err(|e| CallError::usage(format!("url: {e}")))?;
-                    let pq = match parsed.query() {
-                        Some(q) => format!("{}?{q}", parsed.path()),
-                        None => parsed.path().to_owned(),
-                    };
-                    for (k, v) in hs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("host")) {
-                        let v = v.trim();
-                        if !crate::egress::authority_syntax_ok(v) {
-                            return Err(CallError::usage(format!("{k}: {v:?} is not host[:port]")));
-                        }
-                        crate::egress::check(&cx, &format!("{}://{v}{pq}", parsed.scheme())).await?;
-                    }
-                }
                 Some(InterceptEdit {
                     method,
                     url,
@@ -785,7 +830,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("icpt.annotate", Effect::Mutates)
             .idempotent()
-            .doc("Highlights and/or notes a held request or response: the exchange is recorded with them (shown as hl and note by history.ls). Only the fields passed change; \"\" clears one. A held WebSocket message has no exchange of its own. Returns {id, hl, note}.")
+            .doc("Sets highlight and/or note on a held request or response (recorded to history as hl and note; \"\" clears). WebSocket messages cannot be annotated here. Returns {id, hl, note}.")
             .arg("id", "string", "item id or handle")
             .returns("map")
             .example("icpt.annotate(\"3\", #{hl: \"red\", note: \"token in body\"})")
@@ -810,7 +855,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("icpt.fwd_all", Effect::Sends)
             .idempotent()
-            .doc("Forwards every held item unchanged (every session's), oldest first.")
+            .doc("Forwards every held item across all sessions unchanged, oldest first. Returns {forwarded}.")
+            .example(r#"icpt.fwd_all()"#)
             .returns("map"),
         |cx: Cx, _v| async move {
             let n = cx.d.traffic.intercept().held_len();
@@ -824,7 +870,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("icpt.drop", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Drops a held item: a request's client gets an empty 502; a WebSocket message is not delivered. History keeps it, marked dropped.")
+            .doc("Drops a held item (requests return empty 502; WebSocket messages are suppressed); history keeps it marked dropped. Returns {dropped}.")
+            .example(r#"icpt.drop("3")"#)
             .arg("id", "string", "item id or handle")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -841,13 +888,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("icpt.drop_all", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Drops every held item: requests get an empty 502, WebSocket messages are not delivered. History keeps them, marked dropped.")
+            .doc("Drops every held item across all sessions (requests return empty 502; WebSocket messages are suppressed). Returns {dropped}.")
+            .example(r#"icpt.drop_all()"#)
             .returns("map"),
         |cx: Cx, _v| async move { Ok(json!({"dropped": cx.d.traffic.intercept().drop_all()})) },
     );
     r.register(
         FnDesc::new("icpt.sources", Effect::Reads)
-            .doc("Traffic sources (tags) seen in the last 10 minutes or configured, with held counts.")
+            .doc("Lists traffic source tags seen in the last 10 minutes or configured, with held counts. Returns {items}.")
+            .example(r#"icpt.sources().items"#)
             .returns("map"),
         |cx: Cx, _v| async move { Ok(json!({"items": cx.d.traffic.intercept().sources()})) },
     );

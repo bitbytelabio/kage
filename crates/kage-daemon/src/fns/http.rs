@@ -18,7 +18,7 @@ use super::expand::{Probes, oast_probes};
 use super::history::{ex_id, version_of};
 use crate::daemon::{Cx, Daemon};
 use crate::sessions::Session;
-use crate::util::proxy_err;
+use crate::util::{exchange_err, proxy_err};
 
 /// Response body bytes compared by `diff` and fingerprinted.
 const DIFF_BODY: u64 = 1 << 20;
@@ -70,9 +70,10 @@ impl Draft {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         ) {
-            (Some(Value::String(b)), true) => STANDARD
-                .decode(b.trim())
-                .map_err(|_| CallError::usage("req.body_base64: body is not valid base64"))?,
+            (Some(Value::String(b)), true) => STANDARD.decode(b.trim()).map_err(|_| {
+                CallError::usage("req.body_base64: body is not valid base64")
+                    .with_hint("encode raw bytes as standard base64, or omit body_base64 for text")
+            })?,
             _ => s("body").into_bytes(),
         };
         let method = s("method").to_uppercase();
@@ -342,22 +343,22 @@ pub(crate) fn draft_for(cx: &Cx, a: &Args<'_>, fill: bool) -> Result<Draft, Call
         let version =
             cx.d.traffic
                 .request_version(&h.id, version)
-                .map_err(proxy_err)?;
+                .map_err(|e| exchange_err(&h.id, e))?;
         let masked = if fill {
             cx.d.traffic
                 .masked_request(&h.id, false)
-                .map_err(proxy_err)?
+                .map_err(|e| exchange_err(&h.id, e))?
         } else {
             None
         };
         let parts =
             cx.d.traffic
                 .exchange_parts_at(&h.id, version)
-                .map_err(proxy_err)?;
+                .map_err(|e| exchange_err(&h.id, e))?;
         let body =
             cx.d.traffic
                 .read_body_at(&h.id, BodySide::Req, version, false, 0, 0)
-                .map_err(proxy_err)?;
+                .map_err(|e| exchange_err(&h.id, e))?;
         Draft {
             method: parts.meta.method,
             url: parts.meta.url,
@@ -409,7 +410,9 @@ pub(crate) fn draft_for(cx: &Cx, a: &Args<'_>, fill: bool) -> Result<Draft, Call
         d.url = mine(u)?;
     }
     if let Some(p) = a.str("path").map(&mut mine).transpose()? {
-        d.url = replace_url_path(&d.url, &p).map_err(|e| CallError::usage(format!("url: {e}")))?;
+        d.url = replace_url_path(&d.url, &p).map_err(|e| {
+            CallError::usage(format!("url: {e}")).with_hint("pass a full http:// or https:// URL")
+        })?;
     }
     // A new body is framed by the sender: a recorded length, chunked coding or compression would lie.
     if a.get("body").is_some() {
@@ -443,7 +446,7 @@ pub(crate) fn draft_for(cx: &Cx, a: &Args<'_>, fill: bool) -> Result<Draft, Call
         }
     }
     if d.url.is_empty() {
-        return Err(CallError::usage("the request has no URL"));
+        return Err(CallError::usage("the request has no URL").with_hint("pass req, from or url"));
     }
     Ok(d)
 }
@@ -598,7 +601,10 @@ pub(crate) fn budget_cap(s: &Session) -> Result<Option<i64>, CallError> {
             v.trim()
                 .parse::<u64>()
                 .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
-                .map_err(|_| CallError::usage(format!("budget.requests is not a number: {v}")))
+                .map_err(|_| {
+                    CallError::usage(format!("budget.requests is not a number: {v}"))
+                        .with_hint("kage session set budget.requests=N (empty = no cap)")
+                })
         })
         .transpose()
 }
@@ -847,31 +853,17 @@ async fn send_prepared(
         .map_err(proxy_err)?;
     let url = req.url.clone();
     crate::egress::check(cx, &url).await?;
-    // A raw request goes where its own request line and Host say: that URL is checked too
-    // (and is the one a scan check's request list shows).
+    // The path a raw request asks that host for is checked too (and is the one a scan check's
+    // request list shows).
     let mut raw_url = None;
     if let Some(raw) = &req.raw {
-        let u = url::Url::parse(&url).map_err(|e| CallError::usage(format!("url: {e}")))?;
-        let auth = match u.port() {
-            Some(p) => format!("{}:{p}", u.host_str().unwrap_or_default()),
-            None => u.host_str().unwrap_or_default().to_owned(),
-        };
-        match crate::egress::raw_request_urls(u.scheme(), &auth, raw) {
-            // Every pipelined request, not only the first.
-            Some(urls) => {
-                for eff in &urls {
-                    crate::egress::check_url(cx, eff)?;
-                }
-                raw_url = urls.into_iter().next();
-            }
-            None if crate::egress::enforced(&cx.d, &cx.s) => {
-                return Err(CallError::new(
-                    "scope_blocked",
-                    "raw request has no HTTP/1 request line, or its pipelined requests cannot be framed",
-                    kage_rpc::exit::DAEMON,
-                ));
-            }
-            None => {}
+        let u = url::Url::parse(&url).map_err(|e| {
+            CallError::usage(format!("url: {e}")).with_hint("pass a full http:// or https:// URL")
+        })?;
+        let host = &u[url::Position::BeforeHost..url::Position::AfterPort];
+        raw_url = crate::egress::raw_request_url(u.scheme(), host, raw);
+        if let Some(url) = &raw_url {
+            crate::egress::check_url(cx, url)?;
         }
     }
     // Enforced: dial the addresses the gate approves (no re-resolution in between), which
@@ -887,22 +879,17 @@ async fn send_prepared(
             .with_hint("hooks: false while scope.enforce is on"));
         }
         req.resolve = Some(kage_intruder::gated_resolve(gate));
-        // The bytes that go out (after the persona's lines and a probe's shape) are checked
-        // again: caller or persona `Host`, framing headers and pipelined bodies included.
+        // The path in the bytes that go out (after the persona's lines and a probe's shape) is
+        // checked again.
         req.wire_check = crate::egress::wire_check(cx);
         if req.mode == ReplayMode::Proxy {
             req.mode = ReplayMode::Auto;
         }
     }
     if let Some(p) = &req.persona {
-        cx.d.traffic
-            .sessions()
-            .snapshot(p)
-            .ok_or_else(|| CallError::not_found(format!("persona {p}")))?;
-    }
-    // A paused job spends nothing until it resumes.
-    if let Some(j) = &cx.job {
-        j.gate().await?;
+        cx.d.traffic.sessions().snapshot(p).ok_or_else(|| {
+            CallError::not_found(format!("persona {p}")).with_hint("kage persona ls")
+        })?;
     }
     let pool =
         cx.d.pools
@@ -911,14 +898,9 @@ async fn send_prepared(
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
         .unwrap_or_default();
-    // Pace before taking a pool concurrency permit so pacer sleeps never hold a pool slot.
-    if !host.is_empty() {
-        let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
-        cx.d.pacer
-            .acquire_ctl(&host, rps, cx.job.as_deref())
-            .await?;
-    }
-    let _permit = pool.acquire(&host, cx.job.as_deref()).await?;
+    let rps = rps.unwrap_or_else(|| cx.d.config.get().pacer.rps.unwrap_or(10.0));
+    // Before the budget: a paused job spends nothing until it resumes.
+    let _permit = super::jobs::admit(&cx.d, &pool, &host, rps, cx.job.as_deref()).await?;
     spend_async(cx, 1).await?;
     let deadline = tokio::time::Instant::now() + timeout;
     let known = req.known.clone();
@@ -944,7 +926,10 @@ async fn send_prepared(
             }
             return Err(match e {
                 kage_proxy::ReplayError::Blocked { reason } => crate::egress::blocked(reason),
-                e => CallError::runtime(format!("send: {e}")),
+                e => {
+                    let hint = unanswered_hint(&known.shown_url(&url), &e);
+                    CallError::runtime(format!("send: {e}")).with_hint(hint)
+                }
             });
         }
     };
@@ -976,6 +961,43 @@ async fn send_prepared(
         }
     }
     Ok((res, probes, url))
+}
+
+/// The next step after a send to `url` failed with `e`; empty when it was not for want of an
+/// answer.
+fn unanswered_hint(url: &str, e: &kage_proxy::ReplayError) -> String {
+    use kage_proxy::{ReplayError, ReplayFailure};
+    let ReplayError::Failed { source, .. } = e else {
+        return String::new();
+    };
+    let Ok(url) = url::Url::parse(url) else {
+        return String::new();
+    };
+    let host = url.host_str().unwrap_or_default();
+    let at = format!("{host}:{}", url.port_or_known_default().unwrap_or(0));
+    let why = source.to_string().to_ascii_lowercase();
+    let says = |words: &[&str]| words.iter().any(|w| why.contains(w));
+    if matches!(source, ReplayFailure::Timeout | ReplayFailure::ReadTimeout)
+        || says(&["timed out", "deadline exceeded"])
+    {
+        format!(
+            "{at} gave no full answer in time: check host and port, or raise timeout (seconds, at most 300)"
+        )
+    } else if says(&["lookup", "resolve", "no address"]) {
+        format!("no address found for {host}: check the name")
+    } else if says(&["tls", "certificate", "handshake"]) {
+        // What the capture proxy learned of the failure is not in `why`.
+        let more = if says(&["handshake eof"]) {
+            "; mode: \"auto\" names the server's error"
+        } else {
+            ""
+        };
+        format!("no TLS connection to {at}: use http:// if the port does not speak TLS{more}")
+    } else {
+        format!(
+            "no answer from {at}: check host, port and scheme, and the upstream proxy if one is set (kage net show)"
+        )
+    }
 }
 
 /// The method of a raw request: its first word, ended by any whitespace.
@@ -1119,7 +1141,8 @@ fn mode_of(a: &Args<'_>) -> Result<ReplayMode, CallError> {
         o => {
             return Err(CallError::usage(format!(
                 "mode must be proxy, auto, raw or fingerprint, got {o:?}"
-            )));
+            ))
+            .with_hint("use proxy, auto, raw or fingerprint"));
         }
     })
 }
@@ -1131,9 +1154,10 @@ fn http_of(a: &Args<'_>) -> Result<Option<ReplayHttp>, CallError> {
         Some("2") => Some(ReplayHttp::Http2),
         Some("3") => Some(ReplayHttp::Http3),
         Some(o) => {
-            return Err(CallError::usage(format!(
-                "http must be 1.1, 2 or 3, got {o:?}"
-            )));
+            return Err(
+                CallError::usage(format!("http must be 1.1, 2 or 3, got {o:?}"))
+                    .with_hint("use 1.1, 2 or 3"),
+            );
         }
     })
 }
@@ -1144,9 +1168,10 @@ pub(crate) fn fingerprint_arg(a: &Args<'_>) -> Result<Option<String>, CallError>
         return Ok(None);
     };
     if f != "source" && !f.starts_with("profile:") {
-        return Err(CallError::usage(
-            "fingerprint must be source or profile:<id>",
-        ));
+        return Err(
+            CallError::usage("fingerprint must be source or profile:<id>")
+                .with_hint("list profiles with kage http profiles"),
+        );
     }
     Ok(Some(f))
 }
@@ -1161,13 +1186,15 @@ fn fingerprint_send(
         return Ok((mode, None));
     };
     if !d.url.trim().to_ascii_lowercase().starts_with("https://") {
-        return Err(CallError::usage("fingerprint needs an https target"));
+        return Err(CallError::usage("fingerprint needs an https target")
+            .with_hint("omit fingerprint for plain http:// URLs"));
     }
     match f.strip_prefix("profile:") {
         Some(id) => Ok((ReplayMode::Fingerprint, Some(id.to_owned()))),
         None if d.parent.is_empty() => Err(CallError::usage(
             "fingerprint source needs from (the exchange whose browser to mimic)",
-        )),
+        )
+        .with_hint("pass from: ID, or use fingerprint: \"profile:<id>\" from kage http profiles")),
         None => Ok((ReplayMode::Fingerprint, None)),
     }
 }
@@ -1204,7 +1231,8 @@ fn shared_endpoint(endpoints: &[String]) -> Result<String, CallError> {
     if endpoints.iter().any(|e| *e != first) {
         return Err(CallError::usage(
             "single_packet requests must share one endpoint (scheme://host:port)",
-        ));
+        )
+        .with_hint("use mode: \"parallel\" for different hosts or schemes"));
     }
     Ok(first)
 }
@@ -1272,30 +1300,32 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("http.send", Effect::Sends)
             .takes_secrets()
-            .doc("Repeater: send a request as this session (recorded with origin=repeater, the session tag and the parent link) and return the new exchange with a response fingerprint (title, redirect, cookie names, words, notable headers), a diff against `diff` (or the parent) and the OAST probes its {{oast}} placeholders created. Placeholders {{acct:NAME.FIELD}}, {{secret:LABEL}}, {{oast[:label]}}, {{mail:BOX}} expand at send time; vault values are masked in later views. Out-of-scope targets are sent and warned about (scope-out event). Send as a persona to apply its headers and cookie jar. A `<sensitive>` left in from an exchange a sensitive rule wrote to is replaced by what the client sent there, in a raw request to where the rule sends it by what the rule writes: put_back names those fields. The reply never shows what the rule writes.")
-            .opt_arg("req", "Request", "the request (Exchange.to_req(), request(...), or a map)")
+            .doc("Send a request as this session (recorded as origin=repeater with session tag and parent link) and return the new exchange. Returns {id, url, s, len, ms, mode, fp, sim?, diff?, view?, oast?, redirects?, put_back?, warning?, scope?, truncated?, note?}; `fp` has {words, title?, redirect?, set_cookies?, headers?}. Placeholders {{acct:NAME.FIELD}}, {{secret:LABEL}}, {{oast[:label]}} and {{mail:BOX}} expand once at send time; vault values stay masked in later views. A request no server answers (refused, no such name, no TLS, timeout) fails with code `runtime`. Out-of-scope targets still send with a `scope-out` warning; `<sensitive>` placeholders from masked exchanges are restored automatically (`put_back` names them, never the values).")
+            .opt_arg("req", "Request", "Exchange.to_req(), request(...), or a request/options map")
             .returns("Exchange")
-            .example(r#"http.send(base.to_req().path("/api/users/2"), #{persona: "alice", diff: base.id})"#)
+            .example(r#"let r = http.send(base.to_req().path("/api/users/2"), #{persona: "alice", diff: base.id, show: 4096}); r.s"#)
             .opts(&[
-                ("from", "string", "exchange id/handle to start from (instead of req)"),
-                ("version", "string", "with from: wire (default: the request the server got) or original (as the client sent it, before Intercept, rules and hooks)"),
-                ("url", "string", "target URL (replaces the request's)"),
-                ("method", "string", "method"),
-                ("path", "string", "replace the URL path (and query with ?)"),
+                ("from", "string", "exchange id or kage://ex/ handle to replay from"),
+                ("version", "string", "with from: wire (default), original (before edits) or edited (same as wire for requests)"),
+                ("url", "string", "target URL (overrides req/from)"),
+                ("method", "string", "HTTP method (default GET)"),
+                ("path", "string", "replace URL path (and query when it has ?)"),
                 ("set_header", "array", "header lines `Name: value` to set"),
                 ("del_header", "array", "header names to remove"),
-                ("body", "string", "body"),
-                ("raw", "string", "a verbatim HTTP/1 request (raw mode)"),
-                ("persona", "string", "send as this persona"),
-                ("mode", "string", "proxy (default), auto, raw, fingerprint"),
+                ("body", "string", "request body"),
+                ("raw", "string", "verbatim HTTP/1 request (switches to raw mode)"),
+                ("persona", "string", "apply this persona's cookies and auth"),
+                ("mode", "string", "proxy (default), auto, raw or fingerprint"),
                 ("http", "string", "1.1, 2 or 3 (direct modes)"),
                 ("hooks", "bool", "apply rewrite rules and tamper hooks (proxy mode)"),
-                ("diff", "string", "exchange to diff the response against (default: the parent)"),
-                ("timeout", "int", "seconds (default 30)"),
-                ("fingerprint", "string", "source (the browser of `from`) or profile:<id> (http.profiles): send with that TLS hello and HTTP/2 start; https only"),
-                ("follow_redirects", "string", "never (default), on_site, in_scope or always: follow 3xx answers, each hop recorded"),
-                ("max_redirects", "int", "hops followed at most (1-10, default 10)"),
+                ("diff", "string", "exchange id to diff response against (default: parent)"),
+                ("show", "int", "include fenced response view with up to N body bytes (1-65536)"),
+                ("timeout", "int", "seconds (default 30, 1-300)"),
+                ("fingerprint", "string", "source (from's browser) or profile:<id> (http.profiles); https only"),
+                ("follow_redirects", "string", "never (default), on_site, in_scope or always (each hop recorded)"),
+                ("max_redirects", "int", "max 3xx hops followed (default 10, 1-10)"),
             ])
+            .enum_values("version", super::history::VERSIONS)
             .enum_values("mode", &["proxy", "auto", "raw", "fingerprint"])
             .enum_values("http", &["1.1", "1", "2", "3"])
             .enum_values("follow_redirects", &["never", "on_site", "in_scope", "always"]),
@@ -1320,6 +1350,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let timeout = Duration::from_secs(u64::try_from(a.i64_or("timeout", 30)?.clamp(1, 300)).unwrap_or(30));
             // Validate all send options BEFORE expanding hop 1 so bad arguments never mint OAST
             // probes or consume one-time OTP/recovery codes.
+            let show = a
+                .i64("show")?
+                .map(|n| {
+                    if n <= 0 {
+                        return Err(CallError::usage(
+                            "show must be a positive byte count (1-65536)",
+                        )
+                        .with_hint("e.g. show: 4096"));
+                    }
+                    Ok(usize::try_from(n.min(kage_view::MAX_CLIP as i64))
+                        .unwrap_or(kage_view::MAX_CLIP))
+                })
+                .transpose()?;
+            if a.str("diff").is_some() {
+                ex_id(&a, "diff")?;
+            }
             let base_mode = mode_of(&a)?;
             let http = http_of(&a)?;
             let hooks = a.bool("hooks")?;
@@ -1327,7 +1373,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if fp.as_deref() == Some("source") && d.parent.is_empty() {
                 return Err(CallError::usage(
                     "fingerprint source needs from (the exchange whose browser to mimic)",
-                ));
+                )
+                .with_hint("pass from: ID, or use fingerprint: \"profile:<id>\" from kage http profiles"));
             }
             let _ = super::redirects::redirects_of(&cx, &a, "")?;
             let persona = a.str("persona");
@@ -1465,20 +1512,51 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }
             let earlier: Vec<(String, String)> = hops[..hops.len() - 1].iter().map(|h| (h.url.clone(), h.id.clone())).collect();
             let cx2 = cx.clone();
-            let (scope, diff) = blocking(cx2, move |cx| {
+            let (scope, diff, view) = blocking(cx2, move |cx| {
                 for (u, i) in &earlier {
                     scope_note(&cx, u, i);
                 }
                 let scope = scope_note(&cx, &url, &id);
+                // The request went out: what fails from here on must not hide its result.
                 let diff = match (&diff_base, id.is_empty()) {
-                    (Some(base), false) => diff_ids(&cx, &ex_id(&Args::new("diff", &json!({"id": base})), "id")?.id, &id).ok(),
+                    (Some(base), false) => ex_id(&Args::new("diff", &json!({"id": base})), "id")
+                        .and_then(|base| diff_ids(&cx, &base.id, &id))
+                        .ok(),
                     _ => None,
                 };
-                Ok(json!({"scope": scope, "diff": diff}))
+                let view = match (show, id.is_empty()) {
+                    (Some(max), false) => Some(super::history::show_exchange(
+                        &cx,
+                        super::history::ShowParams {
+                            id: &id,
+                            version: Version::Wire,
+                            part: "resp",
+                            max,
+                            grep: None,
+                            context: 2,
+                            range: None,
+                            headers: kage_view::HeadersMode::All,
+                            decode: true,
+                            views: true,
+                            reveal: false,
+                            proto: None,
+                            message: None,
+                        },
+                    )
+                    .unwrap_or_else(|e| format!("[not shown: {}]", e.message))),
+                    _ => None,
+                };
+                Ok(json!({"scope": scope, "diff": diff, "view": view}))
             })
             .await?
             .as_object()
-            .map(|o| (o.get("scope").cloned(), o.get("diff").cloned()))
+            .map(|o| {
+                (
+                    o.get("scope").cloned(),
+                    o.get("diff").cloned(),
+                    o.get("view").cloned(),
+                )
+            })
             .unwrap_or_default();
             if let Some(s) = scope.filter(|s| !s.is_null()) {
                 if s == "out" {
@@ -1490,8 +1568,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 out["sim"] = d["similarity"].clone();
                 out["diff"] = d;
             }
+            if let Some(v) = view.filter(|v| !v.is_null()) {
+                out["view"] = v;
+            }
             if id_empty(&out) {
-                out["note"] = json!("not recorded (tunneled host); the response is not in history");
+                let why = if out["url"].as_str().is_some_and(|u| u.starts_with("https:")) {
+                    "not recorded (tunneled host)"
+                } else {
+                    "not recorded"
+                };
+                out["note"] = json!(format!("{why}; the response is not in history"));
             }
             Ok(cx.d.mask_output(&cx.s, out))
         },
@@ -1500,15 +1586,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("http.send_group", Effect::Sends)
             .takes_secrets()
-            .doc("Sends 2-50 requests as one group (Repeater tab groups), each recorded with origin=repeater: sequence (one after another, default), parallel (all at once on their own connections) or single_packet (all to one endpoint, released together: the last HTTP/2 or HTTP/3 frames of every request in one packet, or with http=1.1 the last byte of each request on its own connection). Items take http.send's request keys (raw, url, method, set_header, body, from). Returns {mode, group, items: [{i, id, s, ms, len, error}]} in request order; single_packet items add order (arrival rank).")
+            .doc("Send 2-50 requests together as one group (origin=repeater). `mode`: sequence (default), parallel (separate connections), or single_packet (one endpoint, released together: HTTP/2/3 last frames in one packet, or HTTP/1.1 last byte per connection). Returns {mode, group, items: [{i, id, s, ms, len, order?, error?}], oast?, label?} in request order (`order` is arrival rank for single_packet).")
             .example(r#"http.send_group([#{raw: a, url: u}, #{raw: b, url: u}], #{mode: "single_packet"})"#)
-            .arg("requests", "array", "the requests: maps with http.send's request keys")
+            .arg("requests", "array", "2-50 maps with http.send request keys (raw, url, method, set_header, body, from)")
             .opts(&[
                 ("mode", "string", "sequence (default), parallel or single_packet"),
-                ("http", "string", "1.1, 2 or 3 (single_packet: 2 by default)"),
-                ("persona", "string", "send as this persona"),
-                ("timeout", "int", "seconds (default 30)"),
-                ("label", "string", "a label kept in the reply"),
+                ("http", "string", "1.1, 2 or 3 (single_packet default: 2)"),
+                ("persona", "string", "apply this persona's cookies and auth"),
+                ("timeout", "int", "seconds (default 30, 1-300)"),
+                ("label", "string", "label echoed in the reply"),
             ])
             .enum_values("mode", GROUP_MODES)
             .enum_values("http", &["1.1", "1", "2", "3"]),
@@ -1516,8 +1602,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let a = Args::new("http.send_group", &v);
             let items = match a.get("requests") {
                 Some(Value::Array(items)) if (2..=50).contains(&items.len()) => items.clone(),
-                Some(Value::Array(_)) => return Err(CallError::usage("requests holds 2 to 50 requests")),
-                _ => return Err(CallError::usage("requests must be an array of request maps")),
+                Some(Value::Array(_)) => {
+                    return Err(CallError::usage("requests holds 2 to 50 requests")
+                        .with_hint("pass between 2 and 50 request maps"));
+                }
+                _ => {
+                    return Err(CallError::usage("requests must be an array of request maps")
+                        .with_hint("e.g. [#{url: \"https://t.com/a\"}, #{url: \"https://t.com/b\"}]"));
+                }
             };
             let mode = a.str_or("mode", "sequence");
             let http = http_of(&a)?;
@@ -1531,7 +1623,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         .enumerate()
                         .map(|(i, item)| {
                             if !item.is_object() {
-                                return Err(CallError::usage(format!("requests[{i}] is not a map")));
+                                return Err(CallError::usage(format!("requests[{i}] is not a map"))
+                                    .with_hint("each item needs http.send keys, e.g. #{url, method, body}"));
                             }
                             build_draft(&cx2, &Args::new("http.send_group", item))
                                 .map_err(|e| CallError::usage(format!("requests[{i}]: {}", e.message)))
@@ -1603,7 +1696,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         out.push(v);
                     }
                 }
-                o => return Err(CallError::usage(format!("mode must be sequence, parallel or single_packet, got {o:?}"))),
+                o => {
+                    return Err(CallError::usage(format!("mode must be sequence, parallel or single_packet, got {o:?}"))
+                        .with_hint("use sequence, parallel or single_packet"));
+                }
             }
             let group = out.first().and_then(|v| v.get("id")).cloned().unwrap_or(Value::Null);
             let mut reply = json!({"mode": mode, "group": group, "items": out});
@@ -1619,7 +1715,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("http.profiles", Effect::Reads)
-            .doc("Browser profiles http.send, ws.open and Intruder jobs can present (fingerprint=profile:<id>): id, browser, version, os, user agent, QUIC support, and whether it is the newest of its browser and OS.")
+            .doc("List browser TLS/HTTP2 profiles for `fingerprint: \"profile:<id>\"` on http.send, ws.open and Intruder jobs. Returns {items: [{id, browser, version, os, user_agent, has_quic, latest}]} (empty with `note` if built without browser-fingerprint).")
+            .example(r#"http.profiles().items.filter(|p| p.latest)"#)
             .returns("map"),
         |_cx: Cx, _v| async move {
             #[cfg(feature = "browser-fingerprint")]
@@ -1635,15 +1732,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("diff", Effect::Reads)
-            .doc("Compares two recorded responses (or two versions of one: a handle may end in ?version=original or ?version=edited): similarity (0..1, masked Jaccard), body kind, status equality and changed JSON paths.")
+            .doc("Compare two recorded responses (or requests via `side: \"req\"`, or versions via `?version=original|edited`). Returns {similarity (0..1 masked Jaccard), kind, status_equal, changed (up to 50 JSON path=value entries), text?}.")
             .arg("a", "any", "exchange id, handle or Exchange")
             .arg("b", "any", "exchange id, handle or Exchange")
             .returns("map")
+            .example(r#"diff(a.id, b.id, #{text_diff: "line"}).similarity"#)
             .opts(&[
-                ("text_diff", "string", "line or word: unified text diff of the decoded bodies (result key `text`)"),
-                ("context", "int", "context lines, default 3"),
-                ("side", "string", "req or res (default res)"),
-            ]),
+                ("text_diff", "string", "line or word: add unified text diff under `text`"),
+                ("context", "int", "unified diff context lines (default 3, 0-100)"),
+                ("side", "string", "req, res or resp (default res)"),
+            ])
+            .enum_values("text_diff", &["line", "word"])
+            .enum_values("side", &["req", "res", "resp"]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let id = |k: &str| -> Result<(String, Version), CallError> {
@@ -1663,12 +1763,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     None => None,
                     Some("line") => Some(kage_diff::text::Unit::Line),
                     Some("word") => Some(kage_diff::text::Unit::Word),
-                    Some(o) => return Err(CallError::usage(format!("text_diff must be line or word, got {o:?}"))),
+                    Some(o) => {
+                        return Err(CallError::usage(format!("text_diff must be line or word, got {o:?}"))
+                            .with_hint("use line or word"));
+                    }
                 };
                 let side = match a.str_or("side", "res").as_str() {
                     "req" => BodySide::Req,
                     "res" | "resp" => BodySide::Resp,
-                    o => return Err(CallError::usage(format!("side must be req or res, got {o:?}"))),
+                    o => {
+                        return Err(CallError::usage(format!("side must be req or res, got {o:?}"))
+                            .with_hint("use req, res or resp"));
+                    }
                 };
                 let context = usize::try_from(a.i64_or("context", 3)?.clamp(0, 100)).unwrap_or(3);
                 let (a, b) = (id("a")?, id("b")?);
@@ -1676,7 +1782,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let mut out = diff_ids_side(&cx, a, b, side)?;
                 if let Some(unit) = unit {
                     let body = |(id, version)| -> Result<String, CallError> {
-                        let b = cx.d.traffic.read_body_at(id, side, version, true, 0, DIFF_BODY).map_err(proxy_err)?;
+                        let b = cx.d.traffic.read_body_at(id, side, version, true, 0, DIFF_BODY).map_err(|e| exchange_err(id, e))?;
                         Ok(b.text().into_owned())
                     };
                     let td = kage_diff::text::text_diff(&body(a)?, &body(b)?, unit, context, 50);
@@ -1690,18 +1796,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("http.ws", Effect::Sends)
             .takes_secrets()
-            .doc("WebSocket repeater, one shot: connect (handshake headers: every request header of `from`, then set_header; persona adds its cookies and auth), send messages in order, collect replies until idle, record the conversation. Messages are strings or maps {data, binary, delay_ms}; placeholders expand in the URL, headers and text messages. At most 200 sent and 500 received messages; each shown clipped to 512 bytes. To keep a connection open use ws.open.")
-            .arg("url", "string", "ws:// or wss:// (or http(s)://) URL")
+            .doc("Send a one-shot WebSocket conversation, collect replies until idle and record it. Handshake copies `from`'s headers, then `set_header` and `persona` cookies/auth; placeholders expand in URL, headers and text frames. Caps: 200 sent, 500 received; reply shows first 100 clipped to 512 bytes (use ws.open for persistent sockets). Returns {id, s, sent, received, closed, close_code, ms, messages: [{dir, text}]}.")
+            .arg("url", "string", "ws://, wss:// or http(s):// URL")
             .returns("map")
+            .example(r#"http.ws("wss://app.t.com/ws", #{messages: [`{"op":"ping"}`], persona: "alice", idle_ms: 500}).messages"#)
             .opts(&[
-                ("messages", "array", "strings, or maps {data, binary, delay_ms}, to send"),
-                ("set_header", "array", "handshake header lines"),
+                ("messages", "array", "strings or maps {data, binary, delay_ms} to send"),
+                ("set_header", "array", "handshake header lines `Name: value`"),
                 ("from", "string", "exchange whose request headers seed the handshake"),
                 ("persona", "string", "add this persona's cookies and auth"),
-                ("idle_ms", "int", "stop after this much silence"),
-                ("binary", "bool", "string messages are base64 binary frames"),
-                ("delay_ms", "int", "wait before each string message (0-60000)"),
-                ("timeout", "int", "whole conversation, ms (default 60000, 1000-300000)"),
+                ("idle_ms", "int", "stop after this much silence in ms (default 2000, max 30000; 0 uses default)"),
+                ("binary", "bool", "treat string messages as base64 binary frames"),
+                ("delay_ms", "int", "wait before each string message in ms (default 0, 0-60000)"),
+                ("timeout", "int", "total conversation ms (default 60000, 1000-300000)"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("http.ws", &v);
@@ -1709,7 +1816,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let mut messages = ws_messages(&a)?;
             let timeout = a.i64_or("timeout", 60_000)?;
             if !(1_000..=300_000).contains(&timeout) {
-                return Err(CallError::usage(format!("timeout must be 1000 to 300000 ms, got {timeout}")));
+                return Err(CallError::usage(format!("timeout must be 1000 to 300000 ms, got {timeout}"))
+                    .with_hint("pass timeout in milliseconds, e.g. timeout: 30000"));
             }
             let (url, headers, parent) = super::ws::handshake_headers(&cx, &a, &raw_url).await?;
             crate::egress::check(&cx, &super::ws::http_form(&url)).await?;
@@ -1802,7 +1910,8 @@ fn ws_messages(a: &Args<'_>) -> Result<Vec<WsReplayMessage>, CallError> {
     let binary = a.bool("binary")?;
     let delay = a.i64_or("delay_ms", 0)?;
     if !(0..=60_000).contains(&delay) {
-        return Err(CallError::usage("delay_ms must be 0 to 60000"));
+        return Err(CallError::usage("delay_ms must be 0 to 60000")
+            .with_hint("pass delay_ms in milliseconds (0-60000)"));
     }
     let items: Vec<Value> = match a.get("messages") {
         None => Vec::new(),
@@ -1813,12 +1922,14 @@ fn ws_messages(a: &Args<'_>) -> Result<Vec<WsReplayMessage>, CallError> {
         return Err(CallError::usage(format!(
             "at most {} messages",
             kage_proxy::MAX_WS_REPLAY_MESSAGES
-        )));
+        ))
+        .with_hint("split into multiple http.ws calls or use ws.open"));
     }
     let decode = |i: usize, s: &str| {
-        STANDARD
-            .decode(s.trim())
-            .map_err(|_| CallError::usage(format!("messages[{i}] is not valid base64")))
+        STANDARD.decode(s.trim()).map_err(|_| {
+            CallError::usage(format!("messages[{i}] is not valid base64"))
+                .with_hint("encode binary payloads as base64, or omit binary: true for text")
+        })
     };
     items
         .iter()
@@ -1827,15 +1938,16 @@ fn ws_messages(a: &Args<'_>) -> Result<Vec<WsReplayMessage>, CallError> {
             Value::Object(m) => {
                 let o = Args::new("http.ws", item);
                 let bin = o.bool("binary")?;
-                let data = m
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| CallError::usage(format!("messages[{i}] needs data")))?;
+                let data = m.get("data").and_then(Value::as_str).ok_or_else(|| {
+                    CallError::usage(format!("messages[{i}] needs data"))
+                        .with_hint("e.g. #{data: \"hello\", binary: false, delay_ms: 0}")
+                })?;
                 let delay = o.i64_or("delay_ms", 0)?;
                 if !(0..=60_000).contains(&delay) {
                     return Err(CallError::usage(format!(
                         "messages[{i}].delay_ms must be 0 to 60000"
-                    )));
+                    ))
+                    .with_hint("pass delay_ms in milliseconds (0-60000)"));
                 }
                 Ok(WsReplayMessage {
                     data: if bin {
@@ -1863,7 +1975,8 @@ fn ws_messages(a: &Args<'_>) -> Result<Vec<WsReplayMessage>, CallError> {
             }),
             _ => Err(CallError::usage(format!(
                 "messages[{i}] must be a string or {{data, binary, delay_ms}}"
-            ))),
+            ))
+            .with_hint("pass strings or maps with a data string")),
         })
         .collect()
 }
@@ -2672,6 +2785,76 @@ mod tests {
             .insert("vault.reveal".into(), "always".into());
         let revealed = td.cx.d.mask_output(&td.cx.s, out.clone());
         assert_eq!(revealed, out);
+    }
+
+    #[tokio::test]
+    async fn http_send_show_returns_masked_fenced_view_and_rejects_non_positive() {
+        use std::io::{Read, Write};
+
+        let td = test_support::TestDaemon::new("http-send-show");
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "token", "tok", b"sk_live_show_secret", &json!({}))
+            .expect("secret");
+
+        let bad = td
+            .call(
+                "http.send",
+                json!({"url": "http://127.0.0.1:1/nope", "show": 0}),
+            )
+            .await
+            .expect_err("zero show rejected");
+        assert_eq!(bad.code, "usage", "{bad:?}");
+
+        // Refused before it is sent: nothing listens there, so a send would fail as `runtime`.
+        let bad = td
+            .call(
+                "http.send",
+                json!({"url": "http://127.0.0.1:1/nope", "diff": "kage://job/1"}),
+            )
+            .await
+            .expect_err("no exchange to diff against");
+        assert_eq!(bad.code, "usage", "{bad:?}");
+
+        let missing = td
+            .call("http.send", json!({"from": "zzz"}))
+            .await
+            .expect_err("missing from");
+        assert_eq!(missing.code, "not_found", "{missing:?}");
+        assert_eq!(missing.message, "no exchange zzz (hint: kage ls)");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let body = "hello sk_live_show_secret end";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: sid=cookie_secret_99\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).expect("write");
+        });
+
+        let sent = td
+            .call(
+                "http.send",
+                json!({
+                    "url": format!("http://{addr}/check"),
+                    "mode": "raw",
+                    "show": 512
+                }),
+            )
+            .await
+            .expect("http.send");
+        server.join().expect("server");
+        let view = sent["view"].as_str().expect("view string");
+        assert!(view.contains("hello"), "{view}");
+        assert!(!view.contains("sk_live_show_secret"), "{view}");
+        assert!(!view.contains("cookie_secret_99"), "{view}");
+        assert!(view.contains("‹"), "{view}");
     }
 }
 

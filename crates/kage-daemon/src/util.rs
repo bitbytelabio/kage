@@ -69,10 +69,25 @@ pub(crate) fn rand_hex(n: usize) -> String {
 /// Maps a `kage-proxy` error to a call error (missing rows are `not_found`).
 pub(crate) fn proxy_err(e: kage_proxy::Error) -> CallError {
     match &e {
-        kage_proxy::Error::Db(kage_proxy::DbError::NoRows)
-        | kage_proxy::Error::NoBodyRecord { .. } => CallError::not_found(e.to_string()),
+        kage_proxy::Error::Db(kage_proxy::DbError::NoRows) => {
+            CallError::not_found("not found (hint: kage ls)")
+        }
+        kage_proxy::Error::NoBodyRecord { id } => {
+            CallError::not_found(format!("no exchange {id} (hint: kage ls)"))
+        }
         kage_proxy::Error::InvalidCursor { .. } => CallError::usage(e.to_string()),
         _ => CallError::runtime(e.to_string()),
+    }
+}
+
+/// Maps a `kage-proxy` error from looking up exchange `id` to a call error.
+pub(crate) fn exchange_err(id: &str, e: kage_proxy::Error) -> CallError {
+    match &e {
+        kage_proxy::Error::Db(kage_proxy::DbError::NoRows)
+        | kage_proxy::Error::NoBodyRecord { .. } => {
+            CallError::not_found(format!("no exchange {id} (hint: kage ls)"))
+        }
+        _ => proxy_err(e),
     }
 }
 
@@ -99,5 +114,18 @@ mod tests {
         assert!(parse_since("9223372036854775808s").is_err());
         let ancient = parse_since("9223372036854775807s").unwrap();
         assert!(ancient < 0, "huge valid age must not wrap to future");
+    }
+
+    #[test]
+    fn missing_exchange_errors_name_the_fix() {
+        let e = exchange_err("zzz", kage_proxy::Error::Db(kage_proxy::DbError::NoRows));
+        assert_eq!(e.code, "not_found");
+        assert_eq!(e.message, "no exchange zzz (hint: kage ls)");
+        let g = proxy_err(kage_proxy::Error::Db(kage_proxy::DbError::NoRows));
+        assert_eq!(g.code, "not_found");
+        assert!(!g.message.contains("sql:"), "{}", g.message);
+        assert!(g.message.contains("kage ls"), "{}", g.message);
+        let b = proxy_err(kage_proxy::Error::NoBodyRecord { id: "ex1".into() });
+        assert_eq!(b.message, "no exchange ex1 (hint: kage ls)");
     }
 }

@@ -35,7 +35,7 @@ async fn engine_for(cx: &Cx) -> Result<&Engine, CallError> {
     if cx.s.ro || crate::egress::enforced(&cx.d, &cx.s) {
         e.use_installed().map_err(|err| {
             browser_err(err).with_hint(
-                "install it first from a session without scope.enforce: kage browser engine-install",
+                "install it first from a session without scope.enforce: kage browser engine install",
             )
         })?;
     }
@@ -92,9 +92,10 @@ fn valid_name(n: &str) -> Result<(), CallError> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
-        return Err(CallError::usage(
-            "profile names use letters, digits, - _ . (≤ 64)",
-        ));
+        return Err(
+            CallError::usage("profile names use letters, digits, - _ . (≤ 64)")
+                .with_hint("e.g. alice or app-test-1"),
+        );
     }
     Ok(())
 }
@@ -452,7 +453,8 @@ const WINDOW_OPTS: [(&str, &str, &str); 2] = [
 fn window_arg(a: &Args<'_>) -> Result<Option<bool>, CallError> {
     let flag = |k| a.get(k).map(|_| a.bool(k)).transpose();
     match (flag("headed")?, flag("headless")?) {
-        (Some(_), Some(_)) => Err(CallError::usage("give headed or headless, not both")),
+        (Some(_), Some(_)) => Err(CallError::usage("give headed or headless, not both")
+            .with_hint("pass headed: true or headless: true")),
         (headed, headless) => Ok(headed.or(headless.map(|h| !h))),
     }
 }
@@ -508,6 +510,15 @@ pub(crate) async fn start(
     start_with_widevine(cx, name, headed, geo_auto, widevine.then_some(true)).await
 }
 
+fn geo_auto_blocked() -> CallError {
+    CallError::new(
+        "scope_blocked",
+        "geo_auto performs an external geo lookup outside scope.enforce",
+        kage_rpc::exit::DAEMON,
+    )
+    .with_hint("start without geo_auto while scope.enforce is on")
+}
+
 /// Like [`start`], with an explicit tri-state `widevine` (`None` falls back to
 /// `config.browser.widevine`).
 pub(crate) async fn start_with_widevine(
@@ -518,12 +529,7 @@ pub(crate) async fn start_with_widevine(
     widevine: Option<bool>,
 ) -> Result<Arc<Running>, CallError> {
     if geo_auto == Some(true) && crate::egress::enforced(&cx.d, &cx.s) {
-        return Err(CallError::new(
-            "scope_blocked",
-            "geo_auto performs an external geo lookup outside scope.enforce",
-            kage_rpc::exit::DAEMON,
-        )
-        .with_hint("start without geo_auto while scope.enforce is on"));
+        return Err(geo_auto_blocked());
     }
     check_headed_conflict(&cx.d, name, headed)?;
     if let Some(r) = running(&cx.d, name) {
@@ -532,12 +538,7 @@ pub(crate) async fn start_with_widevine(
     // One start at a time: the check, the cap and the insert below see each other.
     let _starting = cx.d.browser_start.lock().await;
     if geo_auto == Some(true) && crate::egress::enforced(&cx.d, &cx.s) {
-        return Err(CallError::new(
-            "scope_blocked",
-            "geo_auto performs an external geo lookup outside scope.enforce",
-            kage_rpc::exit::DAEMON,
-        )
-        .with_hint("start without geo_auto while scope.enforce is on"));
+        return Err(geo_auto_blocked());
     }
     check_headed_conflict(&cx.d, name, headed)?;
     if let Some(r) = running(&cx.d, name) {
@@ -721,8 +722,10 @@ const STOP_EACH: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// The HTML of a running profile's page (captcha detection).
 pub(crate) async fn page_html(cx: &Cx, name: &str) -> Result<(String, String), CallError> {
-    let r = running(&cx.d, name)
-        .ok_or_else(|| CallError::not_found(format!("browser profile {name} is not running")))?;
+    let r = running(&cx.d, name).ok_or_else(|| {
+        CallError::not_found(format!("browser profile {name} is not running"))
+            .with_hint(format!("kage browser start {name}"))
+    })?;
     let html = r.html().await.map_err(browser_err)?;
     let url = r
         .eval("location.href")
@@ -737,10 +740,17 @@ pub(crate) async fn page_html(cx: &Cx, name: &str) -> Result<(String, String), C
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("browser.new", Effect::Mutates)
-            .doc("Creates a browser profile (a ShardX fingerprint from `template`, else a random one of `platform`, else of the whole library). Its traffic goes through the capture proxy tagged `profile-<name>` (kage ls --tag profile-<name>); linked to an account, its virtual authenticator carries the account's passkeys.")
-            .arg("name", "string", "profile name")
+            .doc("Creates a browser profile routed through the capture proxy as tag `profile-<name>`. Uses `template`, else a random template of `platform`, else any; linked to an account, carries its ES256 passkeys. Returns {name, h, tag, account, shardx_id, template, headless}.")
+            .arg("name", "string", "profile name (letters, digits, - _ ., <= 64)")
             .returns("map")
-            .opts(&[("account", "string", "account to link"), ("template", "string", "fingerprint template id (kage browser templates)"), ("platform", "string", "random template of this navigator.platform (macOS, Windows, Linux, Android) when template is unset"), ("headed", "bool", "show a window by default (change it later with browser.set)"), ("headless", "bool", "run without a window by default (the default)")]),
+            .example(r#"browser.new("alice", #{account: "alice", headed: true})"#)
+            .opts(&[
+                ("account", "string", "account to link"),
+                ("template", "string", "fingerprint template id (kage browser templates)"),
+                ("platform", "string", "navigator.platform filter when template is unset (macOS, Windows, Linux, Android)"),
+                ("headed", "bool", "show a window by default (change later with browser.set)"),
+                ("headless", "bool", "run without a window by default (default)"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.new", &v);
             let name = a.req_str("name")?;
@@ -750,7 +760,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let platform = a.str("platform");
             let account = a.str_or("account", "");
             if profile_of(&cx.d, &name).is_ok() {
-                return Err(CallError::new("exists", format!("profile {name} exists"), 2));
+                return Err(CallError::new("exists", format!("profile {name} exists"), 2)
+                    .with_hint(format!(
+                        "kage browser start {name} or kage browser rm {name}"
+                    )));
             }
             if !account.is_empty() {
                 let vault = Arc::clone(&cx.d.vault);
@@ -777,7 +790,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     rusqlite::Error::SqliteFailure(err, _)
                         if err.code == rusqlite::ErrorCode::ConstraintViolation
                 ) {
-                    return Err(CallError::new("exists", format!("profile {name} exists"), 2));
+                    return Err(CallError::new("exists", format!("profile {name} exists"), 2)
+                        .with_hint(format!(
+                            "kage browser start {name} or kage browser rm {name}"
+                        )));
                 }
                 return Err(db_err(e));
             }
@@ -811,8 +827,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.profile", Effect::Reads)
-            .doc("A handle on a browser profile for scripts: p.start(), p.open(url), p.js(code), p.cookies(), p.set_cookies(arr), p.storage(origin), p.screenshot(), p.cdp(method, params), p.stop().")
-            .arg("name", "string", "profile name")
+            .doc("Returns a script handle for a browser profile. Methods: p.start(), p.open(url), p.js(code), p.cookies(), p.set_cookies(arr), p.storage(origin), p.screenshot(), p.cdp(method, params), p.stop().")
+            .arg("name", "string", "profile name or kage://profile/ handle")
             .returns("Profile")
             .example(r#"let p = browser.profile("alice"); p.open("https://t.com/login"); p.js("document.title")"#),
         |cx: Cx, v| async move {
@@ -824,15 +840,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("browser.set", Effect::Mutates)
             .idempotent()
-            .doc("Changes whether a profile starts with a window. A running browser keeps its window until it restarts (browser.start with `restart`).")
-            .arg("name", "string", "profile name")
+            .doc("Sets whether a profile starts headed or headless by default. Running browsers keep their current window until restarted (browser.start with restart=true); returns {name, headless}.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
             .returns("map")
+            .example(r#"browser.set("alice", #{headed: true})"#)
             .opts(&WINDOW_OPTS),
         |cx: Cx, v| async move {
             let a = Args::new("browser.set", &v);
             let name = profile_arg(&a)?;
-            let headed = window_arg(&a)?
-                .ok_or_else(|| CallError::usage("browser.set: give headed or headless"))?;
+            let headed = window_arg(&a)?.ok_or_else(|| {
+                CallError::usage("browser.set: give headed or headless")
+                    .with_hint("e.g. kage browser set NAME --headed or --headless")
+            })?;
             profile_of(&cx.d, &name)?;
             cx.d.state
                 .conn()
@@ -845,7 +864,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         },
     );
     r.register(
-        FnDesc::new("browser.ls", Effect::Reads).doc("Browser profiles and whether each runs. `headless` is the profile's setting, `window` (headed or headless) what a running one has.").returns("map"),
+        FnDesc::new("browser.ls", Effect::Reads)
+            .doc("Lists browser profiles with running state, PID, account and fingerprint. `headless` is the saved setting; `window` (headed or headless) is the running window.")
+            .returns("map")
+            .example(r#"browser.ls().items"#),
         |cx: Cx, _v| async move {
             let rows: Vec<Profile> = {
                 let c = cx.d.state.conn();
@@ -870,9 +892,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .iter()
                 .map(|p| {
                     let run = running(&cx.d, &p.name);
+                    let recording =
+                        super::browser_login::recording_session(&cx.d, &p.name).is_some();
                     let fp = eng.and_then(|e| e.fingerprint(&p.shardx_id).ok());
                     let window = run.as_ref().map(|r| if r.headless { "headless" } else { "headed" });
-                    json!({"name": p.name, "state": if run.is_some() { "running" } else { "stopped" }, "window": window, "pid": run.map(|r| r.pid), "account": p.account, "tag": p.tag, "headless": p.headless, "template": p.template, "created": p.created, "fp": fp})
+                    json!({"name": p.name, "state": if run.is_some() { "running" } else { "stopped" }, "window": window, "pid": run.map(|r| r.pid), "recording": recording, "account": p.account, "tag": p.tag, "headless": p.headless, "template": p.template, "created": p.created, "fp": fp})
                 })
                 .collect();
             Ok(json!({"items": items}))
@@ -881,25 +905,40 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("browser.start", Effect::Mutates)
             .idempotent()
-            .doc("Starts a profile with the window of its setting (browser.set), or of `headed` / `headless` for this run, through the capture proxy, QUIC off, WebRTC blocked, Kage CA trusted through the OS store (NSS on Linux, installed automatically unless `kage ca untrust`; the login Keychain on macOS after `kage ca trust --keychain`), else by SPKI flag; `trust` says which. Pages get a virtual authenticator with the account's passkeys.")
-            .arg("name", "string", "profile name")
+            .doc("Starts a browser profile through the capture proxy (QUIC off, WebRTC blocked). Uses the saved window setting unless `headed`/`headless` overrides it for this run; `trust` reports OS store vs SPKI CA trust. Returns {name, state, headless, pid, trust, hint?}.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
             .returns("map")
+            .example(r#"browser.start("alice", #{headed: true, restart: true})"#)
             .opts(&WINDOW_OPTS)
-            .opts(&[("restart", "bool", "when it already runs with the other window, stop it and start it again (session-only cookies are lost)"), ("geo_auto", "bool", "resolve \"auto\" timezone/locale from a direct geo lookup of the egress IP (default on unless scope.enforce)"), ("widevine", "bool", "add the cached Widevine CDM")]),
+            .opts(&[
+                ("restart", "bool", "restart if running with another window than asked for or saved (loses session-only cookies)"),
+                ("geo_auto", "bool", "geo-lookup egress IP for auto timezone/locale (default on unless scope.enforce)"),
+                ("widevine", "bool", "add cached Widevine CDM (default: config browser.widevine)"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.start", &v);
             let name = profile_arg(&a)?;
             let headed = window_arg(&a)?;
-            if let Some(headed) = headed
-                && a.bool("restart")?
-            {
+            let restart = a.bool("restart")?;
+            let geo_auto = a.get("geo_auto").map(|_| a.bool("geo_auto")).transpose()?;
+            let widevine = a.get("widevine").map(|_| a.bool("widevine")).transpose()?;
+            if geo_auto == Some(true) && crate::egress::enforced(&cx.d, &cx.s) {
+                return Err(geo_auto_blocked());
+            }
+            if restart {
+                // Without a window asked for, the one `browser.set` chose.
+                let headless = match headed {
+                    Some(headed) => !headed,
+                    None => profile_of(&cx.d, &name)?.headless,
+                };
                 let _start_guard = cx.d.browser_start.lock().await;
-                if running(&cx.d, &name).is_some_and(|r| r.headless == headed) {
+                if geo_auto == Some(true) && crate::egress::enforced(&cx.d, &cx.s) {
+                    return Err(geo_auto_blocked());
+                }
+                if running(&cx.d, &name).is_some_and(|r| r.headless != headless) {
                     stop_locked(&cx.d, &name).await?;
                 }
             }
-            let geo_auto = a.get("geo_auto").map(|_| a.bool("geo_auto")).transpose()?;
-            let widevine = a.get("widevine").map(|_| a.bool("widevine")).transpose()?;
             let r = start_with_widevine(&cx, &name, headed, geo_auto, widevine).await?;
             let trust = trust_mode(&r);
             let mut out = json!({"name": name, "state": "running", "headless": r.headless, "pid": r.pid, "trust": trust});
@@ -921,9 +960,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("browser.stop", Effect::Mutates)
             .idempotent()
-            .doc("Stops a running profile (its state stays on disk).")
-            .arg("name", "string", "profile name")
-            .returns("map"),
+            .doc("Stops a running browser profile while keeping its state on disk. Returns {name, state, note?}.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
+            .returns("map")
+            .example(r#"browser.stop("alice")"#),
         |cx: Cx, v| async move {
             let a = Args::new("browser.stop", &v);
             let name = profile_arg(&a)?;
@@ -939,9 +979,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("browser.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Stops and deletes a profile with all its browser state.")
-            .arg("name", "string", "profile name")
-            .returns("map"),
+            .doc(
+                "Stops and deletes a browser profile and all its browser state. Returns {removed}.",
+            )
+            .arg("name", "string", "profile name or kage://profile/ handle")
+            .returns("map")
+            .example(r#"browser.rm("alice")"#),
         |cx: Cx, v| async move {
             let a = Args::new("browser.rm", &v);
             let name = profile_arg(&a)?;
@@ -961,12 +1004,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.open", Effect::Sends)
-            .doc("Navigates the profile's page (starting the profile if needed, with a window when `headed`) and waits for its load event; returns the final URL, the title and whether it is headless. The traffic is recorded with tag profile-<name>.")
-            .arg("name", "string", "profile name")
+            .doc("Navigates a profile's page to `url` and waits for load (starts the profile if needed). Traffic is tagged `profile-<name>`; returns final URL, title and `headless`.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
             .arg("url", "string", "URL")
             .returns("map")
+            .example(r#"browser.open("alice", "https://t.com/login", #{headed: true, wait: 30})"#)
             .opts(&WINDOW_OPTS)
-            .opts(&[("wait", "int", "seconds to wait for load (default 30)")]),
+            .opts(&[("wait", "int", "load timeout in seconds, 1..120 (default 30)")]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.open", &v);
             let name = profile_arg(&a)?;
@@ -986,10 +1030,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.eval", Effect::Sends)
-            .doc("Evaluates JavaScript in the profile's page (promises awaited) and returns the value.")
-            .arg("name", "string", "profile name")
-            .arg("js", "string", "expression")
-            .returns("any"),
+            .doc("Evaluates JavaScript in a profile's page (awaits promises; starts the profile if needed). Returns {value}.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
+            .arg("js", "string", "JavaScript expression")
+            .returns("any")
+            .example(r#"browser.eval("alice", "document.title").value"#),
         |cx: Cx, v| async move {
             let a = Args::new("browser.eval", &v);
             let name = profile_arg(&a)?;
@@ -1003,18 +1048,20 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.trace", Effect::Sends)
-            .doc("Loads url in a fresh context of a browser profile with DOM sink hooks (innerHTML, document.write, eval, setTimeout strings, srcdoc, script.src, jQuery, window.open) and records navigations; with post_message, delivers canary messages from https://kage-attacker.example. Returns {url, hits: [{sink, arg, tainted}], navigations, error?}; tainted = arg contains tok. Requests go through the session's scope, budget, pool and persona; the page never leaves url's host.")
+            .doc("Loads `url` in a fresh context with DOM sink hooks and records navigations. Optional `post_message` sends canary messages from https://kage-attacker.example; returns {url, hits: [{sink, arg, tainted}], navigations, error?} (stays on url's host).")
             .arg("url", "string", "http(s) URL to load")
-            .arg("tok", "string", "canary token (4-64 letters/digits)")
+            .arg("tok", "string", "canary token (4..64 letters/digits)")
             .opt_arg("post_message", "bool", "also deliver canary postMessages")
             .returns("map")
+            .example(r#"browser.trace("https://t.com/?q=KAGETOK1", "KAGETOK1", false, #{profile: "alice"}).hits"#)
             .opts(&[("profile", "string", "browser profile (default: the scan job's --browser)")]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.trace", &v);
             let (url, tok) = (a.req_str("url")?, a.req_str("tok")?);
             super::crawl_browser::valid_trace_token(&tok)?;
             if !url.starts_with("http://") && !url.starts_with("https://") {
-                return Err(CallError::usage("browser.trace loads http(s) URLs"));
+                return Err(CallError::usage("browser.trace loads http(s) URLs")
+                    .with_hint("pass an http:// or https:// URL"));
             }
             let profile = super::crawl_browser::trace_profile(a.str("profile"), cx.browser.as_deref())?;
             crate::egress::check(&cx, &url).await?;
@@ -1023,10 +1070,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.shot", Effect::Mutates)
-            .doc("A PNG screenshot of the profile's page, written under <data>/_browser/shots/ (path returned; view it with an image reader).")
-            .arg("name", "string", "profile name")
+            .doc("Saves a PNG screenshot of a running profile's page under <data>/_browser/shots/. Returns {path, bytes}.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
             .returns("map")
-            .opts(&[("full", "bool", "the full page, not the viewport")]),
+            .example(r#"browser.shot("alice", #{full: true}).path"#)
+            .opts(&[("full", "bool", "full page instead of viewport (default false)")]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.shot", &v);
             let (name, r) = need_running(&cx, &a)?;
@@ -1040,10 +1088,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.cookies", Effect::Reads)
-            .doc("The running profile's cookies (all origins, or of a domain); values redacted unless reveal (audited).")
-            .arg("name", "string", "profile name")
+            .doc("Lists cookies of a running profile (values redacted unless reveal=true, audited). Returns {items}.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
             .returns("map")
-            .opts(&[("domain", "string", "only cookies of this domain (suffix)"), ("reveal", "bool", "show cookie values (audited)")])
+            .example(r#"browser.cookies("alice", #{domain: "t.com"}).items"#)
+            .opts(&[("domain", "string", "domain suffix filter"), ("reveal", "bool", "show cookie values (audited)")])
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             let a = Args::new("browser.cookies", &v);
@@ -1051,7 +1100,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let dom_filter = if let Some(raw_dom) = a.str("domain") {
                 let dom = normalize_cookie_domain(&raw_dom);
                 if dom.is_empty() {
-                    return Err(CallError::usage("domain must not be empty"));
+                    return Err(CallError::usage("domain must not be empty")
+                        .with_hint("pass a domain like \"t.com\" or omit domain"));
                 }
                 Some(dom)
             } else {
@@ -1083,10 +1133,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("browser.set_cookies", Effect::Mutates)
             .idempotent()
-            .doc("Sets cookies in the profile (starting it if needed): an array of CDP CookieParam {name, value, domain|url, path, secure, httpOnly, sameSite, expires}.")
-            .arg("name", "string", "profile name")
-            .arg("cookies", "array", "cookies to set")
-            .returns("map"),
+            .doc("Sets CDP CookieParam cookies in a profile (starts it if needed). Returns {set}.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
+            .arg("cookies", "array", "{name, value, domain|url, path?, secure?, httpOnly?, sameSite?, expires?}[]")
+            .returns("map")
+            .example(r#"browser.set_cookies("alice", [#{name: "sid", value: "<token>", domain: "t.com", path: "/"}])"#),
         |cx: Cx, v| async move {
             let a = Args::new("browser.set_cookies", &v);
             let (_, r) = need(&cx, &a).await?;
@@ -1098,10 +1149,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.storage", Effect::Reads)
-            .doc("localStorage and sessionStorage of an origin in the profile's page: {local, session}; values redacted unless reveal (audited).")
-            .arg("name", "string", "profile name")
+            .doc("Reads localStorage and sessionStorage of `origin` from a running profile. Values are redacted unless reveal=true (audited); returns {local, session}.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
             .arg("origin", "string", "https://… origin")
             .returns("map")
+            .example(r#"browser.storage("alice", "https://t.com").local"#)
             .opts(&[("reveal", "bool", "show stored values (audited)")])
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
@@ -1122,11 +1174,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.cdp", Effect::Sends)
-            .doc("Raw CDP passthrough: browser-level, or on the driven page with `page` (ShardX's Motion.* domain included).")
-            .arg("name", "string", "profile name")
+            .doc("Sends a raw CDP command to the browser, driven page (`page`) or recording page (`recording`). Includes ShardX's Motion.* domain; starts the profile if needed.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
             .arg("method", "string", "CDP method, e.g. Network.getAllCookies")
-            .opt_arg("params", "map", "parameters")
+            .opt_arg("params", "map", "CDP parameters")
             .returns("any")
+            .example(r#"browser.cdp("alice", "Network.getAllCookies", #{}, #{page: true})"#)
             .opts(&[
                 ("page", "bool", "send on the driven page's session"),
                 ("recording", "bool", "send on the profile's recording page (browser.record_start)"),
@@ -1142,6 +1195,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 Some(
                     super::browser_login::recording_session(&cx.d, &name).ok_or_else(|| {
                         CallError::not_found(format!("profile {name} is not recording"))
+                            .with_hint(format!("kage browser record start {name} URL"))
                     })?,
                 )
             } else {
@@ -1162,10 +1216,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.webauthn", Effect::Mutates)
-            .doc("Bends the profile page's virtual authenticator for negative tests: bad user presence/verification flags or a bogus signature on the next ceremonies; `reset` clears them.")
-            .arg("name", "string", "profile name")
+            .doc("Overrides the virtual authenticator's next ceremonies for negative tests. Starts the profile if needed; `reset=true` clears overrides and returns the bits sent.")
+            .arg("name", "string", "profile name or kage://profile/ handle")
             .returns("map")
-            .opts(&[("bad_up", "bool", "UP flag off"), ("bad_uv", "bool", "UV flag off"), ("bogus_signature", "bool", "invalid signature"), ("reset", "bool", "clear the overrides")]),
+            .example(r#"browser.webauthn("alice", #{bad_uv: true})"#)
+            .opts(&[
+                ("bad_up", "bool", "clear UP flag"),
+                ("bad_uv", "bool", "clear UV flag"),
+                ("bogus_signature", "bool", "emit invalid signature"),
+                ("reset", "bool", "clear all overrides"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.webauthn", &v);
             let (_, r) = need(&cx, &a).await?;
@@ -1193,9 +1253,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.templates", Effect::Reads)
-            .doc("Fingerprint templates of the engine's library, optionally by navigator.platform substring (macOS, Windows, Linux, Android): template id, platform, mobile, user agent and screen.")
+            .doc("Lists engine fingerprint templates (id, platform, mobile, user agent, screen). Returns {items, meta: {total}}.")
             .returns("map")
-            .opts(&[("platform", "string", "platform substring")]),
+            .example(r#"browser.templates(#{platform: "macOS"}).items"#)
+            .opts(&[("platform", "string", "navigator.platform substring (macOS, Windows, Linux, Android)")]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.templates", &v);
             let t = engine_for(&cx).await?.templates(a.str("platform").as_deref()).await.map_err(browser_err)?;
@@ -1212,8 +1273,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.engine_check", Effect::Reads)
-            .doc("The browser engine: provider, installed version and binary, this SDK's version, and what the CDN offers (sync_needed: the fork must sync upstream before fresh installs).")
-            .returns("map"),
+            .doc("Reports the installed browser engine, SDK version and CDN version. `sync_needed` means the fork must sync upstream before fresh installs.")
+            .returns("map")
+            .example(r#"browser.engine_check()"#),
         |cx: Cx, _v| async move {
             let remote = !crate::egress::enforced(&cx.d, &cx.s);
             serde_json::to_value(engine(&cx.d).await?.info(remote).await.map_err(browser_err)?)
@@ -1222,9 +1284,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("browser.engine_install", Effect::Mutates)
-            .doc("Installs (or with `force`, reinstalls) the browser engine into the per-user cache; `widevine` also fetches the Widevine CDM, directly.")
+            .doc("Installs the browser engine into the per-user cache directly from CDN. `widevine` defaults to config browser.widevine.")
             .returns("map")
-            .opts(&[("force", "bool", "reinstall"), ("widevine", "bool", "fetch the Widevine CDM")]),
+            .example(r#"browser.engine_install(#{force: false})"#)
+            .opts(&[
+                ("force", "bool", "reinstall even if present"),
+                ("widevine", "bool", "also fetch the Widevine CDM"),
+            ]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.engine_install", &v);
             if crate::egress::enforced(&cx.d, &cx.s) {
@@ -1447,5 +1513,48 @@ mod tests {
         env.set_setting("vault.reveal", "never");
         assert!(!should_show_browser_secrets(&env.cx, false));
         assert!(!should_show_browser_secrets(&env.cx, true));
+    }
+
+    #[tokio::test]
+    async fn browser_start_validates_restart_options_before_stopping() {
+        let env = TestEnv::new("browser-start-validate");
+        env.d
+            .state
+            .conn()
+            .execute(
+                "INSERT INTO profiles(name,shardx_id,account,tag,headless,template,created) VALUES('p1','sx1','','profile-p1',1,'',1)",
+                [],
+            )
+            .expect("insert test profile");
+        let ls = env
+            .call("browser.ls", json!({}))
+            .await
+            .expect("browser.ls should succeed");
+        assert_eq!(ls["items"][0]["recording"], json!(false));
+        let err = env
+            .call(
+                "browser.start",
+                json!({"name": "p1", "headed": true, "restart": true, "geo_auto": "maybe"}),
+            )
+            .await
+            .expect_err("non-bool geo_auto must fail");
+        assert_eq!(err.code, "usage");
+        let err = env
+            .call(
+                "browser.start",
+                json!({"name": "p1", "headed": true, "restart": true, "widevine": "maybe"}),
+            )
+            .await
+            .expect_err("non-bool widevine must fail");
+        assert_eq!(err.code, "usage");
+        env.set_setting("scope.enforce", "true");
+        let err = env
+            .call(
+                "browser.start",
+                json!({"name": "p1", "headed": true, "restart": true, "geo_auto": true}),
+            )
+            .await
+            .expect_err("geo_auto under scope.enforce must fail");
+        assert_eq!(err.code, "scope_blocked");
     }
 }

@@ -18,14 +18,16 @@ pub(crate) fn check_pools(
 ) -> Result<(), CallError> {
     for (name, p) in pools {
         let bad = |field: &str, range: &str| {
-            Err(CallError::usage(format!(
-                "pool {name}: {field} must be {range}"
-            )))
+            Err(
+                CallError::usage(format!("pool {name}: {field} must be {range}"))
+                    .with_hint(format!("set {field} {range}")),
+            )
         };
         if !valid_name(name) {
-            return Err(CallError::usage(format!(
-                "pool name {name:?} must be 1-32 of [a-z0-9_-]"
-            )));
+            return Err(
+                CallError::usage(format!("pool name {name:?} must be 1-32 of [a-z0-9_-]"))
+                    .with_hint("use 1-32 lowercase letters, digits, _ or -"),
+            );
         }
         if !(1..=256).contains(&p.max_concurrent) {
             return bad("max_concurrent", "between 1 and 256");
@@ -51,7 +53,8 @@ fn ranged(a: &Args<'_>, key: &str, lo: i64, hi: i64) -> Result<Option<i64>, Call
     match a.i64(key)? {
         Some(v) if !(lo..=hi).contains(&v) => Err(CallError::usage(format!(
             "{key} must be between {lo} and {hi}, got {v}"
-        ))),
+        ))
+        .with_hint(format!("pass an integer from {lo} to {hi}"))),
         v => Ok(v),
     }
 }
@@ -78,7 +81,8 @@ fn merge(a: &Args<'_>, c: &mut PoolConfig) -> Result<(), CallError> {
                 _ => {
                     return Err(CallError::usage(format!(
                         "backoff_on holds HTTP statuses (100-599), got {s:?}"
-                    )));
+                    ))
+                    .with_hint("pass integers in 100..=599, e.g. [429, 503]"));
                 }
             }
         }
@@ -96,23 +100,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("pool.set", Effect::Mutates)
             .idempotent()
-            .doc("Creates or changes a resource pool (kage.toml [pools.NAME]): jobs started with --pool NAME share its concurrency cap and start spacing, and back off a host that answers 429/503 (Retry-After, else 1 s doubling per strike; 5 good answers take a strike back). Unset options keep their value (new pool: 32 concurrent, no delay, back-off on 429,503 up to 60 s).")
+            .doc("Creates or updates a resource pool (kage.toml [pools.NAME]) shared by jobs started with pool=NAME. Unset options keep current values (new pool: max_concurrent=32, delay_ms=0, jitter_ms=0, backoff=true, backoff_on=[429, 503], max_backoff=60). Back-off uses Retry-After or 1 s doubling per strike; 5 good answers remove one strike. Returns the pool snapshot.")
             .example("pool.set(\"slow\", #{max_concurrent: 2, delay_ms: 250})")
-            .arg("name", "string", "pool name: [a-z0-9_-], ≤ 32")
+            .arg("name", "string", "pool name: 1-32 of [a-z0-9_-]")
             .returns("map")
             .opts(&[
-                ("max_concurrent", "int", "requests in flight at once (1-256)"),
-                ("delay_ms", "int", "spacing between request starts (≤ 600000)"),
-                ("jitter_ms", "int", "random extra spacing up to this (≤ 600000)"),
-                ("backoff", "bool", "back off hosts answering backoff_on statuses"),
-                ("backoff_on", "array", "statuses that back off (default 429,503)"),
-                ("max_backoff", "int", "longest back-off in seconds (1-3600)"),
+                ("max_concurrent", "int", "requests in flight at once (1-256, default 32)"),
+                ("delay_ms", "int", "spacing between request starts in ms (0-600000, default 0)"),
+                ("jitter_ms", "int", "random extra spacing in ms (0-600000, default 0)"),
+                ("backoff", "bool", "back off hosts answering backoff_on statuses (default true)"),
+                ("backoff_on", "array", "HTTP statuses 100-599 triggering back-off (default [429, 503])"),
+                ("max_backoff", "int", "longest back-off in seconds (1-3600, default 60)"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("pool.set", &v);
             let name = a.req_str("name")?;
             if !valid_name(&name) {
-                return Err(CallError::usage(format!("pool name {name:?} must be 1-32 of [a-z0-9_-]")));
+                return Err(
+                    CallError::usage(format!("pool name {name:?} must be 1-32 of [a-z0-9_-]"))
+                        .with_hint("use 1-32 lowercase letters, digits, _ or -"),
+                );
             }
             cx.d.config.update(|c| {
                 let mut p = c.pools.get(&name).cloned().unwrap_or_default();
@@ -126,7 +133,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("pool.ls", Effect::Reads)
-            .doc("Resource pools: settings, requests in flight and the hosts backing off (strikes, back-off left, spacing, last status).")
+            .doc("Lists resource pools with settings, in-flight count, and backing-off hosts (strikes, back-off left, spacing, last status). Returns {items}.")
+            .example(r#"pool.ls().items"#)
             .returns("map"),
         |cx: Cx, _v| async move {
             let items: Vec<Value> = match cx.d.pools.snapshot() {
@@ -140,7 +148,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("pool.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Removes a resource pool; running jobs' pools and `default` stay.")
+            .doc("Removes a resource pool from kage.toml; `default` and pools used by running jobs cannot be removed. Returns {name, removed}.")
+            .example(r#"pool.rm("slow")"#)
             .arg("name", "string", "pool name")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -149,12 +158,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if name == "default" {
                 return Err(CallError::usage(
                     "the default pool cannot be removed; change it with pool.set default …",
-                ));
+                )
+                .with_hint("change it with: kage pool set default …"));
             }
             if cx.d.jobs.pools_in_use().contains(&name) {
                 return Err(CallError::usage(format!(
                     "pool {name} is used by running jobs"
-                )));
+                ))
+                .with_hint("wait for or cancel running jobs first: kage job ls"));
             }
             let mut removed = false;
             cx.d.config.update(|c| {

@@ -156,11 +156,9 @@ fn save(
     refresh_on: Vec<u16>,
 ) -> Result<(), CallError> {
     let c = d.state.conn();
-    let (state, generation) = d
-        .traffic
-        .sessions()
-        .snapshot(key)
-        .ok_or_else(|| CallError::not_found(format!("persona {key}")))?;
+    let (state, generation) = d.traffic.sessions().snapshot(key).ok_or_else(|| {
+        CallError::not_found(format!("persona {key}")).with_hint("kage persona ls")
+    })?;
     let tags = d.traffic.sessions().tags_for(key);
     let s = Stored {
         key: key.to_owned(),
@@ -339,7 +337,8 @@ fn parse_cookie_expires(v: Option<&Value>, idx: usize) -> Result<Option<i64>, Ca
                 if !f.is_finite() {
                     return Err(CallError::usage(format!(
                         "cookies[{idx}].expires: expected finite number"
-                    )));
+                    ))
+                    .with_hint("pass unix seconds (<= 0 or null for a session cookie)"));
                 }
                 if f > 0.0 {
                     if f >= i64::MAX as f64 {
@@ -351,14 +350,16 @@ fn parse_cookie_expires(v: Option<&Value>, idx: usize) -> Result<Option<i64>, Ca
                     Ok(None)
                 }
             } else {
-                Err(CallError::usage(format!(
-                    "cookies[{idx}].expires: expected number"
-                )))
+                Err(
+                    CallError::usage(format!("cookies[{idx}].expires: expected number"))
+                        .with_hint("pass unix seconds (<= 0 or null for a session cookie)"),
+                )
             }
         }
-        Some(_) => Err(CallError::usage(format!(
-            "cookies[{idx}].expires: expected number"
-        ))),
+        Some(_) => Err(
+            CallError::usage(format!("cookies[{idx}].expires: expected number"))
+                .with_hint("pass unix seconds (<= 0 or null for a session cookie)"),
+        ),
     }
 }
 
@@ -376,13 +377,15 @@ fn cookies_arg(a: &Args<'_>) -> Result<Vec<SessionCookie>, CallError> {
                 let Some((n, v)) = part.split_once('=') else {
                     return Err(CallError::usage(format!(
                         "cookies: malformed cookie {part:?} (expected name=value)"
-                    )));
+                    ))
+                    .with_hint("use \"a=b; c=d\" with domain, or an array of cookie objects"));
                 };
                 let name = n.trim();
                 if name.is_empty() {
                     return Err(CallError::usage(format!(
                         "cookies: empty cookie name in {part:?}"
-                    )));
+                    ))
+                    .with_hint("each pair must be name=value"));
                 }
                 pairs.push((name.to_owned(), v.trim().to_owned()));
             }
@@ -412,16 +415,22 @@ fn cookies_arg(a: &Args<'_>) -> Result<Vec<SessionCookie>, CallError> {
             let mut out = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
                 let Some(obj) = item.as_object() else {
-                    return Err(CallError::usage(format!(
-                        "cookies[{i}]: expected cookie object"
-                    )));
+                    return Err(
+                        CallError::usage(format!("cookies[{i}]: expected cookie object"))
+                            .with_hint(
+                                "use {name, value, domain, path?, secure?, host_only?, expires?}",
+                            ),
+                    );
                 };
                 let name = obj
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| CallError::usage(format!("cookies[{i}]: missing `name`")))?
+                    .ok_or_else(|| {
+                        CallError::usage(format!("cookies[{i}]: missing `name`"))
+                            .with_hint("each cookie object needs name and domain")
+                    })?
                     .to_owned();
                 let value = match obj.get("value") {
                     None | Some(Value::Null) => String::new(),
@@ -429,7 +438,8 @@ fn cookies_arg(a: &Args<'_>) -> Result<Vec<SessionCookie>, CallError> {
                     Some(_) => {
                         return Err(CallError::usage(format!(
                             "cookies[{i}].value: expected string"
-                        )));
+                        ))
+                        .with_hint("pass value as a string"));
                     }
                 };
                 let raw_domain = match obj.get("domain") {
@@ -438,7 +448,8 @@ fn cookies_arg(a: &Args<'_>) -> Result<Vec<SessionCookie>, CallError> {
                     Some(_) => {
                         return Err(CallError::usage(format!(
                             "cookies[{i}].domain: expected string"
-                        )));
+                        ))
+                        .with_hint("pass domain as a string, e.g. \"t.com\""));
                     }
                 };
                 let effective_raw = if raw_domain.trim().is_empty() {
@@ -450,7 +461,8 @@ fn cookies_arg(a: &Args<'_>) -> Result<Vec<SessionCookie>, CallError> {
                 if domain.is_empty() {
                     return Err(CallError::usage(format!(
                         "cookies[{i}]: missing non-empty `domain`"
-                    )));
+                    ))
+                    .with_hint("set cookie.domain or top-level domain"));
                 }
                 let host_only = match obj.get("host_only") {
                     None | Some(Value::Null) => !effective_raw.trim().starts_with('.'),
@@ -458,7 +470,8 @@ fn cookies_arg(a: &Args<'_>) -> Result<Vec<SessionCookie>, CallError> {
                     Some(_) => {
                         return Err(CallError::usage(format!(
                             "cookies[{i}].host_only: expected bool"
-                        )));
+                        ))
+                        .with_hint("pass true or false"));
                     }
                 };
                 let path = match obj.get("path") {
@@ -468,7 +481,8 @@ fn cookies_arg(a: &Args<'_>) -> Result<Vec<SessionCookie>, CallError> {
                     Some(_) => {
                         return Err(CallError::usage(format!(
                             "cookies[{i}].path: expected string"
-                        )));
+                        ))
+                        .with_hint("pass path as a string (default \"/\")"));
                     }
                 };
                 let secure = match obj.get("secure") {
@@ -477,7 +491,8 @@ fn cookies_arg(a: &Args<'_>) -> Result<Vec<SessionCookie>, CallError> {
                     Some(_) => {
                         return Err(CallError::usage(format!(
                             "cookies[{i}].secure: expected bool"
-                        )));
+                        ))
+                        .with_hint("pass true or false"));
                     }
                 };
                 let expires = parse_cookie_expires(obj.get("expires"), i)?;
@@ -495,6 +510,9 @@ fn cookies_arg(a: &Args<'_>) -> Result<Vec<SessionCookie>, CallError> {
         }
         Some(_) => Err(CallError::usage(
             "cookies: expected \"a=b; c=d\" string or array of cookie objects",
+        )
+        .with_hint(
+            "use cookies: \"sid=v\", domain: \"t.com\" or cookies: [{name, value, domain}]",
         )),
     }
 }
@@ -531,13 +549,18 @@ fn macro_arg(a: &Args<'_>) -> Result<Option<RefreshMacro>, CallError> {
         if a.get("steps").is_some() || a.get("refresh_from").is_some() {
             return Err(CallError::usage(
                 "browser_login replaces refresh_from and steps; give one of them",
-            ));
+            )
+            .with_hint("omit refresh_from and steps when passing browser_login"));
         }
-        let login: BrowserLogin = serde_json::from_value(raw.clone())
-            .map_err(|e| CallError::usage(format!("browser_login: {e}")))?;
-        login
-            .validate()
-            .map_err(|e| CallError::usage(format!("browser_login: {e}")))?;
+        let login: BrowserLogin = serde_json::from_value(raw.clone()).map_err(|e| {
+            CallError::usage(format!("browser_login: {e}")).with_hint(
+                "pass {profile, steps: [{action: \"goto\", url: \"https://t.com/login\"}, ...]}",
+            )
+        })?;
+        login.validate().map_err(|e| {
+            CallError::usage(format!("browser_login: {e}"))
+                .with_hint("needs a profile, 1..200 steps starting with goto, waits <= 120000 ms")
+        })?;
         return Ok(Some(RefreshMacro {
             browser: Some(login),
             logged_in: indicator_arg(a, "logged_in")?,
@@ -548,10 +571,15 @@ fn macro_arg(a: &Args<'_>) -> Result<Option<RefreshMacro>, CallError> {
     let mut steps = Vec::new();
     if let Some(Value::Array(items)) = a.get("steps") {
         for (i, s) in items.iter().enumerate() {
-            let bad = |m: String| CallError::usage(format!("steps[{i}]: {m}"));
-            let from = s["from"]
-                .as_str()
-                .ok_or_else(|| bad("needs `from` (an exchange)".to_owned()))?;
+            let bad = |m: String, hint: &str| {
+                CallError::usage(format!("steps[{i}]: {m}")).with_hint(hint)
+            };
+            let from = s["from"].as_str().ok_or_else(|| {
+                bad(
+                    "needs `from` (an exchange)".to_owned(),
+                    "each step needs from (exchange id or kage://ex/ID)",
+                )
+            })?;
             let set_headers = s["set_header"]
                 .as_array()
                 .into_iter()
@@ -560,7 +588,12 @@ fn macro_arg(a: &Args<'_>) -> Result<Option<RefreshMacro>, CallError> {
                     h.as_str()
                         .and_then(|h| h.split_once(':'))
                         .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-                        .ok_or_else(|| bad(format!("set_header {h} must look like `Name: value`")))
+                        .ok_or_else(|| {
+                            bad(
+                                format!("set_header {h} must look like `Name: value`"),
+                                "e.g. \"Authorization: Bearer {{var:tok}}\"",
+                            )
+                        })
                 })
                 .collect::<Result<_, _>>()?;
             let list = |k: &str| s.get(k).cloned().unwrap_or_else(|| json!([]));
@@ -569,10 +602,18 @@ fn macro_arg(a: &Args<'_>) -> Result<Option<RefreshMacro>, CallError> {
                 url: s["url"].as_str().map(str::to_owned),
                 body: s["body"].as_str().map(str::to_owned),
                 set_headers,
-                capture: serde_json::from_value(list("capture"))
-                    .map_err(|e| bad(format!("capture: {e}")))?,
-                extract: serde_json::from_value(list("extract"))
-                    .map_err(|e| bad(format!("extract: {e}")))?,
+                capture: serde_json::from_value(list("capture")).map_err(|e| {
+                    bad(
+                        format!("capture: {e}"),
+                        r#"e.g. [{"name":"csrf","from":{"kind":"json_pointer","pointer":"/csrf"}}]"#,
+                    )
+                })?,
+                extract: serde_json::from_value(list("extract")).map_err(|e| {
+                    bad(
+                        format!("extract: {e}"),
+                        r#"e.g. [{"from":{"kind":"json_pointer","pointer":"/token"},"to":{"kind":"header","name":"Authorization","template":"Bearer {}"}}]"#,
+                    )
+                })?,
             });
         }
     }
@@ -596,21 +637,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("persona.set", Effect::Mutates)
             .vaults_secrets()
             .idempotent()
-            .doc("Creates or replaces a persona: headers, cookies, a refresh macro (one recorded login exchange plus extraction rules, or `steps`: a multi-step login with the jar carried between steps and {{var:NAME}} captures) and what triggers it: statuses (`refresh_on`) and logged-in/out indicators. Sends as the persona refresh it once and retry when a response shows it logged out. `tag` makes traffic of that source tag teach the persona (cookies, Authorization).")
+            .doc("Creates or replaces a persona with headers, cookies, a refresh macro and tag learning. Sends refresh once and retry when a response matches `refresh_on` or logged-in/out indicators; `tag` learns cookies and Authorization from matching traffic.")
             .arg("key", "string", "persona name")
             .returns("map")
+            .example(r#"persona.set("alice", #{cookies: "sid=<token>", domain: "t.com", tag: "profile-alice", refresh_on: [401, 403]})"#)
             .opts(&[
                 ("headers", "array", "[[name, value]] or \"Name: value\" lines"),
-                ("cookies", "any", "\"a=b; c=d\" (with domain) or cookie objects"),
-                ("domain", "string", "cookie domain for the string form"),
-                ("refresh_from", "string", "login exchange replayed to refresh"),
-                ("extract", "array", "extraction rules for the refresh"),
-                ("refresh_on", "array", "statuses that trigger a refresh (default 401, 419, 440)"),
-                ("steps", "array", "multi-step login: [{from, url?, body?, set_header?: [\"Name: value\"], capture?: [{name, from}], extract?: [...]}] replayed in order with the jar carried along; {{var:NAME}} in url/body/headers takes a value captured earlier"),
-                ("logged_in", "map", "indicator {status?, body?, header?, url_contains?}: a covered response NOT matching it means logged out"),
-                ("logged_out", "map", "indicator {status?, body?, header?, url_contains?}: a response matching it means logged out"),
-                ("tag", "string", "learn from this source tag's traffic"),
-                ("browser_login", "map", "browser login macro {profile, steps:[{action: goto|click|fill|select|check|press|wait_for|wait_url|sleep, …}], success_url, success_selector, cookie_domains, storage:[{origin, area, key, pointer, header, template}]}; replaces HTTP refresh steps"),
+                ("cookies", "any", "\"a=b; c=d\" (needs domain) or [{name, value, domain, path?, secure?, host_only?, expires?}]"),
+                ("domain", "string", "fallback cookie domain (required for string cookies)"),
+                ("refresh_from", "string", "login exchange id/handle replayed to refresh"),
+                ("extract", "array", "extraction rules for refresh_from"),
+                ("refresh_on", "array", "statuses triggering refresh (default 401, 419, 440)"),
+                ("steps", "array", "multi-step login [{from, url?, body?, set_header?, capture?, extract?}]; supports {{var:NAME}}"),
+                ("logged_in", "map", "{status?, body?, header?, url_contains?}; non-match means logged out"),
+                ("logged_out", "map", "{status?, body?, header?, url_contains?}; match means logged out"),
+                ("tag", "string", "source tag whose traffic updates this persona"),
+                ("browser_login", "map", "{profile, steps:[{action, …}], success_url?, success_selector?, cookie_domains?, storage?}; replaces refresh_from/steps"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("persona.set", &v);
@@ -649,8 +691,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("persona.ls", Effect::Reads)
-            .doc("Personas with header and cookie names (values redacted).")
-            .returns("map"),
+            .doc("Lists personas with redacted header and cookie values. Returns {items}.")
+            .returns("map")
+            .example(r#"persona.ls().items"#),
         |cx: Cx, _v| async move {
             let items: Vec<Value> = all_keys(&cx.d)
                 .iter()
@@ -661,17 +704,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("persona.show", Effect::Reads)
-            .doc("One persona (values redacted unless reveal) with refresh_on as set (empty: the defaults). With reveal: `jar` (every cookie) and `macro` (the login macro as the persona.set options that recreate it).")
+            .doc("Shows one persona (redacted unless reveal=true). Reveal is audited and adds `jar` (all cookies) and `macro` (persona.set options); empty `refresh_on` means defaults (401, 419, 440).")
             .arg("key", "string", "persona name")
             .returns("map")
-            .opts(&[("reveal", "bool", "show values")])
+            .example(r#"persona.show("alice", #{reveal: true}).jar"#)
+            .opts(&[("reveal", "bool", "show plaintext values (audited)")])
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
                 let a = Args::new("persona.show", &v);
                 let key = a.req_str("key")?;
                 if cx.d.traffic.sessions().snapshot(&key).is_none() {
-                    return Err(CallError::not_found(format!("persona {key}")));
+                    return Err(CallError::not_found(format!("persona {key}"))
+                        .with_hint("kage persona ls"));
                 }
                 let show = a.bool("reveal")? || cx.s.reveal_always();
                 if show {
@@ -686,9 +731,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("persona.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Deletes a persona.")
+            .doc("Deletes a persona. Returns {removed}.")
             .arg("key", "string", "persona name")
-            .returns("map"),
+            .returns("map")
+            .example(r#"persona.rm("alice")"#),
         |cx: Cx, v| async move {
             let a = Args::new("persona.rm", &v);
             let key = a.req_str("key")?;
@@ -705,9 +751,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("persona.refresh", Effect::Sends)
             .takes_secrets()
-            .doc("Replays the persona's login macro now and applies its extraction rules.")
+            .doc("Replays a persona's login macro now and applies its extraction rules (120 s deadline). Returns {key, generation}.")
             .arg("key", "string", "persona name")
-            .returns("map"),
+            .returns("map")
+            .example(r#"persona.refresh("alice").generation"#),
         |cx: Cx, v| async move {
             let a = Args::new("persona.refresh", &v);
             let key = a.req_str("key")?;
@@ -731,7 +778,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .take()
-                            .unwrap_or_else(|| CallError::runtime(format!("refresh: {e}")))
+                            .unwrap_or_else(|| {
+                                CallError::runtime(format!("refresh: {e}")).with_hint(format!(
+                                    "inspect the persona with kage persona show {key}"
+                                ))
+                            })
                     })?;
             persist_dirty(&cx.d);
             Ok(json!({"key": key, "generation": generation}))
@@ -740,16 +791,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("persona.login", Effect::Sends)
             .takes_secrets()
-            .doc("Account-backed login: replays a login request (`from`, with `body`/`set_header` templates using {{acct:NAME.user}}, {{acct:NAME.password}}, {{acct:NAME.totp}}…) as the persona so its jar learns the Set-Cookies, applies `extract` rules (e.g. a JSON token into Authorization), stores the exchange as the refresh macro and links the account to the persona.")
+            .doc("Logs in using a vault account by replaying a recorded exchange as the persona. Expands {{acct:NAME.FIELD}} in `body`/`set_header`, learns Set-Cookies, runs `extract`, saves the macro and links the account; returns the summary plus {status, exchange, extracted}.")
             .arg("account", "string", "account name")
             .returns("map")
             .example(r#"persona.login("alice", #{from: login.id, body: `{"user":"{{acct:alice.email}}","pass":"{{acct:alice.password}}"}`})"#)
             .opts(&[
-                ("from", "string", "the login exchange"),
-                ("body", "string", "request body template"),
-                ("set_header", "array", "header lines"),
+                ("from", "string", "login exchange id or handle (required)"),
+                ("body", "string", "request body template (empty clears recorded body)"),
+                ("set_header", "array", "\"Name: value\" header lines"),
                 ("extract", "array", "extraction rules"),
-                ("persona", "string", "persona key (default: the account name)"),
+                ("persona", "string", "persona key (default: account name)"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("persona.login", &v);
@@ -794,8 +845,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 .await
                 .map_err(|e| CallError::runtime(format!("handler panicked: {e}")))??
             };
-            let url = url::Url::parse(&parts.meta.url)
-                .map_err(|e| CallError::usage(format!("login url: {e}")))?;
+            let url = url::Url::parse(&parts.meta.url).map_err(|e| {
+                CallError::usage(format!("login url: {e}"))
+                    .with_hint("pass an exchange with a valid http(s) URL")
+            })?;
             // Calculate OAST probes on unexpanded caller edits only (never on expanded secrets
             // or recorded exchange bytes).
             let mut edit_texts: Vec<&str> = Vec::new();

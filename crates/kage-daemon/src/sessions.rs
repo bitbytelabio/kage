@@ -410,7 +410,7 @@ impl Sessions {
         // settings: recreating it under that name would drop all three.
         if k.starts_with("kage://") && !is_ro_view {
             return Err(format!(
-                "session {k} is closed or expired: open a new session"
+                "session {k} is closed or expired: open a new session (hint: unset KAGE_SESSION; eval \"$(kage env)\")"
             ));
         }
         let mut settings = parent
@@ -769,6 +769,23 @@ mod tests {
             .map(drop)
             .expect_err("reused");
         assert!(err.contains("not a child of"), "{err}");
+    }
+
+    #[test]
+    fn expired_session_handle_error_includes_recovery_hint() {
+        let ss = Sessions::load(tmp(), Duration::from_secs(60));
+        let err = ss
+            .open(OpenReq {
+                key: "kage://s/deadbeef".to_owned(),
+                ..OpenReq::default()
+            })
+            .map(drop)
+            .expect_err("expired handle refused");
+        assert!(err.contains("closed or expired"), "{err}");
+        assert!(
+            err.contains(r#"unset KAGE_SESSION; eval "$(kage env)""#),
+            "{err}"
+        );
     }
 
     #[test]

@@ -243,24 +243,32 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     Effect::Reads
                 }
             })
-            .doc("A findings report: sarif (2.1.0, CWE tags and security-severity for code-scanning tools), json, md, html (self-contained) or pdf (the html page printed by a headless browser profile; needs out). Most severe first; false positives are left out unless fp=true. Written to `out` (a local file) or returned as `text`.")
+            .doc("Renders findings as sarif (2.1.0), json, md (default), html or pdf (needs out and a browser profile). Most severe first; omits false positives unless fp=true. Writes to out (inside the project) or returns {format, issues, text}.")
+            .example(r#"issue.report(#{format: "sarif", severity: "medium", out: "findings.sarif"})"#)
             .returns("map")
             .opts(&[
-                ("format", "string", "sarif, json, md (default), html or pdf"),
-                ("browser", "string", "pdf: browser profile that renders it (default: the session's)"),
-                ("out", "path", "write the report to this file"),
-                ("host", "string", "host"),
-                ("severity", "string", "at least: info, low, medium, high, critical"),
-                ("state", "string", "new, confirmed, false_positive, fixed, reported"),
-                ("source", "string", "passive, active, authz, agent"),
+                ("format", "string", "sarif, json, md (default), markdown, html or pdf"),
+                ("browser", "string", "pdf: browser profile name (default: session's)"),
+                ("out", "path", "destination file inside the project (required for pdf)"),
+                ("host", "string", "exact host filter"),
+                ("severity", "string", "minimum: info, low, medium, high or critical"),
+                ("state", "string", "new, confirmed, false_positive, fixed, reported or open"),
+                ("source", "string", "passive, active, authz or agent"),
                 ("scope", "string", "in (default) or all"),
-                ("fp", "bool", "include false positives"),
-            ]),
+                ("fp", "bool", "include false positives (default false)"),
+            ])
+            .enum_values("format", &["sarif", "json", "md", "markdown", "html", "pdf"])
+            .enum_values("severity", &["info", "low", "medium", "high", "critical"])
+            .enum_values("state", &["new", "confirmed", "false_positive", "fixed", "reported", "open"])
+            .enum_values("scope", &["in", "all"]),
         |cx: Cx, v| async move {
             let a = Args::new("issue.report", &v);
             let format = a.str_or("format", "md").to_ascii_lowercase();
             if format == "pdf" {
-                let out = a.str("out").ok_or_else(|| CallError::usage("format=pdf needs out=PATH (a PDF is binary)"))?;
+                let out = a.str("out").ok_or_else(|| {
+                    CallError::usage("format=pdf needs out=PATH (a PDF is binary)")
+                        .with_hint("pass out: \"report.pdf\" (inside the project)")
+                })?;
                 let profile = a
                     .str("browser")
                     .or_else(|| cx.browser.as_deref().map(str::to_owned))
@@ -287,7 +295,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     "json" => serde_json::to_string_pretty(&plain(&rows)).unwrap_or_default(),
                     "md" | "markdown" => markdown(&rows),
                     "html" => html(&rows),
-                    o => return Err(CallError::usage(format!("format must be sarif, json, md, html or pdf, got {o:?}"))),
+                    o => {
+                        return Err(CallError::usage(format!(
+                            "format must be sarif, json, md, html or pdf, got {o:?}"
+                        ))
+                        .with_hint("use one of: sarif, json, md, html, pdf"));
+                    }
                 };
                 match a.str("out") {
                     Some(path) => {

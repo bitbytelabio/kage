@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::blocking;
 use crate::config::ScanConfig;
 use crate::daemon::{Cx, Daemon};
-use crate::util::proxy_err;
+use crate::util::{exchange_err, proxy_err};
 
 /// Bodies the passive scanner reads per side.
 const SCAN_BODY: usize = 1 << 20;
@@ -92,6 +92,29 @@ pub(crate) fn file_from(
         Some(ni) => d.traffic.issue_add(&ni),
         None => Ok(None),
     }
+}
+
+/// [`file_from`] for what a check confirmed: the finding's id, also when it was filed before, and
+/// whether it is new; `None` when the policy dropped it.
+pub(crate) fn confirm(
+    d: &Daemon,
+    ni: NewIssue,
+    check: &str,
+) -> kage_proxy::Result<Option<(i64, bool)>> {
+    let policy = Arc::clone(&d.passive.policy.read().unwrap_or_else(|e| e.into_inner()));
+    let Some(ni) = through_policy(&policy, ni, Some(check), false) else {
+        return Ok(None);
+    };
+    if let Some(id) = d.traffic.issue_add(&ni)? {
+        return Ok(Some((id, true)));
+    }
+    let id = d
+        .traffic
+        .db()
+        .query_row("SELECT id FROM issues WHERE dedup=?", [&ni.dedup], |r| {
+            r.get(0)
+        })?;
+    Ok(Some((id, false)))
 }
 
 /// Whether a finding of confidence `c` is below the project's `scan.threshold`.
@@ -206,9 +229,11 @@ impl Passive {
 }
 
 fn issue_id(raw: &str) -> Result<i64, CallError> {
-    let h = Handle::id_of(raw, Kind::Issue).map_err(|e| CallError::usage(e.to_string()))?;
+    let hint = "pass an issue id or kage://iss/<id> from kage issue ls";
+    let h = Handle::id_of(raw, Kind::Issue)
+        .map_err(|e| CallError::usage(e.to_string()).with_hint(hint))?;
     h.id.parse()
-        .map_err(|_| CallError::usage(format!("bad issue id {raw:?}")))
+        .map_err(|_| CallError::usage(format!("bad issue id {raw:?}")).with_hint(hint))
 }
 
 const STATES: &[&str] = &["new", "confirmed", "false_positive", "fixed", "reported"];
@@ -290,8 +315,9 @@ fn rule_items(rules: &[&kage_scan::RuleInfo], disabled: &HashSet<String>) -> Vec
 fn register_policy(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("scan.rules", Effect::Reads)
-            .doc("The passive rules (built-in and <data>/scan/*.rhai) and built-in active checks, with whether the scan policy disables them: {id, name, severity, confidence, cwe, kind, background, remediation, references, disabled}; active checks add scope (exchange, or host: once per origin per job) and the issue rules they file, and take the highest severity of those rules (\"\" when none is a known rule).")
-            .returns("map"),
+            .doc("List passive rules (built-in and <data>/scan/*.rhai) and built-in active checks with disabled status. Returns {items, meta: {total}}; passive items have {id, name, severity, confidence, cwe, kind, background, remediation, references, disabled}, active items add scope (exchange or host: once per origin per job) and rules (issue rule ids filed), with severity = max of those rules (\"\" if unknown).")
+            .returns("map")
+            .example(r#"scan.rules().items.filter(|r| r.kind == "active" && !r.disabled)"#),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
                 let disabled: HashSet<String> = cx.d.config.raw().scan.policy.disabled.into_iter().collect();
@@ -305,12 +331,17 @@ fn register_policy(r: &mut Registry<Cx>) {
         r.register(
             FnDesc::new(name, Effect::Mutates)
                 .doc(if on {
-                    "Files findings of a rule again (removes it from kage.toml [scan] disabled)."
+                    "Re-enable a rule by removing it from kage.toml [scan] disabled. Returns {id, disabled, known, all_disabled}."
                 } else {
-                    "Stops filing findings of a rule (passive rule id, active issue rule id or check name), project-wide in kage.toml [scan] disabled. Agent-filed issues (issue.add) are never dropped. Unknown ids are kept (scripts may load later): `known` says whether it exists now."
+                    "Disable a rule project-wide in kage.toml [scan] disabled (passive rule id, active issue rule id, or active check name). Agent-filed issues (issue.add) are never dropped; unknown ids are kept for future scripts (`known` says whether it exists now). Returns {id, disabled, known, all_disabled}."
                 })
-                .arg("id", "string", "rule id (see scan.rules)")
-                .returns("map"),
+                .arg("id", "string", "rule id or check name (see scan.rules)")
+                .returns("map")
+                .example(if on {
+                    r#"scan.enable("backup-files")"#
+                } else {
+                    r#"scan.disable("backup-files")"#
+                }),
             move |cx: Cx, v| {
                 blocking(cx, move |cx| {
                     let a = Args::new(name, &v);
@@ -329,10 +360,11 @@ fn register_policy(r: &mut Registry<Cx>) {
     }
     r.register(
         FnDesc::new("scan.filter_add", Effect::Mutates)
-            .doc("Adds an alert filter (kage.toml [scan] filters): findings of `rule` (or * for any) whose URL matches `url` are dropped (action drop) or get that severity. The first matching filter wins; agent-filed issues are filtered too.")
+            .doc("Add an alert filter to kage.toml [scan] filters; first match wins and agent-filed issues are filtered too. Findings of `rule` (or * for any) matching regex `url` are dropped (`drop`) or assigned that severity. Returns {items, meta: {total}}.")
             .arg("rule", "string", "rule id or *")
             .arg("action", "string", "drop, info, low, medium, high or critical")
             .opts(&[("url", "string", "regex over the finding's URL (default any)")])
+            .enum_values("action", &["drop", "info", "low", "medium", "high", "critical"])
             .returns("map")
             .example(r#"scan.filter_add("*", "drop", #{url: "^https://cdn\\."})"#),
         |cx: Cx, v| {
@@ -354,9 +386,10 @@ fn register_policy(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("scan.filter_rm", Effect::Mutates)
             .destructive()
-            .doc("Removes the alert filter at `index` (see scan.filter_ls).")
-            .arg("index", "int", "filter index")
-            .returns("map"),
+            .doc("Remove the alert filter at 0-based `index` (from scan.filter_ls). Returns remaining {items, meta: {total}}.")
+            .arg("index", "int", "0-based filter index (see scan.filter_ls)")
+            .returns("map")
+            .example(r#"scan.filter_rm(0)"#),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("scan.filter_rm", &v);
@@ -365,7 +398,10 @@ fn register_policy(r: &mut Registry<Cx>) {
                     let i = usize::try_from(i)
                         .ok()
                         .filter(|i| *i < s.filters.len())
-                        .ok_or_else(|| CallError::not_found(format!("no filter {i}")))?;
+                        .ok_or_else(|| {
+                            CallError::not_found(format!("no filter {i}"))
+                                .with_hint("kage scan filter ls")
+                        })?;
                     s.filters.remove(i);
                     Ok(())
                 })?;
@@ -375,8 +411,9 @@ fn register_policy(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("scan.filter_ls", Effect::Reads)
-            .doc("The alert filters in order, with the disabled rules, strength and threshold of the scan policy.")
-            .returns("map"),
+            .doc("List alert filters in order with policy disabled rules, strength and threshold. Returns {items: [{index, rule, url, action}], meta: {total, disabled, strength, threshold}}.")
+            .returns("map")
+            .example(r#"scan.filter_ls().items"#),
         |cx: Cx, _v| async move {
             let s = cx.d.config.get().scan.policy;
             let mut v = filters_json(&s);
@@ -392,20 +429,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     register_policy(r);
     r.register(
         FnDesc::new("issue.ls", Effect::Reads)
-            .doc("Findings, most severe first: live passive scan, active checks, authz matrix and agent-filed. Out-of-scope hosts are hidden unless scope=all.")
+            .doc("List findings, most severe first (passive, active, authz and agent-filed). Out-of-scope hosts are hidden unless scope=\"all\". Returns {items: [{h, id, sev, title, host, state, source, rule, x, ts, cwe?}], meta: {shown, more?}}.")
             .returns("map")
+            .example(r#"issue.ls(#{host: "app.t.com", severity: "medium", state: "open", limit: 20}).items"#)
             .opts(&[
-                ("host", "string", "host"),
-                ("severity", "string", "at least: info, low, medium, high, critical"),
-                ("state", "string", "new, confirmed, false_positive, fixed, reported; or open (filter only: not false_positive or fixed)"),
-                ("source", "string", "passive, active, authz, agent"),
-                ("scope", "string", "in (default) or all"),
-                ("after", "int", "ids > after"),
-                ("limit", "int", "rows (default 50)"),
-            ]),
+                ("host", "string", "exact host"),
+                ("severity", "string", "minimum severity: info, low, medium, high or critical"),
+                ("state", "string", "new, confirmed, false_positive, fixed, reported, or open (not false_positive/fixed)"),
+                ("source", "string", "passive, active, authz or agent"),
+                ("scope", "string", "in (default view) or all"),
+                ("after", "int", "only ids > after"),
+                ("limit", "int", "rows (default 50, max 1000)"),
+            ])
+            .enum_values("severity", SEVERITIES)
+            .enum_values("state", &["new", "confirmed", "false_positive", "fixed", "reported", "open"])
+            .enum_values("source", &["passive", "active", "authz", "agent"])
+            .enum_values("scope", &["in", "all"]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("issue.ls", &v);
+                let limit = usize::try_from(a.i64_or("limit", 50)?.clamp(1, 1000)).unwrap_or(50);
                 let q = IssueQuery {
                     host: a.str("host"),
                     min_severity: a.str("severity"),
@@ -413,18 +456,27 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     source: a.str("source"),
                     in_scope: a.str("scope").map_or_else(|| cx.s.setting("scope").as_deref() != Some("all"), |s| s != "all"),
                     after: a.i64_or("after", 0)?,
-                    limit: usize::try_from(a.i64_or("limit", 50)?.clamp(1, 1000)).unwrap_or(50),
+                    limit: limit.saturating_add(1),
                 };
-                let rows = cx.d.traffic.issues(&q).map_err(proxy_err)?;
-                Ok(json!({"items": rows.iter().map(|i| issue_json(i, false)).collect::<Vec<_>>(), "meta": {"shown": rows.len()}}))
+                let mut rows = cx.d.traffic.issues(&q).map_err(proxy_err)?;
+                let more = rows.len() > limit;
+                if more {
+                    rows.truncate(limit);
+                }
+                let mut meta = json!({"shown": rows.len()});
+                if more {
+                    meta["more"] = json!(true);
+                }
+                Ok(json!({"items": rows.iter().map(|i| issue_json(i, false)).collect::<Vec<_>>(), "meta": meta}))
             })
         },
     );
     r.register(
         FnDesc::new("issue.show", Effect::Reads)
-            .doc("One finding with its evidence (fenced: target data), detail and triage note.")
+            .doc("Show one finding with fenced untrusted `evidence` and `detail`, `remediation`, `confidence`, `url`, `note` and `updated`. Returns the full issue map.")
             .arg("id", "string", "issue id or kage://iss/ handle")
-            .returns("map"),
+            .returns("map")
+            .example(r#"issue.show("1").evidence"#),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("issue.show", &v);
@@ -433,38 +485,48 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     cx.d.traffic
                         .issue(id)
                         .map_err(proxy_err)?
-                        .ok_or_else(|| CallError::not_found(format!("no issue {id}")))?;
+                        .ok_or_else(|| CallError::not_found(format!("no issue {id}")).with_hint("kage issue ls"))?;
                 Ok(issue_json(&i, true))
             })
         },
     );
     r.register(
         FnDesc::new("issue.add", Effect::Mutates)
-            .doc("Files a finding by hand (source agent), optionally on an exchange.")
-            .arg("title", "string", "title")
+            .doc("File a manual finding (`source: \"agent\"`), optionally linked to an exchange. Returns {issue: \"kage://iss/<id>\", id}, or {dropped: true, reason} if an alert filter drops it; fails with code `exists` on duplicate (exchange, title). Disabled rules do not drop manual findings, but alert filters do.")
+            .arg("title", "string", "short finding title")
             .returns("map")
+            .example(r#"issue.add("IDOR on invoice download", #{severity: "high", confidence: "firm", exchange: base.id, cwe: "639", evidence: "alice read bob's invoice 42"})"#)
             .opts(&[
-                ("severity", "string", "info, low, medium (default), high, critical"),
-                ("exchange", "string", "exchange id or handle"),
-                ("evidence", "string", "evidence"),
-                ("detail", "string", "description"),
-                ("confidence", "string", "certain, firm, tentative"),
-                ("cwe", "string", "CWE id(s), comma-separated"),
+                ("severity", "string", "info, low, medium (default), high or critical"),
+                ("exchange", "string", "exchange id or kage://ex/ handle (sets host and url)"),
+                ("evidence", "string", "supporting proof (fenced on read)"),
+                ("detail", "string", "description and impact"),
+                ("confidence", "string", "certain, firm (default) or tentative"),
+                ("cwe", "string", "comma-separated CWE ids, e.g. \"639,285\""),
                 ("remediation", "string", "how to fix"),
             ])
+            .enum_values("severity", SEVERITIES)
             .enum_values("confidence", CONFIDENCES),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("issue.add", &v);
                 let sev = a.str_or("severity", "medium").to_ascii_lowercase();
                 if !SEVERITIES.contains(&sev.as_str()) {
-                    return Err(CallError::usage(format!("severity must be one of {SEVERITIES:?}")));
+                    return Err(CallError::usage(format!("severity must be one of {SEVERITIES:?}"))
+                        .with_hint("use info, low, medium, high or critical"));
                 }
                 let confidence = confidence_arg(&a)?.unwrap_or_else(|| "firm".to_owned());
                 let (host, url, x) = match a.str("exchange") {
                     Some(e) => {
-                        let h = Handle::id_of(&e, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
-                        let m = cx.d.traffic.meta(&h.id).map_err(proxy_err)?;
+                        let h = Handle::id_of(&e, Kind::Exchange).map_err(|e| {
+                            CallError::usage(e.to_string())
+                                .with_hint("pass an exchange id or kage://ex/<id> from kage ls")
+                        })?;
+                        let m = cx
+                            .d
+                            .traffic
+                            .meta(&h.id)
+                            .map_err(|e| exchange_err(&h.id, e))?;
                         (m.host, m.url, h.id)
                     }
                     None => Default::default(),
@@ -496,7 +558,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         announce(&cx.d, id);
                         Ok(json!({"issue": Handle::new(Kind::Issue, id.to_string()).to_string(), "id": id}))
                     }
-                    None => Err(CallError::new("exists", "that finding is already filed", 2)),
+                    None => Err(CallError::new("exists", "that finding is already filed", 2)
+                        .with_hint("kage issue ls to inspect, or kage issue set ID to update")),
                 }
             })
         },
@@ -504,10 +567,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("issue.set", Effect::Mutates)
             .idempotent()
-            .doc("Triage: sets state (new, confirmed, false_positive, fixed, reported), severity, confidence (certain, firm, tentative) and/or a note; emits issue-set.")
-            .arg("id", "string", "issue id or handle")
+            .doc("Update a finding's triage state, severity, confidence and/or note and emit `issue-set`. Only passed fields change; returns the updated issue summary map.")
+            .arg("id", "string", "issue id or kage://iss/ handle")
             .returns("map")
-            .opts(&[("state", "string", "triage state"), ("severity", "string", "severity"), ("confidence", "string", "certain, firm or tentative"), ("note", "string", "note")]),
+            .example(r#"issue.set("1", #{state: "confirmed", severity: "high", note: "reproduced as alice"})"#)
+            .opts(&[
+                ("state", "string", "new, confirmed, false_positive, fixed or reported"),
+                ("severity", "string", "info, low, medium, high or critical"),
+                ("confidence", "string", "certain, firm or tentative"),
+                ("note", "string", "triage note"),
+            ])
+            .enum_values("state", STATES)
+            .enum_values("severity", SEVERITIES)
+            .enum_values("confidence", CONFIDENCES),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("issue.set", &v);
@@ -516,18 +588,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 if let Some(s) = &state
                     && !STATES.contains(&s.as_str())
                 {
-                    return Err(CallError::usage(format!("state must be one of {STATES:?}")));
+                    return Err(CallError::usage(format!("state must be one of {STATES:?}"))
+                        .with_hint("use new, confirmed, false_positive, fixed or reported"));
                 }
                 let sev = a.str("severity").map(|s| s.to_ascii_lowercase());
                 if let Some(s) = &sev
                     && severity_rank(s) == 0
                     && s != "info"
                 {
-                    return Err(CallError::usage(format!("severity must be one of {SEVERITIES:?}")));
+                    return Err(CallError::usage(format!("severity must be one of {SEVERITIES:?}"))
+                        .with_hint("use info, low, medium, high or critical"));
                 }
                 let conf = confidence_arg(&a)?;
                 if !cx.d.traffic.issue_set(id, state.as_deref(), sev.as_deref(), conf.as_deref(), a.text("note").as_deref()).map_err(proxy_err)? {
-                    return Err(CallError::not_found(format!("no issue {id}")));
+                    return Err(CallError::not_found(format!("no issue {id}"))
+                        .with_hint("kage issue ls"));
                 }
                 let i = cx.d.traffic.issue(id).map_err(proxy_err)?.unwrap_or_default();
                 let rules = cx.d.scope.rules();
@@ -553,9 +628,10 @@ fn confidence_arg(a: &Args<'_>) -> Result<Option<String>, CallError> {
         return Ok(None);
     };
     if !CONFIDENCES.contains(&c.as_str()) {
-        return Err(CallError::usage(format!(
-            "confidence must be one of {CONFIDENCES:?}"
-        )));
+        return Err(
+            CallError::usage(format!("confidence must be one of {CONFIDENCES:?}"))
+                .with_hint("use certain, firm or tentative"),
+        );
     }
     Ok(Some(c))
 }
@@ -819,5 +895,44 @@ mod tests {
                 .code,
             "usage"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_ls_sets_more_when_truncated() {
+        let td = super::super::http::test_support::TestDaemon::new("issue-ls-more");
+        for i in 0..3 {
+            td.call(
+                "issue.add",
+                json!({"title": format!("finding {i}"), "severity": "low"}),
+            )
+            .await
+            .expect("add issue");
+        }
+        let cut = td
+            .call("issue.ls", json!({"limit": 2}))
+            .await
+            .expect("issue.ls cut");
+        assert_eq!(cut["items"].as_array().expect("items").len(), 2);
+        assert_eq!(cut["meta"]["shown"], json!(2));
+        assert_eq!(cut["meta"]["more"], json!(true));
+
+        let exact = td
+            .call("issue.ls", json!({"limit": 3}))
+            .await
+            .expect("issue.ls exact");
+        assert_eq!(exact["items"].as_array().expect("items").len(), 3);
+        assert_eq!(exact["meta"]["shown"], json!(3));
+        assert!(exact["meta"].get("more").is_none(), "{exact}");
+    }
+
+    #[tokio::test]
+    async fn scan_filter_rm_hint_names_filter_ls() {
+        let td = super::super::http::test_support::TestDaemon::new("scan-filter-rm-hint");
+        let err = td
+            .call("scan.filter_rm", json!({"index": 999}))
+            .await
+            .expect_err("missing filter");
+        assert_eq!(err.code, "not_found");
+        assert_eq!(err.hint, "kage scan filter ls");
     }
 }

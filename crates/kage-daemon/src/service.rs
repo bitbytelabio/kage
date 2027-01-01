@@ -64,6 +64,40 @@ fn kage_error(e: CallError) -> KageError {
     }
 }
 
+tokio::task_local! {
+    /// The idempotency key of the running call.
+    static KEY: Arc<IdemKey>;
+}
+
+/// Answers retries of the running call with `result` from now on. For a call that has done what
+/// must not happen twice and only waits; the result it ends with replaces this one.
+pub(crate) fn keep_for_retries(result: &Value) {
+    let _ = KEY.try_with(|key| {
+        let mut stored = result.clone();
+        key.d.mask_value(&key.s, &mut stored);
+        key.put(&stored.to_string());
+    });
+}
+
+/// Where the result of an idempotent call is kept.
+struct IdemKey {
+    d: Arc<Daemon>,
+    s: Arc<crate::sessions::Session>,
+    key: String,
+    func: String,
+    /// The hash of the arguments.
+    args: String,
+}
+
+impl IdemKey {
+    /// `masked` holds no vault value: it outlives the reveal setting.
+    fn put(&self, masked: &str) {
+        self.d
+            .state
+            .idem_put(&self.s.id, &self.key, &self.func, &self.args, masked);
+    }
+}
+
 /// Stores a large exec result and returns its stand-in.
 /// Spilled files outlive `vault.reveal=always` and are readable by ancestor sessions, so
 /// spilled JSON is always masked before hitting disk (matching the idempotency cache).
@@ -280,43 +314,52 @@ impl Kage for Service {
             ));
         }
         // Idempotent retries: the first result of (session, key, fn) answers a repeat with the
-        // same arguments; a repeat while the first is still running is told to wait (exit 5).
+        // same arguments; a repeat while the first is still running gets what that one keeps
+        // for retries, else is told to wait (exit 5). A result that says its job still runs makes
+        // the repeat wait for that job.
         // Revealing calls are never cached: the stored result would hold plaintext secrets and
         // a replay would skip the reveal audit.
         let idem =
             (!r.idempotency_key.is_empty() && effect != Effect::Reads && !reveals).then(|| {
                 use sha2::Digest as _;
-                let hash = hex::encode(sha2::Sha256::digest(args.to_string().as_bytes()));
-                (format!("{}\0{}\0{}", s.id, r.idempotency_key, r.r#fn), hash)
+                Arc::new(IdemKey {
+                    d: Arc::clone(&self.d),
+                    s: Arc::clone(&s),
+                    key: r.idempotency_key.clone(),
+                    func: r.r#fn.clone(),
+                    args: hex::encode(sha2::Sha256::digest(args.to_string().as_bytes())),
+                })
             });
-        let _inflight = match &idem {
-            Some((slot, hash)) => {
+        let cx = Cx {
+            d: Arc::clone(&self.d),
+            s: Arc::clone(&s),
+            exec: false,
+            persona: None,
+            job: None,
+            rps: None,
+            scan_threshold: None,
+            sent: None,
+            browser: None,
+        };
+        let inflight = match &idem {
+            Some(key) => {
+                let slot = format!("{}\0{}\0{}", s.id, r.idempotency_key, r.r#fn);
                 // Claim the slot first: a call finishing between the lookup and the claim
                 // would otherwise run twice.
-                if !self
+                let guard = self
                     .d
                     .idem_inflight
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(slot.clone())
-                {
-                    return Err(call_err(CallError::new(
-                        "in_progress",
-                        format!(
-                            "{} with this idempotency key is still running; retry later",
-                            r.r#fn
-                        ),
-                        exit::PENDING,
-                    )));
-                }
-                let guard = InflightGuard {
-                    d: Arc::clone(&self.d),
-                    slot: slot.clone(),
-                };
+                    .then(|| InflightGuard {
+                        d: Arc::clone(&self.d),
+                        slot,
+                    });
                 if let Some((prev, result)) =
                     self.d.state.idem_get(&s.id, &r.idempotency_key, &r.r#fn)
                 {
-                    if &prev != hash {
+                    if prev != key.args {
                         return Err(call_err(CallError::usage(format!(
                             "idempotency key {:?} was used for {} with other arguments",
                             r.idempotency_key, r.r#fn
@@ -330,57 +373,62 @@ impl Kage for Service {
                             exit::DAEMON,
                         ))
                     })?;
+                    let now = crate::fns::jobs::wait_again(&cx, &r.r#fn, &args, &v).await;
+                    let v = now.unwrap_or(v);
                     return Ok(Response::new(CallResp {
                         result_json: self.d.mask_output(&s, v).to_string(),
                     }));
                 }
-                Some(guard)
+                if guard.is_none() {
+                    return Err(call_err(CallError::new(
+                        "in_progress",
+                        format!(
+                            "{} with this idempotency key is still running; retry later",
+                            r.r#fn
+                        ),
+                        exit::PENDING,
+                    )));
+                }
+                guard
             }
             None => None,
         };
-        let out = crate::fns::audit::DIRECT
-            .scope(
-                (),
-                self.d.registry().call(
-                    Cx {
-                        d: Arc::clone(&self.d),
-                        s: Arc::clone(&s),
-                        exec: false,
-                        persona: None,
-                        job: None,
-                        rps: None,
-                        scan_threshold: None,
-                        sent: None,
-                        browser: None,
-                    },
-                    &r.r#fn,
-                    args,
-                ),
-            )
-            .await
-            .map_err(call_err)?;
-        let text = match &idem {
-            // The cache only ever holds masked output (it outlives the reveal setting).
-            Some((_, hash)) => {
-                let (stored, text) = if s.reveal_always() {
-                    let mut stored = out.clone();
-                    self.d.mask_value(&s, &mut stored);
-                    (stored.to_string(), out.to_string())
-                } else {
-                    let mut out = out;
-                    self.d.mask_value(&s, &mut out);
+        let d = Arc::clone(&self.d);
+        let has_key = idem.is_some();
+        let run = async move {
+            let _inflight = inflight;
+            let call = d.registry().call(cx, &r.r#fn, args);
+            let call = crate::fns::audit::DIRECT.scope((), call);
+            let out = match &idem {
+                Some(key) => KEY.scope(Arc::clone(key), call).await,
+                None => call.await,
+            };
+            let mut out = out.map_err(|e| call_status(d.mask_error(&s, e)))?;
+            let text = match &idem {
+                Some(key) if s.reveal_always() => {
                     let text = out.to_string();
-                    (text.clone(), text)
-                };
-                self.d
-                    .state
-                    .idem_put(&s.id, &r.idempotency_key, &r.r#fn, hash, &stored);
-                text
-            }
-            None if reveals => out.to_string(),
-            None => self.d.mask_output(&s, out).to_string(),
+                    d.mask_value(&s, &mut out);
+                    key.put(&out.to_string());
+                    text
+                }
+                Some(key) => {
+                    d.mask_value(&s, &mut out);
+                    let text = out.to_string();
+                    key.put(&text);
+                    text
+                }
+                None if reveals => out.to_string(),
+                None => d.mask_output(&s, out).to_string(),
+            };
+            Ok(Response::new(CallResp { result_json: text }))
         };
-        Ok(Response::new(CallResp { result_json: text }))
+        if !has_key {
+            return run.await;
+        }
+        // A client that leaves must not stop the call between what it does and its key.
+        tokio::spawn(run)
+            .await
+            .map_err(|e| Status::internal(format!("the call stopped: {e}")))?
     }
 
     type ExecStream = BoxStream<ExecEvent>;
@@ -1218,6 +1266,63 @@ mod tests {
             saw_print && saw_error,
             "expected both print and error events"
         );
+    }
+
+    /// Regression: the key was stored when the call returned, so a client that left during the
+    /// wait and tried again started the job a second time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retry_after_leaving_during_the_wait_gets_the_same_job() {
+        use kage_rpc::v1::kage_server::Kage as _;
+
+        let td = crate::fns::http::test_support::TestDaemon::new("svc-idem-wait");
+        let svc = super::Service::new(std::sync::Arc::clone(&td.cx.d));
+        let start = || {
+            svc.call(tonic::Request::new(kage_rpc::v1::CallReq {
+                session: td.cx.s.handle(),
+                r#fn: "job.start".into(),
+                args_json: r#"{"kind":"script","source":"loop {}","wait":1}"#.into(),
+                idempotency_key: "k1".into(),
+            }))
+        };
+        let jobs = || crate::jobs::list(&td.cx.d.state, 10).expect("jobs");
+        let started = async {
+            while jobs().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            r = start() => panic!("the job outlasts the client: {r:?}"),
+            () = started => {}
+        }
+        let retry = async || loop {
+            match start().await {
+                Ok(r) => {
+                    let json = r.into_inner().result_json;
+                    break serde_json::from_str::<serde_json::Value>(&json).expect("json");
+                }
+                // The first call is between the job's row and its key.
+                Err(e) if e.message().contains("still running") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let again = retry().await;
+        let job = jobs()[0].clone();
+        let live = td.cx.d.jobs.live(job["id"].as_i64().expect("id"));
+        let mut live = live.expect("the job runs");
+        live.cancel.cancel();
+        live.done.wait_for(|done| *done).await.expect("done");
+        let ended = retry().await;
+
+        assert_eq!(jobs().len(), 1, "{:?}", jobs());
+        assert_eq!(again["job"], job["job"]);
+        assert_eq!(again["pending"], true, "{again}");
+        // The kept result says `pending` for good: a retry that read it would never end.
+        assert_eq!(ended["job"], job["job"]);
+        assert_eq!(ended["state"], "cancelled", "{ended}");
+        assert!(ended.get("pending").is_none(), "{ended}");
+        assert_eq!(ended["top"], serde_json::json!([]), "{ended}");
     }
 
     #[tokio::test]

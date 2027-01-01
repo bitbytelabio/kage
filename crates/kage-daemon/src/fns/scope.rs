@@ -44,7 +44,8 @@ fn edit(
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("scope.show", Effect::Reads)
-            .doc("The scope view rules: include/exclude lists, the operator lock and the epoch. Without include rules nothing is hidden (`unset`).")
+            .doc("Returns scope rules, lock, enforcement flag, epoch, and file path. Without include rules, nothing is hidden (unset=true).")
+            .example(r#"scope.show().include"#)
             .returns("map"),
         |cx: Cx, _v| async move {
             let f = cx.d.scope.file();
@@ -62,27 +63,29 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("scope.add", Effect::Mutates)
-            .doc("Adds a rule (host, *.suffix, CIDR, host:port, or scheme://host[:port]/path-prefix). Exclude rules win. Edits are audited and emit a scope-edit event; refused when scope.toml has locked = true.")
+            .doc("Adds a scope rule (host, *.suffix, CIDR, host:port, or scheme://host[:port]/path-prefix). Exclude wins over include. Audited with a scope-edit event; refused when scope.toml has locked = true. Returns {epoch, include, exclude}.")
             .arg("rule", "string", "the rule")
             .returns("map")
             .example(r#"scope.add("*.target.com"); scope.add("https://app.target.com/logout", #{exclude: true})"#)
-            .opts(&[("exclude", "bool", "add to the exclude list")]),
+            .opts(&[("exclude", "bool", "add to the exclude list (default false)")]),
         |cx: Cx, v| blocking(cx, move |cx| edit(cx, v, "scope.add", true)),
     );
     r.register(
         FnDesc::new("scope.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Removes a rule.")
+            .doc("Removes a scope rule as listed by scope.show. Refused when scope.toml has locked = true. Returns {epoch, include, exclude}.")
+            .example(r#"scope.rm("https://app.t.com/logout", #{exclude: true})"#)
             .arg("rule", "string", "the rule, as listed by scope.show")
             .returns("map")
-            .opts(&[("exclude", "bool", "remove from the exclude list")]),
+            .opts(&[("exclude", "bool", "remove from the exclude list (default false)")]),
         |cx: Cx, v| blocking(cx, move |cx| edit(cx, v, "scope.rm", false)),
     );
     r.register(
         FnDesc::new("scope.enforce", Effect::Mutates)
             .idempotent()
-            .doc("Turns agent egress enforcement on or off for the project (scope.toml `enforce`): sends, jobs and macros to out-of-scope targets, or to names resolving to non-public addresses the scope does not include (cloud metadata, loopback, private ranges), are refused with error[scope_blocked] (exit 4). The capture proxy stays transparent (docs/decisions.md DR-1): proxied client traffic is never gated; agent entry points into it (browser.open, icpt.fwd URL edits, rewrite map_remote targets, ws.send) are checked. A session may override it with `session set scope.enforce=on|off`.")
+            .doc("Turns agent egress enforcement on or off for the project (scope.toml enforce). When on, sends, jobs, and macros to out-of-scope targets or non-public addresses not in scope fail with error[scope_blocked] (exit 4). Proxied client traffic stays transparent (DR-1); agent entry points (browser.open, icpt.fwd URL edits, rewrite map_remote, ws.send) are checked. Override per session with session.set(\"scope.enforce\", \"on\"|\"off\"). Returns {enforce, enforced}.")
+            .example(r#"scope.enforce(true)"#)
             .arg("on", "bool", "enforce")
             .returns("map"),
         |cx: Cx, v| {
@@ -102,7 +105,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("scope.check", Effect::Reads)
-            .doc("Whether a URL (or bare host) is in scope, and which include/exclude rule decided it.")
+            .doc("Checks whether a URL or bare host is in scope and which rule matched.")
+            .example(r#"scope.check("https://api.t.com/v1/users")"#)
             .arg("url", "string", "URL or host")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -113,9 +117,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("scope.audit", Effect::Reads)
-            .doc("Scope edits, newest first.")
+            .doc("Lists scope edits, newest first. Returns {items: [{t, session, action, rule, epoch}]}.")
+            .example(r#"scope.audit(#{limit: 10}).items"#)
             .returns("map")
-            .opts(&[("limit", "int", "rows (default 20)")]),
+            .opts(&[("limit", "int", "rows (1-1000, default 20)")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("scope.audit", &v);

@@ -80,9 +80,10 @@ fn read(d: &Daemon, p: &str, what: &str) -> Result<Vec<u8>, CallError> {
 /// rule's converted PKCS#12 PEM.
 fn reject_imported(p: &str, what: &str) -> Result<(), CallError> {
     if imported(p) {
-        return Err(CallError::usage(format!(
-            "{what} {p}: kage internal files are off limits"
-        )));
+        return Err(
+            CallError::usage(format!("{what} {p}: kage internal files are off limits"))
+                .with_hint("pass a file in the project root, not _kaged/certs/"),
+        );
     }
     Ok(())
 }
@@ -105,6 +106,7 @@ fn host_matcher(rule: &str) -> Result<HostMatcher, CallError> {
                 .collect::<Vec<_>>()
                 .join("; "),
         )
+        .with_hint("use exact host, *.suffix, CIDR, or host:port")
     })?;
     Ok(Arc::new(move |target: &str| rules.target_in(target)))
 }
@@ -124,10 +126,12 @@ fn expand_secret(d: &Daemon, v: &str) -> Result<String, CallError> {
     };
     match d.vault.resolve("secret", label) {
         Some(Ok(r)) => Ok(r.value),
-        Some(Err(e)) => Err(CallError::usage(format!("secret {label}: {e}"))),
-        None => Err(CallError::usage(format!(
-            "secret {label} cannot be resolved"
-        ))),
+        Some(Err(e)) => Err(CallError::usage(format!("secret {label}: {e}"))
+            .with_hint("unlock the vault or check: kage secret ls")),
+        None => Err(
+            CallError::usage(format!("secret {label} cannot be resolved"))
+                .with_hint("store it first: kage secret set NAME VALUE"),
+        ),
     }
 }
 
@@ -205,8 +209,10 @@ fn pkcs11_key(
         key: p.key.clone(),
         pin,
     };
-    load_pkcs11_key(&spec, chain.as_deref())
-        .map_err(|e| CallError::usage(format!("client certificate for {}: {e}", c.host)))
+    load_pkcs11_key(&spec, chain.as_deref()).map_err(|e| {
+        CallError::usage(format!("client certificate for {}: {e}", c.host))
+            .with_hint("check pkcs11_token, pkcs11_key and pkcs11_pin")
+    })
 }
 
 /// Whether a failing CA bundle `p` fails the edit: only one this edit adds (`prev` is the
@@ -245,7 +251,10 @@ fn tls_policy(
     let mut warnings = Vec::new();
     for p in &n.ca_certs {
         let loaded = read_confined(d, p, "CA bundle").and_then(|b| {
-            load_ca_bundle(&b).map_err(|e| CallError::usage(format!("CA bundle {p}: {e}")))
+            load_ca_bundle(&b).map_err(|e| {
+                CallError::usage(format!("CA bundle {p}: {e}"))
+                    .with_hint("pass a PEM file containing CA certificates")
+            })
         });
         match loaded {
             Ok(r) => roots.extend(r),
@@ -300,8 +309,10 @@ fn client_key(
     } else {
         Some(read_confined(d, &c.key, "client key")?)
     };
-    load_client_cert(&cert, key.as_deref())
-        .map_err(|e| CallError::usage(format!("client certificate for {}: {e}", c.host)))
+    load_client_cert(&cert, key.as_deref()).map_err(|e| {
+        CallError::usage(format!("client certificate for {}: {e}", c.host))
+            .with_hint("pass a PEM chain+key (or cert and key) matching the host")
+    })
 }
 
 fn routes(n: &NetConfig) -> Vec<UpstreamRoute> {
@@ -525,7 +536,8 @@ fn remove(list: &mut Vec<String>, v: &str, what: &str) -> Result<(), CallError> 
     let before = list.len();
     list.retain(|x| x != v);
     if list.len() == before {
-        return Err(CallError::not_found(format!("no {what} {v:?}")));
+        return Err(CallError::not_found(format!("no {what} {v:?}"))
+            .with_hint("kage net show lists current rules"));
     }
     Ok(())
 }
@@ -600,6 +612,7 @@ fn client_cert(
             CallError::usage(
                 "pkcs11_key (the key's label on the token) is required with pkcs11_module",
             )
+            .with_hint("pass pkcs11_key with the key label on the token")
         })?;
         let pin = a.str_or("pkcs11_pin", "");
         if !pin.is_empty() && secret_label(&pin).is_none() {
@@ -691,7 +704,9 @@ fn client_cert(
 }
 
 fn validate_rule(rule: &str) -> Result<(), CallError> {
-    ScopeRules::validate(rule).map_err(|e| CallError::usage(e.to_string()))
+    ScopeRules::validate(rule).map_err(|e| {
+        CallError::usage(e.to_string()).with_hint("use exact host, *.suffix, CIDR, or host:port")
+    })
 }
 
 /// Why `kage run` cannot capture here.
@@ -712,13 +727,15 @@ async fn local_open(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
         return Err(CallError::usage(format!(
             "socket path {} exceeds the 107-byte Unix socket limit; use a shorter --data dir",
             socket.display()
-        )));
+        ))
+        .with_hint("restart kaged with a shorter --data dir"));
     }
     let tag = a.str("tag").unwrap_or_else(|| cx.s.tag.clone());
     if !valid_local_tag(&tag) {
-        return Err(CallError::usage(
-            "tag must be 1-64 chars of [A-Za-z0-9._:-]",
-        ));
+        return Err(
+            CallError::usage("tag must be 1-64 chars of [A-Za-z0-9._:-]")
+                .with_hint("use ASCII letters, digits, ., _, : or -"),
+        );
     }
     let id =
         cx.d.traffic
@@ -749,7 +766,7 @@ fn valid_local_tag(tag: &str) -> bool {
 
 #[cfg(not(target_os = "linux"))]
 async fn local_open(_cx: &Cx, _a: &Args<'_>) -> Result<Value, CallError> {
-    Err(CallError::usage(LOCAL_UNSUPPORTED))
+    Err(CallError::usage(LOCAL_UNSUPPORTED).with_hint("on macOS use kaged --tun or --transparent"))
 }
 
 #[cfg(target_os = "linux")]
@@ -765,9 +782,10 @@ async fn local_close(_cx: &Cx, _id: u64) -> bool {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("net.local_open", Effect::Mutates)
-            .doc("Opens a local-process capture for `kage run` (Linux): a Unix socket that the command's own user + network namespace relays its IP packets to; its traffic is recorded with the session tag. Returns the socket, the namespace address and gateway, and the CA certificate to trust.")
+            .doc("Opens a local-process capture socket for `kage run` (Linux user + network namespaces). Returns {id, socket, address, gateway, ca}.")
+            .example(r#"net.local_open(#{tag: "app-run"})"#)
             .returns("map")
-            .opts(&[("tag", "string", "exchange tag (default: the session's)")]),
+            .opts(&[("tag", "string", "exchange tag (default: session tag)")]),
         |cx: Cx, v| async move {
             let a = Args::new("net.local_open", &v);
             local_open(&cx, &a).await
@@ -777,7 +795,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("net.local_close", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Ends a local-process capture (kage run does it when the command exits).")
+            .doc("Ends a local-process capture opened by net.local_open (`kage run` calls it on exit). Returns {id, closed}.")
+            .example(r#"net.local_close(1)"#)
             .arg("id", "int", "capture id from net.local_open")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -785,20 +804,25 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let id = a
                 .i64("id")?
                 .and_then(|n| u64::try_from(n).ok())
-                .ok_or_else(|| CallError::usage("id is a capture id"))?;
+                .ok_or_else(|| {
+                    CallError::usage("id must be a non-negative integer capture id")
+                        .with_hint("pass an id from net.local_open")
+                })?;
             Ok(json!({"id": id, "closed": local_close(&cx, id).await}))
         },
     );
     r.register(
         FnDesc::new("net.show", Effect::Reads)
-            .doc("The capture proxy's network settings: upstream verification and extra CAs, client certificates (mTLS) per host, passthrough and intercept-only host lists, per-host upstream proxies, the default upstream proxy (net.upstream; upstream_cli is kaged's --upstream, used while it is empty), each a proxy URL or wireguard://NAME[,NAME…][?mode=rotate] (tunnels: net.wg_ls), DNS-mode overrides and ECH stripping, invisible mode; read-only: the --pkcs11-module allowlist (DR-6) and the --hook-rpc bridge (local_rpc, DR-5).")
+            .doc("Returns the capture proxy's [net] settings and read-only daemon status. Includes verify_upstream, invisible, ca_certs, client_certs (no PINs), passthrough, intercept_only, routes, upstream, upstream_cli, dns_overrides, dns_strip_ech, pkcs11_modules (DR-6), local_rpc (DR-5), proxy, and file.")
+            .example(r#"net.show().routes"#)
             .returns("map"),
         |cx: Cx, _v| async move { Ok(show(&cx.d, &cx.d.config.raw().net)) },
     );
     r.register(
         FnDesc::new("net.verify", Effect::Mutates)
             .idempotent()
-            .doc("Turns upstream certificate verification on or off (system roots plus net.ca_add bundles). Off by default: kage MITMs test targets with any certificate.")
+            .doc("Turns upstream TLS certificate verification on or off (system roots plus net.ca_add bundles). Off by default so kage can MITM test targets with any certificate. Returns net.show().")
+            .example(r#"net.verify(true)"#)
             .arg("on", "bool", "verify upstream certificates")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -816,7 +840,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("net.invisible", Effect::Mutates)
             .idempotent()
-            .doc("Turns invisible proxying on the main proxy port on or off: clients that are not proxy-aware (redirected by DNS, a hosts file or a firewall) send origin-form HTTP, routed by its Host, or TLS, intercepted for its SNI (port 443).")
+            .doc("Turns invisible proxying on the main proxy port on or off. Accepts origin-form HTTP (routed by Host) or TLS (routed by SNI, port 443) from non-proxy-aware clients. Returns net.show().")
+            .example(r#"net.invisible(true)"#)
             .arg("on", "bool", "invisible mode")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -834,8 +859,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("net.ca_add", Effect::Mutates)
             .idempotent()
-            .doc("Trusts an extra CA bundle (PEM file) when verifying upstream certificates.")
-            .arg("path", "string", "PEM file (relative to the project)")
+            .doc("Trusts an extra PEM CA bundle (≤ 1 MiB, confined to the project) when verifying upstream TLS certificates. Returns net.show().")
+            .example(r#"net.ca_add("certs/corp-ca.pem")"#)
+            .arg("path", "string", "PEM file path (relative to project root)")
             .returns("map"),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
@@ -854,8 +880,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("net.ca_rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Stops trusting an extra CA bundle.")
-            .arg("path", "string", "as added")
+            .doc("Stops trusting an extra CA bundle. Returns net.show().")
+            .example(r#"net.ca_rm("certs/corp-ca.pem")"#)
+            .arg("path", "string", "bundle path as added")
             .returns("map"),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
@@ -869,16 +896,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("net.cert_add", Effect::Mutates)
             .idempotent()
-            .doc("Presents a client certificate (mTLS) to upstream hosts matching a rule (exact host, *.suffix, CIDR, with optional :port). PEM chain plus key (PKCS#8, PKCS#1 or SEC1), in one file or two; PKCS#12 files are converted once (password not kept); PKCS#11 keys sign on the token (pkcs11_module, pkcs11_key, pkcs11_pin as {{secret:NAME}}). Such hosts use rustls instead of the mirrored browser TLS fingerprint. A later rule for the same host replaces it.")
+            .doc("Presents a client certificate (mTLS) to upstream hosts matching a rule (exact host, *.suffix, CIDR, optional :port). Supports PEM chain+key (≤ 1 MiB), PKCS#12 (converted once; password not kept), or PKCS#11 (pkcs11_module, pkcs11_key, pkcs11_pin as {{secret:NAME}}). Matching hosts use rustls instead of the mirrored browser TLS fingerprint; replaces any existing rule for the same host. Returns net.show().")
+            .example(r#"net.cert_add("api.t.com", "certs/alice.p12", #{password: "{{secret:p12_pw}}"})"#)
             .arg("host", "string", "host rule")
-            .opt_arg("cert", "string", "PEM chain, PKCS#12 (.p12/.pfx) file, or with pkcs11_*: an optional PEM chain")
+            .opt_arg("cert", "string", "PEM chain, PKCS#12 (.p12/.pfx) file, or optional PEM chain with pkcs11_*")
             .returns("map")
             .opts(&[
                 ("key", "string", "PEM key file when not in cert"),
                 ("password", "string", "PKCS#12 password, or {{secret:NAME}}"),
-                ("pkcs11_module", "string", "PKCS#11 module (.so/.dylib) holding the key; kaged must be started with --pkcs11-module naming it"),
-                ("pkcs11_token", "string", "PKCS#11 token label (default: the first holding the key)"),
-                ("pkcs11_key", "string", "label of the private key (and its certificate) on the token"),
+                ("pkcs11_module", "string", "absolute .so/.dylib path; requires kaged --pkcs11-module"),
+                ("pkcs11_token", "string", "PKCS#11 token label (default: first holding the key)"),
+                ("pkcs11_key", "string", "private key label on the token"),
                 ("pkcs11_pin", "string", "token user PIN as {{secret:NAME}}"),
             ]),
         |cx: Cx, v| async move {
@@ -931,7 +959,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("net.cert_rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Removes the client certificate of a host rule.")
+            .doc("Removes the client certificate rule for a host rule. Returns net.show().")
+            .example(r#"net.cert_rm("api.t.com")"#)
             .arg("host", "string", "host rule as added")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -946,7 +975,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         if n.client_certs.len() == before {
                             return Err(CallError::not_found(format!(
                                 "no client certificate for {host:?}"
-                            )));
+                            ))
+                            .with_hint("kage net show lists client_certs"));
                         }
                         Ok(())
                     },
@@ -961,10 +991,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("net.pass_add", Effect::Mutates)
             .idempotent()
-            .doc("Never MITMs hosts matching a rule: their CONNECT/SOCKS tunnels are relayed as is and not recorded (pinned or noisy hosts). With only=true the rule joins the intercept-only list instead: once that list is set, every other host is passed through.")
+            .doc("Adds a host rule to never MITM: its CONNECT/SOCKS tunnels relay unchanged and are not recorded. With only=true, adds to intercept_only instead (once non-empty, every other host passes through). Returns net.show().")
+            .example(r#"net.pass_add("*.pin.t.com")"#)
             .arg("rule", "string", "host rule (exact, *.suffix, CIDR, optional :port)")
             .returns("map")
-            .opts(&[("only", "bool", "add to the intercept-only list")]),
+            .opts(&[("only", "bool", "add to intercept_only instead (default false)")]),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
                 let a = Args::new("net.pass_add", &v);
@@ -983,10 +1014,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("net.pass_rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Removes a passthrough (or, with only=true, intercept-only) rule.")
+            .doc("Removes a passthrough rule, or an intercept-only rule when only=true. Returns net.show().")
+            .example(r#"net.pass_rm("*.pin.t.com")"#)
             .arg("rule", "string", "rule as added")
             .returns("map")
-            .opts(&[("only", "bool", "remove from the intercept-only list")]),
+            .opts(&[("only", "bool", "remove from intercept_only instead (default false)")]),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
                 let a = Args::new("net.pass_rm", &v);
@@ -1006,11 +1038,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("net.route_add", Effect::Mutates)
             .idempotent()
-            .doc("Sends hosts matching a rule through an upstream proxy (http, https, socks5, socks5h, socks4, socks4a URL with optional user:pass), WireGuard tunnels (wireguard://NAME[,NAME…][?mode=rotate], stored with net.wg_add) or `direct`, overriding the global --upstream. Of several tunnels the next is used while one is down; mode=rotate spreads the hosts over them. UDP and HTTP/3 use the tunnel too, and traffic fails when no tunnel works: it never goes out directly. Rules are tried in order; a rule for the same host is replaced.")
-            .arg("host", "string", "host rule")
-            .arg("proxy", "string", "proxy URL, wireguard://NAME or direct")
+            .doc("Routes hosts matching a rule through an upstream proxy, WireGuard tunnel, or direct, overriding --upstream. Proxy schemes: http, https, socks5, socks5h, socks4, socks4a (optional user:pass), wireguard://NAME[,NAME…][?mode=rotate] (net.wg_add), or direct. Multiple tunnels fail over (or rotate per host); traffic fails if no tunnel works. Rules match in order; an existing rule for the same host is replaced. Returns net.show().")
+            .example(r#"net.route_add("*.corp.t.com", "socks5h://127.0.0.1:1080", #{first: true})"#)
+            .arg("host", "string", "host rule (exact, *.suffix, CIDR, optional :port)")
+            .arg("proxy", "string", "proxy URL, wireguard://NAME, or direct")
             .returns("map")
-            .opts(&[("first", "bool", "insert before the other rules")]),
+            .opts(&[("first", "bool", "insert before existing rules (default false)")]),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
                 let a = Args::new("net.route_add", &v);
@@ -1036,7 +1069,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("net.route_rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Removes the upstream route of a host rule.")
+            .doc("Removes the upstream route for a host rule. Returns net.show().")
+            .example(r#"net.route_rm("*.corp.t.com")"#)
             .arg("host", "string", "host rule as added")
             .returns("map"),
         |cx: Cx, v| async move {
@@ -1047,7 +1081,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     let before = n.routes.len();
                     n.routes.retain(|r| r.host != host);
                     if n.routes.len() == before {
-                        return Err(CallError::not_found(format!("no route for {host:?}")));
+                        return Err(CallError::not_found(format!("no route for {host:?}"))
+                            .with_hint("kage net show lists routes"));
                     }
                     Ok(())
                 })

@@ -9,7 +9,8 @@ use crate::daemon::Cx;
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("intruder.examples", Effect::Reads)
-            .doc("Bundled Turbo Intruder example scripts: name, one-line description and Rhai source (use with job.start kind:\"intruder\" script:SOURCE or example:NAME).")
+            .doc("Lists bundled Turbo Intruder example scripts for job.start kind=\"intruder\". Returns {items: [{name, doc, source}]}; pass script:SOURCE or example:NAME to job.start.")
+            .example(r#"intruder.examples().items.map(|e| e.name)"#)
             .returns("map"),
         |_cx: Cx, _v| async move {
             let items: Vec<Value> = kage_intruder::EXAMPLES
@@ -25,7 +26,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("intruder.wordlists", Effect::Reads)
-            .doc("Bundled wordlists: name and entry count. Use them as a payload set (sets: [\"wordlist:NAME\"]) or in a Turbo Intruder script as wordlists.NAME.")
+            .doc("Lists bundled wordlists with entry counts. Reference one as \"wordlist:NAME\" in intruder sets or wordlists.NAME in a script; returns {items: [{name, count}]}.")
+            .example(r#"intruder.wordlists().items"#)
             .returns("map"),
         |_cx: Cx, _v| async move {
             let items: Vec<Value> = kage_intruder::WORDLISTS
@@ -40,13 +42,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("intruder.check", Effect::Reads)
-            .doc("Compiles a Turbo Intruder Rhai script without sending anything: syntax plus fn queue_requests(target, wordlists) and fn handle_response(req, interesting).")
+            .doc("Compiles a Turbo Intruder Rhai script without sending requests. Checks syntax plus fn queue_requests(target, wordlists) and fn handle_response(req, interesting); returns {ok: true}.")
+            .example(r#"let src = intruder.examples().items[0].source; intruder.check(src)"#)
             .arg("script", "string", "Rhai source")
             .returns("map"),
         |_cx: Cx, v| async move {
             let a = Args::new("intruder.check", &v);
-            kage_intruder::check(&a.req_str("script")?)
-                .map_err(|e| CallError::usage(e.to_string()))?;
+            kage_intruder::check(&a.req_str("script")?).map_err(|e| {
+                CallError::usage(format!("script: {e}"))
+                    .with_hint("start from `kage intruder examples` or check `kage ref intruder.check`")
+            })?;
             Ok(json!({"ok": true}))
         },
     );

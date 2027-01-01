@@ -27,13 +27,15 @@ fn info(cx: &Cx) -> Value {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("session.info", Effect::Reads)
-            .doc("The calling session: handle, traffic tag (agent-<id>), key, parent, scope view, lease expiry and settings.")
+            .doc("Returns the calling session: handle, id, tag (agent-<id>), key, name, parent, scope, ro, expires_at, settings, and sent.")
+            .example(r#"session.info().tag"#)
             .returns("map"),
         |cx: Cx, _v| async move { Ok(info(&cx)) },
     );
     r.register(
         FnDesc::new("session.ls", Effect::Reads)
-            .doc("Live sessions of this daemon.")
+            .doc("Lists live sessions of this daemon. Returns {items: [{handle, tag, key, name, parent, scope, expires_at}]}.")
+            .example(r#"session.ls().items"#)
             .returns("map"),
         |cx: Cx, _v| async move {
             let items: Vec<Value> = cx
@@ -76,8 +78,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 }
             })
             .idempotent()
-            .doc("Sets a session setting: scope (in|all), vault.reveal (never refuses reveal calls, always unmasks all output; empty, the default, masks output and allows audited per-call reveal), captcha.max_solves, browser.max_running, scope.enforce (on|off), budget.requests, scan.strength (low|medium|high). An empty value clears it.")
+            .doc("Sets a session setting; empty value clears it. Keys: scope (in|all), vault.reveal (never|always; empty masks output with audited reveal), captcha.max_solves (int), browser.max_running (int), scope.enforce (on|off), budget.requests (int), scan.strength (low|medium|high). Loosening caps, scope.enforce, or vault.reveal asks for approval. Returns session.info().")
             .arg("key", "string", "setting name")
+            .enum_values("key", &["scope", "vault.reveal", "captcha.max_solves", "browser.max_running", "scope.enforce", "budget.requests", "scan.strength"])
             .arg("value", "string", "new value; empty clears")
             .returns("map")
             .example(r#"session.set("scope", "all")"#),
@@ -91,24 +94,24 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }
             match key.as_str() {
                 "scope" if !value.is_empty() && kage_proxy::ScopeFilter::parse(&value).is_none() => {
-                    return Err(CallError::usage("scope must be in or all"));
+                    return Err(CallError::usage("scope must be in or all").with_hint("pass \"in\", \"all\", or \"\" to clear"));
                 }
                 "scope.enforce" if !matches!(value.as_str(), "" | "on" | "off" | "true" | "false" | "1" | "0") => {
-                    return Err(CallError::usage("scope.enforce must be on or off (empty: the project's scope.toml)"));
+                    return Err(CallError::usage("scope.enforce must be on or off (empty: the project's scope.toml)").with_hint("pass \"on\", \"off\", or \"\" to follow scope.toml"));
                 }
                 "scope.enforce" if cx.d.scope.file().locked && cx.d.scope.file().enforce && matches!(value.as_str(), "off" | "false" | "0") => {
-                    return Err(CallError::new("scope_locked", "scope.toml is locked by the operator with enforcement on", kage_rpc::exit::DAEMON));
+                    return Err(CallError::new("scope_locked", "scope.toml is locked by the operator with enforcement on", kage_rpc::exit::DAEMON).with_hint("operator must unlock scope.toml (locked = false)"));
                 }
                 "scan.strength" if !value.is_empty() && !kage_scan::policy::STRENGTHS.contains(&value.as_str()) => {
-                    return Err(CallError::usage("scan.strength must be low, medium or high"));
+                    return Err(CallError::usage("scan.strength must be low, medium or high").with_hint("pass \"low\", \"medium\", \"high\", or \"\" to clear"));
                 }
                 "vault.reveal" if !matches!(value.as_str(), "" | "never" | "always") => {
-                    return Err(CallError::usage("vault.reveal must be never or always"));
+                    return Err(CallError::usage("vault.reveal must be never or always").with_hint("pass \"never\", \"always\", or \"\" for default masking"));
                 }
                 "captcha.max_solves" | "budget.requests" | "browser.max_running"
                     if !value.is_empty() && value.parse::<u64>().is_err() =>
                 {
-                    return Err(CallError::usage(format!("{key} must be a non-negative integer")));
+                    return Err(CallError::usage(format!("{key} must be a non-negative integer")).with_hint("pass a non-negative integer, or \"\" for no cap"));
                 }
                 _ => {}
             }
@@ -129,15 +132,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("session.emit", Effect::Mutates)
-            .doc("Emits a custom event (`KAGE-EVENT <kind> <text>`) to watchers, e.g. from a long script.")
-            .arg("kind", "string", "event kind (letters, digits, '-')")
-            .arg("text", "string", "one line")
+            .doc("Emits a custom `KAGE-EVENT <kind> <text>` event to watchers (newlines become spaces). Returns {seq}.")
+            .example(r#"session.emit("milestone", "auth check done")"#)
+            .arg("kind", "string", "event kind (ASCII letters, digits, '-')")
+            .arg("text", "string", "one-line event text")
             .returns("map"),
         |cx: Cx, v| async move {
             let a = Args::new("session.emit", &v);
             let kind = a.req_str("kind")?;
             if !kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-                return Err(CallError::usage("kind: letters, digits and '-' only"));
+                return Err(
+                    CallError::usage("kind: letters, digits and '-' only")
+                        .with_hint("use ASCII letters, digits and '-' only"),
+                );
             }
             let text = a.str_or("text", "").replace(['\n', '\r'], " ");
             let seq = cx.d.events.emit(&kind, &cx.s.id, &text, json!({"text": text}));
@@ -146,7 +153,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("daemon.status", Effect::Reads)
-            .doc("The daemon: pid, mode (managed|user), data dir, proxy address, CA path, uptime, sessions and active work.")
+            .doc("Returns daemon status: pid, mode (managed|user), version, data, proxy, ca, active_work, started_at, and control.")
+            .example(r#"daemon.status().proxy"#)
             .returns("map"),
         |cx: Cx, _v| async move {
             let h = cx.d.hello();

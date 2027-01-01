@@ -32,7 +32,8 @@ fn check_name(name: &str) -> Result<&str, CallError> {
     } else {
         Err(CallError::usage(
             "file name must be 1 to 128 letters, digits, . _ - (not starting with a dot)",
-        ))
+        )
+        .with_hint("use a plain filename like users.txt (no slashes or leading dot)"))
     }
 }
 
@@ -81,7 +82,8 @@ fn ls(dir: &Path) -> Result<Vec<Value>, CallError> {
 pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("file.ls", Effect::Reads)
-            .doc("Hosted files in <data>/files/: name, path (absolute: what file:PATH payload sets, graphql.recover --wordlist and job start scan --checks take), size, lines and modified.")
+            .doc("Lists hosted text files in <data>/files/. Absolute paths work with file:PATH payload sets, graphql.recover --wordlist, and job.start scan --checks. Returns {dir, meta: {total, dir}, items: [{name, path, size, lines, modified}]}.")
+            .example(r#"file.ls().items"#)
             .returns("map"),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
@@ -93,12 +95,13 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("file.get", Effect::Reads)
-            .doc("Lines of a hosted file: {name, path, total, lines}.")
+            .doc("Reads a line slice of a hosted file. Returns {name, path, total, lines}.")
+            .example(r#"file.get("users.txt", #{offset: 0, limit: 50}).lines"#)
             .arg("name", "string", "file name")
             .returns("map")
             .opts(&[
-                ("offset", "int", "first line (default 0)"),
-                ("limit", "int", "lines (default 200, max 5000)"),
+                ("offset", "int", "first line, 0-based (default 0)"),
+                ("limit", "int", "lines to return (1-5000, default 200)"),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -110,7 +113,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                     usize::try_from(a.i64_or("limit", 200)?.clamp(1, MAX_LINES)).unwrap_or(200);
                 let path = dir(&cx.d).join(name);
                 if !path.is_file() {
-                    return Err(CallError::not_found(format!("no hosted file {name}")));
+                    return Err(CallError::not_found(format!("no hosted file {name}"))
+                        .with_hint("kage file ls lists hosted files"));
                 }
                 let (path, bytes) =
                     confine::read_confined(&cx.d, &path.display().to_string(), MAX_FILE, "file")?;
@@ -135,7 +139,10 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                 let name = check_name(&name)?;
                 let content = a.str_or("content", "");
                 if content.len() as u64 > MAX_FILE {
-                    return Err(CallError::usage("content is larger than 64 MiB"));
+                    return Err(
+                        CallError::usage("content is larger than 64 MiB")
+                            .with_hint("split the file under 64 MiB"),
+                    );
                 }
                 let dir = dir(&cx.d);
                 std::fs::create_dir_all(&dir)
@@ -148,7 +155,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("file.rm", Effect::Mutates)
             .destructive()
-            .doc("Deletes a hosted file.")
+            .doc("Deletes a hosted file from <data>/files/. Returns {removed}.")
+            .example(r#"file.rm("users.txt")"#)
             .arg("name", "string", "file name")
             .returns("map"),
         |cx: Cx, v| {
@@ -160,7 +168,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
                 match std::fs::remove_file(&path) {
                     Ok(()) => Ok(json!({"removed": name})),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Err(CallError::not_found(format!("no hosted file {name}")))
+                        Err(CallError::not_found(format!("no hosted file {name}"))
+                            .with_hint("kage file ls lists hosted files"))
                     }
                     Err(e) => Err(CallError::runtime(format!(
                         "delete {}: {e}",

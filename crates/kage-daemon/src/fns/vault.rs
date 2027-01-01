@@ -17,8 +17,29 @@ use crate::util::now;
 
 pub(crate) fn vault_err(e: VaultError) -> CallError {
     match e {
-        VaultError::NotFound(m) => CallError::not_found(format!("{m} not found")),
-        VaultError::Exists(m) => CallError::new("exists", format!("{m} already exists"), 2),
+        VaultError::NotFound(m) => {
+            // The names in it are the user's: only what it starts with says what is missing.
+            let hint = if m.starts_with("account ") {
+                "kage account ls, or create it with kage account new NAME"
+            } else if m.starts_with("secret ") {
+                "kage secret ls"
+            } else if m.starts_with("passkey ") {
+                "kage passkey ls"
+            } else if m.starts_with("OTP seed ") || m.starts_with("HOTP seed ") {
+                "kage account otp add NAME --secret BASE32"
+            } else {
+                "kage account ls / kage secret ls / kage passkey ls"
+            };
+            CallError::not_found(format!("{m} not found")).with_hint(hint)
+        }
+        VaultError::Exists(m) => {
+            let hint = if m.contains("account") {
+                "update with kage account set NAME or delete with kage account rm NAME"
+            } else {
+                ""
+            };
+            CallError::new("exists", format!("{m} already exists"), 2).with_hint(hint)
+        }
         VaultError::Invalid(m) => CallError::usage(m),
         VaultError::Sealed => CallError::new("vault_sealed", VaultError::Sealed.to_string(), 9)
             .with_hint(
@@ -128,15 +149,22 @@ const MAX_KEY_FILE: u64 = 4096;
 /// OTP spec from `uri`, `qr` (base64 image or a file in the project), or `secret` + parameters.
 fn otp_spec(d: &Daemon, a: &Args<'_>) -> Result<OtpSpec, CallError> {
     let mut spec = if let Some(uri) = a.str("uri") {
-        otpauth::parse(&uri).map_err(|e| CallError::usage(e.to_string()))?
+        otpauth::parse(&uri).map_err(|e| {
+            CallError::usage(e.to_string())
+                .with_hint("expected otpauth://totp|hotp/...?secret=BASE32")
+        })?
     } else if let Some(qr) = a.str("qr") {
         let bytes = match crate::confine::read_file_or_text(d, &qr, MAX_QR_IMAGE, "qr")? {
             Some(b) => b,
-            None => STANDARD
-                .decode(qr.trim())
-                .map_err(|_| CallError::usage("qr: a file in the project or base64 image bytes"))?,
+            None => STANDARD.decode(qr.trim()).map_err(|_| {
+                CallError::usage("qr: a file in the project or base64 image bytes")
+                    .with_hint("pass a project file path (<= 4 MiB) or base64 image bytes")
+            })?,
         };
-        let found = otpauth::qr_decode(&bytes).map_err(|e| CallError::usage(e.to_string()))?;
+        let found = otpauth::qr_decode(&bytes).map_err(|e| {
+            CallError::usage(e.to_string())
+                .with_hint("pass a readable QR image file or base64 bytes")
+        })?;
         let uri = found
             .iter()
             .find(|c| c.starts_with("otpauth://"))
@@ -145,8 +173,12 @@ fn otp_spec(d: &Daemon, a: &Args<'_>) -> Result<OtpSpec, CallError> {
                     "the QR code is not an otpauth:// URI: {:?}",
                     found.first()
                 ))
+                .with_hint("pass a QR image encoding an otpauth:// URI, or pass secret")
             })?;
-        otpauth::parse(uri).map_err(|e| CallError::usage(e.to_string()))?
+        otpauth::parse(uri).map_err(|e| {
+            CallError::usage(e.to_string())
+                .with_hint("expected otpauth://totp|hotp/...?secret=BASE32")
+        })?
     } else {
         let s = a
             .req_str("secret")
@@ -154,7 +186,10 @@ fn otp_spec(d: &Daemon, a: &Args<'_>) -> Result<OtpSpec, CallError> {
         OtpSpec {
             secret: otp::base32_decode(&s)
                 .filter(|k| !k.is_empty())
-                .ok_or_else(|| CallError::usage("secret is not base32"))?,
+                .ok_or_else(|| {
+                    CallError::usage("secret is not base32")
+                        .with_hint("use RFC 4648 base32 (A-Z, 2-7)")
+                })?,
             ..OtpSpec::default()
         }
     };
@@ -168,11 +203,16 @@ fn otp_spec(d: &Daemon, a: &Args<'_>) -> Result<OtpSpec, CallError> {
 
 fn apply_otp_params(a: &Args<'_>, s: &mut OtpSpec, apply_secret: bool) -> Result<(), CallError> {
     if let Some(k) = a.str("kind") {
-        s.kind = OtpKind::parse(&k).ok_or_else(|| CallError::usage("kind: totp, hotp or steam"))?;
+        s.kind = OtpKind::parse(&k).ok_or_else(|| {
+            CallError::usage("kind: totp, hotp or steam")
+                .with_hint("set kind to totp, hotp or steam")
+        })?;
     }
     if let Some(al) = a.str("algorithm") {
-        s.algorithm = Algorithm::parse(&al)
-            .ok_or_else(|| CallError::usage("algorithm: SHA1, SHA256 or SHA512"))?;
+        s.algorithm = Algorithm::parse(&al).ok_or_else(|| {
+            CallError::usage("algorithm: SHA1, SHA256 or SHA512")
+                .with_hint("set algorithm to SHA1, SHA256 or SHA512")
+        })?;
     }
     if let Some(d) = a.i64("digits")? {
         s.digits = u32::try_from(d.clamp(1, 10)).unwrap_or(6);
@@ -190,7 +230,9 @@ fn apply_otp_params(a: &Args<'_>, s: &mut OtpSpec, apply_secret: bool) -> Result
         let sec = a.str("secret").unwrap_or_default();
         s.secret = otp::base32_decode(&sec)
             .filter(|k| !k.is_empty())
-            .ok_or_else(|| CallError::usage("secret is not base32"))?;
+            .ok_or_else(|| {
+                CallError::usage("secret is not base32").with_hint("use RFC 4648 base32 (A-Z, 2-7)")
+            })?;
     }
     Ok(())
 }
@@ -218,18 +260,21 @@ fn bytes_arg(a: &Args<'_>, k: &str) -> Result<Option<Vec<u8>>, CallError> {
     let Some(s) = a.str(k) else { return Ok(None) };
     let s = s.trim();
     if let Some(h) = s.strip_prefix("hex:") {
-        return hex::decode(h)
-            .map(Some)
-            .map_err(|_| CallError::usage(format!("{k}: bad hex")));
+        return hex::decode(h).map(Some).map_err(|_| {
+            CallError::usage(format!("{k}: bad hex"))
+                .with_hint("use even-length hex (optionally prefixed with hex:) or base64url")
+        });
     }
     if s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.len() >= 32 {
-        return hex::decode(s)
-            .map(Some)
-            .map_err(|_| CallError::usage(format!("{k}: bad hex")));
+        return hex::decode(s).map(Some).map_err(|_| {
+            CallError::usage(format!("{k}: bad hex"))
+                .with_hint("use even-length hex (optionally prefixed with hex:) or base64url")
+        });
     }
-    passkey::decode_b64(s)
-        .map(Some)
-        .map_err(|_| CallError::usage(format!("{k}: hex (hex:…) or base64url")))
+    passkey::decode_b64(s).map(Some).map_err(|_| {
+        CallError::usage(format!("{k}: hex (hex:…) or base64url"))
+            .with_hint("pass hex:..., >= 32 hex chars, or base64url")
+    })
 }
 
 /// A passkey by id, `kage://acct/<name>/passkey/<id>`, or account (+ `rp`).
@@ -241,9 +286,10 @@ fn find_passkey(v: &Vault, a: &Args<'_>, key: &str) -> Result<PasskeyRecord, Cal
     if let Some(rest) = raw.strip_prefix("kage://acct/")
         && let Some((_, id)) = rest.split_once("/passkey/")
     {
-        let id: i64 = id
-            .parse()
-            .map_err(|_| CallError::usage("bad passkey handle"))?;
+        let id: i64 = id.parse().map_err(|_| {
+            CallError::usage("bad passkey handle")
+                .with_hint("use a numeric id, kage://acct/NAME/passkey/ID, or account (+ rp)")
+        })?;
         return v.passkey_get(id).map_err(vault_err);
     }
     let rp = a.str("rp");
@@ -256,22 +302,28 @@ fn find_passkey(v: &Vault, a: &Args<'_>, key: &str) -> Result<PasskeyRecord, Cal
                 "no passkey of {raw}{}",
                 rp.map(|r| format!(" for {r}")).unwrap_or_default()
             ))
+            .with_hint("kage passkey ls")
         })
 }
 
 fn ceremony(a: &Args<'_>) -> Result<Ceremony, CallError> {
     let challenge = match a.str("challenge") {
-        Some(c) => passkey::decode_b64(&c).map_err(|_| CallError::usage("challenge: base64url"))?,
+        Some(c) => passkey::decode_b64(&c).map_err(|_| {
+            CallError::usage("challenge: base64url")
+                .with_hint("pass the RP's challenge encoded as base64url")
+        })?,
         None => {
             return Err(CallError::usage(
                 "missing argument `challenge` (base64url, from the RP's options)",
-            ));
+            )
+            .with_hint("pass challenge from the RP's WebAuthn options (base64url)"));
         }
     };
     Ok(Ceremony {
-        origin: a
-            .str("origin")
-            .ok_or_else(|| CallError::usage("missing argument `origin` (e.g. https://t.com)"))?,
+        origin: a.str("origin").ok_or_else(|| {
+            CallError::usage("missing argument `origin` (e.g. https://t.com)")
+                .with_hint("pass origin: \"https://t.com\"")
+        })?,
         challenge,
         flags: a
             .str("flags")
@@ -298,21 +350,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("account.new", Effect::Mutates)
             .vaults_secrets()
-            .doc("Creates a test account: identity fields, role/tenant (for authz.matrix), an optional generated password, and links to a mailbox (`mailbox: \"new\"` creates one) and a browser profile (`profile: \"new\"`). Values are masked in output.")
+            .doc("Creates a test account with masked secrets and optional links to a mailbox and browser profile. Returns the account summary with `handle`.")
             .arg("name", "string", "account name (letters, digits, - _ . @)")
             .returns("map")
             .example(r#"account.new("alice", #{target: "t.com", email: "alice@t.com", gen_password: 24, role: "admin", tenant: "a"})"#)
             .opts(&[
                 ("target", "string", "origin or domain"),
                 ("user", "string", "username"),
-                ("email", "string", "email"),
+                ("email", "string", "email (defaults to mailbox address when omitted)"),
                 ("display_name", "string", "display name"),
                 ("role", "string", "role (authz matrix)"),
                 ("tenant", "string", "tenant (authz matrix)"),
-                ("password", "string", "a given password"),
-                ("gen_password", "int", "generate a password of this length"),
-                ("mailbox", "string", "mailbox id, or \"new\""),
-                ("profile", "string", "browser profile name, or \"new\""),
+                ("password", "string", "password to store"),
+                ("gen_password", "int", "generate a password of this length (clamped to 4..256)"),
+                ("mailbox", "string", "existing mailbox id, or \"new\" to create one"),
+                ("profile", "string", "existing profile name, or \"new\" to create one"),
                 ("persona", "string", "persona key"),
                 ("notes", "string", "notes"),
                 ("tags", "array", "tags"),
@@ -325,15 +377,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
             {
-                return Err(CallError::usage("account name: letters, digits, - _ . @"));
+                return Err(CallError::usage("account name: letters, digits, - _ . @")
+                    .with_hint("e.g. alice or alice@t.com"));
             }
             let pw = match (a.str("password"), a.i64("gen_password")?) {
                 (Some(p), _) => Some(p),
                 (None, Some(n)) => {
-                    let len = usize::try_from(n)
-                        .ok()
-                        .filter(|&l| l > 0)
-                        .ok_or_else(|| CallError::usage("gen_password must be a positive length"))?;
+                    let len = usize::try_from(n).ok().filter(|&l| l > 0).ok_or_else(|| {
+                        CallError::usage("gen_password must be a positive length")
+                            .with_hint("pass gen_password: 24 (clamped to 4..256)")
+                    })?;
                     Some(gen_password(len).map_err(vault_err)?)
                 }
                 _ => None,
@@ -365,7 +418,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         "exists",
                         format!("account {name_create} already exists"),
                         2,
-                    ));
+                    )
+                    .with_hint(format!(
+                        "update with kage account set {name_create} or delete with kage account rm {name_create}"
+                    )));
                 }
                 if pw.is_some() {
                     let st = cx.d.vault.status().map_err(vault_err)?;
@@ -380,7 +436,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         "exists",
                         format!("profile {pn} exists"),
                         2,
-                    ));
+                    )
+                    .with_hint(format!(
+                        "link it with profile: \"{pn}\", or remove it with kage browser rm {pn}"
+                    )));
                 }
                 let a = Args::new("account.new", &v2);
                 let p = patch_of(&a);
@@ -492,9 +551,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.ls", Effect::Reads)
-            .doc("Accounts (masked), optionally by tenant, role or target.")
+            .doc("Lists accounts (masked), optionally filtered by tenant, role or target. Returns {items}.")
             .returns("map")
-            .opts(&[("tenant", "string", "tenant"), ("role", "string", "role"), ("target", "string", "target substring")]),
+            .example(r#"account.ls(#{tenant: "a", role: "admin"}).items"#)
+            .opts(&[("tenant", "string", "exact tenant"), ("role", "string", "exact role"), ("target", "string", "target substring")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.ls", &v);
@@ -509,9 +569,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.get", Effect::Reads)
-            .doc("One account with its masked secrets, OTP parameters and passkeys. In scripts `.password` is a Secret (sent in plaintext, printed masked).")
+            .doc("Shows one account with masked secrets, OTP parameters and passkeys. In scripts `.password` is a Secret (sent plaintext, printed masked).")
             .arg("name", "string", "account name or kage://acct/ handle")
             .returns("map")
+            .example(r#"account.get("alice").email"#)
             .returns_secrets(),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -532,22 +593,23 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("account.set", Effect::Mutates)
             .vaults_secrets()
             .idempotent()
-            .doc("Changes account fields; `password` replaces the stored password.")
+            .doc("Updates account fields; `password` replaces the stored password. Empty string clears a text field; returns the updated account.")
             .arg("name", "string", "account name")
             .returns("map")
+            .example(r#"account.set("alice", #{role: "user", tenant: "b"})"#)
             .opts(&[
-                ("target", "string", ""),
-                ("user", "string", ""),
-                ("email", "string", ""),
-                ("display_name", "string", ""),
-                ("role", "string", ""),
-                ("tenant", "string", ""),
-                ("status", "string", ""),
-                ("mailbox", "string", ""),
-                ("profile", "string", ""),
-                ("persona", "string", ""),
-                ("notes", "string", ""),
-                ("tags", "array", ""),
+                ("target", "string", "origin or domain"),
+                ("user", "string", "username"),
+                ("email", "string", "email address"),
+                ("display_name", "string", "display name"),
+                ("role", "string", "role (authz matrix)"),
+                ("tenant", "string", "tenant (authz matrix)"),
+                ("status", "string", "account status"),
+                ("mailbox", "string", "mailbox id"),
+                ("profile", "string", "browser profile name"),
+                ("persona", "string", "persona key"),
+                ("notes", "string", "notes"),
+                ("tags", "array", "tag list"),
                 ("password", "string", "new password"),
             ]),
         |cx: Cx, v| {
@@ -577,9 +639,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("account.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Deletes an account with its secrets, OTP seeds and passkeys.")
+            .doc("Deletes an account with its secrets, OTP seeds and passkeys. Returns {removed}.")
             .arg("name", "string", "account name")
-            .returns("map"),
+            .returns("map")
+            .example(r#"account.rm("alice")"#),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.rm", &v);
@@ -592,11 +655,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.reveal", Effect::Mutates)
-            .doc("The plaintext of an account field (password, recovery codes, a secret label). Audited (vault_audit + vault-reveal event).")
+            .doc("Reveals the plaintext of an account secret (audited). Returns {account, field, kind, value}.")
             .arg("name", "string", "account name")
-            .arg("field", "string", "password, or a secret label")
+            .arg("field", "string", "password or secret label")
             .returns("map")
-            .opts(&[("kind", "string", "secret kind")]),
+            .example(r#"account.reveal("alice", "password").value"#)
+            .opts(&[("kind", "string", "secret kind (disambiguates duplicate labels)")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.reveal", &v);
@@ -617,21 +681,24 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("account.otp_add", Effect::Mutates)
             .vaults_secrets()
-            .doc("Enrols an OTP seed from an otpauth:// URI, a QR image (file path or base64) or a base32 secret; parameters override (kind totp|hotp|steam, algorithm, digits, period, t0, counter).")
+            .doc("Enrols an OTP seed from an otpauth:// URI, QR image or base32 secret. Explicit parameters override URI/QR values; returns metadata with masked secret.")
             .arg("name", "string", "account name")
             .returns("map")
+            .example(r#"account.otp_add("alice", #{secret: "AAAQEAYEAUDAOCAJ", period: 30})"#)
             .opts(&[
                 ("uri", "string", "otpauth:// URI"),
-                ("qr", "file_or_text", "QR image: file path or base64 bytes"),
-                ("secret", "string", "base32 secret"),
-                ("kind", "string", "totp, hotp or steam"),
-                ("algorithm", "string", "SHA1, SHA256, SHA512"),
-                ("digits", "int", "1..10"),
-                ("period", "int", "seconds"),
-                ("t0", "int", "TOTP epoch"),
-                ("counter", "int", "HOTP counter"),
+                ("qr", "file_or_text", "QR image file (<= 4 MiB) or base64 bytes"),
+                ("secret", "string", "RFC 4648 base32 secret"),
+                ("kind", "string", "totp (default), hotp or steam"),
+                ("algorithm", "string", "SHA1 (default), SHA256 or SHA512 (hyphens allowed)"),
+                ("digits", "int", "1..10 (default 6, clamped)"),
+                ("period", "int", "TOTP period in seconds (default 30, min 1)"),
+                ("t0", "int", "TOTP epoch in seconds (default 0)"),
+                ("counter", "int", "HOTP counter (default 0)"),
                 ("label", "string", "seed label (default `default`)"),
-            ]),
+            ])
+            .enum_values("kind", &["totp", "hotp", "steam"])
+            .enum_values("algorithm", &["SHA1", "SHA256", "SHA512", "SHA-1", "SHA-256", "SHA-512"]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.otp_add", &v);
@@ -644,10 +711,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.totp", Effect::Mutates)
-            .doc("The account's current OTP code (TOTP/Steam at `at` shifted by `window` periods; HOTP shows the stored counter's code without advancing — use account.hotp).")
+            .doc("Returns an account's current OTP code ({code, kind, valid_for, counter}). `valid_for` is seconds left in the period; for HOTP, reads without advancing (use account.hotp).")
             .arg("name", "string", "account name")
             .returns("map")
-            .opts(&[("at", "int", "unix time (default now)"), ("window", "int", "periods to shift (-1, 1…)"), ("label", "string", "seed label")]),
+            .example(r#"account.totp("alice", #{window: 0}).code"#)
+            .opts(&[("at", "int", "unix timestamp in seconds (default now)"), ("window", "int", "periods to shift (default 0)"), ("label", "string", "seed label")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.totp", &v);
@@ -663,9 +731,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.hotp", Effect::Mutates)
-            .doc("The HOTP code of the stored counter; the counter then advances.")
+            .doc("Returns the HOTP code for the stored counter and advances the counter. Returns {code, counter}.")
             .arg("name", "string", "account name")
             .returns("map")
+            .example(r#"account.hotp("alice", #{label: "default"}).code"#)
             .opts(&[(
                 "label",
                 "string",
@@ -687,12 +756,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("account.otp_set", Effect::Mutates)
             .vaults_secrets()
             .idempotent()
-            .doc("Edits OTP parameters directly: counter (rollback included), period, digits, algorithm, t0, kind, secret.")
+            .doc("Updates OTP parameters atomically (counter rollback allowed). Returns {kind, algorithm, digits, period, t0, counter}.")
             .arg("name", "string", "account name")
             .returns("map")
-            .opts(&[("counter", "int", ""), ("period", "int", ""), ("digits", "int", ""), ("algorithm", "string", ""), ("t0", "int", ""), ("kind", "string", ""), ("secret", "string", "base32"), ("label", "string", "")])
+            .example(r#"account.otp_set("alice", #{counter: 0, digits: 6, algorithm: "SHA1"})"#)
+            .opts(&[
+                ("counter", "int", "HOTP counter (>= 0)"),
+                ("period", "int", "TOTP period in seconds (min 1)"),
+                ("digits", "int", "1..10 (clamped)"),
+                ("algorithm", "string", "SHA1, SHA256 or SHA512 (hyphens allowed)"),
+                ("t0", "int", "TOTP epoch in seconds"),
+                ("kind", "string", "totp, hotp or steam"),
+                ("secret", "string", "RFC 4648 base32 secret"),
+                ("label", "string", "seed label"),
+            ])
             .enum_values("kind", &["totp", "hotp", "steam"])
-            .enum_values("algorithm", &["SHA1", "SHA256", "SHA512"]),
+            .enum_values("algorithm", &["SHA1", "SHA256", "SHA512", "SHA-1", "SHA-256", "SHA-512"]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.otp_set", &v);
@@ -711,10 +790,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("account.recovery_add", Effect::Mutates)
             .vaults_secrets()
-            .doc("Stores recovery codes of an account.")
+            .doc("Stores recovery codes for an account (labels rc1, rc2, …). Returns {added}.")
             .arg("name", "string", "account name")
-            .arg("codes", "array", "codes")
-            .returns("map"),
+            .arg("codes", "array", "recovery code strings")
+            .returns("map")
+            .example(r#"account.recovery_add("alice", ["REC-0001", "REC-0002"])"#),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.recovery_add", &v);
@@ -729,11 +809,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("account.recovery_next", Effect::Mutates)
-            .doc("The next unused recovery code (marked used). A Secret in scripts; masked from Call unless reveal.")
+            .doc("Returns the next unused recovery code and marks it used. A Secret in scripts; masked from Call unless reveal=true (audited).")
             .arg("name", "string", "account name")
             .returns("any")
+            .example(r#"account.recovery_next("alice", #{reveal: true})"#)
             .returns_secrets()
-            .opts(&[("reveal", "bool", "show the code (audited)")]),
+            .opts(&[("reveal", "bool", "show the plaintext code (audited)")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("account.recovery_next", &v);
@@ -763,11 +844,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("secret.set", Effect::Mutates)
             .vaults_secrets()
             .idempotent()
-            .doc("Stores a secret (token, cookie, api_key, tool key such as 2captcha.api_key / fumi.token / oast.token, …), vault-wide or on an account.")
-            .arg("label", "string", "label")
-            .arg("value", "string", "value")
+            .doc("Stores or replaces a secret, vault-wide or on an account. Tool keys include 2captcha.api_key, fumi.token and oast.token; returns {label, kind, value} (masked).")
+            .arg("label", "string", "secret label")
+            .arg("value", "string", "secret value")
             .returns("map")
-            .opts(&[("account", "string", "account name"), ("kind", "string", "password, token, cookie, api_key, recovery_code, private_key, tool, other")]),
+            .example(r#"secret.set("api_token", "REPLACE_ME", #{account: "alice", kind: "api_key"})"#)
+            .opts(&[
+                ("account", "string", "account name (omit for vault-wide)"),
+                ("kind", "string", "common: password, token, cookie, api_key, recovery_code, private_key, tool, other (default: tool if label contains '.', else token)"),
+            ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("secret.set", &v);
@@ -781,11 +866,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("secret.get", Effect::Reads)
-            .doc("A secret: a Secret in scripts (usable without revealing), masked from Call unless `reveal` (audited).")
-            .arg("label", "string", "label")
+            .doc("Reads a secret: a Secret in scripts, masked from Call unless reveal=true (audited).")
+            .arg("label", "string", "secret label")
             .returns("any")
+            .example(r#"secret.get("api_token", #{account: "alice", kind: "api_key"})"#)
             .returns_secrets()
-            .opts(&[("account", "string", "account name"), ("kind", "string", "secret kind"), ("reveal", "bool", "show the value (audited)")])
+            .opts(&[("account", "string", "account name"), ("kind", "string", "secret kind (disambiguates duplicate labels)"), ("reveal", "bool", "show plaintext (audited)")])
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -813,9 +899,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("secret.ls", Effect::Reads)
-            .doc("Secrets (masked), vault-wide or of an account.")
+            .doc("Lists secrets (masked), vault-wide or for one account. Returns {items: [{label, kind, value, updated}]}.")
             .returns("map")
-            .opts(&[("account", "string", "account name")]),
+            .example(r#"secret.ls(#{account: "alice"}).items"#)
+            .opts(&[("account", "string", "account name (omit for vault-wide)")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("secret.ls", &v);
@@ -828,12 +915,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("secret.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Deletes a secret.")
-            .arg("label", "string", "label")
+            .doc("Deletes a secret. Returns {removed}.")
+            .arg("label", "string", "secret label")
             .returns("map")
+            .example(r#"secret.rm("api_token", #{account: "alice"})"#)
             .opts(&[
-                ("account", "string", "account name"),
-                ("kind", "string", "secret kind"),
+                ("account", "string", "account name (omit for vault-wide)"),
+                (
+                    "kind",
+                    "string",
+                    "secret kind (disambiguates duplicate labels)",
+                ),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -855,8 +947,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("secret.forget_derived", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Forgets the values scripts derived from secrets and sent (a hex or base64 of a vault value), kept so every output masks them. Recorded traffic holding them shows them again: a reveal (audited; refused under vault.reveal=never).")
-            .returns("map"),
+            .doc("Forgets script-derived secret values kept for output masking (audited). Recorded traffic holding them becomes readable again; refused under vault.reveal=never. Returns {forgotten}.")
+            .returns("map")
+            .example(r#"secret.forget_derived().forgotten"#),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
                 let n = cx.d.vault.derived_clear().map_err(vault_err)?;
@@ -868,21 +961,28 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("vault.reveal", Effect::Mutates)
-            .doc("The plaintext of a vault reference (`acct:NAME.password`, `secret:LABEL`, `secret:ACCOUNT/LABEL`). Audited. This is what Secret.reveal() calls.")
-            .arg("ref", "string", "vault reference")
+            .doc("Reveals the plaintext of a vault reference (audited). Returns {value}; backs Secret.reveal().")
+            .arg("ref", "string", "acct:NAME.FIELD, secret:LABEL or secret:ACCOUNT/LABEL")
             .opts(&[("kind", "string", "secret kind (disambiguates duplicate labels)")])
-            .returns("map"),
+            .returns("map")
+            .example(r#"vault.reveal("acct:alice.password").value"#),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("vault.reveal", &v);
                 let r = a.req_str("ref")?;
                 let secret_kind = a.str("kind");
-                let (kind, arg) = r.split_once(':').ok_or_else(|| CallError::usage("ref: acct:NAME.FIELD or secret:LABEL"))?;
+                let (kind, arg) = r.split_once(':').ok_or_else(|| {
+                    CallError::usage("ref: acct:NAME.FIELD or secret:LABEL")
+                        .with_hint("e.g. acct:alice.password, secret:api_token, or secret:alice/api_token")
+                })?;
                 let resolved = cx
                     .d
                     .vault
                     .resolve_vault_kind(kind, arg, secret_kind.as_deref())
-                    .ok_or_else(|| CallError::usage("ref: acct:… or secret:…"))?
+                    .ok_or_else(|| {
+                        CallError::usage("ref: acct:… or secret:…")
+                            .with_hint("e.g. acct:alice.password, secret:api_token, or secret:alice/api_token")
+                    })?
                     .map_err(vault_err)?;
                 audit_reveal(&cx, &r);
                 Ok(json!({"value": resolved.value}))
@@ -891,8 +991,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("vault.status", Effect::Reads)
-            .doc("Vault path, sealing state, whether the key is loaded, and counts.")
-            .returns("map"),
+            .doc("Reports vault path, sealing state, key status and item counts.")
+            .returns("map")
+            .example(r#"vault.status()"#),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
                 Ok(
@@ -904,9 +1005,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("vault.audit", Effect::Reads)
-            .doc("Reveals, exports and forges, newest first.")
+            .doc("Lists vault reveals, exports and forges, newest first. Returns {items}.")
             .returns("map")
-            .opts(&[("limit", "int", "rows (default 50)")]),
+            .example(r#"vault.audit(#{limit: 20}).items"#)
+            .opts(&[("limit", "int", "max rows, 1..10000 (default 50)")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("vault.audit", &v);
@@ -923,8 +1025,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("vault.seal", Effect::Mutates)
             .idempotent()
-            .doc("Turns on AES-256-GCM sealing of secrets, OTP seeds and passkey keys. The key comes from KAGE_VAULT_KEY or a new _vault/vault.key (0600). Protects backups and disk theft only.")
-            .returns("map"),
+            .doc("Enables AES-256-GCM sealing of secrets, OTP seeds and passkey keys. Uses KAGE_VAULT_KEY or creates _vault/vault.key (0600); returns {sealed, key_file}.")
+            .returns("map")
+            .example(r#"vault.seal().key_file"#),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
                 let key = cx.d.vault.seal().map_err(vault_err)?;
@@ -936,8 +1039,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("vault.unseal", Effect::Mutates)
             .idempotent()
-            .doc("Turns sealing off (values stored in plaintext again).")
-            .returns("map"),
+            .doc("Disables vault sealing and stores values in plaintext again. Returns {sealed}.")
+            .returns("map")
+            .example(r#"vault.unseal()"#),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
                 cx.d.vault.unseal().map_err(vault_err)?;
@@ -951,31 +1055,43 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("vault.import", Effect::Mutates)
             .vaults_secrets()
-            .doc("Imports accounts from another tool. `sato`: CSVs exported with psql `\\copy (SELECT * FROM test_accounts) TO 'test_accounts.csv' CSV HEADER` (and task_accounts, mailboxes); sealed `enc:v1:` values open with SATO's key (file, hex/base64, or SATO_SECRET_KEY). Accounts keep password, TOTP, role and mailbox (fumi addresses, registered with fumi on the next pull: one SATO's fumi consumer owns keeps its mail there; Interactsh mailboxes as restorable sessions). Existing names are skipped.")
-            .arg("from", "string", "sato")
+            .doc("Imports accounts and mailboxes from a SATO CSV export (existing names skipped). Files must be UTF-8 inside the project (<= 64 MiB each); `enc:v1:` values decrypt with `key` or SATO_SECRET_KEY. Returns {accounts, skipped, mailboxes}.")
+            .arg("from", "string", "export format (sato)")
             .returns("map")
+            .example(r#"vault.import("sato", #{accounts: "test_accounts.csv", mailboxes: "mailboxes.csv"})"#)
             .opts(&[
-                ("accounts", "path", "test_accounts.csv"),
+                ("accounts", "path", "test_accounts.csv (required)"),
                 ("task_accounts", "path", "task_accounts.csv"),
                 ("mailboxes", "path", "mailboxes.csv"),
-                ("key", "file_or_text", "secret.key path, or the key itself (default SATO_SECRET_KEY)"),
+                ("key", "file_or_text", "secret.key (<= 4 KiB) or 32-byte hex/base64 key (default SATO_SECRET_KEY)"),
                 ("task", "int", "only accounts of this SATO task"),
-            ]),
+            ])
+            .enum_values("from", &["sato"]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("vault.import", &v);
                 if a.req_str("from")? != "sato" {
-                    return Err(CallError::usage("vault import supports: sato"));
+                    return Err(CallError::usage("vault import supports: sato")
+                        .with_hint("pass from: \"sato\" with accounts: \"test_accounts.csv\""));
                 }
                 let read = |k: &str| -> Result<Option<String>, CallError> {
                     a.str(k)
                         .map(|p| {
-                            crate::confine::read_confined(&cx.d, &p, MAX_SATO_CSV, k)
-                                .and_then(|(_, b)| String::from_utf8(b).map_err(|_| CallError::usage(format!("{k} {p}: not UTF-8"))))
+                            crate::confine::read_confined(&cx.d, &p, MAX_SATO_CSV, k).and_then(
+                                |(_, b)| {
+                                    String::from_utf8(b).map_err(|_| {
+                                        CallError::usage(format!("{k} {p}: not UTF-8"))
+                                            .with_hint("export the CSV as UTF-8")
+                                    })
+                                },
+                            )
                         })
                         .transpose()
                 };
-                let accounts = read("accounts")?.ok_or_else(|| CallError::usage("missing --accounts test_accounts.csv"))?;
+                let accounts = read("accounts")?.ok_or_else(|| {
+                    CallError::usage("missing --accounts test_accounts.csv")
+                        .with_hint("pass accounts: \"test_accounts.csv\" (a file inside the project)")
+                })?;
                 let key_src = a.str("key").or_else(|| std::env::var("SATO_SECRET_KEY").ok());
                 let key = match key_src {
                     None => None,
@@ -984,7 +1100,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                             Some(b) => String::from_utf8_lossy(&b).into_owned(),
                             None => k,
                         };
-                        Some(kage_vault::seal::SealKey::parse(&text).map_err(|_| CallError::usage("the SATO key must be 32 bytes, hex or base64"))?)
+                        Some(kage_vault::seal::SealKey::parse(&text).map_err(|_| {
+                            CallError::usage("the SATO key must be 32 bytes, hex or base64")
+                                .with_hint("pass a secret.key path, 64 hex chars or base64 (or set SATO_SECRET_KEY)")
+                        })?)
                     }
                 };
                 let (ta, mb) = (read("task_accounts")?, read("mailboxes")?);
@@ -1004,15 +1123,29 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("otp.code", Effect::Reads)
-            .doc("An OTP code from a raw secret (base32 or a Secret): TOTP by default; hotp with `counter`; steam.")
-            .arg("secret", "string", "base32 secret")
+            .doc("Computes an OTP code from a raw base32 secret or Secret. Defaults to TOTP, or HOTP when `counter` is set; returns {code}.")
+            .arg("secret", "string", "RFC 4648 base32 secret")
             .returns("map")
-            .opts(&[("kind", "string", "totp, hotp, steam"), ("algorithm", "string", ""), ("digits", "int", ""), ("period", "int", ""), ("t0", "int", ""), ("counter", "int", ""), ("at", "int", "unix time")]),
+            .example(r#"otp.code("AAAQEAYEAUDAOCAJ", #{digits: 6, period: 30}).code"#)
+            .opts(&[
+                ("kind", "string", "totp, hotp or steam"),
+                ("algorithm", "string", "SHA1 (default), SHA256 or SHA512 (hyphens allowed)"),
+                ("digits", "int", "1..10 (default 6, clamped)"),
+                ("period", "int", "TOTP period in seconds (default 30, min 1)"),
+                ("t0", "int", "TOTP epoch in seconds (default 0)"),
+                ("counter", "int", "HOTP counter (>= 0)"),
+                ("at", "int", "unix timestamp in seconds (default now)"),
+            ])
+            .enum_values("kind", &["totp", "hotp", "steam"])
+            .enum_values("algorithm", &["SHA1", "SHA256", "SHA512", "SHA-1", "SHA-256", "SHA-512"]),
         |_cx: Cx, v| async move {
             let a = Args::new("otp.code", &v);
             let key = otp::base32_decode(&a.req_str("secret")?)
                 .filter(|k| !k.is_empty())
-                .ok_or_else(|| CallError::usage("secret is not base32"))?;
+                .ok_or_else(|| {
+                    CallError::usage("secret is not base32")
+                        .with_hint("use RFC 4648 base32 (A-Z, 2-7)")
+                })?;
             let mut spec = OtpSpec { secret: key, ..OtpSpec::default() };
             apply_otp_params(&a, &mut spec, false)?;
             if a.i64("counter")?.is_some() && a.str("kind").is_none() {
@@ -1031,20 +1164,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     // ---- passkeys ----
     r.register(
         FnDesc::new("passkey.new", Effect::Mutates)
-            .doc("Creates a software passkey for an account and RP: ES256 (default), EdDSA or RS256; discoverable; BE/BS flags; chosen AAGUID, credential id, user handle; counter N or none.")
+            .doc("Creates a software passkey for an account and RP. Returns passkey metadata with `handle`.")
             .arg("account", "string", "account name")
             .returns("map")
+            .example(r#"passkey.new("alice", #{rp: "t.com", alg: "es256"}).handle"#)
             .opts(&[
-                ("rp", "string", "RP id (domain)"),
-                ("alg", "string", "es256, eddsa, rs256"),
+                ("rp", "string", "RP id/domain (required)"),
+                ("alg", "string", "es256 (default), eddsa or rs256 (also ed25519 or COSE -7, -8, -257)"),
                 ("discoverable", "bool", "resident key (default true)"),
-                ("be", "bool", "backup eligible"),
-                ("bs", "bool", "backup state"),
-                ("aaguid", "string", "16 bytes hex"),
+                ("be", "bool", "backup eligible (default false)"),
+                ("bs", "bool", "backup state (default false)"),
+                ("aaguid", "string", "16 bytes hex or base64url"),
                 ("cred_id", "string", "credential id (hex: or base64url)"),
                 ("user_handle", "string", "user handle (hex: or base64url)"),
-                ("user_name", "string", "user name"),
-                ("counter", "string", "initial counter, or none"),
+                ("user_name", "string", "user name (default account)"),
+                ("counter", "string", "initial counter >= 0, or none (default 0)"),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -1054,7 +1188,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let sign_count = match a.str("counter").as_deref() {
                     None => Some(0),
                     Some("none") => None,
-                    Some(n) => Some(n.parse().map_err(|_| CallError::usage("counter: N or none"))?),
+                    Some(n) => Some(n.parse().map_err(|_| {
+                        CallError::usage("counter: N or none")
+                            .with_hint("pass a non-negative integer string like \"0\" or \"none\"")
+                    })?),
                 };
                 let p = cx
                     .d
@@ -1062,7 +1199,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .passkey_new(&NewPasskey {
                         account: account.clone(),
                         rp_id: rp.clone(),
-                        alg: Alg::parse(&a.str_or("alg", "es256")).ok_or_else(|| CallError::usage("alg: es256, eddsa or rs256"))?,
+                        alg: Alg::parse(&a.str_or("alg", "es256")).ok_or_else(|| {
+                            CallError::usage("alg: es256, eddsa or rs256")
+                                .with_hint("use es256, eddsa or rs256 (or COSE -7, -8, -257)")
+                        })?,
                         discoverable: a.get("discoverable").is_none() || a.bool("discoverable")?,
                         be: a.bool("be")?,
                         bs: a.bool("bs")?,
@@ -1082,9 +1222,13 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("passkey.ls", Effect::Reads)
-            .doc("Passkeys, optionally of one account or RP.")
+            .doc("Lists passkey metadata, optionally filtered by account or RP. Returns {items}.")
             .returns("map")
-            .opts(&[("account", "string", ""), ("rp", "string", "")]),
+            .example(r#"passkey.ls(#{account: "alice", rp: "t.com"}).items"#)
+            .opts(&[
+                ("account", "string", "account name"),
+                ("rp", "string", "RP id/domain"),
+            ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("passkey.ls", &v);
@@ -1098,20 +1242,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("passkey.register", Effect::Mutates)
-            .doc("A registration response (navigator.credentials.create JSON) for a passkey: origin and challenge from the RP; overrides for flags (UP,UV,BE,BS,AT), rp_id_hash, raw client_data, type, cross_origin, top_origin; attestation none or packed (self).")
+            .doc("Builds a WebAuthn registration response (navigator.credentials.create JSON) for a passkey. Requires `origin` and `challenge` from the RP.")
             .arg("passkey", "string", "passkey id, handle, or account (+ rp)")
             .returns("map")
+            .example(r#"passkey.register("alice", #{rp: "t.com", origin: "https://t.com", challenge: "<base64url>"})"#)
             .opts(&[
                 ("rp", "string", "RP id when selecting by account"),
-                ("origin", "string", "https://… origin"),
-                ("challenge", "string", "base64url challenge"),
-                ("attestation", "string", "none or packed"),
+                ("origin", "string", "https://… origin (required)"),
+                ("challenge", "string", "base64url challenge (required)"),
+                ("attestation", "string", "none (default), packed or packed-self"),
                 ("flags", "string", "UP,UV,BE,BS,AT,ED or 0xNN"),
                 ("rp_id_hash", "string", "32 bytes hex/base64url"),
-                ("client_data", "string", "raw clientDataJSON"),
-                ("type", "string", "client data type"),
-                ("cross_origin", "bool", ""),
-                ("top_origin", "string", ""),
+                ("client_data", "string", "raw clientDataJSON override"),
+                ("type", "string", "clientDataJSON type (default webauthn.create)"),
+                ("cross_origin", "bool", "clientDataJSON crossOrigin (default false)"),
+                ("top_origin", "string", "clientDataJSON topOrigin"),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -1123,21 +1268,22 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("passkey.sign", Effect::Mutates)
-            .doc("An assertion (navigator.credentials.get JSON) ready to POST to the RP. `counter`: +1 (default), keep, or N (rollback/jump; stored). Overrides as passkey.register plus user_handle.")
+            .doc("Builds a WebAuthn assertion (navigator.credentials.get JSON) and updates the stored counter. Requires `origin` and `challenge`; adds `vault` summary.")
             .arg("passkey", "string", "passkey id, handle, or account (+ rp)")
             .returns("map")
+            .example(r#"passkey.sign("alice", #{rp: "t.com", origin: "https://t.com", challenge: "<base64url>", counter: "+1"})"#)
             .opts(&[
                 ("rp", "string", "RP id when selecting by account"),
-                ("origin", "string", "https://… origin"),
-                ("challenge", "string", "base64url challenge"),
-                ("counter", "string", "+1, keep or N"),
-                ("flags", "string", "UP,UV,BE,BS or 0xNN"),
+                ("origin", "string", "https://… origin (required)"),
+                ("challenge", "string", "base64url challenge (required)"),
+                ("counter", "string", "+1 (default), keep or N (rollback/jump; stored)"),
+                ("flags", "string", "UP,UV,BE,BS,AT,ED or 0xNN"),
                 ("rp_id_hash", "string", "32 bytes hex/base64url"),
-                ("client_data", "string", "raw clientDataJSON"),
-                ("type", "string", "client data type"),
-                ("cross_origin", "bool", ""),
-                ("top_origin", "string", ""),
-                ("user_handle", "string", "returned userHandle (swap tests)"),
+                ("client_data", "string", "raw clientDataJSON override"),
+                ("type", "string", "clientDataJSON type (default webauthn.get)"),
+                ("cross_origin", "bool", "clientDataJSON crossOrigin (default false)"),
+                ("top_origin", "string", "clientDataJSON topOrigin"),
+                ("user_handle", "string", "returned userHandle override (hex/base64url)"),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -1154,10 +1300,23 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("passkey.set", Effect::Mutates)
             .idempotent()
-            .doc("Edits stored passkey state: sign_count (N or none), be, bs, key (PKCS#8 base64/hex), user_handle, cred_id, aaguid, rp, user_name, discoverable.")
+            .doc("Updates stored passkey state (counter, flags, key or identifiers). Returns updated passkey metadata.")
             .arg("passkey", "string", "passkey id or handle")
             .returns("map")
-            .opts(&[("sign_count", "string", "N or none"), ("be", "bool", ""), ("bs", "bool", ""), ("key", "string", "PKCS#8"), ("alg", "string", "with key"), ("user_handle", "string", ""), ("cred_id", "string", ""), ("aaguid", "string", ""), ("rp", "string", ""), ("user_name", "string", ""), ("discoverable", "bool", "")]),
+            .example(r#"passkey.set("kage://acct/alice/passkey/1", #{sign_count: "5", be: true})"#)
+            .opts(&[
+                ("sign_count", "string", "counter >= 0 or none"),
+                ("be", "bool", "backup eligible"),
+                ("bs", "bool", "backup state"),
+                ("key", "string", "PKCS#8 private key (hex: or base64url)"),
+                ("alg", "string", "key algorithm: es256, eddsa or rs256"),
+                ("user_handle", "string", "user handle (hex: or base64url)"),
+                ("cred_id", "string", "credential id (hex: or base64url)"),
+                ("aaguid", "string", "16 bytes hex or base64url"),
+                ("rp", "string", "RP id/domain"),
+                ("user_name", "string", "user name"),
+                ("discoverable", "bool", "resident key"),
+            ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("passkey.set", &v);
@@ -1165,7 +1324,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 match a.str("sign_count").as_deref() {
                     None => {}
                     Some("none") => p.sign_count = None,
-                    Some(n) => p.sign_count = Some(n.parse().map_err(|_| CallError::usage("sign_count: N or none"))?),
+                    Some(n) => {
+                        p.sign_count = Some(n.parse().map_err(|_| {
+                            CallError::usage("sign_count: N or none")
+                                .with_hint("pass a non-negative integer string or \"none\"")
+                        })?)
+                    }
                 }
                 if a.get("be").is_some() {
                     p.be = a.bool("be")?;
@@ -1178,7 +1342,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 }
                 if let Some(k) = bytes_arg(&a, "key")? {
                     let alg = match a.str("alg") {
-                        Some(s) => Alg::parse(&s).ok_or_else(|| CallError::usage("alg"))?,
+                        Some(s) => Alg::parse(&s).ok_or_else(|| {
+                            CallError::usage("alg: es256, eddsa or rs256")
+                                .with_hint("use es256, eddsa or rs256 (or COSE -7, -8, -257)")
+                        })?,
                         None => Alg::from_cose(p.alg).unwrap_or(Alg::Es256),
                     };
                     p.public_key_cose = passkey::cose_public_key(alg, &k).map_err(vault_err)?;
@@ -1208,10 +1375,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("passkey.export", Effect::Mutates)
-            .doc("Exports a passkey: pkcs8 (private key), jwk (public + kage_pkcs8) or cose (public). Audited.")
+            .doc("Exports a passkey as pkcs8 (default, private), jwk (public + kage_pkcs8) or cose (public). Audited.")
             .arg("passkey", "string", "passkey id or handle")
             .returns("map")
-            .opts(&[("format", "string", "pkcs8, jwk, cose")]),
+            .example(r#"passkey.export("kage://acct/alice/passkey/1", #{format: "jwk"})"#)
+            .opts(&[("format", "string", "pkcs8 (default), jwk or cose")])
+            .enum_values("format", &["pkcs8", "jwk", "cose"]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("passkey.export", &v);
@@ -1226,19 +1395,33 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("passkey.import", Effect::Mutates)
             .vaults_secrets()
-            .doc("Imports a passkey from a PKCS#8 key (base64/hex) with its credential id, user handle and counter.")
+            .doc("Imports a passkey from a PKCS#8 private key. Requires `rp` and `pkcs8`; returns passkey metadata.")
             .arg("account", "string", "account name")
             .returns("map")
-            .opts(&[("rp", "string", ""), ("pkcs8", "string", "private key"), ("alg", "string", "es256, eddsa, rs256"), ("cred_id", "string", ""), ("user_handle", "string", ""), ("counter", "string", "N or none")]),
+            .example(r#"passkey.import("alice", #{rp: "t.com", pkcs8: "<base64url>", cred_id: "<base64url>"})"#)
+            .opts(&[
+                ("rp", "string", "RP id/domain (required)"),
+                ("pkcs8", "string", "PKCS#8 private key, hex: or base64url (required)"),
+                ("alg", "string", "es256 (default), eddsa or rs256 (also ed25519 or COSE -7, -8, -257)"),
+                ("cred_id", "string", "credential id (hex: or base64url)"),
+                ("user_handle", "string", "user handle (hex: or base64url)"),
+                ("counter", "string", "initial counter >= 0 or none (default 0)"),
+            ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("passkey.import", &v);
                 let account = a.req_str("account")?;
-                let key = bytes_arg(&a, "pkcs8")?.ok_or_else(|| CallError::usage("missing argument `pkcs8`"))?;
+                let key = bytes_arg(&a, "pkcs8")?.ok_or_else(|| {
+                    CallError::usage("missing argument `pkcs8`")
+                        .with_hint("pass pkcs8 as hex (hex:...) or base64url")
+                })?;
                 let sign_count = match a.str("counter").as_deref() {
                     None => Some(0),
                     Some("none") => None,
-                    Some(n) => Some(n.parse().map_err(|_| CallError::usage("counter: N or none"))?),
+                    Some(n) => Some(n.parse().map_err(|_| {
+                        CallError::usage("counter: N or none")
+                            .with_hint("pass a non-negative integer string like \"0\" or \"none\"")
+                    })?),
                 };
                 let p = cx
                     .d
@@ -1246,7 +1429,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .passkey_new(&NewPasskey {
                         account,
                         rp_id: a.req_str("rp")?,
-                        alg: Alg::parse(&a.str_or("alg", "es256")).ok_or_else(|| CallError::usage("alg"))?,
+                        alg: Alg::parse(&a.str_or("alg", "es256")).ok_or_else(|| {
+                            CallError::usage("alg: es256, eddsa or rs256")
+                                .with_hint("use es256, eddsa or rs256 (or COSE -7, -8, -257)")
+                        })?,
                         credential_id: bytes_arg(&a, "cred_id")?.unwrap_or_default(),
                         user_handle: bytes_arg(&a, "user_handle")?.unwrap_or_default(),
                         sign_count,
@@ -1261,16 +1447,26 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("passkey.forge", Effect::Mutates)
-            .doc("Signs arbitrary authenticatorData ‖ clientDataHash with a passkey's key. Audited.")
+            .doc("Signs raw authenticatorData || clientDataHash with a passkey's key (audited). Returns {signature} (base64url).")
             .arg("passkey", "string", "passkey id or handle")
             .returns("map")
-            .opts(&[("auth_data", "string", "hex or base64url"), ("client_data_hash", "string", "32 bytes hex or base64url")]),
+            .example(r#"passkey.forge("kage://acct/alice/passkey/1", #{auth_data: "<hex>", client_data_hash: "<hex>"}).signature"#)
+            .opts(&[
+                ("auth_data", "string", "hex or base64url (required)"),
+                ("client_data_hash", "string", "32 bytes hex or base64url (required)"),
+            ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("passkey.forge", &v);
                 let p = find_passkey(&cx.d.vault, &a, "passkey")?;
-                let ad = bytes_arg(&a, "auth_data")?.ok_or_else(|| CallError::usage("missing auth_data"))?;
-                let h = bytes_arg(&a, "client_data_hash")?.ok_or_else(|| CallError::usage("missing client_data_hash"))?;
+                let ad = bytes_arg(&a, "auth_data")?.ok_or_else(|| {
+                    CallError::usage("missing auth_data")
+                        .with_hint("pass auth_data as hex (hex:...) or base64url")
+                })?;
+                let h = bytes_arg(&a, "client_data_hash")?.ok_or_else(|| {
+                    CallError::usage("missing client_data_hash")
+                        .with_hint("pass 32-byte client_data_hash as hex (hex:...) or base64url")
+                })?;
                 let sig = passkey::forge(&p, &ad, &h).map_err(vault_err)?;
                 let _ = cx.d.vault.audit(&cx.s.id, "passkey-forge", &format!("kage://acct/{}/passkey/{}", p.account, p.id), false);
                 Ok(json!({"signature": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig)}))
@@ -1281,9 +1477,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("passkey.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Deletes a passkey.")
+            .doc("Deletes a passkey. Returns {removed}.")
             .arg("passkey", "string", "passkey id or handle")
-            .returns("map"),
+            .returns("map")
+            .example(r#"passkey.rm("kage://acct/alice/passkey/1")"#),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("passkey.rm", &v);
@@ -1307,6 +1504,25 @@ mod tests {
         assert_eq!(p.notes.as_deref(), Some(""));
         assert_eq!(p.email.as_deref(), Some(""));
         assert_eq!(p.role, None);
+    }
+
+    #[test]
+    fn a_missing_value_hint_ignores_the_names_in_the_message() {
+        for (missing, hint) in [
+            (
+                "account secret-shop",
+                "kage account ls, or create it with kage account new NAME",
+            ),
+            ("secret my-account/token", "kage secret ls"),
+            ("passkey 7", "kage passkey ls"),
+            (
+                "OTP seed of alice",
+                "kage account otp add NAME --secret BASE32",
+            ),
+        ] {
+            let e = vault_err(VaultError::NotFound(missing.to_owned()));
+            assert_eq!(e.hint, hint, "{missing}");
+        }
     }
 
     #[test]
@@ -1480,6 +1696,37 @@ mod tests {
         assert_eq!(err.code, "usage");
         let spec = env.d.vault.otp_get("alice", None).unwrap();
         assert_eq!(spec.period, 30, "partial mutation must be rolled back");
+
+        // Hyphenated algorithm spellings accepted across OTP entry points.
+        let updated = env
+            .call(
+                "account.otp_set",
+                json!({"name": "alice", "algorithm": "SHA-256"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["algorithm"], "SHA256");
+
+        let added = env
+            .call(
+                "account.otp_add",
+                json!({"name": "alice", "label": "alt", "secret": "JBSWY3DPEHPK3PXP", "algorithm": "sha-512"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(added["algorithm"], "SHA512");
+
+        let code = env
+            .call(
+                "otp.code",
+                json!({"secret": "JBSWY3DPEHPK3PXP", "algorithm": "SHA-1", "at": 0}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            code["code"].as_str().is_some_and(|s| s.len() == 6),
+            "expected 6-digit OTP code, got {code}"
+        );
     }
 
     #[tokio::test]

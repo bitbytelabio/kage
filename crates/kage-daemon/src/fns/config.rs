@@ -78,7 +78,11 @@ fn change(d: &Daemon, layer: Layer, key: &str, edit: Edit) -> Result<(), CallErr
         None
     };
     if key.starts_with("scan.") {
-        kage_scan::policy::ScanPolicy::build(&next.scan.policy).map_err(CallError::usage)?;
+        kage_scan::policy::ScanPolicy::build(&next.scan.policy).map_err(|e| {
+            CallError::usage(e).with_hint(
+                "check scan.strength (low|medium|high) and scan.threshold via kage config show",
+            )
+        })?;
     }
     let saved = d.config.commit(layer, key, &edit)?;
     if let Some(prepared) = prepared_net {
@@ -109,17 +113,20 @@ const LAYER_OPT: (&str, &str, &str) = ("layer", "string", "project (default) or 
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("config.show", Effect::Reads)
-            .doc("Kage settings: the global layer (~/.kage/config.toml, shared by every project's daemon) and this project's overrides (<data>/kage.toml), merged per key (a project value replaces the global one; [pools] merge by name), plus environment overrides. Returns {effective, inherited, global, project, env, paths, keys, lists, restart}. Secret keys (oast.token, fumi.token, captcha.api_key) read as \"********\" when set.")
+            .doc("Returns global (~/.kage/config.toml) and project (<data>/kage.toml) settings merged per key. Lists replace whole; [pools] merge by name. Returns {effective, inherited, global, project, env, paths, keys, lists, restart}; secret keys (oast.token, fumi.token, captcha.api_key) show as \"********\".")
+            .example(r#"config.show().effective.net"#)
             .returns("map"),
         |cx: Cx, _v| async move { Ok(show(&cx.d)) },
     );
     r.register(
         FnDesc::new("config.set", Effect::Mutates)
             .idempotent()
-            .doc("Sets one setting in the project layer (default) or the global layer (layer=global, every project). Scalar keys take a string; list keys (net.routes, net.passthrough, net.intercept_only, net.ca_certs, net.client_certs, net.dns_overrides, scan.disabled, scan.filters, authz.cred_headers, pools) take JSON (an array, or for pools an object of name → settings; net.dns_overrides entries may be \"NAME => IP\" text). proxy.listen applies when kaged restarts; listeners are edited with listen.add/listen.rm. net.dns_strip_ech rebuilds HTTPS/SVCB answers without their ech key and drops the authority section. oast.token, fumi.token, captcha.api_key and fumi.url are global only (layer=global). Other tokens and API keys go in the vault (secret.set).")
-            .arg("key", "string", "section.key")
+            .doc("Sets one key in the project layer (default) or global layer (layer=\"global\"). Scalar keys take a string; list keys (oast.domains, net.routes, net.passthrough, net.intercept_only, net.ca_certs, net.client_certs, net.dns_overrides, scan.disabled, scan.filters, authz.cred_headers, pools) take JSON (arrays, or an object for pools; net.dns_overrides accepts \"NAME => IP\"). proxy.listen applies on kaged restart; edit listeners with listen.add/listen.rm. net.dns_strip_ech strips ech from HTTPS/SVCB answers and drops authority; an HTTPS/SVCB answer it cannot read is emptied. Global-only keys: oast.token, fumi.token, captcha.api_key, fumi.url. Other secrets belong in secret.set. Returns config.show().")
+            .example(r#"config.set("scan.strength", "medium")"#)
+            .arg("key", "string", "section.key (listed by config.show().keys/lists)")
             .arg("value", "any", "string, or JSON for list keys")
             .opts(&[LAYER_OPT])
+            .enum_values("layer", &["project", "global"])
             .returns("map"),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {
@@ -145,9 +152,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("config.unset", Effect::Mutates)
             .idempotent()
-            .doc("Removes a setting from one layer, so it falls back to the global layer (from a project) or the default (from global).")
+            .doc("Removes a key from one layer so it falls back to global (from project) or the default (from global). Returns config.show().")
+            .example(r#"config.unset("net.upstream")"#)
             .arg("key", "string", "section.key, a list key, or pools.NAME")
             .opts(&[LAYER_OPT])
+            .enum_values("layer", &["project", "global"])
             .returns("map"),
         |cx: Cx, v| async move {
             super::blocking(cx, move |cx| {

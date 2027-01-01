@@ -425,8 +425,10 @@ async fn reader_loop(shared: Arc<ConnShared>, mut rd: ReadHalf<BoxIo>) {
             if frame::next_len(&buf).is_some_and(|len| len > MAX_FRAME) {
                 break 'conn "frame exceeds SETTINGS_MAX_FRAME_SIZE".to_owned();
             }
-            let Some(f) = frame::parse(&mut buf) else {
-                break;
+            let f = match frame::parse(&mut buf) {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(e) => break 'conn e.to_string(),
             };
             if f.kind == frame::SETTINGS && !f.has(frame::ACK) {
                 saw_settings_in_batch = true;
@@ -976,6 +978,74 @@ mod tests {
         );
     }
 
+    /// Three padding octets announced in a frame that has two left.
+    fn badly_padded(kind: u8, flags: u8) -> Vec<u8> {
+        let mut f = vec![0, 0, 3, kind, frame::PADDED | flags, 0, 0, 0, 1];
+        f.extend_from_slice(&[3, b'h', b'i']);
+        f
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bad_padding_is_an_error_row_not_an_empty_response() {
+        const ONE: &str = r#"
+            fn queue_requests(target, wordlists) {
+                let engine = request_engine(#{ endpoint: target.endpoint, engine: "http2",
+                    concurrent_connections: 1, max_retries_per_request: 0 });
+                engine.queue(target.req);
+            }
+            fn handle_response(req, interesting) { table.add(req); }
+        "#;
+        let block = hpack::encode(&[(b":status", b"200")]);
+        let replies = [
+            badly_padded(frame::HEADERS, frame::END_HEADERS | frame::END_STREAM),
+            [
+                frame::headers(1, &block, false, 16_384),
+                badly_padded(frame::DATA, frame::END_STREAM),
+            ]
+            .concat(),
+        ];
+        for reply in replies {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            let server = tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0; frame::PREFACE.len()];
+                tcp.read_exact(&mut buf).await.expect("preface");
+                buf.clear();
+                tcp.write_all(&frame::settings(&[])).await.expect("write");
+                let mut answered = false;
+                // Until the client closes the connection.
+                while matches!(tcp.read_buf(&mut buf).await, Ok(n) if n > 0) {
+                    while let Some(f) = frame::parse(&mut buf).expect("padding") {
+                        if f.kind == frame::HEADERS && !answered {
+                            tcp.write_all(&reply).await.expect("write");
+                            answered = true;
+                        }
+                    }
+                }
+            });
+            let cfg = RunConfig {
+                script: ONE.to_owned(),
+                request: b"GET / HTTP/1.1\r\nHost: t\r\n\r\n".to_vec(),
+                endpoint: format!("http://{addr}"),
+                ..RunConfig::default()
+            };
+            let rt = tokio::runtime::Handle::current();
+            let out = tokio::task::spawn_blocking(move || run(cfg, rt))
+                .await
+                .expect("script thread")
+                .expect("run");
+            assert_eq!(out.script_error, None);
+            assert_eq!(out.rows.len(), 1, "{:?}", out.rows);
+            let error = out.rows[0].error.as_deref().unwrap_or_default();
+            assert!(error.contains("padding"), "{:?}", out.rows);
+            tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                .await
+                .expect("the client closes the connection")
+                .expect("server");
+        }
+    }
+
     /// An h2c (prior knowledge) front-end that downgrades every stream to HTTP/1.1 for
     /// `backend`; returns its endpoint.
     async fn downgrading_server(backend: Backend) -> String {
@@ -1008,7 +1078,7 @@ mod tests {
                         };
                         buf.extend_from_slice(&chunk[..n]);
                         let mut out = Vec::new();
-                        while let Some(f) = frame::parse(&mut buf) {
+                        while let Some(f) = frame::parse(&mut buf).expect("padding") {
                             match f.kind {
                                 frame::SETTINGS if !f.has(frame::ACK) => {
                                     out.extend(frame::settings_ack());
@@ -1249,7 +1319,7 @@ mod tests {
                     Ok(n) => n,
                 };
                 buf.extend_from_slice(&chunk[..n]);
-                while let Some(f) = frame::parse(&mut buf) {
+                while let Some(f) = frame::parse(&mut buf).expect("padding") {
                     if f.kind == frame::HEADERS && f.stream == 1 && !replied {
                         // Answer 413 + END_STREAM immediately without WINDOW_UPDATE or RST_STREAM.
                         let block = hpack::encode(&[(b":status", b"413")]);

@@ -237,7 +237,7 @@ mod tests {
                             stream,
                             payload,
                             ..
-                        }) = frame::parse(&mut buf)
+                        }) = frame::parse(&mut buf).expect("padding")
                         {
                             match kind {
                                 frame::SETTINGS if flags & frame::ACK == 0 => {
@@ -437,7 +437,7 @@ mod tests {
                     Ok(n) => n,
                 };
                 buf.extend_from_slice(&chunk[..n]);
-                while let Some(f) = frame::parse(&mut buf) {
+                while let Some(f) = frame::parse(&mut buf).expect("padding") {
                     if matches!(f.kind, frame::HEADERS | frame::DATA) {
                         saw.fetch_add(1, Ordering::SeqCst);
                     }
@@ -533,7 +533,7 @@ mod tests {
                     Ok(n) => n,
                 };
                 buf.extend_from_slice(&chunk[..n]);
-                while let Some(f) = frame::parse(&mut buf) {
+                while let Some(f) = frame::parse(&mut buf).expect("padding") {
                     if matches!(f.kind, frame::HEADERS | frame::DATA | frame::PING) {
                         saw.fetch_add(1, Ordering::SeqCst);
                     }

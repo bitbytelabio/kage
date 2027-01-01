@@ -155,7 +155,8 @@ fn fingerprint_arg(a: &Args<'_>) -> Result<Option<String>, CallError> {
     if f == "source" && a.get("from").is_none() {
         return Err(CallError::usage(
             "fingerprint source needs from (the exchange whose browser to mimic)",
-        ));
+        )
+        .with_hint("pass from: \"<exchange-id>\" from `kage ls`"));
     }
     Ok(Some(f))
 }
@@ -165,9 +166,10 @@ fn open_timeout(a: &Args<'_>) -> Result<u64, CallError> {
     let (default, min, max) = OPEN_TIMEOUT;
     let ms = a.i64_or("timeout", default)?;
     if !(min..=max).contains(&ms) {
-        return Err(CallError::usage(format!(
-            "timeout must be {min} to {max} ms, got {ms}"
-        )));
+        return Err(
+            CallError::usage(format!("timeout must be {min} to {max} ms, got {ms}"))
+                .with_hint("pass timeout in ms between 1000 and 120000"),
+        );
     }
     Ok(u64::try_from(ms).unwrap_or(30_000))
 }
@@ -178,9 +180,10 @@ fn close_to(a: &Args<'_>) -> Result<Option<bool>, CallError> {
         "both" => Ok(None),
         "server" => Ok(Some(true)),
         "client" => Ok(Some(false)),
-        o => Err(CallError::usage(format!(
-            "to must be both, server or client, got {o:?}"
-        ))),
+        o => Err(
+            CallError::usage(format!("to must be both, server or client, got {o:?}"))
+                .with_hint("pass to: \"both\", \"server\" or \"client\""),
+        ),
     }
 }
 
@@ -199,9 +202,10 @@ fn send_source(a: &Args<'_>) -> Result<SendSource, CallError> {
         .iter()
         .any(|k| a.get(k).is_some())
     {
-        return Err(CallError::usage(
-            "from_seq replaces message, type and binary",
-        ));
+        return Err(
+            CallError::usage("from_seq replaces message, type and binary")
+                .with_hint("drop message, type and binary when passing from_seq"),
+        );
     }
     Ok(SendSource::Recorded(seq))
 }
@@ -256,17 +260,21 @@ impl MsgFilters {
         if !matches!(msg_type.as_str(), "" | "text" | "binary" | "event") {
             return Err(CallError::usage(format!(
                 "type must be text, binary or event, got {msg_type:?}"
-            )));
+            ))
+            .with_hint("pass type: \"text\", \"binary\" or \"event\""));
         }
         let regex = a
             .str("regex")
             .map(|r| {
                 if r.len() > REGEX_MAX {
-                    return Err(CallError::usage(format!(
-                        "regex: at most {REGEX_MAX} bytes"
-                    )));
+                    return Err(
+                        CallError::usage(format!("regex: at most {REGEX_MAX} bytes"))
+                            .with_hint("shorten regex to 1024 bytes or fewer"),
+                    );
                 }
-                Regex::new(&r).map_err(|e| CallError::usage(format!("regex: {e}")))
+                Regex::new(&r).map_err(|e| {
+                    CallError::usage(format!("regex: {e}")).with_hint("pass a valid Rust regex")
+                })
             })
             .transpose()?;
         let filter = a
@@ -369,9 +377,10 @@ fn msg_json(
 fn ws_kind(a: &Args<'_>) -> Result<String, CallError> {
     let kind = a.str_or("kind", "ws");
     if !matches!(kind.as_str(), "ws" | "sse" | "all") {
-        return Err(CallError::usage(format!(
-            "kind must be ws, sse or all, got {kind:?}"
-        )));
+        return Err(
+            CallError::usage(format!("kind must be ws, sse or all, got {kind:?}"))
+                .with_hint("pass kind: \"ws\", \"sse\" or \"all\""),
+        );
     }
     Ok(kind)
 }
@@ -416,17 +425,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("ws.open", Effect::Sends)
             .takes_secrets()
-            .doc("Opens a WebSocket from kaged and keeps it open (a WebSocket repeater connection): ws.send sends to the server (--wait for the reply), ws.messages reads both directions, ws.close ends it; it closes when the session ends. The handshake takes every request header of `from` and set_header lines; placeholders expand; persona adds its cookies and auth. hooks runs the ws_message rewrite rules and tamper hooks on its frames; fingerprint source mimics the TLS hello of the browser that made `from`. Returns {x, id, s, url, owned}; s is the HTTP status of a refused upgrade (no x).")
+            .doc("Opens and holds a WebSocket from kaged (up to 32 per session; closes when session ends). Seeds handshake headers from from, overrides with set_header, expands placeholders and applies persona; returns {x, id, s, url, owned} (x omitted when upgrade refused).")
             .example("ws.open(\"wss://app.t.com/socket\", #{from: \"1765000000-12\"})")
             .arg("url", "string", "ws://, wss:// (or http(s)://) URL")
             .returns("map")
             .opts(&[
                 ("from", "string", "exchange whose request headers seed the handshake"),
-                ("set_header", "array", "handshake header lines (override from)"),
+                ("set_header", "array", "handshake \"Name: value\" lines (override from)"),
                 ("persona", "string", "add this persona's cookies and auth"),
-                ("hooks", "bool", "run ws_message rewrite rules and tamper hooks on its frames"),
-                ("fingerprint", "string", "source (the browser of `from`) or profile:<id>: mimic that TLS hello"),
-                ("timeout", "int", "handshake timeout in ms (default 30000, 1000-120000)"),
+                ("hooks", "bool", "run ws_message rewrite rules and tamper hooks (default false)"),
+                ("fingerprint", "string", "source (browser of `from`) or profile:<id> TLS hello"),
+                ("timeout", "int", "handshake timeout in ms (default 30000, range 1000-120000)"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("ws.open", &v);
@@ -438,7 +447,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if owned_open(&cx.d, &cx.s.id) >= OWNED_MAX {
                 return Err(CallError::usage(format!(
                     "too many open WebSockets in this session ({OWNED_MAX}): close one with ws.close"
-                )));
+                ))
+                .with_hint("list and close one with `kage ws ls` then `kage ws close ID`"));
             }
             let (url, headers, parent) = handshake_headers(&cx, &a, &raw_url).await?;
             crate::egress::check(&cx, &http_form(&url)).await?;
@@ -471,15 +481,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("ws.ls", Effect::Reads)
-            .doc("WebSockets: the ones the proxy relays (and ws.open opened) right now, or with all every recorded one, newest first: handle, URL, source tag, start time, messages, live, owned (opened by ws.open: no client side), origin. Inject with ws.send; hold messages with icpt.on --websocket; rewrite them with hook.add --phase ws_message. With all, meta.next pages (pass it as cursor).")
+            .doc("Lists live WebSockets (or all recorded sockets with all=true), newest first. Returns {items: [{x, url, tag, started, messages, live, owned, origin, kind?}], meta: {total?|next}}; pass meta.next as cursor to page.")
+            .example(r#"ws.ls(#{all: true, kind: "ws", limit: 20}).items"#)
             .returns("map")
             .opts(&[
-                ("all", "bool", "include recorded (closed) sockets"),
-                ("kind", "string", "with all: ws (default), sse (server-sent event streams) or all"),
-                ("live", "bool", "live sockets only"),
+                ("all", "bool", "include recorded closed sockets (default false)"),
+                ("kind", "string", "with all=true: ws (default), sse or all"),
+                ("live", "bool", "live sockets only (default false)"),
                 ("url", "string", "URL substring"),
-                ("limit", "int", "with all: rows (default 200, 1-500)"),
-                ("cursor", "string", "with all: meta.next of the previous page"),
+                ("limit", "int", "with all=true: rows (default 200, range 1-500)"),
+                ("cursor", "string", "with all=true: meta.next of previous page"),
             ])
             .enum_values("kind", &["ws", "sse", "all"]),
         |cx: Cx, v| async move {
@@ -487,7 +498,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let url = a.str_or("url", "");
             let kind = ws_kind(&a)?;
             if kind != "ws" && !a.bool("all")? {
-                return Err(CallError::usage(format!("kind {kind} needs all=true")));
+                return Err(CallError::usage(format!("kind {kind} needs all=true"))
+                    .with_hint("pass all: true to list sse or all recorded streams"));
             }
             let live_only = a.bool("live")?;
             let live = cx.d.traffic.websockets();
@@ -526,16 +538,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("ws.messages", Effect::Reads)
-            .doc("Recorded messages of a WebSocket (live or closed) in order: seq, ts, dir (c2s = to server, s2c = to client, meta = recording-limit note), type (text, binary, meta; event for a server-sent event stream, with event, event_id and retry), size, data (text, or base64 when base64=true; at most 4 KiB, clipped=true when shorter than the message: ws.message reads one whole), truncated (stored cut at 1 MiB); edited, dropped (not passed on) and edited_by [{kind, id, name}] on a message Intercept, a rule or a hook changed or stopped. Vault values masked. type, regex and filter keep only matching messages of each page of rows (meta rows go): a page may hold fewer items than rows. meta {total, messages, next, scanned (rows read), errors (filter runs that failed)}: pass next as offset.")
-            .arg("id", "string", "the WebSocket's exchange id or handle")
+            .doc("Lists recorded messages of a WebSocket or SSE stream in order (data clipped at 4 KiB; binary as base64 with item field base64=true; vault values masked). Returns {items: [{seq, ts, dir, type, size, data, base64, clipped, truncated, event?, event_id?, retry?, edited?, dropped?, masked?, edited_by?}], meta: {total, messages, next, scanned, errors}}; pass meta.next as offset. type, regex and filter drop non-matching rows per page.")
+            .example(r#"ws.messages("kage://ex/1765000000-12", #{dir: "c2s", type: "text", limit: 50}).items"#)
+            .arg("id", "string", "WebSocket exchange id or handle")
             .returns("map")
             .opts(&[
                 ("offset", "int", "rows to skip (default 0)"),
-                ("limit", "int", "rows (default 1000, at most 1000)"),
-                ("dir", "string", "only c2s or s2c (meta rows stay)"),
+                ("limit", "int", "max rows (default 1000, range 1-1000)"),
+                ("dir", "string", "only c2s or s2c (meta rows stay unless filtered)"),
                 VERSION_OPT,
                 ("type", "string", "text, binary or event (SSE)"),
-                ("regex", "string", "only messages whose content (as UTF-8 text) matches this regex (at most 1024 bytes)"),
+                ("regex", "string", "UTF-8 regex match (at most 1024 bytes)"),
                 ("filter", "string", "Rhai over f.ws_text, f.ws_binary, f.ws_from_client, f.url, f.host, f.path"),
             ])
             .enum_values("dir", &["c2s", "s2c"])
@@ -629,9 +642,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("ws.message", Effect::Reads)
-            .doc("One recorded WebSocket message whole (ws.messages clips at 4 KiB): the fields of ws.messages. Vault values masked.")
-            .arg("id", "string", "the WebSocket's exchange id or handle")
-            .arg("seq", "int", "the message's seq from ws.messages")
+            .doc("Returns one recorded WebSocket message whole (ws.messages clips data at 4 KiB; vault values masked).")
+            .example(r#"ws.message("kage://ex/1765000000-12", 1).data"#)
+            .arg("id", "string", "WebSocket exchange id or handle")
+            .arg("seq", "int", "message seq from ws.messages")
             .opts(&[VERSION_OPT])
             .enum_values("version", VERSIONS)
             .returns("map"),
@@ -639,7 +653,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             super::blocking(cx, move |cx| {
                 let a = Args::new("ws.message", &v);
                 let (id, version) = exchange_version(&a)?;
-                let seq = a.i64("seq")?.ok_or_else(|| CallError::usage("seq is required"))?;
+                let seq = a.i64("seq")?.ok_or_else(|| {
+                    CallError::usage("seq is required")
+                        .with_hint("get seq values from `kage ws messages ID`")
+                })?;
                 let m = cx
                     .d
                     .traffic
@@ -647,6 +664,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     .map_err(proxy_err)?
                     .ok_or_else(|| {
                         CallError::not_found(format!("no message {seq} in {}", Handle::exchange(&id)))
+                            .with_hint("list messages with `kage ws messages ID`")
                     })?;
                 Ok(msg_json(&m, None, mask_pairs(&cx).as_deref(), false))
             })
@@ -655,19 +673,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("ws.send", Effect::Sends)
             .takes_secrets()
-            .doc("Injects a frame into a live WebSocket, to the server (default) or to the client. A text or binary message is recorded with the connection's messages; tamper hooks and intercept do not touch it (hooks of a ws.open --hooks socket do). from_seq resends a recorded message of the socket (to where it went, unless to says otherwise). wait returns the first message back from the other side within that many ms as reply. type ping or pong sends a control frame (payload at most 125 bytes, not recorded); type close closes both sides with code and reason. Placeholders expand.")
-            .example("ws.send(\"kage://ex/1765000000-12\", \"{\\\"op\\\":\\\"subscribe\\\",\\\"id\\\":2}\")")
-            .arg("id", "string", "the WebSocket's exchange id or handle")
-            .opt_arg("message", "string", "text, or base64 with binary=true (a ping or pong payload: optional; close: unused)")
+            .doc("Injects a frame into a live WebSocket (server by default) and records text/binary frames. from_seq resends a recorded frame, wait returns the first reply as reply, ping/pong take ≤ 125-byte payloads (unrecorded), and close ends both sides; placeholders expand on text/ping/pong.")
+            .example("ws.send(\"kage://ex/1765000000-12\", \"{\\\"op\\\":\\\"subscribe\\\",\\\"id\\\":2}\", #{wait: 2000})")
+            .arg("id", "string", "WebSocket exchange id or handle")
+            .opt_arg("message", "string", "text, or base64 with binary=true (optional for ping/pong; unused for close)")
             .returns("map")
             .opts(&[
                 ("to", "string", "server (default) or client; close ends both sides"),
-                ("binary", "bool", "send a binary message; `message` is base64"),
-                ("type", "string", "text, binary, ping, pong or close (default: binary with binary=true, else text)"),
+                ("binary", "bool", "send a binary message; message is base64 (default false)"),
+                ("type", "string", "text, binary, ping, pong or close (default: binary if binary=true, else text)"),
                 ("code", "int", "close code (default 1000): 1000-1003, 1007-1014 or 3000-4999"),
                 ("reason", "string", "close reason, at most 123 bytes"),
-                ("from_seq", "int", "resend this recorded message of the socket (replaces message, type and binary)"),
-                ("wait", "int", "ms to wait for a message back (0-30000); returned as reply"),
+                ("from_seq", "int", "resend this recorded seq (replaces message, type and binary)"),
+                ("wait", "int", "ms to wait for a reply (default 0, range 0-30000)"),
             ])
             .enum_values("to", &["server", "client"])
             .enum_values("type", &["text", "binary", "ping", "pong", "close"]),
@@ -677,7 +695,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let source = send_source(&a)?;
             let wait = a.i64_or("wait", 0)?;
             if !(0..=WAIT_MAX).contains(&wait) {
-                return Err(CallError::usage(format!("wait must be 0 to {WAIT_MAX} ms")));
+                return Err(CallError::usage(format!("wait must be 0 to {WAIT_MAX} ms"))
+                    .with_hint("pass wait in ms between 0 and 30000"));
             }
             let recorded = match source {
                 SendSource::Recorded(seq) => {
@@ -687,7 +706,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         .map_err(|e| CallError::runtime(e.to_string()))?
                         .map_err(proxy_err)?
                         .filter(|m| m.direction != "meta")
-                        .ok_or_else(|| CallError::not_found(format!("no message {seq} in {}", Handle::exchange(&id))))?;
+                        .ok_or_else(|| {
+                            CallError::not_found(format!("no message {seq} in {}", Handle::exchange(&id)))
+                                .with_hint("list seq values with `kage ws messages ID`")
+                        })?;
                     Some(m)
                 }
                 SendSource::Given => None,
@@ -699,7 +721,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let to_server = match a.str_or("to", default_to).as_str() {
                 "server" => true,
                 "client" => false,
-                o => return Err(CallError::usage(format!("to must be server or client, got {o:?}"))),
+                o => {
+                    return Err(CallError::usage(format!("to must be server or client, got {o:?}"))
+                        .with_hint("pass to: \"server\" or \"client\""));
+                }
             };
             if let Some(m) = recorded {
                 let binary = m.msg_type == "binary";
@@ -715,14 +740,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             }
             let raw = match kind.as_str() {
                 "text" if binary => {
-                    return Err(CallError::usage("type text takes a text message; drop binary=true"));
+                    return Err(CallError::usage("type text takes a text message; drop binary=true")
+                        .with_hint("drop binary=true or set type: \"binary\""));
                 }
                 "text" | "binary" => a.req_text("message")?,
                 "ping" | "pong" => a.str_or("message", ""),
                 o => {
                     return Err(CallError::usage(format!(
                         "type must be text, binary, ping, pong or close, got {o:?}"
-                    )));
+                    ))
+                    .with_hint("pass type: \"text\", \"binary\", \"ping\", \"pong\" or \"close\""));
                 }
             };
             // A socket that is gone fails before its message creates OAST probes.
@@ -732,7 +759,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             let content = if binary || kind == "binary" {
                 base64::engine::general_purpose::STANDARD
                     .decode(raw.trim())
-                    .map_err(|_| CallError::usage("binary message must be base64"))?
+                    .map_err(|_| {
+                        CallError::usage("binary message must be base64")
+                            .with_hint("pass valid base64 or drop binary=true")
+                    })?
             } else if raw.is_empty() {
                 Vec::new()
             } else {
@@ -756,8 +786,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("ws.close", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Closes a live WebSocket with a close code (default 1000) and reason: both sides, or to server or client only (the peer's Close reply then reaches the other side).")
-            .arg("id", "string", "the WebSocket's exchange id or handle")
+            .doc("Closes a live WebSocket with code (default 1000) and reason on both sides, or to server/client only. Returns {closed, code, to}.")
+            .example(r#"ws.close("kage://ex/1765000000-12", #{code: 1000, reason: "done"})"#)
+            .arg("id", "string", "WebSocket exchange id or handle")
             .returns("map")
             .opts(&[
                 ("code", "int", "close code (default 1000): 1000-1003, 1007-1014 or 3000-4999"),
@@ -911,7 +942,8 @@ fn check_control_payload(payload: &[u8]) -> Result<(), CallError> {
     if payload.len() > CONTROL_MAX {
         return Err(CallError::usage(format!(
             "control frame payload must be at most {CONTROL_MAX} bytes"
-        )));
+        ))
+        .with_hint("trim the ping/pong payload to 125 bytes or fewer"));
     }
     Ok(())
 }
@@ -922,12 +954,16 @@ fn close_args(a: &Args<'_>) -> Result<(u16, String), CallError> {
     let code = u16::try_from(code)
         .ok()
         .filter(|c| valid_close_code(*c))
-        .ok_or_else(|| CallError::usage(format!("close code {code} is not allowed")))?;
+        .ok_or_else(|| {
+            CallError::usage(format!("close code {code} is not allowed"))
+                .with_hint("use 1000-1003, 1007-1014 or 3000-4999")
+        })?;
     let reason = a.str_or("reason", "");
     if reason.len() > CLOSE_REASON_MAX {
         return Err(CallError::usage(format!(
             "close reason must be at most {CLOSE_REASON_MAX} bytes"
-        )));
+        ))
+        .with_hint("trim reason to 123 bytes or fewer"));
     }
     Ok((code, reason))
 }

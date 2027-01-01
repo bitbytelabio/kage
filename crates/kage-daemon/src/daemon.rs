@@ -1,5 +1,6 @@
 //! The daemon state and its run loop.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -10,6 +11,8 @@ use kage_rpc::paths::{DaemonPaths, Record};
 use kage_rpc::{RpcError, exit};
 use kage_script::Registry;
 use kage_script::engine::Engine;
+use kage_view::spans::{self, Span};
+use memchr::memmem;
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
 use tokio_stream::StreamExt as _;
@@ -253,14 +256,7 @@ pub(crate) fn mask_json_with_url(v: &mut serde_json::Value, pairs: &[(String, St
 
 /// `s` with every plaintext replaced, or `None` when nothing matched.
 fn mask_plain(s: &str, pairs: &[(String, String)]) -> Option<String> {
-    let mut out: Option<String> = None;
-    for (plain, masked) in pairs {
-        let cur = out.as_deref().unwrap_or(s);
-        if cur.contains(plain.as_str()) {
-            out = Some(cur.replace(plain.as_str(), masked));
-        }
-    }
-    out
+    spans::replace(s, spelled_in(s.as_bytes(), pairs), memmem::find)
 }
 
 /// WHATWG URL query percent-encode set (`CONTROLS` plus space, `"`, `#`, `<`, `>`).
@@ -274,6 +270,18 @@ const QUERY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROL
 /// WHATWG URL path percent-encode set (`QUERY_ENCODE_SET` plus `?`, `` ` ``, `{`, `}`).
 const PATH_ENCODE_SET: &percent_encoding::AsciiSet =
     &QUERY_ENCODE_SET.add(b'?').add(b'`').add(b'{').add(b'}');
+
+/// What JavaScript's `encodeURIComponent` encodes.
+const COMPONENT_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
 
 /// Percent-encoded spellings of `plain` when encoding changes it (uppercase `%XX`, lowercase
 /// `%xx`, form `+` for spaces, plus URL path/query percent-encoded forms), longest first.
@@ -324,85 +332,78 @@ fn lowercase_percent(s: &str) -> String {
     out
 }
 
-/// `text` with every plaintext of `pairs` replaced, in its plain form and, when it differs, its
-/// JSON-escaped form (for text that embeds JSON).
-pub(crate) fn mask_text(text: &str, pairs: &[(String, String)]) -> String {
-    let mut out = text.to_owned();
-    for (plain, masked) in pairs {
-        if let Some(escaped) = json_escaped(plain)
-            && out.contains(escaped.as_str())
-        {
-            out = out.replace(escaped.as_str(), masked);
-        }
-        if out.contains(plain.as_str()) {
-            out = out.replace(plain.as_str(), masked);
-        }
+/// The longest run of `plain` that all its [`spellings`] hold as it is.
+fn unescaped_run(plain: &str) -> &str {
+    plain
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .max_by_key(|run| run.len())
+        .unwrap_or_default()
+}
+
+/// How traffic spells `plain`: as it is, escaped in JSON (some write `/` as `\/`) and
+/// percent-encoded. None is shorter than `plain`.
+fn spellings(plain: &str) -> Vec<Cow<'_, str>> {
+    let mut out = vec![Cow::Borrowed(plain)];
+    if unescaped_run(plain).len() == plain.len() {
+        return out;
     }
+    let json = json_escaped(plain);
+    if plain.contains('/') {
+        let slashes = json.as_deref().unwrap_or(plain).replace('/', r"\/");
+        out.push(Cow::Owned(slashes));
+    }
+    out.extend(json.map(Cow::Owned));
+    out.extend(url_encoded_variants(plain).into_iter().map(Cow::Owned));
+    out.push(percent_encoding::utf8_percent_encode(plain, COMPONENT_ENCODE_SET).into());
     out
 }
 
-/// `text` with every plaintext of `pairs` replaced in a single non-overlapping pass (longest
-/// match first, so emitted `‹…›` masks are never re-matched), covering plain, JSON-escaped,
-/// URL-encoded, and WHATWG URL-normalized forms (ASCII-lowercased hosts and `\` → `/` paths).
+/// The [`spellings`] of the values of `pairs` that `text` may hold, each with its mask.
+fn spelled_in<'p>(
+    text: &'p [u8],
+    pairs: &'p [(String, String)],
+) -> impl Iterator<Item = (Cow<'p, str>, &'p str)> {
+    pairs
+        .iter()
+        // One search rules out every spelling of a value, and few values stand in a text.
+        .filter(move |(plain, _)| {
+            plain.len() <= text.len()
+                && memmem::find(text, unescaped_run(plain).as_bytes()).is_some()
+        })
+        .flat_map(|(plain, masked)| spellings(plain).into_iter().map(move |s| (s, &**masked)))
+}
+
+/// `text` with every plaintext of `pairs` replaced, in any of its [`spellings`].
+pub(crate) fn mask_text(text: &str, pairs: &[(String, String)]) -> String {
+    mask_plain(text, pairs).unwrap_or_else(|| text.to_owned())
+}
+
+/// `text` with every plaintext of `pairs` replaced, in any of its [`spellings`] and in its
+/// WHATWG URL-normalized forms (ASCII-lowercased hosts and `\` → `/` paths).
 pub(crate) fn mask_text_with_url(text: &str, pairs: &[(String, String)]) -> String {
-    fn push<'a>(needles: &mut Vec<(String, &'a str)>, needle: String, masked: &'a str) {
-        if !needle.is_empty() && !needles.iter().any(|(n, _)| *n == needle) {
-            needles.push((needle, masked));
-        }
-    }
     let mut needles: Vec<(String, &str)> = Vec::new();
     for (plain, masked) in pairs {
-        if plain.is_empty() {
-            continue;
-        }
         let m = masked.as_str();
-        if let Some(escaped) = json_escaped(plain) {
-            push(&mut needles, escaped, m);
-        }
-        for encoded in url_encoded_variants(plain) {
-            push(&mut needles, encoded, m);
-        }
-        push(&mut needles, plain.clone(), m);
+        needles.extend(spellings(plain).into_iter().map(|s| (s.into_owned(), m)));
         let slash = plain.replace('\\', "/");
-        if slash != *plain {
-            for encoded in url_encoded_variants(&slash) {
-                push(&mut needles, encoded, m);
-            }
-            push(&mut needles, slash.clone(), m);
-        }
-        let lower = plain.to_ascii_lowercase();
-        if lower != *plain {
-            for encoded in url_encoded_variants(&lower) {
-                push(&mut needles, encoded, m);
-            }
-            push(&mut needles, lower, m);
-        }
-        let slash_lower = slash.to_ascii_lowercase();
-        if slash_lower != slash && slash_lower != *plain {
-            for encoded in url_encoded_variants(&slash_lower) {
-                push(&mut needles, encoded, m);
-            }
-            push(&mut needles, slash_lower, m);
+        let mut spellings = vec![
+            plain.clone(),
+            plain.to_ascii_lowercase(),
+            slash.to_ascii_lowercase(),
+            slash,
+        ];
+        spellings.sort_unstable();
+        spellings.dedup();
+        for spelling in spellings {
+            let encoded = url_encoded_variants(&spelling);
+            needles.extend(encoded.into_iter().map(|e| (e, m)));
+            needles.push((spelling, m));
         }
     }
-    if needles.is_empty() {
-        return text.to_owned();
-    }
-    needles.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        let rest = &text[i..];
-        if let Some((needle, masked)) = needles.iter().find(|(n, _)| rest.starts_with(n.as_str())) {
-            out.push_str(masked);
-            i += needle.len();
-        } else {
-            let ch = rest.chars().next().expect("non-empty slice");
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
+    // Of two plaintexts with a form in common, the first one's mask stays.
+    needles.sort_by(|a, b| a.0.cmp(&b.0));
+    needles.dedup_by(|a, b| a.0 == b.0);
+    spans::replace(text, needles, memmem::find).unwrap_or_else(|| text.to_owned())
 }
 
 /// The `[lo, hi)` window of `ext` with every masked value replaced by its mask, found in all
@@ -412,39 +413,28 @@ pub(crate) fn mask_text_with_url(text: &str, pairs: &[(String, String)]) -> Stri
 pub(crate) fn mask_window(ext: &[u8], lo: usize, hi: usize, pairs: &[(String, String)]) -> Vec<u8> {
     let hi = hi.min(ext.len());
     let lo = lo.min(hi);
-    let mut forms: Vec<(Vec<u8>, &str)> = Vec::new();
-    for (plain, masked) in pairs {
-        forms.push((plain.as_bytes().to_vec(), masked));
-        if let Some(e) = json_escaped(plain) {
-            forms.push((e.into_bytes(), masked));
-        }
-    }
-    forms.sort_by_key(|f| std::cmp::Reverse(f.0.len()));
-    let mut hits: Vec<(usize, usize, &str)> = Vec::new();
-    for (pat, masked) in &forms {
-        if pat.is_empty() {
-            continue;
-        }
-        for at in memchr::memmem::find_iter(ext, pat) {
-            let end = at + pat.len();
-            if end > lo && at < hi && !hits.iter().any(|&(s, e, _)| at < e && s < end) {
-                hits.push((at, end, masked));
+    let mut hits = Vec::new();
+    for (form, tag) in spelled_in(ext, pairs) {
+        for r in spans::find(ext, form.as_bytes(), memmem::find, |_| true) {
+            if r.end > lo && r.start < hi {
+                hits.push(Span {
+                    start: r.start,
+                    end: r.end,
+                    tag,
+                });
             }
         }
     }
-    hits.sort_unstable_by_key(|h| h.0);
     let mut out = Vec::with_capacity(hi - lo);
     let mut cur = lo;
-    for (s, e, masked) in hits {
-        if s > cur {
-            out.extend_from_slice(&ext[cur..s]);
+    for s in spans::join(hits) {
+        if s.start > cur {
+            out.extend_from_slice(&ext[cur..s.start]);
         }
-        out.extend_from_slice(masked.as_bytes());
-        cur = cur.max(e.min(hi));
+        out.extend_from_slice(s.tag.as_bytes());
+        cur = s.end.min(hi);
     }
-    if cur < hi {
-        out.extend_from_slice(&ext[cur..hi]);
-    }
+    out.extend_from_slice(&ext[cur..hi]);
     out
 }
 
@@ -458,7 +448,8 @@ pub(crate) fn mask_bytes(b: &[u8], pairs: &[(String, String)]) -> Vec<u8> {
 pub(crate) fn mask_margin(pairs: &[(String, String)]) -> usize {
     pairs
         .iter()
-        .map(|(p, _)| json_escaped(p).map_or(p.len(), |e| e.len().max(p.len())))
+        .flat_map(|(plain, _)| spellings(plain))
+        .map(|s| s.len())
         .max()
         .unwrap_or(1)
         .saturating_sub(1)
@@ -720,7 +711,8 @@ fn start_err(what: &str, e: impl std::fmt::Display) -> RpcError {
 /// A listener [`start_one`] started.
 pub(crate) struct Started {
     pub bound: String,
-    /// What the operator still has to do (pf rules for `transparent` on macOS).
+    /// What the operator still has to do (pf rules for `transparent` on macOS, the device's
+    /// config for `wireguard`).
     pub hint: Option<String>,
 }
 
@@ -830,13 +822,32 @@ pub(crate) async fn start_one(
             .await
             .map_err(|e| err("dns", e))?
         }
+        "wireguard" => {
+            // A device to connect with.
+            let keys = tr.wireguard_status().map_err(|e| err("wireguard", e))?;
+            if keys.peers.is_empty() {
+                tr.add_wireguard_peer("device-1")
+                    .map_err(|e| err("wireguard", e))?;
+            }
+            tr.start_wireguard(kage_proxy::WireGuardConfig {
+                addr: c.listen.clone(),
+                ..kage_proxy::WireGuardConfig::default()
+            })
+            .await
+            .map_err(|e| err("wireguard", e))?
+        }
         k => return Err(format!("{k} listeners are not supported on this system")),
     };
-    // macOS transparent listeners need pf rules the operator adds.
-    #[cfg(target_os = "macos")]
-    let hint = (c.kind == "transparent").then(|| pf_hint(&bound));
-    #[cfg(not(target_os = "macos"))]
-    let hint = None;
+    let hint = match c.kind.as_str() {
+        // macOS transparent listeners need pf rules the operator adds.
+        #[cfg(target_os = "macos")]
+        "transparent" => Some(pf_hint(&bound)),
+        "wireguard" => Some(
+            "Import a device's config in its WireGuard app: kage listen devices --reveal shows it"
+                .to_owned(),
+        ),
+        _ => None,
+    };
     Ok(Started { bound, hint })
 }
 
@@ -958,22 +969,18 @@ async fn start_listeners(
         );
     }
     if let Some(addr) = &l.wireguard {
-        let bound = tr
-            .start_wireguard(kage_proxy::WireGuardConfig {
-                addr: addr.clone(),
-                ..kage_proxy::WireGuardConfig::default()
-            })
+        let c = crate::config::ListenerConfig {
+            kind: "wireguard".to_owned(),
+            listen: addr.clone(),
+            target: l.wireguard_endpoint.clone().unwrap_or_default(),
+            public: !is_loopback_listen(addr),
+            ..crate::config::ListenerConfig::default()
+        };
+        let s = start_one(tr, &c)
             .await
-            .map_err(|e| start_err("wireguard", e))?;
-        let status = tr
-            .wireguard_status()
-            .map_err(|e| start_err("wireguard", e))?;
-        if status.peers.is_empty() {
-            tr.add_wireguard_peer("device-1")
-                .map_err(|e| start_err("wireguard", e))?;
-        }
-        eprintln!("WireGuard listening on {bound}");
-        let endpoint = wireguard_endpoint(l.wireguard_endpoint.as_deref(), &bound);
+            .map_err(|e| RpcError::new("start", e, exit::RUNTIME))?;
+        eprintln!("WireGuard listening on {}", s.bound);
+        let endpoint = wireguard_endpoint(l.wireguard_endpoint.as_deref(), &s.bound);
         let rule = "-".repeat(60);
         for peer in tr
             .wireguard_status()
@@ -989,6 +996,8 @@ async fn start_listeners(
             );
             eprintln!("{rule}");
         }
+        let id = format!("c{}", started.len() + 1);
+        started.push(crate::fns::listen::Listener::new(id, &c, s, "cli"));
     }
     Ok(started)
 }
@@ -1673,7 +1682,116 @@ fn job_progress(
 mod tests {
     use serde_json::json;
 
-    use super::{mask_json, mask_margin, mask_text, mask_window};
+    use super::{
+        json_escaped, mask_json, mask_json_with_url, mask_margin, mask_text, mask_text_with_url,
+        mask_window,
+    };
+
+    /// What each masker makes of `text`.
+    fn masked(text: &str, pairs: &[(String, String)]) -> [(&'static str, String); 5] {
+        let in_json = |mask: fn(&mut serde_json::Value, &[(String, String)])| {
+            let mut v = json!(text);
+            mask(&mut v, pairs);
+            v.as_str().expect("still a string").to_owned()
+        };
+        let window = mask_window(text.as_bytes(), 0, text.len(), pairs);
+        [
+            ("mask_json", in_json(mask_json)),
+            ("mask_json_with_url", in_json(mask_json_with_url)),
+            ("mask_text", mask_text(text, pairs)),
+            ("mask_text_with_url", mask_text_with_url(text, pairs)),
+            ("mask_window", String::from_utf8(window).expect("UTF-8")),
+        ]
+    }
+
+    /// `secrets` as [`super::Daemon::mask_pairs`] gives them.
+    fn pairs_of<S: AsRef<str>>(secrets: &[S]) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = secrets
+            .iter()
+            .map(|s| (s.as_ref().to_owned(), "‹M›".to_owned()))
+            .collect();
+        pairs.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
+        pairs
+    }
+
+    #[test]
+    fn a_value_is_hidden_whole_where_matches_overlap() {
+        for (secrets, text, shown) in [
+            // A secret an agent adds to cut another one's value short, before and behind it.
+            (
+                vec!["hunter2secret", r#"{"access_token":"h"#],
+                r#"{"access_token":"hunter2secret"}"#,
+                r#"‹M›"}"#,
+            ),
+            (
+                vec!["hunter2secret", "t&state=0123456789"],
+                "token=hunter2secret&state=0123456789",
+                "token=‹M›",
+            ),
+            // One that overlaps itself.
+            (vec!["1a1a1a"], "x1a1a1a1ay", "x‹M›y"),
+            (vec!["hunter2"], "hunter2hunter2", "‹M›‹M›"),
+        ] {
+            for (masker, out) in masked(text, &pairs_of(&secrets)) {
+                assert_eq!(out, shown, "{masker}");
+            }
+        }
+    }
+
+    /// No masker gives out any part of a value that lies inside a match, whatever the secrets
+    /// are, and each gives out everything else.
+    #[test]
+    fn only_what_lies_inside_no_match_is_shown() {
+        let mut seed = 7_u64;
+        let mut next = |below: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).expect("31 bits") % below
+        };
+        // Few letters, so that values overlap each other and themselves. The second ones have a
+        // JSON-escaped form; the maskers that read URLs take a `\` for a `/` as well.
+        for letters in ["ab1", "a\"\\"] {
+            for _ in 0..1_000 {
+                let mut word = |len: usize| -> String {
+                    let letter = |_| char::from(letters.as_bytes()[next(letters.len())]);
+                    (0..len).map(letter).collect()
+                };
+                let text = word(40);
+                let secrets = [word(3), word(4), word(7)];
+                let pairs = pairs_of(&secrets);
+                let mut shown: Vec<Option<char>> = text.chars().map(Some).collect();
+                for form in secrets
+                    .iter()
+                    .cloned()
+                    .chain(secrets.iter().filter_map(|s| json_escaped(s)))
+                {
+                    for at in 0..text.len() {
+                        if text[at..].starts_with(&form) {
+                            shown[at..at + form.len()].fill(None);
+                        }
+                    }
+                }
+                let left =
+                    |lo: usize, hi: usize| shown[lo..hi].iter().flatten().collect::<String>();
+                for (masker, out) in masked(&text, &pairs) {
+                    if letters == "ab1" || !masker.ends_with("with_url") {
+                        let out = out.replace("‹M›", "");
+                        assert_eq!(out, left(0, text.len()), "{masker}: {text} {secrets:?}");
+                    }
+                }
+                // Read in pages, each with the margin around it.
+                let margin = mask_margin(&pairs);
+                for lo in (0..text.len()).step_by(5) {
+                    let (from, to) = (lo.saturating_sub(margin), (lo + 5 + margin).min(text.len()));
+                    let page = &text.as_bytes()[from..to];
+                    let out = mask_window(page, lo - from, lo - from + 5, &pairs);
+                    let out = String::from_utf8(out).expect("UTF-8").replace("‹M›", "");
+                    assert_eq!(out, left(lo, lo + 5), "{lo}: {text} {secrets:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn masks_values_that_json_escaping_would_hide() {
@@ -1689,19 +1807,46 @@ mod tests {
     }
 
     #[test]
+    fn a_value_is_masked_as_urls_and_json_spell_it() {
+        for (secret, text, shown) in [
+            (
+                "wJalr/K7MD+bPx=",
+                r#"/s?sig=wJalr%2FK7MD%2BbPx%3D&l=wJalr%2fK7MD%2bbPx%3d {"k":"wJalr\/K7MD+bPx="}"#,
+                r#"/s?sig=‹M›&l=‹M› {"k":"‹M›"}"#,
+            ),
+            (
+                "Hunter2! a@b",
+                "form=Hunter2%21+a%40b component=Hunter2!%20a%40b",
+                "form=‹M› component=‹M›",
+            ),
+            // Only a spelling of all of it counts.
+            (
+                "a+b/c1",
+                "a%2Bb a b/c1 a%2Bb%2Fc2 a-b/c1",
+                "a%2Bb a b/c1 a%2Bb%2Fc2 a-b/c1",
+            ),
+        ] {
+            let pairs = pairs_of(&[secret]);
+            for (masker, out) in masked(text, &pairs) {
+                assert_eq!(out, shown, "{masker}");
+            }
+            let margin = mask_margin(&pairs);
+            for lo in 0..text.len() - 4 {
+                let (from, to) = (lo.saturating_sub(margin), (lo + 4 + margin).min(text.len()));
+                let page =
+                    mask_window(&text.as_bytes()[from..to], lo - from, lo - from + 4, &pairs);
+                let page = String::from_utf8(page).expect("UTF-8");
+                assert!(shown.contains(&page.replace("‹M›", "")), "{lo}: {page}");
+            }
+        }
+    }
+
+    #[test]
     fn a_window_cutting_a_value_masks_the_cut_part() {
         let pairs = vec![("hunter2secret".to_owned(), "‹M›".to_owned())];
         let body = b"token=hunter2secret&x=1";
         let margin = mask_margin(&pairs);
         assert_eq!(margin, 12);
-        // Every 4-byte window: no window rebuilds any part of the value.
-        for lo in 0..body.len() {
-            let hi = (lo + 4).min(body.len());
-            let w = String::from_utf8(mask_window(body, lo, hi, &pairs)).unwrap();
-            for part in ["hunt", "ter2", "secr", "cret", "2s"] {
-                assert!(!w.contains(part), "{lo}..{hi}: {w}");
-            }
-        }
         assert_eq!(mask_window(body, 0, 6, &pairs), b"token=");
         assert_eq!(mask_window(body, 4, 9, &pairs), "n=‹M›".as_bytes());
         assert_eq!(mask_window(body, 19, 23, &pairs), b"&x=1");

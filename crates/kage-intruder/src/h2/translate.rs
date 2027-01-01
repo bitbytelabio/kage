@@ -22,11 +22,14 @@ const DROPPED: &[&[u8]] = &[
 /// `kettled` (Turbo Intruder's `kettled=True`) keeps every field, lets `:name` lines replace the
 /// implied pseudo-headers and decodes the `^` escapes of [`kettle_decode`] in names and values.
 pub(crate) fn to_h2(request: &[u8], ep: &Endpoint, kettled: bool) -> Result<H2Request, String> {
-    let (head, body) = match (find(request, b"\r\n\r\n"), find(request, b"\n\n")) {
-        (Some(a), Some(b)) if a <= b => (&request[..a], request[a + 4..].to_vec()),
-        (Some(a), None) => (&request[..a], request[a + 4..].to_vec()),
-        (_, Some(b)) => (&request[..b], request[b + 2..].to_vec()),
-        (None, None) => (request, Vec::new()),
+    // The first empty line ends the head, whatever ends the lines around it.
+    let empty = [&b"\n\n"[..], b"\n\r\n"]
+        .iter()
+        .filter_map(|eols| Some((find(request, eols)?, eols.len())))
+        .min();
+    let (head, body) = match empty {
+        Some((at, len)) => (&request[..at], request[at + len..].to_vec()),
+        None => (request, Vec::new()),
     };
     let mut lines = head
         .split(|&b| b == b'\n')
@@ -244,6 +247,17 @@ mod tests {
         assert_eq!(h2.headers[3].1, b"/");
         let h2 = to_h2(b"GET / HTTP/1.1\r\n\r\n", &ep(), false).unwrap();
         assert_eq!(h2.headers[1].1, b"fallback.test");
+    }
+
+    /// Regression: a head that ends in `\n\r\n` went on into the body, whose lines became fields.
+    #[test]
+    fn the_first_empty_line_ends_the_head() {
+        for eol in ["\n\n", "\n\r\n", "\r\n\n", "\r\n\r\n"] {
+            let req = format!("POST / HTTP/1.1\nX: 1{eol}Host: body.test\r\n");
+            let h2 = to_h2(req.as_bytes(), &ep(), false).unwrap();
+            assert_eq!(h2.headers[1].1, b"fallback.test", "{eol:?}");
+            assert_eq!(h2.body, b"Host: body.test\r\n", "{eol:?}");
+        }
     }
 
     fn fields(req: &[u8], kettled: bool) -> Vec<(String, String)> {

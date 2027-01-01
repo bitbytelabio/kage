@@ -76,14 +76,15 @@ pub(crate) fn observer() -> CallObserver<Cx> {
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("audit.ls", Effect::Reads)
-            .doc("The call audit log, newest first: every call that mutates or sends (from the CLI, MCP or a script), with session, effect, exec (from a script), args (a keyed hash of the argument JSON: equal calls of one daemon run hash equal), ok, error code and ms. Reads are not logged; a call raised by an option (reveal, balance) is logged with its raised effect.")
+            .doc("Call audit log, newest first, for mutating and sending calls. Returns {items: [{id, ts, session, fn, effect, exec, args, ok, code, ms}], meta: {shown, next?}}; args is a per-run keyed hash of argument JSON, exec marks script calls, and option-raised calls log their raised effect. Reads are omitted.")
+            .example(r#"audit.ls(#{fn: "http.", errors: true, limit: 20}).items"#)
             .returns("map")
             .opts(&[
-                ("session", "string", "session id, or all (default: this session)"),
-                ("fn", "string", "function name or prefix (`http.`)"),
-                ("errors", "bool", "only failed calls"),
-                ("before", "int", "rows with id below this (paging: meta.next)"),
-                ("limit", "int", "rows (default 50, max 1000)"),
+                ("session", "string", "session id or \"all\" (default: current session)"),
+                ("fn", "string", "exact function name or prefix ending in \".\" (e.g. \"http.\")"),
+                ("errors", "bool", "only failed calls (default false)"),
+                ("before", "int", "rows with id below this (pass meta.next to page)"),
+                ("limit", "int", "max rows (default 50, range 1-1000)"),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {

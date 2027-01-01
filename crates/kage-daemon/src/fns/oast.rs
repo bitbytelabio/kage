@@ -163,7 +163,10 @@ fn file_blind_hit(d: &Daemon, h: &crate::oast::Hit) {
 
 fn nonce_of(raw: &str) -> Result<String, CallError> {
     Ok(Handle::id_of(raw, Kind::Oast)
-        .map_err(|e| CallError::usage(e.to_string()))?
+        .map_err(|e| {
+            CallError::usage(e.to_string())
+                .with_hint("pass kage://oast/<nonce> or a nonce from `kage oast ls`")
+        })?
         .id
         .to_ascii_lowercase())
 }
@@ -212,22 +215,25 @@ fn parse_answer(a: &Args<'_>) -> Result<Answer, CallError> {
     let status = match a.i64("status")? {
         Some(s) if (100..=999).contains(&s) => Some(s as u16),
         Some(s) => {
-            return Err(CallError::usage(format!(
-                "status must be between 100 and 999, got {s}"
-            )));
+            return Err(
+                CallError::usage(format!("status must be between 100 and 999, got {s}"))
+                    .with_hint("pass an HTTP status from 100 to 999"),
+            );
         }
         None => None,
     };
     let mut headers = Vec::new();
     for raw in a.strings("header") {
-        let (name, value) = raw
-            .split_once(':')
-            .ok_or_else(|| CallError::usage(format!("header must be Name:value, got {raw:?}")))?;
+        let (name, value) = raw.split_once(':').ok_or_else(|| {
+            CallError::usage(format!("header must be Name:value, got {raw:?}"))
+                .with_hint("format each header as \"Name: value\"")
+        })?;
         let (name, value) = (name.trim(), value.trim());
         if name.is_empty() {
-            return Err(CallError::usage(format!(
-                "header must start with a name, got {raw:?}"
-            )));
+            return Err(
+                CallError::usage(format!("header must start with a name, got {raw:?}"))
+                    .with_hint("format each header as \"Name: value\""),
+            );
         }
         headers.push((name.to_owned(), value.to_owned()));
     }
@@ -236,7 +242,8 @@ fn parse_answer(a: &Args<'_>) -> Result<Answer, CallError> {
         Some(d) => {
             return Err(CallError::usage(format!(
                 "delay must be whole seconds, 0 or more, got {d}"
-            )));
+            ))
+            .with_hint("pass whole seconds >= 0"));
         }
         None => 0,
     };
@@ -265,7 +272,8 @@ fn upload_source(cx: &Cx, a: &Args<'_>) -> Result<(String, Vec<u8>), CallError> 
         if a.get("name").is_some() || a.text("text").is_some() || a.str("base64").is_some() {
             return Err(CallError::usage(
                 "oast.upload: give file, or name with text or base64, not both",
-            ));
+            )
+            .with_hint("drop name/text/base64 when passing file"));
         }
         let (p, bytes) =
             crate::confine::read_confined(&cx.d, &path, MAX_HOSTED_FILE, "hosted file")?;
@@ -275,36 +283,43 @@ fn upload_source(cx: &Cx, a: &Args<'_>) -> Result<(String, Vec<u8>), CallError> 
             .unwrap_or_default();
         return Ok((name, bytes));
     }
-    let name = a
-        .str("name")
-        .ok_or_else(|| CallError::usage("oast.upload: give file, or name with text or base64"))?;
+    let name = a.str("name").ok_or_else(|| {
+        CallError::usage("oast.upload: give file, or name with text or base64")
+            .with_hint("pass file: \"payload.dtd\" or name: \"p.dtd\", text: \"...\"")
+    })?;
     match (a.text("text"), a.str("base64")) {
-        (Some(_), Some(_)) => Err(CallError::usage(
-            "oast.upload: give text or base64, not both",
-        )),
+        (Some(_), Some(_)) => Err(
+            CallError::usage("oast.upload: give text or base64, not both")
+                .with_hint("keep only text or base64"),
+        ),
         (Some(text), None) => Ok((name, text.into_bytes())),
         (None, Some(b64)) => STANDARD
             .decode(b64.trim())
             .map(|bytes| (name, bytes))
-            .map_err(|e| CallError::usage(format!("oast.upload: base64 is not valid base64: {e}"))),
-        (None, None) => Err(CallError::usage("oast.upload: name needs text or base64")),
+            .map_err(|e| {
+                CallError::usage(format!("oast.upload: base64 is not valid base64: {e}"))
+                    .with_hint("pass valid base64 or use text instead")
+            }),
+        (None, None) => Err(CallError::usage("oast.upload: name needs text or base64")
+            .with_hint("add text: \"...\" or base64: \"...\"")),
     }
 }
 
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("oast.new", Effect::Mutates)
-            .doc("A new out-of-band probe on the project's Interactsh session (server: config oast.server; token: config oast.token). Returns {probe, domain, nonce, url, payloads {http, https, mail, ldap, ftp, smb}}; `url` is a ready URL asking the server for the given HTTP answer (status, header, body, delay, path; needs -dynamic-resp). `short` gives a name without an id for inputs that take few characters (needs the server's -wildcard). Hits arrive as `oast` events, correlated to the exchange that carried the nonce. `{{oast}}` in any sent request does this automatically.")
+            .doc("Creates an out-of-band Interactsh probe (uses config oast.server / oast.token). Returns {probe, domain, nonce, url, payloads: {http, https, mail, ldap, ftp, smb}}; hits arrive as oast events ({{oast}} automates this in sent requests).")
+            .example(r#"let p = oast.new(#{label: "ssrf"}); p.payloads.http"#)
             .returns("map")
             .opts(&[
-                ("label", "string", "a label shown with hits"),
-                ("domain", "string", "a configured payload domain (default: the first)"),
-                ("short", "bool", "a short 4-character name without an id (needs -wildcard)"),
+                ("label", "string", "label shown with hits"),
+                ("domain", "string", "configured payload domain (default: first)"),
+                ("short", "bool", "4-char name without id (needs server -wildcard, default false)"),
                 ("status", "int", "HTTP answer status 100-999 (needs -dynamic-resp)"),
-                ("header", "array", "HTTP answer headers Name:value (repeatable)"),
+                ("header", "array", "HTTP answer headers \"Name: value\""),
                 ("body", "string", "HTTP answer body"),
-                ("delay", "int", "HTTP answer delay in whole seconds"),
-                ("path", "string", "HTTP answer path (default /)"),
+                ("delay", "int", "HTTP answer delay in whole seconds (default 0)"),
+                ("path", "string", "HTTP answer path (default \"/\")"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("oast.new", &v);
@@ -341,15 +356,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("oast.upload", Effect::Mutates)
-            .doc("Hosts one file on the Interactsh server for the target to fetch (a DTD, a second-stage script): `file` (a path inside the project, confined) or `name` with `text` or `base64`. Returns the probe and the URLs; fetches arrive as hits of that probe. The server deletes files after a while (`-upload-ttl`, 24 h by default). Needs a server started with -upload (v1.4 or later).")
+            .doc("Hosts one file on the Interactsh server for the target to fetch (needs server -upload, v1.4+; server TTL defaults to 24 h). Pass file (inside the project, ≤ 64 MiB) or name with text/base64; returns {probe, domain, nonce, name, size, sha256, url, http, https, ftp, urls}.")
+            .example(r#"oast.upload(#{name: "probe.dtd", text: "<!ENTITY x \"ok\">", label: "xxe"}).http"#)
             .returns("map")
             .opts(&[
-                ("file", "string", "path inside the project to host"),
+                ("file", "string", "path inside the project to host (≤ 64 MiB)"),
                 ("name", "string", "hosted file name for inline content"),
                 ("text", "string", "inline file content"),
-                ("base64", "string", "inline file content, base64"),
-                ("label", "string", "a label shown with hits"),
-                ("domain", "string", "a configured payload domain (default: the first)"),
+                ("base64", "string", "inline file content as base64"),
+                ("label", "string", "label shown with hits"),
+                ("domain", "string", "configured payload domain (default: first)"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("oast.upload", &v);
@@ -398,7 +414,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("oast.check", Effect::Mutates)
-            .doc("Tests the configured Interactsh server end to end (id lengths, registration, every domain over HTTP and DNS, dynamic answers, wildcard, file hosting and the listeners from here) and returns the crate's ServerCheck plus `problems`: one plain sentence per problem (a domain not delegated, a listener not reachable from here, configured lengths that differ from the server's, a feature the server does not have).")
+            .doc("Tests the configured Interactsh server end to end (id lengths, domains, dynamic response, wildcard, upload and listeners). Returns ServerCheck plus problems (one plain sentence per issue).")
+            .example(r#"oast.check().problems"#)
             .returns("map"),
         |cx: Cx, v| async move {
             let _ = &v;
@@ -421,14 +438,15 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                     Effect::Mutates
                 }
             })
-            .doc("Polls now and returns the hits of probes (or of one probe). `unattributed` is the count of shared hits that belong to no probe (kept apart, newest 1000); `shared=true` lists those instead. They prove nothing alone: strangers scan these ports all day, only the source address, the time or the user name in a captured hash can link them. `meta` also carries the accumulated counts of skipped, foreign, wildcard-unattributed, orphaned and dropped entries. With `wait`, keeps polling up to that many seconds until a hit arrives; still nothing → {pending: true} (CLI exit 5, not a failure). With `cached=true`, reads stored hits only without polling (read-only).")
+            .doc("Polls Interactsh and returns probe hits (or cached hits with cached=true, read-only). Returns {items, meta, unattributed, pending?, state?}; shared=true lists unattributed shared hits (newest 1000, not proof alone), and wait times out with {pending: true} (CLI exit 5).")
+            .example(r#"oast.poll("kage://oast/abcd1234", #{wait: 15}).items"#)
             .opt_arg("probe", "string", "kage://oast/<nonce> or nonce")
             .returns("map")
             .opts(&[
-                ("wait", "int", "seconds to wait for a hit (≤ 55)"),
-                ("after", "int", "only hits with id > after"),
-                ("cached", "bool", "read stored hits only without polling"),
-                ("shared", "bool", "list the unattributed shared hits instead of probe hits"),
+                ("wait", "int", "seconds to poll until a hit arrives (default 0, max 55)"),
+                ("after", "int", "only hits with id > after (default 0)"),
+                ("cached", "bool", "read stored hits without polling (default false)"),
+                ("shared", "bool", "list unattributed shared hits instead of probe hits (default false)"),
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("oast.poll", &v);
@@ -437,7 +455,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             if shared && nonce.is_some() {
                 return Err(CallError::usage(
                     "oast.poll: shared=true lists unattributed hits; do not pass probe",
-                ));
+                )
+                .with_hint("drop probe or set shared: false"));
             }
             let after = a.i64_or("after", 0)?;
             let cached = a.bool("cached")?;
@@ -495,25 +514,33 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("oast.get", Effect::Reads)
-            .doc("One stored OAST hit whole: oast.poll's fields (including `source`: session, shared or wildcard) plus raw (the request) and raw_response, each up to 1 MiB; vault values masked.")
-            .arg("id", "int", "hit id (oast.poll id)")
+            .doc("Returns one stored OAST hit whole, including raw and raw_response (≤ 1 MiB each; vault values masked).")
+            .example(r#"oast.get(1).raw"#)
+            .arg("id", "int", "hit id from oast.poll")
             .returns("map"),
         |cx: Cx, v| {
             super::blocking(cx, move |cx| {
                 let a = Args::new("oast.get", &v);
-                let id = a.i64("id")?.ok_or_else(|| CallError::usage("id is required"))?;
-                let h = cx.d.oast.hit(id)?.ok_or_else(|| CallError::not_found(format!("no oast hit {id}")))?;
+                let id = a.i64("id")?.ok_or_else(|| {
+                    CallError::usage("id is required")
+                        .with_hint("pass a hit id from `kage oast poll --cached`")
+                })?;
+                let h = cx.d.oast.hit(id)?.ok_or_else(|| {
+                    CallError::not_found(format!("no oast hit {id}"))
+                        .with_hint("list hits with `kage oast poll --cached`")
+                })?;
                 Ok(cx.d.mask_output(&cx.s, h.full_json()))
             })
         },
     );
     r.register(
         FnDesc::new("oast.ls", Effect::Reads)
-            .doc("Probes, newest first, with hit counts, the ready `url` (oast.new) and the hosted `file` (oast.upload); `domains` lists the payload domains for domain choices.")
+            .doc("Lists OAST probes newest first with hit counts, ready url and hosted file. Returns {items, domains}.")
+            .example(r#"oast.ls(#{purpose: "probe", limit: 20}).items"#)
             .returns("map")
             .opts(&[
-                ("limit", "int", "rows (default 50)"),
-                ("purpose", "string", "filter by purpose (probe|mail)"),
+                ("limit", "int", "max rows (default 50, range 1-1000)"),
+                ("purpose", "string", "filter by purpose: probe or mail"),
             ])
             .enum_values("purpose", &["probe", "mail"]),
         |cx: Cx, v| async move {
@@ -526,7 +553,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 {
                     return Err(CallError::usage(format!(
                         "purpose must be probe or mail, got {p:?}"
-                    )));
+                    ))
+                    .with_hint("pass purpose: \"probe\" or \"mail\""));
                 }
                 let items = match purpose.as_deref() {
                     Some(p) => probes_by_purpose(&cx.d.state, p, limit)?,

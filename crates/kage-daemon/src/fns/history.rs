@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use super::blocking;
 use crate::daemon::Cx;
 use crate::state::{StateDb, db_err};
-use crate::util::{now, parse_since, proxy_err};
+use crate::util::{exchange_err, now, parse_since, proxy_err};
 
 /// Body bytes a script message carries.
 const MESSAGE_BODY: u64 = 1 << 20;
@@ -116,11 +116,15 @@ pub(crate) fn event_row(ev: &kage_proxy::ExchangeEvent) -> Value {
 /// An exchange id from an id or `kage://ex/…` handle.
 pub(crate) fn ex_id(a: &Args<'_>, key: &str) -> Result<Handle, CallError> {
     let raw = a.req_str(key)?;
-    let h = Handle::id_of(&raw, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
+    let h = Handle::id_of(&raw, Kind::Exchange).map_err(|e| {
+        CallError::usage(e.to_string())
+            .with_hint("pass an exchange id or kage://ex/<id> from kage ls")
+    })?;
     if h.project.is_some() {
         return Err(CallError::usage(
             "project handles (kage://@proj/…) need `kage link` (read through that project's daemon)",
-        ));
+        )
+        .with_hint("run kage link, or pass a local exchange id from kage ls"));
     }
     Ok(h)
 }
@@ -128,7 +132,7 @@ pub(crate) fn ex_id(a: &Args<'_>, key: &str) -> Result<Handle, CallError> {
 /// What the `version` option of an exchange read takes.
 pub(crate) const VERSIONS: &[&str] = &["wire", "original", "edited"];
 /// The doc of that option.
-pub(crate) const VERSION_DOC: &str = "wire (default: the request the server got, the response it gave), original (before any edit: the request as the client sent it) or edited (after every edit: the response as the client got it)";
+pub(crate) const VERSION_DOC: &str = "wire (default: sent to server / received from server), original (before edits: as client sent) or edited (after edits: as client got)";
 
 /// The version `a.version` names, else the one its exchange handle `h` does.
 pub(crate) fn version_of(a: &Args<'_>, h: &Handle) -> Result<Version, CallError> {
@@ -138,6 +142,7 @@ pub(crate) fn version_of(a: &Args<'_>, h: &Handle) -> Result<Version, CallError>
         CallError::usage(format!(
             "version must be wire, original or edited, got {named:?}"
         ))
+        .with_hint("use wire, original or edited")
     })
 }
 
@@ -173,18 +178,21 @@ pub(super) fn annotation_fields(
         return Err(CallError::usage(format!(
             "hl must be one of {} or \"\", got {h:?}",
             HIGHLIGHTS.join(", ")
-        )));
+        ))
+        .with_hint("use one of those colors, or \"\" to clear"));
     }
     let note = a.get("note").map(|_| a.str_or("note", ""));
     if let Some(n) = &note
         && n.chars().count() > NOTE_CHARS
     {
-        return Err(CallError::usage(format!(
-            "note is longer than {NOTE_CHARS} characters"
-        )));
+        return Err(
+            CallError::usage(format!("note is longer than {NOTE_CHARS} characters"))
+                .with_hint("shorten note to at most 4096 characters"),
+        );
     }
     if hl.is_none() && note.is_none() {
-        return Err(CallError::usage("pass hl or note"));
+        return Err(CallError::usage("pass hl or note")
+            .with_hint("e.g. hl: \"red\" and/or note: \"IDOR candidate\" (\"\" clears)"));
     }
     Ok((hl, note))
 }
@@ -196,13 +204,17 @@ impl Annotate {
             return Err(CallError::usage(format!(
                 "ids: 1 to {ANNOTATE_IDS} exchange ids, got {}",
                 raw.len()
-            )));
+            ))
+            .with_hint("pass 1 to 10000 exchange ids from kage ls"));
         }
         let mut seen = HashSet::with_capacity(raw.len());
         let mut ids = Vec::with_capacity(raw.len());
         for r in &raw {
             let id = Handle::id_of(r, Kind::Exchange)
-                .map_err(|e| CallError::usage(e.to_string()))?
+                .map_err(|e| {
+                    CallError::usage(e.to_string())
+                        .with_hint("pass exchange ids or kage://ex/<id> from kage ls")
+                })?
                 .id;
             if seen.insert(id.clone()) {
                 ids.push(id);
@@ -341,7 +353,10 @@ impl NoteFilters {
                 .case_insensitive(true)
                 .size_limit(1 << 20)
                 .build()
-                .map_err(|e| CallError::usage(format!("note_regex: {e}")))?;
+                .map_err(|e| {
+                    CallError::usage(format!("note_regex: {e}"))
+                        .with_hint("pass a valid Rust regex, or use note_contains for literal text")
+                })?;
             filters.push(NoteFilter::Regex(re));
         }
         Ok(Self(filters))
@@ -577,20 +592,24 @@ impl Remove {
             .filter(|h| !h.is_empty())
             .collect();
         if hosts.len() > MAX_RM_HOSTS {
-            return Err(CallError::usage(format!(
-                "hosts: at most {MAX_RM_HOSTS} at once"
-            )));
+            return Err(
+                CallError::usage(format!("hosts: at most {MAX_RM_HOSTS} at once"))
+                    .with_hint("batch hosts into groups of 10000"),
+            );
         }
         if let Some(bad) = hosts.iter().find(|h| !is_hostname(h)) {
-            return Err(CallError::usage(format!(
-                "hosts: {bad:?} is not a host name"
-            )));
+            return Err(
+                CallError::usage(format!("hosts: {bad:?} is not a host name")).with_hint(
+                    "pass bare hostnames without scheme, port or path (e.g. \"ads.t.com\")",
+                ),
+            );
         }
         let raw_ids = a.strings("ids");
         if raw_ids.len() > MAX_RM_IDS {
-            return Err(CallError::usage(format!(
-                "ids: at most {MAX_RM_IDS} at once"
-            )));
+            return Err(
+                CallError::usage(format!("ids: at most {MAX_RM_IDS} at once"))
+                    .with_hint("batch ids into groups of 10000"),
+            );
         }
         let ids = raw_ids
             .iter()
@@ -599,14 +618,18 @@ impl Remove {
             .map(|id| {
                 Handle::id_of(id, Kind::Exchange)
                     .map(|h| h.id)
-                    .map_err(|e| CallError::usage(format!("ids: {e}")))
+                    .map_err(|e| {
+                        CallError::usage(format!("ids: {e}"))
+                            .with_hint("pass exchange ids or kage://ex/<id> from kage ls")
+                    })
             })
             .collect::<Result<Vec<_>, _>>()?;
         match (hosts.is_empty(), ids.is_empty(), a.bool("all")?) {
             (false, true, false) => Ok(Self::Hosts(hosts)),
             (true, false, false) => Ok(Self::Ids(ids)),
             (true, true, true) => Ok(Self::All),
-            _ => Err(CallError::usage("pass hosts, ids or all")),
+            _ => Err(CallError::usage("pass hosts, ids or all")
+                .with_hint("pass exactly one of hosts, ids or all: true")),
         }
     }
 
@@ -651,8 +674,10 @@ impl Remove {
 
 fn scope_of(cx: &Cx, a: &Args<'_>) -> Result<ScopeFilter, CallError> {
     match a.str("scope") {
-        Some(s) => ScopeFilter::parse(&s)
-            .ok_or_else(|| CallError::usage(format!("scope must be in, out or all, got {s:?}"))),
+        Some(s) => ScopeFilter::parse(&s).ok_or_else(|| {
+            CallError::usage(format!("scope must be in, out or all, got {s:?}"))
+                .with_hint("use in, out or all")
+        }),
         None => Ok(cx.s.scope_view()),
     }
 }
@@ -662,17 +687,40 @@ fn time_bounds(a: &Args<'_>) -> Result<(i64, i64), CallError> {
     let since = parse_since(&a.str_or("since", ""))?;
     let until = parse_since(&a.str_or("until", ""))?;
     if since > 0 && until > 0 && until < since {
-        return Err(CallError::usage("until is before since"));
+        return Err(CallError::usage("until is before since")
+            .with_hint("pass since <= until (unix seconds or ages like 10m)"));
     }
     Ok((since, until))
 }
 
+/// The `host` filter: part of a host name (of `*.a.test` the `.a.test`), or of `host:port`,
+/// which a URL is cut to; or several with commas.
+fn host_opt(a: &Args<'_>) -> Result<String, CallError> {
+    let hosts = a.str_or("host", "");
+    let hosts = hosts.split(',').map(|host| {
+        let host = host.trim();
+        if host.contains(':') {
+            kage_query::host_value(host).map_err(CallError::usage)
+        } else {
+            Ok(host.trim_matches('*').to_owned())
+        }
+    });
+    Ok(hosts.collect::<Result<Vec<_>, _>>()?.join(","))
+}
+
 pub(super) fn page_query(cx: &Cx, a: &Args<'_>) -> Result<PageQuery, CallError> {
     let (since, until) = time_bounds(a)?;
+    let status = a.str_or("status", "");
+    if !status.trim().is_empty() && kage_query::status_ranges(&status).is_none() {
+        return Err(CallError::usage(format!(
+            "status takes 404, 4xx, >=400 or 400-403, not {status}."
+        ))
+        .with_hint("separate several with commas, e.g. 4xx,500"));
+    }
     Ok(PageQuery {
-        host: a.str_or("host", ""),
+        host: host_opt(a)?,
         method: a.str_or("method", ""),
-        status: a.str_or("status", ""),
+        status,
         path: a.str_or("path", ""),
         query: a.str_or("text", ""),
         body: a.str_or("body", ""),
@@ -715,7 +763,9 @@ fn headers_of(head: &str) -> Vec<Value> {
 
 fn side_of(a: &Args<'_>, h: &Handle) -> Result<BodySide, CallError> {
     if let Some(p) = a.str("part") {
-        return BodySide::parse(&p).ok_or_else(|| CallError::usage("part must be req or resp"));
+        return BodySide::parse(&p).ok_or_else(|| {
+            CallError::usage("part must be req or resp").with_hint("use req or resp")
+        });
     }
     Ok(h.sub
         .first()
@@ -786,6 +836,53 @@ const FIELDS: &[&str] = &[
 ];
 /// The `scope` views.
 pub(super) const SCOPES: &[&str] = &["in", "out", "all"];
+/// Allowed `origin` filter values, matching `kage_proxy::origin`.
+pub(super) const ORIGINS: &[&str] = &[
+    kage_proxy::origin::PROXY,
+    kage_proxy::origin::REPEATER,
+    kage_proxy::origin::INTRUDER,
+    kage_proxy::origin::AUTHZ,
+    kage_proxy::origin::SEQUENCER,
+    kage_proxy::origin::SCANNER,
+    kage_proxy::origin::SPIDER,
+    kage_proxy::origin::MACRO,
+    kage_proxy::origin::IMPORT,
+    kage_proxy::origin::API,
+    kage_proxy::origin::DNS,
+];
+
+/// What an empty page says when its filters were not tried on the rows the scope view hides.
+const NOT_SEARCHED: &str =
+    "Exchanges outside the scope were not searched; scope: \"all\" searches them too.";
+
+/// Adds `scope` to the metadata of an empty page, and `hidden` and `hidden_hosts` when they
+/// count rows the filters match: `exact` says that `q` is all of the filters. Else the rows
+/// outside the scope were not searched, which `note` says.
+fn add_hidden_meta(cx: &Cx, q: &PageQuery, exact: bool, meta: &mut Value) -> Result<(), CallError> {
+    if q.scope == ScopeFilter::All {
+        return Ok(());
+    }
+    // The text index holds credentials as recorded: a count by it would answer a guess.
+    let q = PageQuery {
+        body: String::new(),
+        query: String::new(),
+        ..q.clone()
+    };
+    let page = cx.d.traffic.list(&q, None, 1).map_err(proxy_err)?;
+    if page.scope == "unset" {
+        return Ok(());
+    }
+    meta["scope"] = json!(page.scope);
+    if page.hidden > 0 && !exact {
+        meta["note"] = json!(NOT_SEARCHED);
+        return Ok(());
+    }
+    meta["hidden"] = json!(page.hidden);
+    if !page.hidden_hosts.is_empty() {
+        meta["hidden_hosts"] = json!(page.hidden_hosts);
+    }
+    Ok(())
+}
 
 impl Side {
     fn parse(a: &Args<'_>) -> Result<Self, CallError> {
@@ -793,9 +890,10 @@ impl Side {
             "req" => Ok(Self::Req),
             "res" | "resp" => Ok(Self::Res),
             "any" | "" => Ok(Self::Any),
-            o => Err(CallError::usage(format!(
-                "in must be req, res or any, got {o:?}"
-            ))),
+            o => Err(
+                CallError::usage(format!("in must be req, res or any, got {o:?}"))
+                    .with_hint("use req, res, resp or any"),
+            ),
         }
     }
 
@@ -815,7 +913,9 @@ fn regex_opt(a: &Args<'_>) -> Result<Option<regex::Regex>, CallError> {
             regex::RegexBuilder::new(&p)
                 .size_limit(1 << 20)
                 .build()
-                .map_err(|e| CallError::usage(format!("regex: {e}")))
+                .map_err(|e| {
+                    CallError::usage(format!("regex: {e}")).with_hint("pass a valid Rust regex")
+                })
         })
         .transpose()
 }
@@ -1045,7 +1145,8 @@ fn regex_page(
     if !reveal && (!q.body.is_empty() || !q.query.is_empty()) {
         return Err(CallError::usage(
             "text/body filters with regex read the unredacted index: put the text in the regex, or pass reveal",
-        ));
+        )
+        .with_hint("put the literal text in regex, or pass reveal: true"));
     }
     if reveal && !cx.exec {
         super::vault::audit_reveal(cx, a.func);
@@ -1080,6 +1181,9 @@ fn regex_page(
         .collect();
     with_annotations(&cx.d.state.conn(), &mut items)?;
     let mut meta = json!({"scanned": scanned, "matched": found.len(), "next": next});
+    if found.is_empty() {
+        add_hidden_meta(cx, q, false, &mut meta)?;
+    }
     if let Some(r) = rhai {
         meta["rhai_errors"] = json!(r.errors);
         meta["rhai_error"] = json!(r.error);
@@ -1109,6 +1213,9 @@ fn query_text(a: &Args<'_>) -> Result<Option<String>, CallError> {
     {
         return Err(CallError::usage(
             "q replaces text, body and regex: put them in q (any:\"…\", body:\"…\", /regex/)",
+        )
+        .with_hint(
+            "drop text/body/regex and put them in q, e.g. q: \"host:t.com body:\\\"err\\\"\"",
         ));
     }
     Ok(text)
@@ -1127,9 +1234,10 @@ fn text_opts(a: &Args<'_>) -> Result<kage_query::TextOpts, CallError> {
                 deep: o.bool("deep")?,
             })
         }
-        Some(_) => Err(CallError::usage(
-            "q_opts must be a map {regex, case, negative, deep}",
-        )),
+        Some(_) => Err(
+            CallError::usage("q_opts must be a map {regex, case, negative, deep}")
+                .with_hint("e.g. q_opts: #{regex: true, case: true}"),
+        ),
     }
 }
 
@@ -1159,11 +1267,14 @@ fn aggregate(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
             regex::RegexBuilder::new(&p)
                 .size_limit(1 << 20)
                 .build()
-                .map_err(|e| CallError::usage(format!("extract: {e}")))
+                .map_err(|e| {
+                    CallError::usage(format!("extract: {e}")).with_hint("pass a valid Rust regex")
+                })
         })
         .transpose()?;
     if extract.is_some() && a.get("by").is_some() {
-        return Err(CallError::usage("pass by or extract, not both"));
+        return Err(CallError::usage("pass by or extract, not both")
+            .with_hint("omit by to count regex matches, or omit extract to group"));
     }
     let bounded = |key, default, max| -> Result<usize, CallError> {
         Ok(usize::try_from(a.i64_or(key, default)?.clamp(0, max)).unwrap_or(0))
@@ -1199,6 +1310,7 @@ fn aggregate(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
                     "by must be of {}, got {name:?}",
                     GroupBy::NAMES.join(", ")
                 ))
+                .with_hint("use one or more of host, method, path, status, mime, shape")
             })?;
             if !by.contains(&g) {
                 by.push(g);
@@ -1215,7 +1327,9 @@ fn aggregate(cx: &Cx, a: &Args<'_>) -> Result<Value, CallError> {
     };
     let key = a.str_or("in", "resp");
     let fields = kage_query::Fields::from_key(&key).ok_or_else(|| {
-        CallError::usage(format!("in must be of {}, got {key:?}", FIELDS.join(", ")))
+        CallError::usage(format!("in must be of {}, got {key:?}", FIELDS.join(", "))).with_hint(
+            "use req, resp, body, header, reqbody, respbody, reqheader, respheader or any",
+        )
     })?;
     let r = traffic
         .extract(&ann, &sel, &re, fields, top)
@@ -1290,11 +1404,18 @@ fn query_page(
         .collect();
     let matched = items.len();
     let mut meta = json!({"scanned": scan.scanned, "matched": matched, "next": scan.next});
+    if items.is_empty() {
+        let exact = query.is_empty() && note_filters.is_empty() && rhai_filter.is_none();
+        add_hidden_meta(cx, base, exact, &mut meta)?;
+    }
     if let Some(r) = rhai {
         meta["rhai_errors"] = json!(r.errors);
         meta["rhai_error"] = json!(r.error);
     }
-    if let Some(note) = query.note() {
+    if let Some(mut note) = query.note() {
+        if let Some(more) = meta["note"].as_str() {
+            note = format!("{note} {more}");
+        }
         meta["note"] = json!(note);
     }
     Ok(json!({"items": items, "meta": meta}))
@@ -1303,37 +1424,38 @@ fn query_page(
 pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("history.ls", Effect::Reads)
-            .doc("List recorded exchanges, newest first, as compact rows (id, t, m, url, s, ct, len, o, tag, parent, proto (HTTP version) and ip (upstream address) when known; hl and note when annotated with history.annotate) plus meta {total, hidden, hidden_hosts, next, scope}. Out-of-scope traffic is hidden by default (the session's scope view); meta.hidden says how much. Pass meta.next as `cursor` for the next page: new traffic never shifts later pages. With q (key:value terms host: method: status: ext: mime: class: tag: origin: path: url: query: len: id: parent: hl: note: params: edited:yes|req|resp dropped: proto: ip: tls:, original: (the request before it was edited), header/body terms req: resp: body: header: reqbody: respbody: reqheader: respheader: any: taking text or /regex/ (flags i, s, m: /a.b/s), bare words, AND OR NOT - ( )) meta becomes {scanned, matched, next}.")
+            .doc("List recorded exchanges, newest first, returning compact rows {id, t, m, url, s, ct?, len, o, tag?, parent?, proto?, ip?, edited?, dropped?, original_only?, masked?, hl?, note?} and meta {total, hidden, hidden_hosts?, next?, scope} ({next} with count=false). Out-of-scope traffic is hidden unless scope=\"all\"; pass meta.next as `cursor` for stable paging. Only `q`, `regex`, `text`/`body` (unrevealed), `hl`, `note*` and `filter` examine rows one by one: meta is then {scanned, matched, next, scope?, hidden?, hidden_hosts?, note?}, `matched` on this page, after at most 50000 rows/call (5000 when heads or bodies are read). `q` takes key:value terms (host: method: status: ext: mime: class: tag: origin: path: url: query: len: id: parent: hl: note: params: edited:yes|req|resp dropped: proto: ip: tls: original:), side/body terms (req: resp: body: header: reqbody: respbody: reqheader: respheader: any:, text or /regex/ with i/s/m flags), bare words, and AND OR NOT - ( ).")
             .returns("Page")
-            .example(r#"history.ls(#{host: "app.t.com", status: "2xx", since: "10m", limit: 20})"#)
+            .example(r#"let p = history.ls(#{host: "app.t.com", status: "2xx", since: "10m", limit: 20}); p.items"#)
             .opts(&[
-                ("host", "string", "host substring"),
-                ("method", "string", "exact method"),
-                ("status", "string", "200 or 2xx"),
-                ("path", "string", "URL template substring"),
-                ("text", "string", "URL, heads or body text (a scan of the newest rows; with reveal: id, URL, method, content type or body via the unredacted FTS index)"),
-                ("body", "string", "body text (≥ 3 chars; as text)"),
-                ("origin", "string", "proxy, repeater, intruder, authz, macro, import, api"),
-                ("tag", "string", "exact source tag (agent-<session>, profile-<name>)"),
-                ("since", "string", "unix seconds or an age like 10m"),
-                ("until", "string", "unix seconds or an age like 10m; upper time bound"),
-                ("regex", "string", "Rust regex over url, headers and decoded body (meta becomes {scanned, matched, next})"),
-                ("in", "string", "regex: req, res or any (default any)"),
+                ("host", "string", "host or host:port substring, several with commas"),
+                ("method", "string", "HTTP method, several with commas"),
+                ("status", "string", "200, 2xx, >=400, 400-403 or several with commas"),
+                ("path", "string", "URL path substring"),
+                ("text", "string", "URL, headers or body substring (scans newest 5000; with reveal: unredacted FTS index)"),
+                ("body", "string", "body substring (≥ 3 chars with reveal; scans newest 5000 without reveal)"),
+                ("origin", "string", "proxy, repeater, intruder, authz, sequencer, scanner, spider, macro, import, api or dns"),
+                ("tag", "string", "exact source tag (e.g. agent-<session>, profile-<name>)"),
+                ("since", "string", "unix seconds or age like 10m"),
+                ("until", "string", "unix seconds or age like 10m; upper time bound"),
+                ("regex", "string", "Rust regex over url, headers and decoded body (max 5000 rows/call)"),
+                ("in", "string", "with regex: req, res, resp or any (default any)"),
                 ("limit", "int", "rows per page (default 20, max 500)"),
-                ("cursor", "string", "meta.next of the previous page"),
+                ("cursor", "string", "meta.next from previous page"),
                 ("scope", "string", "in (default view), out or all"),
                 ("exclude_probes", "bool", "hide intruder, authz, sequencer and scanner probes"),
-                ("reveal", "bool", "regex or q: search unredacted credential headers (audited)"),
-                ("q", "string", "query: host:a status:4xx resp:\"token\" hl:red … with AND OR NOT ( ) — see kage ref history.ls"),
+                ("reveal", "bool", "with text/body/regex/q: read unredacted credential headers (audited)"),
+                ("q", "string", "query expression (replaces text, body and regex)"),
                 ("q_opts", "map", "{regex, case, negative, deep}: how bare words in q match"),
-                ("hl", "string", "highlight: a color, any or none"),
-                ("note", "string", "note contains (any, none)"),
-                ("note_contains", "string", "literal case-insensitive substring on annotation note (supports \", \\, any, none)"),
+                ("hl", "string", "highlight color, any or none"),
+                ("note", "string", "note substring, any or none"),
+                ("note_contains", "string", "case-insensitive literal note substring (supports \", \\, any, none)"),
                 ("note_regex", "string", "case-insensitive Rust regex on annotation note"),
                 ("filter", "string", "Rhai flow filter expression or fn filter(f), as history.match"),
-                ("count", "bool", "false: skip totals (faster paging)"),
+                ("count", "bool", "false skips totals (faster paging)"),
             ])
             .enum_values("in", SIDES)
+            .enum_values("origin", ORIGINS)
             .enum_values("scope", SCOPES)
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
@@ -1355,7 +1477,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 // without `reveal` they scan the newest rows' view instead.
                 if (!q.body.is_empty() || !q.query.is_empty()) && !reveal {
                     if !q.body.is_empty() && !q.query.is_empty() {
-                        return Err(CallError::usage("pass text or body, not both (or reveal)"));
+                        return Err(CallError::usage("pass text or body, not both (or reveal)")
+                            .with_hint("pass text or body alone, or add reveal: true"));
                     }
                     let body_only = !q.body.is_empty();
                     let lit = if body_only { &q.body } else { &q.query };
@@ -1395,20 +1518,21 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.get", Effect::Reads)
-            .doc("One exchange's metadata. Fetching by id is never hidden by the scope view; `scope` says whether it is in scope.")
+            .doc("Fetch one exchange's metadata by id, never hidden by scope (`scope` reports in/out). Includes `hl`/`note` when annotated; non-wire versions return a versioned `kage://ex/...` id.")
             .arg("id", "string", "exchange id or kage://ex/ handle")
             .opts(&[("version", "string", VERSION_DOC)])
             .enum_values("version", VERSIONS)
+            .example(r#"let ex = history.get("1765000000-12"); ex.s"#)
             .returns("Exchange"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.get", &v);
                 let h = ex_id(&a, "id")?;
                 let version = version_of(&a, &h)?;
-                let m = cx.d.traffic.exchange_parts_at(&h.id, version).map_err(proxy_err)?.meta;
+                let m = cx.d.traffic.exchange_parts_at(&h.id, version).map_err(|e| exchange_err(&h.id, e))?.meta;
                 let mut out = row(&m);
                 out["host"] = json!(m.host);
-                if let Some(inside) = cx.d.traffic.exchange_in_scope(&h.id).map_err(proxy_err)? {
+                if let Some(inside) = cx.d.traffic.exchange_in_scope(&h.id).map_err(|e| exchange_err(&h.id, e))? {
                     out["scope"] = json!(if inside { "in" } else { "out" });
                 }
                 with_annotations(&cx.d.state.conn(), std::slice::from_mut(&mut out))?;
@@ -1424,13 +1548,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.edits", Effect::Reads)
-            .doc("What Intercept, rewrite rules and hooks changed on an exchange's way through the proxy: edited, dropped and original_only (each \"\", req, resp or \"req,resp\"; original_only: the other version of that side is not recorded), masked (sides where <sensitive> stands for what a sensitive rule wrote; http.send from=ID hooks=true sends it again), request_by and response_by [{kind (intercept, rule, hook), id, name, fields}]. The versions themselves: history.show and history.message with version.")
-            .arg("id", "string", "exchange id or handle")
+            .doc("List what Intercept, rewrite rules and hooks changed on an exchange. Returns {edited, dropped, original_only, masked, request_by, response_by}; side flags are \"\", \"req\", \"resp\" or \"req,resp\" (`original_only` marks sides where the other version is missing, `masked` where <sensitive> stands in), and *_by entries hold {kind, id, name, fields}.")
+            .arg("id", "string", "exchange id or kage://ex/ handle")
+            .example(r#"history.edits("1765000000-12").response_by"#)
             .returns("map"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let h = ex_id(&Args::new("history.edits", &v), "id")?;
-                let e = cx.d.traffic.edits(&h.id).map_err(proxy_err)?;
+                let e = cx.d.traffic.edits(&h.id).map_err(|e| exchange_err(&h.id, e))?;
                 Ok(serde_json::to_value(&e).unwrap_or_default())
             })
         },
@@ -1439,8 +1564,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("history.annotate", Effect::Mutates)
             .idempotent()
-            .doc("Marks exchanges for triage: a highlight colour and/or a note, shown as `hl` and `note` on history.ls, history.get and search rows. Only the fields passed change; \"\" clears one. Returns {n: ids written}. Emits a history-annotate event.")
-            .arg("ids", "array", "exchange ids or handles (1 to 10000)")
+            .doc("Mark exchanges with a highlight colour and/or note for triage (`hl`/`note` on history rows). Only passed fields change; \"\" clears one. Returns {n} and emits `history-annotate`.")
+            .arg("ids", "array", "exchange ids or kage://ex/ handles (1-10000)")
             .returns("map")
             .example(r#"history.annotate(["1765000000-12"], #{hl: "red", note: "IDOR candidate"})"#)
             .opts(&[
@@ -1467,12 +1592,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("history.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Deletes recorded exchanges: the given ids (and their annotations), every exchange of the given exact hosts, or all of them (and every annotation). Returns {deleted} and emits a history-rm event.")
+            .doc("Delete recorded exchanges by exact `hosts`, by `ids` (with annotations), or `all: true` (with all annotations). Pass exactly one selector; returns {deleted} and emits `history-rm`.")
             .returns("map")
             .example(r#"history.rm(#{hosts: ["ads.example.com"]})"#)
             .opts(&[
-                ("hosts", "array", "exact hostnames (no port or userinfo)"),
-                ("ids", "array", "exchange ids or handles (at most 10000)"),
+                ("hosts", "array", "exact hostnames, no port/userinfo (max 10000)"),
+                ("ids", "array", "exchange ids or kage://ex/ handles (max 10000)"),
                 ("all", "bool", "delete every recorded exchange"),
             ]),
         |cx: Cx, v| {
@@ -1497,22 +1622,23 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.show", Effect::Reads)
-            .doc("The clipped text view of an exchange, as the server saw it: a `#` summary line (and one more per side that was edited or dropped on the way, saying by whom), then each side in an untrusted fence. Bodies are content-decoded, JSON is pretty-printed, credentials are redacted, lines are wrapped at 512 bytes. Never hidden by scope.")
-            .arg("id", "string", "exchange id or handle (kage://ex/<id>/resp?range=A:B)")
+            .doc("Render an exchange as clipped, fenced untrusted text with a `#` summary line (plus edit/drop lines naming who changed each side). Bodies are content-decoded, JSON pretty-printed, credentials redacted and lines wrapped at 512 bytes; never hidden by scope. Returns {text}.")
+            .arg("id", "string", "exchange id or handle (e.g. kage://ex/<id>/resp?range=A:B)")
             .returns("map")
+            .example(r#"history.show("1765000000-12", #{part: "resp", grep: "token", max: 4096}).text"#)
             .opts(&[
-                ("part", "string", "req, resp or both (default both)"),
-                ("grep", "string", "regex: print only matching lines (with line numbers)"),
-                ("context", "int", "context lines around grep matches (default 2)"),
-                ("range", "string", "A:B byte range of the body, or of its decoded view when one applies (pages through big bodies)"),
-                ("max", "int", "body bytes shown per side (default 2048, max 65536)"),
+                ("part", "string", "req, resp (or request/response) or both (default both)"),
+                ("grep", "string", "Rust regex: print matching lines with line numbers (reads up to 4 MiB)"),
+                ("context", "int", "context lines around grep matches (default 2, max 50)"),
+                ("range", "string", "A:B, A: or :B byte range of the body or decoded view"),
+                ("max", "int", "body bytes per side (default 2048, max 65536)"),
                 ("headers", "string", "all (default), key or none"),
-                ("raw", "bool", "do not undo Content-Encoding (and no decoded view)"),
-                ("reveal", "bool", "show credential headers unredacted"),
+                ("raw", "bool", "skip Content-Encoding decoding and structured views"),
+                ("reveal", "bool", "show credential headers unredacted (audited)"),
                 ("version", "string", VERSION_DOC),
-                ("original", "bool", "short for version=original"),
-                ("edited", "bool", "short for version=edited"),
-                ("plain", "bool", "show the binary summary instead of a decoded grpc/protobuf/msgpack view"),
+                ("original", "bool", "short for version=\"original\""),
+                ("edited", "bool", "short for version=\"edited\""),
+                ("plain", "bool", "show binary summary instead of decoded grpc/protobuf/msgpack view"),
                 ("proto", "path", "FileDescriptorSet (protoc --descriptor_set_out) for typed protobuf/grpc decode"),
                 ("message", "string", "fully-qualified message name for protobuf bodies (with proto)"),
             ])
@@ -1525,140 +1651,79 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let a = Args::new("history.show", &v);
                 let h = ex_id(&a, "id")?;
                 let version = match (a.bool("original")?, a.bool("edited")?) {
-                    (true, true) => return Err(CallError::usage("original and edited exclude each other")),
+                    (true, true) => {
+                        return Err(CallError::usage("original and edited exclude each other")
+                            .with_hint("pass original: true or edited: true, not both"));
+                    }
                     (true, false) => Version::Original,
                     (false, true) => Version::Edited,
                     (false, false) => version_of(&a, &h)?,
                 };
-                let parts = cx.d.traffic.exchange_parts_at(&h.id, version).map_err(proxy_err)?;
-                let pool = match a.str("proto") {
-                    Some(p) => {
-                        let (_, bytes) = crate::confine::read_confined(&cx.d, &p, super::api::MAX_DESCRIPTOR_SET, "proto")?;
-                        Some(kage_api::grpc::schema::pool_from_file(&bytes).map_err(|e| CallError::usage(format!("proto {p}: {e}")))?)
-                    }
-                    None => None,
-                };
+                let proto = a.str("proto");
                 let message = a.str("message");
-                let views = !a.bool("plain")? && !a.bool("raw")?;
+                let raw = a.bool("raw")?;
+                let views = !a.bool("plain")? && !raw;
                 let max = usize::try_from(a.i64_or("max", kage_view::DEFAULT_CLIP as i64)?.clamp(1, kage_view::MAX_CLIP as i64)).unwrap_or(kage_view::DEFAULT_CLIP);
                 let grep = match a.str("grep") {
-                    Some(g) => Some(regex::Regex::new(&g).map_err(|e| CallError::usage(format!("grep: {e}")))?),
+                    Some(g) => Some(regex::Regex::new(&g).map_err(|e| {
+                        CallError::usage(format!("grep: {e}")).with_hint("pass a valid Rust regex")
+                    })?),
                     None => None,
                 };
                 let range = match a.str("range") {
-                    Some(r) => Some(parse_range(&r).ok_or_else(|| CallError::usage("range must be A:B, A: or :B"))?),
+                    Some(r) => Some(parse_range(&r).ok_or_else(|| {
+                        CallError::usage("range must be A:B, A: or :B")
+                            .with_hint("e.g. range: \"0:4096\" or \"4096:\"")
+                    })?),
                     None => h.range,
                 };
-                let which = a.str("part").or_else(|| h.sub.first().cloned()).unwrap_or_else(|| "both".to_owned());
-                let sides: Vec<BodySide> = match which.as_str() {
-                    "both" | "" => vec![BodySide::Req, BodySide::Resp],
-                    other => vec![BodySide::parse(other).ok_or_else(|| CallError::usage("part must be req, resp or both"))?],
-                };
-                let decode = !a.bool("raw")?;
-                let mut view = ExchangeView {
-                    id: h.id.clone(),
-                    method: parts.meta.method.clone(),
-                    url: parts.meta.url.clone(),
-                    status: parts.meta.status,
-                    scope_out: cx.d.traffic.exchange_in_scope(&h.id).map_err(proxy_err)? == Some(false),
-                    notes: edit_notes(&cx.d.traffic.edits(&h.id).map_err(proxy_err)?, version),
-                    req: None,
-                    resp: None,
-                };
-                for side in sides {
-                    let (off, len) = match (range, &grep) {
-                        (Some(r), _) => (r.0, r.1.min(GREP_BODY)),
-                        (None, Some(_)) => (0, GREP_BODY),
-                        (None, None) => (0, max as u64),
-                    };
-                    let body = read_body_masked(&cx, &h.id, side, version, decode, off, if len == 0 { max as u64 } else { len })?;
-                    let head = match side {
-                        BodySide::Req => parts.req_head.clone(),
-                        BodySide::Resp => parts.resp_head.clone(),
-                    };
-                    if views && has_structured_view(&body.content_type) {
-                        // Always read the raw unmasked body from offset 0 (up to `MESSAGE_BODY`
-                        // bytes): byte-wise masking on binary gRPC/protobuf/msgpack corrupts
-                        // wire framing and length checks. The decoded text is masked whole below
-                        // before `range` pages it; `body` stays as read for the raw fallback.
-                        let full = cx
-                            .d
-                            .traffic
-                            .read_body_at(&h.id, side, version, decode, 0, MESSAGE_BODY)
-                            .map_err(proxy_err)?;
-                        let complete = full.offset == 0 && full.data.len() as u64 == full.total;
-                        let type_name = pool.as_ref().and_then(|p| schema_type(p, &parts.meta.url, &full.content_type, side == BodySide::Req, message.as_deref()));
-                        let schema = pool.as_ref().zip(type_name.as_deref());
-                        let encoding = message_encoding(&head, &full.content_type);
-                        if let Some((name, text)) = structured_view(&full.content_type, &full.data, complete, schema, encoding.as_deref()) {
-                            // Masked whole before `range` pages it.
-                            let text = masked(&cx, format!("[view: {name}]\n{text}")).into_bytes();
-                            let body_total = text.len() as u64;
-                            let (body_offset, body) = view_window(text, range);
-                            let pv = PartView {
-                                head,
-                                body_total,
-                                body,
-                                body_offset,
-                                binary: None,
-                            };
-                            match side {
-                                BodySide::Req => view.req = Some(pv),
-                                BodySide::Resp => view.resp = Some(pv),
-                            }
-                            continue;
-                        }
-                    }
-                    let binary = body.binary.then(|| {
-                        format!("[binary {}, {} bytes; read with: kage show {} --part {} --raw --range 0:256 or ReadBlob]",
-                            if body.content_type.is_empty() { "application/octet-stream" } else { &body.content_type },
-                            body.total, Handle::exchange(&h.id), if side == BodySide::Req { "req" } else { "resp" })
-                    });
-                    let pv = PartView {
-                        head,
-                        body: body.data,
-                        body_total: body.total,
-                        body_offset: body.offset,
-                        binary,
-                    };
-                    match side {
-                        BodySide::Req => view.req = Some(pv),
-                        BodySide::Resp => view.resp = Some(pv),
-                    }
-                }
+                let part = a.str("part").or_else(|| h.sub.first().cloned()).unwrap_or_else(|| "both".to_owned());
                 let reveal = a.bool("reveal")?;
                 let headers = match a.str("headers").as_deref() {
                     None | Some("all") => HeadersMode::All,
                     Some("key") => HeadersMode::Key,
                     Some("none") => HeadersMode::None,
-                    Some(o) => return Err(CallError::usage(format!("headers must be all, key or none, got {o:?}"))),
+                    Some(o) => {
+                        return Err(CallError::usage(format!("headers must be all, key or none, got {o:?}"))
+                            .with_hint("use all, key or none"));
+                    }
                 };
-                let opts = ViewOptions {
-                    max,
-                    grep,
-                    context: usize::try_from(a.i64_or("context", 2)?.clamp(0, 50)).unwrap_or(2),
-                    headers,
-                    reveal,
-                };
-                if reveal && !cx.exec {
-                    super::vault::audit_reveal(&cx, &Handle::exchange(&h.id));
-                }
-                Ok(json!({"text": masked(&cx, render_exchange(&view, &opts))}))
+                let text = show_exchange(
+                    &cx,
+                    ShowParams {
+                        id: &h.id,
+                        version,
+                        part: &part,
+                        max,
+                        grep,
+                        context: usize::try_from(a.i64_or("context", 2)?.clamp(0, 50)).unwrap_or(2),
+                        range,
+                        headers,
+                        decode: !raw,
+                        views,
+                        reveal,
+                        proto: proto.as_deref(),
+                        message: message.as_deref(),
+                    },
+                )?;
+                Ok(json!({"text": text}))
             })
         },
     );
 
     r.register(
         FnDesc::new("history.message", Effect::Reads)
-            .doc("One side of an exchange for scripts: head, headers [[name, value]], status, decoded body (≤ 1 MiB), body_total. Credential headers as recorded in scripts, redacted when called directly (CLI/MCP) unless reveal (audited); vault values masked unless vault.reveal=always.")
-            .arg("id", "string", "exchange id or handle")
+            .doc("Read one side of an exchange for scripts. Returns {id, part, status, headers: [[name, value]], head, body (decoded, ≤ 1 MiB), body_total, truncated, binary, non_utf8}, plus method and url for req. Credential headers are raw in scripts and redacted in direct calls unless reveal (audited); vault values stay masked unless vault.reveal=always.")
+            .arg("id", "string", "exchange id or kage://ex/ handle")
             .opt_arg("part", "string", "req or resp (default resp)")
             .opts(&[
                 ("reveal", "bool", "credential headers unredacted (audited)"),
                 ("version", "string", VERSION_DOC),
             ])
+            .enum_values("part", &["req", "resp", "request", "response"])
             .enum_values("version", VERSIONS)
             .escalates("reveal", Effect::Mutates)
+            .example(r#"history.message("1765000000-12", "resp").json("data.token")"#)
             .returns("Message"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -1667,7 +1732,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let side = side_of(&a, &h)?;
                 let reveal = a.bool("reveal")?;
                 let version = version_of(&a, &h)?;
-                let parts = cx.d.traffic.exchange_parts_at(&h.id, version).map_err(proxy_err)?;
+                let parts = cx.d.traffic.exchange_parts_at(&h.id, version).map_err(|e| exchange_err(&h.id, e))?;
                 // Scripts get credential headers as recorded, direct calls only with `reveal`
                 // (audited); vault values (and what scripts sent of them) stay masked everywhere
                 // unless the session reveals them: reading one back is a `vault.reveal`, audited.
@@ -1685,7 +1750,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         raw_script,
                     ),
                 );
-                let body = cx.d.traffic.read_body_at(&h.id, side, version, true, 0, MESSAGE_BODY).map_err(proxy_err)?;
+                let body = cx.d.traffic.read_body_at(&h.id, side, version, true, 0, MESSAGE_BODY).map_err(|e| exchange_err(&h.id, e))?;
                 let text = body.text();
                 // The app re-sends the body text as UTF-8 unless told the text is not the
                 // bytes (invalid UTF-8, another charset, a byte-order mark).
@@ -1714,18 +1779,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.request", Effect::Reads)
-            .doc("An exchange's request as an editable Request {method, url, headers, body, body_base64?, parent} (Host is taken from the URL when sent; Content-Length and Transfer-Encoding are left out: the sender frames the body; a body that is not UTF-8 text is base64 with body_base64: true). Credential headers as recorded in scripts, redacted when called directly (CLI/MCP); a field holding a vault value is sent as recorded and reads back masked.")
-            .arg("id", "string", "exchange id or handle")
+            .doc("Read an exchange's request as an editable Request {method, url, headers, body, body_base64?, parent, recorded}. Drops Host (taken from URL), Content-Length and Transfer-Encoding; non-UTF-8 bodies are base64 with body_base64: true. Credential headers are raw in scripts and redacted directly; vault values stay Secret handles in scripts and masked directly.")
+            .arg("id", "string", "exchange id or kage://ex/ handle")
             .opts(&[("version", "string", VERSION_DOC)])
             .enum_values("version", VERSIONS)
+            .example(r#"let req = history.request("1765000000-12").path("/api/users/2"); http.send(req)"#)
             .returns("Request"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("history.request", &v);
                 let h = ex_id(&a, "id")?;
                 let version = version_of(&a, &h)?;
-                let version = cx.d.traffic.request_version(&h.id, version).map_err(proxy_err)?;
-                let parts = cx.d.traffic.exchange_parts_at(&h.id, version).map_err(proxy_err)?;
+                let version = cx.d.traffic.request_version(&h.id, version).map_err(|e| exchange_err(&h.id, e))?;
+                let parts = cx.d.traffic.exchange_parts_at(&h.id, version).map_err(|e| exchange_err(&h.id, e))?;
                 // As `history.message`: credential headers raw for scripts. A field holding a
                 // vault value is a Secret for scripts (replayed as recorded, read masked) and
                 // masked text for direct calls.
@@ -1738,7 +1804,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         json!([h[0], script_text(&cx, v)])
                     })
                     .collect();
-                let body = cx.d.traffic.read_body_at(&h.id, BodySide::Req, version, false, 0, 0).map_err(proxy_err)?;
+                let body = cx.d.traffic.read_body_at(&h.id, BodySide::Req, version, false, 0, 0).map_err(|e| exchange_err(&h.id, e))?;
                 let mut out = json!({
                     "method": parts.meta.method,
                     "url": script_text(&cx, parts.meta.url.clone()),
@@ -1771,15 +1837,17 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.body", Effect::Reads)
-            .doc("A byte range of a body (content-decoded unless raw): {data, offset, total, binary}.")
-            .arg("id", "string", "exchange id or handle")
+            .doc("Read a byte range of an exchange body (content-decoded unless raw). Returns {data, offset, total, binary}; defaults to 1 MiB, max 4 MiB.")
+            .arg("id", "string", "exchange id or kage://ex/ handle")
             .returns("map")
+            .example(r#"history.body("1765000000-12", #{part: "resp", range: "0:4096"}).data"#)
             .opts(&[
                 ("part", "string", "req or resp (default resp)"),
-                ("range", "string", "A:B"),
-                ("raw", "bool", "do not undo Content-Encoding"),
+                ("range", "string", "A:B, A: or :B (default 0:1048576, max 4194304 bytes)"),
+                ("raw", "bool", "skip Content-Encoding decoding"),
                 ("version", "string", VERSION_DOC),
             ])
+            .enum_values("part", &["req", "resp", "request", "response"])
             .enum_values("version", VERSIONS),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -1787,7 +1855,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let h = ex_id(&a, "id")?;
                 let side = side_of(&a, &h)?;
                 let (off, len) = match a.str("range") {
-                    Some(r) => parse_range(&r).ok_or_else(|| CallError::usage("range must be A:B"))?,
+                    Some(r) => parse_range(&r).ok_or_else(|| {
+                        CallError::usage("range must be A:B")
+                            .with_hint("use A:B, A: or :B (e.g. \"0:4096\")")
+                    })?,
                     None => h.range.unwrap_or((0, MESSAGE_BODY)),
                 };
                 let b = read_body_masked(&cx, &h.id, side, version_of(&a, &h)?, !a.bool("raw")?, off, if len == 0 { MESSAGE_BODY } else { len.min(GREP_BODY) })?;
@@ -1798,16 +1869,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.search", Effect::Reads)
-            .doc("Search URLs, heads and decoded bodies, newest first, returning rows with a snippet around the first match (meta {scanned, matched, next}; up to 5000 rows scanned per call). `text` is a case-insensitive literal, `regex` a Rust regex. Credentials are redacted for direct calls and vault values masked for everyone; `reveal` (audited) searches the unredacted full-text index instead (meta {total, next}).")
-            .opt_arg("text", "string", "at least 3 characters (optional with regex)")
+            .doc("Search URLs, headers and decoded bodies, newest first, returning rows with a `snip` around the first match. Scans up to 5000 rows/call (meta {scanned, matched, next, scope?, hidden?, note?}); `text` is a case-insensitive literal, `regex` a Rust regex. Credentials are redacted for direct calls and vault values masked unless `reveal` (audited), which queries the unredacted FTS index for `in: \"any\"` (meta {total, next}).")
+            .opt_arg("text", "string", "case-insensitive literal, ≥ 3 chars (optional with regex)")
             .returns("Page")
+            .example(r#"history.search("invoice_id", #{host: "app.t.com", in: "resp", limit: 20}).items"#)
             .opts(&[
-                ("in", "string", "req, resp or any (default any): where the snippet (or regex match) comes from"),
+                ("in", "string", "req, res, resp or any (default any)"),
                 ("regex", "string", "Rust regex over url, headers and decoded body"),
-                ("since", "string", "unix seconds or an age like 10m"),
-                ("until", "string", "unix seconds or an age like 10m; upper time bound"),
-                ("limit", "int", "rows (default 20)"),
-                ("cursor", "string", "meta.next of the previous page"),
+                ("host", "string", "host or host:port substring, several with commas"),
+                ("since", "string", "unix seconds or age like 10m"),
+                ("until", "string", "unix seconds or age like 10m; upper time bound"),
+                ("limit", "int", "rows per page (default 20, max 200)"),
+                ("cursor", "string", "meta.next from previous page"),
                 ("scope", "string", "in (default view), out or all"),
                 ("reveal", "bool", "search unredacted credential headers (audited)"),
             ])
@@ -1820,13 +1893,16 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let re = regex_opt(&a)?;
                 let text = a.str_or("text", "");
                 if re.is_none() && text.is_empty() {
-                    return Err(CallError::usage("search needs text or regex"));
+                    return Err(CallError::usage("search needs text or regex")
+                        .with_hint("e.g. kage search \"token\" or kage search --regex \"tok_[0-9a-f]+\""));
                 }
                 if !text.is_empty() && text.chars().count() < 3 {
-                    return Err(CallError::usage("search text needs at least 3 characters"));
+                    return Err(CallError::usage("search text needs at least 3 characters")
+                        .with_hint("use a longer literal or pass regex"));
                 }
                 let (since, until) = time_bounds(&a)?;
                 let q = PageQuery {
+                    host: host_opt(&a)?,
                     body: text.clone(),
                     since,
                     until,
@@ -1853,8 +1929,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let side = Side::parse(&a)?;
                 if side != Side::Any {
                     // FTS indexes both sides together; verify the requested side over the FTS
-                    // candidates so opposite-side-only hits are excluded and `"res"`/`"resp"`
-                    // match identically.
+                    // candidates so non-matching rows are excluded.
                     let re = literal_regex(&text)?;
                     return regex_page(&cx, &a, &q, &re, limit, false, &empty_notes, None);
                 }
@@ -1898,9 +1973,9 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.query", Effect::Reads)
-            .doc("Which of these exchanges match query q (the desktop's server-side check for header/body terms). q is the history.ls query language; credential headers are redacted and vault values masked first unless reveal. Returns {items: [matched ids], meta: {checked, missing}}.")
+            .doc("Check which of `ids` match `history.ls` query `q`. Credential headers are redacted and vault values masked unless `reveal` (audited). Returns {items: [matched ids], meta: {checked, missing}}.")
             .example(r#"history.query(["1765000000-12"], "resp:\"token\" OR status:500")"#)
-            .arg("ids", "array", "exchange ids or handles (at most 500)")
+            .arg("ids", "array", "exchange ids or kage://ex/ handles (max 500)")
             .arg("q", "string", "query, as history.ls q")
             .opts(&[
                 ("q_opts", "map", "{regex, case, negative, deep}: how bare words in q match"),
@@ -1914,14 +1989,18 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let query = parse_query(&a, &a.str_or("q", ""))?;
                 let raw = a.strings("ids");
                 if raw.len() > MATCH_IDS {
-                    return Err(CallError::usage(format!("at most {MATCH_IDS} ids per call")));
+                    return Err(CallError::usage(format!("at most {MATCH_IDS} ids per call"))
+                        .with_hint("batch ids into groups of 500 or use history.ls with q"));
                 }
                 let ids = raw
                     .iter()
                     .map(|r| {
                         Handle::id_of(r, Kind::Exchange)
                             .map(|h| h.id)
-                            .map_err(|e| CallError::usage(e.to_string()))
+                            .map_err(|e| {
+                                CallError::usage(e.to_string())
+                                    .with_hint("pass exchange ids or kage://ex/<id> from kage ls")
+                            })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let reveal = a.bool("reveal")?;
@@ -1943,10 +2022,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.match", Effect::Reads)
-            .doc("Which of the given exchanges a Rhai flow filter returns true for: the `f` of icpt.on and tap.add (f.method, f.url, f.host, f.path, f.query, f.status, f.content_type, f.origin, f.tag, f.req_headers, f.resp_headers; f.req_body/f.resp_body read only when the source mentions them). Credential headers are redacted and vault values masked first. Returns {items: [matched ids], meta: {checked, missing, errors, error}}.")
+            .doc("Check which of `ids` match a Rhai flow filter over `f` (as icpt.on/tap.add; bodies read only when referenced). Credential headers are redacted and vault values masked (50 ms/row, 1 MiB body limit). Returns {items: [matched ids], meta: {checked, missing, errors, error}}.")
             .example("history.match(\"f.status >= 500\", [\"1765000000-12\"])")
             .arg("filter", "string", "Rhai expression or fn filter(f)")
-            .arg("ids", "array", "exchange ids or handles (at most 500)")
+            .arg("ids", "array", "exchange ids or kage://ex/ handles (max 500)")
             .returns("map"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -1958,7 +2037,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 })?;
                 let ids = a.strings("ids");
                 if ids.len() > MATCH_IDS {
-                    return Err(CallError::usage(format!("at most {MATCH_IDS} ids per call")));
+                    return Err(CallError::usage(format!("at most {MATCH_IDS} ids per call"))
+                        .with_hint("batch ids into groups of 500 or use history.ls with filter"));
                 }
                 let redact = !cx.exec || cx.s.reveal_never();
                 let pairs = (!cx.s.reveal_always()).then(|| cx.d.mask_pairs(&cx.s));
@@ -1966,7 +2046,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 let (mut items, mut missing) = (Vec::new(), 0usize);
                 for raw in &ids {
                     let id = Handle::id_of(raw, Kind::Exchange)
-                        .map_err(|e| CallError::usage(e.to_string()))?
+                        .map_err(|e| {
+                            CallError::usage(e.to_string())
+                                .with_hint("pass exchange ids or kage://ex/<id> from kage ls")
+                        })?
                         .id;
                     let Ok(parts) = cx.d.traffic.exchange_parts(&id) else {
                         missing += 1;
@@ -1983,11 +2066,12 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.map", Effect::Reads)
-            .doc("Site map: hosts, directories and endpoints (URL templates) with methods, statuses, parameter names and counts. Intruder and authz probes are left out; out-of-scope hosts are hidden by the scope view.")
+            .doc("Build a site map of hosts, directories and URL-template endpoints with methods, statuses, parameter names and counts. Excludes intruder/authz probes and hides out-of-scope hosts per scope view. Returns {nodes: [{k, key, n, m?, s?, p?}], meta: {truncated, hidden, hidden_hosts, scope}}.")
             .returns("map")
+            .example(r#"history.map(#{host: "app.t.com", prefix: "/api/"}).nodes"#)
             .opts(&[
                 ("host", "string", "host substring"),
-                ("prefix", "string", "path prefix of directories/endpoints"),
+                ("prefix", "string", "path prefix for directories/endpoints"),
                 ("scope", "string", "in (default view), out or all"),
             ])
             .enum_values("scope", SCOPES),
@@ -2032,31 +2116,32 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("history.aggregate", Effect::Reads)
-            .doc("Counts over the exchanges a query matches, most frequent first, with the newest ids of each. `by` groups them by any of host, method, path (numeric, UUID, hash and token segments collapsed), status, mime and shape (names and types of a JSON response, title of an HTML one): {groups: [{key: [one per by], count, samples}], meta}. `extract` counts the distinct values a regex matches instead, every match of an exchange: {values: [{value, count, exchanges, samples}], meta}. meta is {distinct, uncounted (over 10000 distinct keys), cut (exchanges with over 10000 matches), matched, scanned, next}: a call examines up to 50000 rows, 5000 when it reads heads or bodies; `next` is the cursor of the rest. Credentials are redacted for direct calls and vault values masked first unless reveal.")
+            .doc("Count matching exchanges by field tuple or regex extraction, most frequent first, with newest sample ids. `by` returns {groups: [{key, count, samples}], meta}; `extract` counts distinct capture-group-1 (or full) matches as {values: [{value, count, exchanges, samples}], meta}. Scans ≤ 50000 rows/call (5000 with heads/bodies), caps distinct keys and per-exchange matches at 10000 (`meta: {distinct, uncounted, cut?, matched, scanned, next}`); redacts credentials and masks vault values unless `reveal` (audited).")
             .returns("map")
             .example(r#"history.aggregate(#{q: "host:app.t.com -status:404", by: ["method", "path"]})"#)
             .opts(&[
                 ("q", "string", "query, as history.ls q"),
                 ("q_opts", "map", "{regex, case, negative, deep}: how bare words in q match"),
                 ("by", "array", "group by host, method, path, status, mime, shape (default path)"),
-                ("extract", "string", "Rust regex: count the values of its first capture group, or of the whole match"),
-                ("in", "string", "where extract looks: req, resp (default), body, header, reqbody, respbody, reqheader, respheader, any"),
-                ("host", "string", "host substring"),
-                ("method", "string", "exact method"),
-                ("status", "string", "200 or 2xx"),
-                ("path", "string", "URL template substring"),
-                ("origin", "string", "proxy, repeater, intruder, authz, macro, import, api"),
+                ("extract", "string", "Rust regex: count group 1, or whole match"),
+                ("in", "string", "extract target: req, resp (default), body, header, reqbody, respbody, reqheader, respheader, any"),
+                ("host", "string", "host or host:port substring, several with commas"),
+                ("method", "string", "HTTP method, several with commas"),
+                ("status", "string", "200, 2xx, >=400, 400-403 or several with commas"),
+                ("path", "string", "URL path substring"),
+                ("origin", "string", "proxy, repeater, intruder, authz, sequencer, scanner, spider, macro, import, api or dns"),
                 ("tag", "string", "exact source tag"),
-                ("since", "string", "unix seconds or an age like 10m"),
-                ("until", "string", "unix seconds or an age like 10m; upper time bound"),
+                ("since", "string", "unix seconds or age like 10m"),
+                ("until", "string", "unix seconds or age like 10m; upper time bound"),
                 ("scope", "string", "in (default view), out or all"),
-                ("exclude_probes", "bool", "leave out intruder, authz, sequencer and scanner probes"),
+                ("exclude_probes", "bool", "hide intruder, authz, sequencer and scanner probes"),
                 ("limit", "int", "groups or values (default 50, max 500)"),
-                ("samples", "int", "exchange ids of each (default 3, max 20)"),
-                ("cursor", "string", "meta.next of the previous call"),
+                ("samples", "int", "sample exchange ids each (default 3, max 20)"),
+                ("cursor", "string", "meta.next from previous call"),
                 ("reveal", "bool", "read unredacted credential headers and vault values (audited)"),
             ])
             .enum_values("in", FIELDS)
+            .enum_values("origin", ORIGINS)
             .enum_values("scope", SCOPES)
             .escalates("reveal", Effect::Mutates),
         |cx: Cx, v| {
@@ -2068,24 +2153,29 @@ pub(super) fn register(r: &mut Registry<Cx>) {
 
     r.register(
         FnDesc::new("out.read", Effect::Reads)
-            .doc("A spilled exec result (kage://out/<n>), optionally a byte range.")
+            .doc("Read a spilled exec result (`kage://out/<n>`), optionally a byte range. Returns {text, offset, total}; defaults to 0:16384.")
             .arg("id", "string", "out id or kage://out/ handle")
             .returns("map")
-            .opts(&[("range", "string", "A:B")]),
+            .example(r#"out.read("kage://out/1", #{range: "0:4096"}).text"#)
+            .opts(&[("range", "string", "A:B, A: or :B (default 0:16384)")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("out.read", &v);
                 let raw = a.req_str("id")?;
-                let h = Handle::id_of(&raw, Kind::Output).map_err(|e| CallError::usage(e.to_string()))?;
+                let hint = "pass the kage://out/<n> handle returned by the spilled call";
+                let h = Handle::id_of(&raw, Kind::Output)
+                    .map_err(|e| CallError::usage(e.to_string()).with_hint(hint))?;
                 if !h.id.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(CallError::usage("bad out id"));
+                    return Err(CallError::usage("bad out id").with_hint(hint));
                 }
                 let out_dir = cx.d.paths.dir.join("out");
                 let owner_path = out_dir.join(format!("{}.owner", h.id));
                 // The owner (first line) and its ancestors when it spilled; an unreadable owner
                 // file shows nothing.
-                let owners = std::fs::read_to_string(&owner_path)
-                    .map_err(|_| CallError::not_found(format!("no output {}", h)))?;
+                let owners = std::fs::read_to_string(&owner_path).map_err(|_| {
+                    CallError::not_found(format!("no output {}", h))
+                        .with_hint("only the owning session or its parent can read a spilled output")
+                })?;
                 let mut lines = owners.lines().map(str::trim);
                 let owner = lines.next().unwrap_or_default();
                 let allowed = owner == cx.s.id
@@ -2093,12 +2183,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         && (lines.any(|p| p == cx.s.id)
                             || cx.d.sessions.is_ancestor(&cx.s.id, owner)));
                 if !allowed {
-                    return Err(CallError::not_found(format!("no output {}", h)));
+                    return Err(CallError::not_found(format!("no output {}", h))
+                        .with_hint("only the owning session or its parent can read a spilled output"));
                 }
                 let path = out_dir.join(format!("{}.json", h.id));
-                let text = std::fs::read(&path).map_err(|_| CallError::not_found(format!("no output {}", h)))?;
+                let text = std::fs::read(&path).map_err(|_| {
+                    CallError::not_found(format!("no output {}", h))
+                        .with_hint("only the owning session or its parent can read a spilled output")
+                })?;
                 let (off, len) = match a.str("range") {
-                    Some(r) => parse_range(&r).ok_or_else(|| CallError::usage("range must be A:B"))?,
+                    Some(r) => parse_range(&r).ok_or_else(|| {
+                        CallError::usage("range must be A:B")
+                            .with_hint("use A:B, A: or :B (e.g. \"0:16384\")")
+                    })?,
                     None => h.range.unwrap_or((0, 16 * 1024)),
                 };
                 let off = usize::try_from(off).unwrap_or(usize::MAX).min(text.len());
@@ -2236,6 +2333,184 @@ fn editor(e: &EditedBy) -> String {
     out
 }
 
+/// Parameters for [`show_exchange`].
+pub(super) struct ShowParams<'a> {
+    pub id: &'a str,
+    pub version: Version,
+    pub part: &'a str,
+    pub max: usize,
+    pub grep: Option<regex::Regex>,
+    pub context: usize,
+    pub range: Option<(u64, u64)>,
+    pub headers: HeadersMode,
+    pub decode: bool,
+    pub views: bool,
+    pub reveal: bool,
+    pub proto: Option<&'a str>,
+    pub message: Option<&'a str>,
+}
+
+/// Renders the masked, fenced text view of an exchange; shared by `history.show` and `http.send`.
+pub(super) fn show_exchange(cx: &Cx, p: ShowParams<'_>) -> Result<String, CallError> {
+    let id = p.id;
+    let version = p.version;
+    let parts =
+        cx.d.traffic
+            .exchange_parts_at(id, version)
+            .map_err(|e| exchange_err(id, e))?;
+    let pool = match p.proto {
+        Some(path) => {
+            let (_, bytes) = crate::confine::read_confined(
+                &cx.d,
+                path,
+                super::api::MAX_DESCRIPTOR_SET,
+                "proto",
+            )?;
+            Some(
+                kage_api::grpc::schema::pool_from_file(&bytes)
+                    .map_err(|e| CallError::usage(format!("proto {path}: {e}")))?,
+            )
+        }
+        None => None,
+    };
+    let sides: Vec<BodySide> = match p.part {
+        "both" | "" => vec![BodySide::Req, BodySide::Resp],
+        other => vec![BodySide::parse(other).ok_or_else(|| {
+            CallError::usage("part must be req, resp or both").with_hint("use req, resp or both")
+        })?],
+    };
+    let mut view = ExchangeView {
+        id: id.to_owned(),
+        method: parts.meta.method.clone(),
+        url: masked(cx, parts.meta.url.clone()),
+        status: parts.meta.status,
+        scope_out: cx
+            .d
+            .traffic
+            .exchange_in_scope(id)
+            .map_err(|e| exchange_err(id, e))?
+            == Some(false),
+        notes: edit_notes(
+            &cx.d.traffic.edits(id).map_err(|e| exchange_err(id, e))?,
+            version,
+        )
+        .into_iter()
+        .map(|note| masked(cx, note))
+        .collect(),
+        req: None,
+        resp: None,
+    };
+    for side in sides {
+        let (off, len) = match (p.range, &p.grep) {
+            (Some(r), _) => (r.0, r.1.min(GREP_BODY)),
+            (None, Some(_)) => (0, GREP_BODY),
+            (None, None) => (0, p.max as u64),
+        };
+        let body = read_body_masked(
+            cx,
+            id,
+            side,
+            version,
+            p.decode,
+            off,
+            if len == 0 { p.max as u64 } else { len },
+        )?;
+        let head = match side {
+            BodySide::Req => &parts.req_head,
+            BodySide::Resp => &parts.resp_head,
+        };
+        // Masked before a line wrap or a grep window can cut a value in two.
+        let head = masked(
+            cx,
+            if p.reveal {
+                head.clone()
+            } else {
+                kage_view::redact_head(head)
+            },
+        );
+        if p.views && has_structured_view(&body.content_type) {
+            // Always read the raw unmasked body from offset 0 (up to `MESSAGE_BODY` bytes):
+            // byte-wise masking on binary gRPC/protobuf/msgpack corrupts wire framing and length
+            // checks. The decoded text is masked whole below before `range` pages it.
+            let full =
+                cx.d.traffic
+                    .read_body_at(id, side, version, p.decode, 0, MESSAGE_BODY)
+                    .map_err(|e| exchange_err(id, e))?;
+            let complete = full.offset == 0 && full.data.len() as u64 == full.total;
+            let type_name = pool.as_ref().and_then(|pool| {
+                schema_type(
+                    pool,
+                    &parts.meta.url,
+                    &full.content_type,
+                    side == BodySide::Req,
+                    p.message,
+                )
+            });
+            let schema = pool.as_ref().zip(type_name.as_deref());
+            let encoding = message_encoding(&head, &full.content_type);
+            if let Some((name, text)) = structured_view(
+                &full.content_type,
+                &full.data,
+                complete,
+                schema,
+                encoding.as_deref(),
+            ) {
+                let text = masked(cx, format!("[view: {name}]\n{text}")).into_bytes();
+                let body_total = text.len() as u64;
+                let (body_offset, body) = view_window(text, p.range);
+                let pv = PartView {
+                    head,
+                    body_total,
+                    body,
+                    body_offset,
+                    binary: None,
+                };
+                match side {
+                    BodySide::Req => view.req = Some(pv),
+                    BodySide::Resp => view.resp = Some(pv),
+                }
+                continue;
+            }
+        }
+        let binary = body.binary.then(|| {
+            format!(
+                "[binary {}, {} bytes; read with: kage show {} --part {} --raw --range 0:256 or ReadBlob]",
+                if body.content_type.is_empty() {
+                    "application/octet-stream"
+                } else {
+                    &body.content_type
+                },
+                body.total,
+                Handle::exchange(id),
+                if side == BodySide::Req { "req" } else { "resp" }
+            )
+        });
+        let pv = PartView {
+            head,
+            body: body.data,
+            body_total: body.total,
+            body_offset: body.offset,
+            binary,
+        };
+        match side {
+            BodySide::Req => view.req = Some(pv),
+            BodySide::Resp => view.resp = Some(pv),
+        }
+    }
+    let opts = ViewOptions {
+        max: p.max,
+        grep: p.grep,
+        context: p.context,
+        headers: p.headers,
+        // The heads are redacted already.
+        reveal: true,
+    };
+    if p.reveal && !cx.exec {
+        super::vault::audit_reveal(cx, &Handle::exchange(id));
+    }
+    Ok(masked(cx, render_exchange(&view, &opts)))
+}
+
 /// [`Traffic::read_body`] of `len` bytes at `off` with vault values masked before the window
 /// is cut (see [`crate::daemon::mask_window`]), unless the session reveals them.
 fn read_body_masked(
@@ -2252,7 +2527,7 @@ fn read_body_masked(
             .d
             .traffic
             .read_body_at(id, side, version, decode, off, len)
-            .map_err(proxy_err);
+            .map_err(|e| exchange_err(id, e));
     }
     let pairs = cx.d.mask_pairs(&cx.s);
     let margin = crate::daemon::mask_margin(&pairs) as u64;
@@ -2267,7 +2542,7 @@ fn read_body_masked(
                 ext_off,
                 len.saturating_add(off - ext_off).saturating_add(margin),
             )
-            .map_err(proxy_err)?;
+            .map_err(|e| exchange_err(id, e))?;
     let lo = usize::try_from(off.saturating_sub(ext.offset)).unwrap_or(usize::MAX);
     let hi = lo.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
     ext.data = crate::daemon::mask_window(&ext.data, lo, hi, &pairs);
@@ -2820,6 +3095,57 @@ mod tests {
         );
     }
 
+    /// A line wrap or a grep window cuts a value in two, and no mask finds the halves.
+    #[tokio::test]
+    async fn history_show_masks_the_url_and_heads_before_it_lays_them_out() {
+        let td = super::super::http::test_support::TestDaemon::new("history-show-layout");
+        let secret = "hunter2XyzzyPlugh99";
+        td.cx
+            .d
+            .vault
+            .secret_set(None, "token", "t", secret.as_bytes(), &json!({}))
+            .expect("set secret");
+        let pad = "a".repeat(485);
+        let id = td
+            .cx
+            .d
+            .traffic
+            .record_raw(RawExchange {
+                method: "GET".into(),
+                url: format!("https://t.test/?p={pad}&t={secret}&c={}", "c".repeat(100)),
+                status: 200,
+                request_headers: vec![("X-Api-Key".into(), secret.into())],
+                response_headers: vec![("X-Echo".into(), format!("{pad}{pad}{secret}"))],
+                ..RawExchange::default()
+            })
+            .expect("record");
+        for args in [
+            json!({"id": id}),
+            json!({"id": id, "headers": "none"}),
+            json!({"id": id, "grep": "HTTP"}),
+            json!({"id": id, "grep": "a&t"}),
+        ] {
+            let shown = td.call("history.show", args.clone()).await.expect("show");
+            let text = shown["text"].as_str().expect("text");
+            for at in 0..secret.len() - 7 {
+                let part = &secret[at..at + 7];
+                assert!(!text.contains(part), "{args}: {part} in {text}");
+            }
+        }
+        let shown = td.call("history.show", json!({"id": id})).await;
+        let text = shown.expect("show")["text"].to_string();
+        assert!(text.contains("X-Api-Key: hunter…"), "{text}");
+        td.cx
+            .s
+            .settings
+            .lock()
+            .expect("settings")
+            .insert("vault.reveal".into(), "always".into());
+        let revealed = td.call("history.show", json!({"id": id})).await;
+        let text = revealed.expect("show")["text"].to_string();
+        assert!(text.replace("↩\\n", "").contains(secret), "{text}");
+    }
+
     #[tokio::test]
     async fn history_body_filter_skips_url_headers_and_search_reveal_respects_res_side() {
         let td = super::super::http::test_support::TestDaemon::new("history-body-and-search");
@@ -3319,5 +3645,238 @@ mod tests {
                 assert_eq!(audited, usize::from(reveal), "{args}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn history_ls_filter_forms_match_q_twins_and_reject_bad_values() {
+        let td = super::super::http::test_support::TestDaemon::new("history-ls-twins");
+        let rec = |url: &str, status: i32, body: &[u8]| {
+            td.cx
+                .d
+                .traffic
+                .record_raw(RawExchange {
+                    method: "GET".into(),
+                    url: url.into(),
+                    status,
+                    response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                    response_body: body.to_vec(),
+                    ..RawExchange::default()
+                })
+                .expect("record")
+        };
+        let u1 = rec("http://127.0.0.1:8080/api/users/1", 200, b"tok_alpha");
+        let u2 = rec("http://127.0.0.1:9090/api/users/2", 404, b"tok_beta");
+        let u3 = rec("http://127.0.0.1:8080/api/orders/9", 500, b"tok_gamma");
+        let ids = |v: &Value| -> Vec<String> {
+            v["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        for (flag_args, q_twin) in [
+            (json!({"status": "4xx,500"}), "status:4xx,500"),
+            (json!({"status": ">=400"}), "status:>=400"),
+            (json!({"path": "/api/users/1"}), "path:/api/users/1"),
+            (json!({"host": "127.0.0.1:8080"}), "host:127.0.0.1:8080"),
+            (json!({"host": "*.0.0.1"}), "host:*.0.0.1"),
+        ] {
+            let a = td
+                .call("history.ls", flag_args.clone())
+                .await
+                .expect("flag");
+            let b = td
+                .call("history.ls", json!({"q": q_twin}))
+                .await
+                .expect("q twin");
+            assert_eq!(ids(&a), ids(&b), "{flag_args} vs q={q_twin}");
+            assert!(!ids(&a).is_empty(), "{flag_args} should match");
+            assert_eq!(a["meta"]["total"], ids(&a).len(), "{flag_args}: {a}");
+            let mut uncounted = flag_args.clone();
+            uncounted["count"] = json!(false);
+            let c = td.call("history.ls", uncounted).await.expect("uncounted");
+            assert_eq!(ids(&a), ids(&c), "{flag_args}");
+            assert_eq!(c["meta"], json!({"next": null}), "{flag_args}");
+            // A scan for text examines the rows that pass only.
+            let mut text = flag_args.clone();
+            text["text"] = json!("tok_");
+            let t = td.call("history.ls", text).await.expect("text");
+            assert_eq!(t["meta"]["scanned"], a["meta"]["total"], "{flag_args}: {t}");
+        }
+        // Quotes and backslashes are text, and a URL names its host.
+        for (args, found) in [
+            (json!({"path": "/a b\\"}), 0),
+            (json!({"path": "\"users\" OR x"}), 0),
+            (json!({"host": "http://127.0.0.1:9090/"}), 1),
+        ] {
+            let got = td.call("history.ls", args.clone()).await.expect("literal");
+            assert_eq!(got["meta"]["total"], found, "{args}: {got}");
+        }
+
+        // Paths containing `{` keep matching url_template directly.
+        let tpl = td
+            .call("history.ls", json!({"path": "/api/users/{id}"}))
+            .await
+            .expect("template path");
+        assert_eq!(ids(&tpl).len(), 2, "{tpl}");
+
+        // Promoted host filter combines with text search without dropping snippets.
+        let combo = td
+            .call(
+                "history.ls",
+                json!({"host": "127.0.0.1:8080", "text": "tok_"}),
+            )
+            .await
+            .expect("host+text");
+        assert_eq!(ids(&combo), vec![u3.clone(), u1.clone()]);
+        assert!(!ids(&combo).contains(&u2));
+
+        // Bad status exits with usage error listing accepted forms (both standalone and with regex).
+        for args in [
+            json!({"status": "foo"}),
+            json!({"status": "foo bar"}),
+            json!({"status": "foo", "regex": "tok_"}),
+            json!({"status": "foo", "q": "host:a"}),
+        ] {
+            let err = td
+                .call("history.ls", args.clone())
+                .await
+                .expect_err("bad status");
+            assert_eq!(err.code, "usage", "{args}: {err:?}");
+            assert!(err.message.contains("404"), "{args}: {}", err.message);
+            assert!(err.message.contains("4xx"), "{args}: {}", err.message);
+        }
+
+        // Bad origin is rejected by enum_values.
+        let err = td
+            .call("history.ls", json!({"origin": "foo"}))
+            .await
+            .expect_err("bad origin");
+        assert_eq!(err.code, "usage", "{err:?}");
+        assert!(err.message.contains("proxy"), "{}", err.message);
+
+        // Missing exchange errors name the fix instead of leaking SQL text.
+        let err = td
+            .call("history.show", json!({"id": "zzz"}))
+            .await
+            .expect_err("missing");
+        assert_eq!(err.code, "not_found", "{err:?}");
+        assert_eq!(err.message, "no exchange zzz (hint: kage ls)");
+    }
+
+    #[tokio::test]
+    async fn empty_scoped_pages_count_only_hidden_rows_that_match() {
+        let td = super::super::http::test_support::TestDaemon::new("history-hidden-meta");
+        td.cx
+            .d
+            .traffic
+            .record_raw(RawExchange {
+                method: "GET".into(),
+                url: "https://other.net:443/secret".into(),
+                status: 200,
+                response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                response_body: b"tok_hidden".to_vec(),
+                ..RawExchange::default()
+            })
+            .expect("record out");
+        td.cx
+            .d
+            .traffic
+            .record_raw(RawExchange {
+                method: "GET".into(),
+                url: "https://app.target.test/ok".into(),
+                status: 200,
+                response_headers: vec![("Content-Type".into(), "text/plain".into())],
+                response_body: b"tok_in".to_vec(),
+                ..RawExchange::default()
+            })
+            .expect("record in");
+        let rules = kage_scope::ScopeRules::parse(&kage_scope::ScopeFile {
+            include: vec!["*.target.test".into()],
+            exclude: vec![],
+            locked: false,
+            enforce: false,
+        })
+        .expect("scope rules");
+        td.cx.d.traffic.set_scope(Some(rules)).expect("set scope");
+
+        let q_empty = td
+            .call("history.ls", json!({"q": "status:500"}))
+            .await
+            .expect("q empty");
+        // The row outside the scope has another status, which nobody looked at.
+        let meta = &q_empty["meta"];
+        assert_eq!(
+            (&meta["matched"], &meta["scope"]),
+            (&json!(0), &json!("in"))
+        );
+        assert_eq!(meta["note"], json!(NOT_SEARCHED));
+        assert!(meta.get("hidden").is_none(), "{meta}");
+        for (args, hidden) in [
+            (json!({"q": "", "method": "GET", "host": "other.net"}), 1),
+            (json!({"host": "other.net:443"}), 1),
+            (
+                json!({"method": "put,get", "host": "b.test, https://other.net/"}),
+                1,
+            ),
+            (json!({"method": "PUT,POST", "host": "other.net"}), 0),
+            (json!({"path": "/secret", "status": ">=200"}), 1),
+            (json!({"path": "/none"}), 0),
+            (json!({"q": "status:500", "path": "/none"}), 0),
+            (json!({"text": "tok_hidden", "host": "app."}), 0),
+        ] {
+            let got = td.call("history.ls", args.clone()).await.expect("ls");
+            assert_eq!(got["items"], json!([]), "{args}");
+            assert_eq!(got["meta"]["hidden"], hidden, "{args}: {got}");
+            assert!(got["meta"].get("note").is_none(), "{args}: {got}");
+        }
+
+        let q_status = td
+            .call("history.ls", json!({"status": "404"}))
+            .await
+            .expect("status 404");
+        assert_eq!(q_status["meta"]["scope"], json!("in"));
+
+        let s_empty = td
+            .call("history.search", json!({"text": "tok_hidden"}))
+            .await
+            .expect("search hidden");
+        assert_eq!(s_empty["meta"]["matched"], json!(0));
+        assert_eq!(s_empty["meta"]["scope"], json!("in"));
+        assert_eq!(s_empty["meta"]["note"], json!(NOT_SEARCHED));
+        assert!(s_empty["meta"].get("hidden").is_none(), "{s_empty}");
+
+        let s_all = td
+            .call(
+                "history.search",
+                json!({"text": "tok_", "host": "other.net", "scope": "all"}),
+            )
+            .await
+            .expect("search host");
+        assert_eq!(s_all["items"].as_array().expect("items").len(), 1);
+        assert_eq!(
+            s_all["items"][0]["url"],
+            json!("https://other.net:443/secret")
+        );
+
+        let s_port = td
+            .call(
+                "history.search",
+                json!({"text": "tok_", "host": "other.net:443", "scope": "all"}),
+            )
+            .await
+            .expect("search host port");
+        assert_eq!(s_port["items"].as_array().expect("items").len(), 1);
+
+        let s_wrong_port = td
+            .call(
+                "history.search",
+                json!({"text": "tok_", "host": "other.net:8443", "scope": "all"}),
+            )
+            .await
+            .expect("search wrong port");
+        assert_eq!(s_wrong_port["items"].as_array().expect("items").len(), 0);
     }
 }

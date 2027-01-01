@@ -24,7 +24,8 @@ fn check_name(name: &str) -> Result<&str, CallError> {
     {
         return Err(CallError::usage(
             "snippet name must be 1 to 100 characters of letters, digits, space, . _ -",
-        ));
+        )
+        .with_hint("use 1-100 ASCII letters, digits, spaces, ., _ or -"));
     }
     Ok(name)
 }
@@ -33,7 +34,8 @@ fn check_kind(kind: &str) -> Result<(), CallError> {
     if KINDS.contains(&kind) {
         Ok(())
     } else {
-        Err(CallError::usage("kind must be exec, job, check or hook"))
+        Err(CallError::usage("kind must be exec, job, check or hook")
+            .with_hint("pass kind: exec, job, check or hook"))
     }
 }
 
@@ -49,7 +51,8 @@ fn save(
     let name = check_name(name)?;
     check_kind(kind)?;
     if source.len() > MAX_SOURCE {
-        return Err(CallError::usage("source is larger than 1 MiB"));
+        return Err(CallError::usage("source is larger than 1 MiB")
+            .with_hint("split the script under 1 MiB"));
     }
     c.query_row(
         "INSERT INTO snippets(name,kind,source,note,updated) VALUES(?1,?2,?3,?4,?5)
@@ -103,7 +106,10 @@ fn get(c: &Connection, name: &str) -> Result<Value, CallError> {
     )
     .optional()
     .map_err(db_err)?
-    .ok_or_else(|| CallError::not_found(format!("no snippet {:?}", name.trim())))
+    .ok_or_else(|| {
+        CallError::not_found(format!("no snippet {:?}", name.trim()))
+            .with_hint("kage snippet ls lists snippets")
+    })
 }
 
 fn rm(c: &Connection, name: &str) -> Result<(), CallError> {
@@ -111,10 +117,10 @@ fn rm(c: &Connection, name: &str) -> Result<(), CallError> {
         .execute("DELETE FROM snippets WHERE name=?", [name.trim()])
         .map_err(db_err)?;
     if n == 0 {
-        return Err(CallError::not_found(format!(
-            "no snippet {:?}",
-            name.trim()
-        )));
+        return Err(
+            CallError::not_found(format!("no snippet {:?}", name.trim()))
+                .with_hint("kage snippet ls lists snippets"),
+        );
     }
     Ok(())
 }
@@ -122,7 +128,8 @@ fn rm(c: &Connection, name: &str) -> Result<(), CallError> {
 pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("snippet.ls", Effect::Reads)
-            .doc("Saved Rhai snippets by name: id, name, kind (exec, job, check, hook), note, updated and bytes (no source; snippet.get has it).")
+            .doc("Lists saved Rhai snippets by name (without source; use snippet.get). Returns {meta: {total}, items: [{id, name, kind, note, updated, bytes}]}.")
+            .example(r#"snippet.ls(#{kind: "check"}).items"#)
             .returns("map")
             .opts(&[("kind", "string", "only this kind")])
             .enum_values("kind", &KINDS),
@@ -136,7 +143,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("snippet.get", Effect::Reads)
-            .doc("One saved snippet with its source: {id, name, kind, source, note, updated}.")
+            .doc("Returns one saved snippet with its source: {id, name, kind, source, note, updated}.")
+            .example(r#"snippet.get("admin-probe").source"#)
             .arg("name", "string", "snippet name")
             .returns("map"),
         |cx: Cx, v| {
@@ -149,7 +157,7 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("snippet.save", Effect::Mutates)
             .idempotent()
-            .doc("Saves a Rhai snippet under a name (replacing one of the same name): code for exec, a script job (job start script), a scan check (job start scan --checks) or a hook. Returns {id}.")
+            .doc("Saves or replaces a named Rhai snippet (for exec, script jobs, scan checks, or hooks). Returns {id}.")
             .example(r#"snippet.save("admin-probe", "fn check(ex) { [] }", #{kind: "check"})"#)
             .arg("name", "string", "1 to 100 letters, digits, space, . _ -")
             .arg("source", "string", "Rhai source (≤ 1 MiB; CLI: @file.rhai)")
@@ -177,7 +185,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("snippet.rm", Effect::Mutates)
             .destructive()
-            .doc("Deletes a saved snippet.")
+            .doc("Deletes a saved snippet by name. Returns {removed}.")
+            .example(r#"snippet.rm("admin-probe")"#)
             .arg("name", "string", "snippet name")
             .returns("map"),
         |cx: Cx, v| {

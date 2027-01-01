@@ -25,9 +25,10 @@ fn check_id<'a>(what: &str, s: &'a str) -> Result<&'a str, CallError> {
     {
         Ok(s)
     } else {
-        Err(CallError::usage(format!(
-            "{what} must be 1 to 64 letters, digits, _ . or -"
-        )))
+        Err(
+            CallError::usage(format!("{what} must be 1 to 64 letters, digits, _ . or -"))
+                .with_hint("use 1-64 ASCII letters, digits, _, . or -"),
+        )
     }
 }
 
@@ -57,7 +58,8 @@ fn set(c: &Connection, env: &str, name: &str, value: &str, ts: i64) -> Result<()
     let env = check_id("env", env)?;
     let name = check_id("name", name)?;
     if value.len() > MAX_VALUE {
-        return Err(CallError::usage("value is larger than 64 KiB"));
+        return Err(CallError::usage("value is larger than 64 KiB")
+            .with_hint("shorten value or store large text with: kage file put NAME @FILE"));
     }
     c.execute(
         "INSERT INTO env_vars(env,name,value,updated) VALUES(?1,?2,?3,?4)
@@ -78,7 +80,8 @@ fn unset(c: &Connection, env: &str, name: &str) -> Result<(), CallError> {
         )
         .map_err(db_err)?;
     if n == 0 {
-        return Err(CallError::not_found(format!("{name} is not set in {env}")));
+        return Err(CallError::not_found(format!("{name} is not set in {env}"))
+            .with_hint("kage environment ls lists variables"));
     }
     let remaining = c
         .query_row("SELECT 1 FROM env_vars WHERE env=? LIMIT 1", [env], |_| {
@@ -99,7 +102,8 @@ fn rm(c: &Connection, env: &str) -> Result<usize, CallError> {
         .execute("DELETE FROM env_vars WHERE env=?", [env])
         .map_err(db_err)?;
     if n == 0 {
-        return Err(CallError::not_found(format!("no environment {env}")));
+        return Err(CallError::not_found(format!("no environment {env}"))
+            .with_hint("kage environment ls lists environments"));
     }
     if active(c)? == env {
         set_active(c, "")?;
@@ -176,7 +180,10 @@ pub(crate) fn value(c: &Connection, arg: &str) -> Result<String, CallError> {
     )
     .optional()
     .map_err(db_err)?
-    .ok_or_else(|| CallError::not_found(format!("{{{{env:{arg}}}}}: not set in {env}")))
+    .ok_or_else(|| {
+        CallError::not_found(format!("{{{{env:{arg}}}}}: not set in {env}"))
+            .with_hint("kage environment ls lists variables")
+    })
 }
 
 /// Announces a change: the desktop reloads its Environments list.
@@ -194,14 +201,15 @@ fn emit(cx: &Cx, env: &str) -> Result<Value, CallError> {
 pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("environment.ls", Effect::Reads)
-            .doc("Environments and their variables, and the active one. {{env:NAME}} in a sent request takes NAME from the active environment; {{env:ENV/NAME}} from ENV.")
+            .doc("Lists environments, their variables, and the active one. Sent requests resolve {{env:NAME}} from the active environment and {{env:ENV/NAME}} from ENV. Returns {active, meta: {total, active}, items: [{env, vars: [{name, value}]}]}.")
+            .example(r#"environment.ls().active"#)
             .returns("map"),
         |cx: Cx, _v| blocking(cx, move |cx| ls(&cx.d.state.conn())),
     );
     r.register(
         FnDesc::new("environment.set", Effect::Mutates)
             .idempotent()
-            .doc("Sets a variable of an environment (creating the environment).")
+            .doc("Sets a variable in an environment (creating the environment if needed). Returns {env, active}.")
             .example(r#"environment.set("staging", "base", "https://stg.example.com")"#)
             .arg(
                 "env",
@@ -229,7 +237,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("environment.unset", Effect::Mutates)
             .destructive()
-            .doc("Removes a variable of an environment.")
+            .doc("Removes one variable from an environment; clears active if it was the last variable of the active environment. Returns {env, active, removed}.")
+            .example(r#"environment.unset("staging", "base")"#)
             .arg("env", "string", "environment")
             .arg("name", "string", "variable")
             .returns("map"),
@@ -247,7 +256,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("environment.rm", Effect::Mutates)
             .destructive()
-            .doc("Deletes an environment and its variables; no environment is active after deleting the active one.")
+            .doc("Deletes an environment and all its variables; clears active if it was active. Returns {env, active, removed}.")
+            .example(r#"environment.rm("staging")"#)
             .arg("env", "string", "environment")
             .returns("map"),
         |cx: Cx, v| {
@@ -264,7 +274,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("environment.use", Effect::Mutates)
             .idempotent()
-            .doc("Makes an environment active for {{env:NAME}}; an empty env makes none active.")
+            .doc("Makes an environment active for {{env:NAME}}; empty env clears active. The environment must hold at least one variable. Returns {env, active}.")
+            .example(r#"environment.use("staging")"#)
             .arg("env", "string", "environment, or \"\" for none")
             .returns("map"),
         |cx: Cx, v| {

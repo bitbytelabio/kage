@@ -46,7 +46,10 @@ fn check_color(color: &str) -> Result<(), CallError> {
         Err(CallError::usage(format!(
             "color must be one of {} or \"\", got {color:?}",
             HIGHLIGHTS.join(", ")
-        )))
+        ))
+        .with_hint(
+            "pass one of red, orange, yellow, green, cyan, blue, purple, pink, gray or \"\"",
+        ))
     }
 }
 
@@ -55,16 +58,18 @@ fn tags_json(tags: &[String]) -> Result<String, CallError> {
     let mut out: Vec<&str> = Vec::with_capacity(tags.len());
     for t in tags.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
         if t.chars().count() > MAX_TAG_CHARS {
-            return Err(CallError::usage(format!(
-                "a tag is at most {MAX_TAG_CHARS} characters"
-            )));
+            return Err(
+                CallError::usage(format!("a tag is at most {MAX_TAG_CHARS} characters"))
+                    .with_hint("shorten the tag to 64 characters or fewer"),
+            );
         }
         if !out.contains(&t) {
             out.push(t);
         }
     }
     if out.len() > MAX_TAGS {
-        return Err(CallError::usage(format!("at most {MAX_TAGS} tags")));
+        return Err(CallError::usage(format!("at most {MAX_TAGS} tags"))
+            .with_hint("keep 32 or fewer distinct tags per item"));
     }
     Ok(serde_json::to_string(&out).unwrap_or_else(|_| "[]".into()))
 }
@@ -88,9 +93,12 @@ fn check_status(s: &str) -> Result<(), CallError> {
     if STATUSES.contains(&s) {
         Ok(())
     } else {
-        Err(CallError::usage(
-            "status must be one of new, in_progress, postponed, done, ignored",
-        ))
+        Err(
+            CallError::usage("status must be one of new, in_progress, postponed, done, ignored")
+                .with_hint(
+                    "pass status: \"new\", \"in_progress\", \"postponed\", \"done\" or \"ignored\"",
+                ),
+        )
     }
 }
 
@@ -107,7 +115,10 @@ fn check_collection(c: &Connection, id: i64) -> Result<(), CallError> {
         )
         .optional()
         .map_err(db_err)?;
-    found.ok_or_else(|| CallError::not_found(format!("no collection {id}")))
+    found.ok_or_else(|| {
+        CallError::not_found(format!("no collection {id}"))
+            .with_hint("list collections with `kage organizer collections`")
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -203,7 +214,8 @@ fn set(
         )
         .map_err(db_err)?;
     if n == 0 {
-        return Err(CallError::not_found(format!("no item {id}")));
+        return Err(CallError::not_found(format!("no item {id}"))
+            .with_hint("list items with `kage organizer ls`"));
     }
     Ok(())
 }
@@ -213,7 +225,8 @@ fn rm(c: &Connection, id: i64) -> Result<(), CallError> {
         .execute("DELETE FROM organizer_items WHERE id=?", [id])
         .map_err(db_err)?;
     if n == 0 {
-        return Err(CallError::not_found(format!("no item {id}")));
+        return Err(CallError::not_found(format!("no item {id}"))
+            .with_hint("list items with `kage organizer ls`"));
     }
     Ok(())
 }
@@ -246,12 +259,14 @@ fn collection_add(c: &Connection, name: &str, ts: i64) -> Result<i64, CallError>
     let name = name.trim();
     let len = name.chars().count();
     if !(1..=100).contains(&len) {
-        return Err(CallError::usage(
-            "collection name must be 1 to 100 characters",
-        ));
+        return Err(
+            CallError::usage("collection name must be 1 to 100 characters")
+                .with_hint("pass a non-empty name of 100 characters or fewer"),
+        );
     }
     if name.eq_ignore_ascii_case("inbox") {
-        return Err(CallError::usage("the Inbox is built in"));
+        return Err(CallError::usage("the Inbox is built in")
+            .with_hint("choose a different name; Inbox is id 0"));
     }
     match c.execute(
         "INSERT INTO organizer_collections(name,created) VALUES(?,?)",
@@ -259,7 +274,8 @@ fn collection_add(c: &Connection, name: &str, ts: i64) -> Result<i64, CallError>
     ) {
         Ok(_) => Ok(c.last_insert_rowid()),
         Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::ConstraintViolation => {
-            Err(CallError::usage(format!("collection {name:?} exists")))
+            Err(CallError::usage(format!("collection {name:?} exists"))
+                .with_hint("list collections with `kage organizer collections`"))
         }
         Err(e) => Err(db_err(e)),
     }
@@ -268,17 +284,20 @@ fn collection_add(c: &Connection, name: &str, ts: i64) -> Result<i64, CallError>
 /// Renames collection `id` (the Inbox cannot be renamed).
 fn collection_set(c: &Connection, id: i64, name: &str) -> Result<(), CallError> {
     if id <= INBOX {
-        return Err(CallError::usage("the Inbox cannot be renamed"));
+        return Err(CallError::usage("the Inbox cannot be renamed")
+            .with_hint("list custom collections with `kage organizer collections`"));
     }
     let name = name.trim();
     let len = name.chars().count();
     if !(1..=100).contains(&len) {
-        return Err(CallError::usage(
-            "collection name must be 1 to 100 characters",
-        ));
+        return Err(
+            CallError::usage("collection name must be 1 to 100 characters")
+                .with_hint("pass a non-empty name of 100 characters or fewer"),
+        );
     }
     if name.eq_ignore_ascii_case("inbox") {
-        return Err(CallError::usage("the Inbox is built in"));
+        return Err(CallError::usage("the Inbox is built in")
+            .with_hint("choose a different name; Inbox is id 0"));
     }
     check_collection(c, id)?;
     match c.execute(
@@ -287,7 +306,8 @@ fn collection_set(c: &Connection, id: i64, name: &str) -> Result<(), CallError> 
     ) {
         Ok(_) => Ok(()),
         Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::ConstraintViolation => {
-            Err(CallError::usage(format!("collection {name:?} exists")))
+            Err(CallError::usage(format!("collection {name:?} exists"))
+                .with_hint("list collections with `kage organizer collections`"))
         }
         Err(e) => Err(db_err(e)),
     }
@@ -296,7 +316,8 @@ fn collection_set(c: &Connection, id: i64, name: &str) -> Result<(), CallError> 
 /// Deletes a collection, moving its items to the Inbox; returns how many moved.
 fn collection_rm(c: &Connection, id: i64) -> Result<usize, CallError> {
     if id <= INBOX {
-        return Err(CallError::usage("the Inbox cannot be removed"));
+        return Err(CallError::usage("the Inbox cannot be removed")
+            .with_hint("list custom collections with `kage organizer collections`"));
     }
     check_collection(c, id)?;
     let tx = c.unchecked_transaction().map_err(db_err)?;
@@ -357,12 +378,13 @@ fn item_json(cx: &Cx, it: &Item) -> Value {
 pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("organizer.ls", Effect::Reads)
-            .doc("Exchanges kept for follow-up, newest first: id, collection (0 = Inbox), x (exchange id), status, note, color, tags, created, updated, and the exchange's t, m, url, s, len (missing: true once the exchange is gone).")
+            .doc("Lists exchanges kept for follow-up, newest first. Returns {items: [{id, collection (0 = Inbox), x, status, note, color, tags, created, updated, t, m, url, s, len, missing?}], meta: {total}}.")
+            .example(r#"organizer.ls(#{collection: 0, status: "in_progress", limit: 50}).items"#)
             .returns("map")
             .opts(&[
-                ("collection", "int", "only this collection (0 = Inbox); default all"),
-                ("status", "string", "only this status"),
-                ("limit", "int", "max items (default 500, ≤ 5000)"),
+                ("collection", "int", "collection id (0 = Inbox; default all)"),
+                ("status", "string", "filter by status"),
+                ("limit", "int", "max items (default 500, range 1-5000)"),
             ])
             .enum_values("status", &STATUSES),
         |cx: Cx, v| {
@@ -379,15 +401,16 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("organizer.add", Effect::Mutates)
-            .doc("Keeps a recorded exchange for follow-up, in a collection (default the Inbox) with a status (default new), a note, a highlight colour and tags.")
+            .doc("Keeps a recorded exchange in an organizer collection for follow-up. Returns {id}.")
+            .example(r#"organizer.add("1765000000-12", #{status: "in_progress", color: "red", note: "check IDOR"})"#)
             .arg("exchange", "string", "exchange id or handle")
             .returns("map")
             .opts(&[
                 ("collection", "int", "collection id (default 0 = Inbox)"),
-                ("status", "string", "new, in_progress, postponed, done or ignored"),
-                ("note", "string", ""),
-                ("color", "string", "red|orange|yellow|green|cyan|blue|purple|pink|gray or empty"),
-                ("tags", "array", "the item's tags (or one comma-separated string)"),
+                ("status", "string", "new (default), in_progress, postponed, done or ignored"),
+                ("note", "string", "free-text note"),
+                ("color", "string", "highlight colour (\"\" clears)"),
+                ("tags", "array", "tags or comma-separated string (≤ 32 tags, ≤ 64 chars each)"),
             ])
             .enum_values("status", &STATUSES)
             .enum_values("color", HIGHLIGHTS),
@@ -395,9 +418,10 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
             blocking(cx, move |cx| {
                 let a = Args::new("organizer.add", &v);
                 let ex = history::ex_id(&a, "exchange")?.id;
-                cx.d.traffic
-                    .meta(&ex)
-                    .map_err(|_| CallError::not_found(format!("no exchange {ex}")))?;
+                cx.d.traffic.meta(&ex).map_err(|_| {
+                    CallError::not_found(format!("no exchange {ex}"))
+                        .with_hint("list recorded exchanges with `kage ls`")
+                })?;
                 let (color, tags) = marks_args(&a)?;
                 let marks = Marks { color: color.as_deref(), tags: tags.as_deref() };
                 let id = add(
@@ -418,19 +442,16 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("organizer.set", Effect::Mutates)
             .idempotent()
-            .doc("Edits a kept item: its status, note, collection, highlight colour or tags (only the fields passed change; \"\" clears the colour, [] the tags).")
+            .doc("Edits a kept organizer item; only passed fields change (\"\" clears note/color, [] clears tags). Returns {id}.")
+            .example(r#"organizer.set(1, #{status: "done", tags: ["verified"]})"#)
             .arg("id", "int", "item id")
             .returns("map")
             .opts(&[
-                (
-                    "status",
-                    "string",
-                    "new, in_progress, postponed, done or ignored",
-                ),
-                ("note", "string", ""),
+                ("status", "string", "new, in_progress, postponed, done or ignored"),
+                ("note", "string", "new note (\"\" clears)"),
                 ("collection", "int", "collection id (0 = Inbox)"),
-                ("color", "string", "red|orange|yellow|green|cyan|blue|purple|pink|gray or empty"),
-                ("tags", "array", "replaces the item's tags (or one comma-separated string)"),
+                ("color", "string", "highlight colour (\"\" clears)"),
+                ("tags", "array", "replacement tags or comma-separated string (≤ 32 tags, ≤ 64 chars)"),
             ])
             .enum_values("status", &STATUSES)
             .enum_values("color", HIGHLIGHTS),
@@ -459,7 +480,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
         FnDesc::new("organizer.rm", Effect::Mutates)
             .destructive()
             .idempotent()
-            .doc("Removes a kept item (the exchange stays recorded).")
+            .doc("Removes a kept organizer item without deleting the recorded exchange. Returns {removed}.")
+            .example(r#"organizer.rm(1)"#)
             .arg("id", "int", "item id")
             .returns("map"),
         |cx: Cx, v| {
@@ -474,7 +496,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("organizer.collections", Effect::Reads)
-            .doc("Organizer collections with their item counts: the Inbox (id 0) first, then by name.")
+            .doc("Lists organizer collections with item counts, Inbox (id 0) first then by name. Returns {items: [{id, name, count}]}.")
+            .example(r#"organizer.collections().items"#)
             .returns("map"),
         |cx: Cx, _v| {
             blocking(cx, move |cx| {
@@ -488,7 +511,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("organizer.collection_add", Effect::Mutates)
-            .doc("Creates an organizer collection (a unique name of 1 to 100 characters, not Inbox).")
+            .doc("Creates an organizer collection (unique name, 1-100 chars, not Inbox). Returns {id}.")
+            .example(r#"organizer.collection_add("Auth checks")"#)
             .arg("name", "string", "collection name")
             .returns("map"),
         |cx: Cx, v| {
@@ -503,9 +527,10 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("organizer.collection_set", Effect::Mutates)
             .idempotent()
-            .doc("Renames an organizer collection (a unique name of 1 to 100 characters, not Inbox; the Inbox cannot be renamed).")
+            .doc("Renames an organizer collection (unique name, 1-100 chars; Inbox cannot be renamed). Returns {id}.")
+            .example(r#"organizer.collection_set(1, "Login flows")"#)
             .arg("id", "int", "collection id")
-            .arg("name", "string", "the new name")
+            .arg("name", "string", "new name")
             .returns("map"),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -520,7 +545,8 @@ pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("organizer.collection_rm", Effect::Mutates)
             .destructive()
-            .doc("Deletes an organizer collection; its items move to the Inbox.")
+            .doc("Deletes an organizer collection and moves its items to the Inbox (id 0). Returns {removed, moved}.")
+            .example(r#"organizer.collection_rm(1)"#)
             .arg("id", "int", "collection id")
             .returns("map"),
         |cx: Cx, v| {

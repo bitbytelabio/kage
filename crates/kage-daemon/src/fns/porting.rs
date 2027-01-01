@@ -16,11 +16,15 @@ use crate::util::proxy_err;
 
 /// Filters shared by `export.har` (those of `history.ls`).
 const PAGE_OPTS: &[(&str, &str, &str)] = &[
-    ("host", "string", "host substring"),
+    ("host", "string", "host substring, several with commas"),
     ("hosts", "array", "exact hosts"),
-    ("method", "string", "exact method"),
-    ("status", "string", "200 or 2xx"),
-    ("path", "string", "URL template substring"),
+    ("method", "string", "HTTP method, several with commas"),
+    (
+        "status",
+        "string",
+        "200, 2xx, >=400, 400-403 or several with commas",
+    ),
+    ("path", "string", "URL path substring"),
     (
         "text",
         "string",
@@ -30,26 +34,30 @@ const PAGE_OPTS: &[(&str, &str, &str)] = &[
     (
         "origin",
         "string",
-        "proxy, repeater, intruder, authz, scanner, macro, import, api",
+        "proxy, repeater, intruder, authz, sequencer, scanner, spider, macro, import, api or dns",
     ),
     ("tag", "string", "exact source tag"),
-    ("since", "string", "unix seconds or an age like 10m"),
+    ("since", "string", "unix seconds or age like 10m"),
     (
         "until",
         "string",
-        "unix seconds or an age like 10m; upper time bound",
+        "unix seconds or age like 10m (upper bound)",
     ),
     ("scope", "string", "in (default view), out or all"),
     (
         "regex",
         "string",
-        "regex over URL, heads and decoded bodies (newest first, up to 5000 scanned)",
+        "regex over URL, heads and decoded bodies (newest first, ≤ 5000 scanned)",
     ),
-    ("in", "string", "with regex: any (default), req or resp"),
+    (
+        "in",
+        "string",
+        "with regex: any (default), req, res or resp",
+    ),
     (
         "exclude_probes",
         "bool",
-        "leave out intruder, authz, sequencer and scanner probes",
+        "omit intruder, authz, sequencer and scanner probes (default false)",
     ),
 ];
 
@@ -69,20 +77,18 @@ fn emit_import(cx: &Cx, name: &str, imported: i32) {
 
 pub(super) fn register(r: &mut Registry<Cx>) {
     let mut export_opts: Vec<(&str, &str, &str)> = vec![
-        ("max", "int", "entries (default 5000)"),
-        (
-            "cursor",
-            "string",
-            "with regex: go on from a previous export's `next`",
-        ),
+        ("max", "int", "max entries (default 5000, range 1-100000)"),
+        ("cursor", "string", "with regex: previous export's next"),
     ];
     export_opts.extend_from_slice(PAGE_OPTS);
     r.register(
         FnDesc::new("export.har", Effect::Mutates)
-            .doc("Writes the exchanges matching the history.ls filters to a HAR 1.2 file, oldest first (bodies included, base64 when binary). Returns {out, exported, matched, bytes, truncated}.")
-            .arg("out", "path", "the .har file to write (inside the project)")
+            .doc("Writes exchanges matching history.ls filters to a HAR 1.2 file, oldest first (binary bodies base64-encoded). Returns {out, exported, matched, bytes, truncated, next?}; pass next as cursor to continue a regex scan.")
+            .example(r#"export.har("traffic.har", #{host: "app.t.com", status: "2xx", max: 500})"#)
+            .arg("out", "path", "destination .har path (inside the project)")
             .returns("map")
             .opts(&export_opts)
+            .enum_values("origin", super::history::ORIGINS)
             .enum_values("scope", super::history::SCOPES)
             .enum_values("in", super::history::SIDES),
         |cx: Cx, v| {
@@ -95,8 +101,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 // Where a regex scan stopped short of the end: the export is not all matches.
                 let mut regex_next = None;
                 if let Some(pat) = a.str("regex") {
-                    let re = regex::Regex::new(&pat)
-                        .map_err(|e| CallError::usage(format!("regex: {e}")))?;
+                    let re = regex::Regex::new(&pat).map_err(|e| {
+                        CallError::usage(format!("regex: {e}"))
+                            .with_hint("pass a valid Rust regex, e.g. \"token=[a-f0-9]+\"")
+                    })?;
                     let (ids, next) =
                         super::history::regex_ids(&cx, &a, &q, &re, a.str("cursor"), max_entries)?;
                     regex_next = next;
@@ -129,10 +137,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("import.har", Effect::Mutates)
-            .doc("Imports a HAR file's entries as exchanges (origin import; duplicates skipped). Returns {imported, skipped, failed, truncated, errors}.")
-            .arg("file", "path", "the .har file (inside the project)")
+            .doc("Imports a HAR 1.2 file's entries as exchanges (origin import; duplicates skipped). Returns {imported, skipped, failed, truncated, errors}.")
+            .example(r#"import.har("capture.har", #{max: 5000})"#)
+            .arg("file", "path", "source .har path (inside the project, ≤ 2 GiB)")
             .returns("map")
-            .opts(&[("max", "int", "entries (default 20000)")]),
+            .opts(&[("max", "int", "max entries (default 20000, range 1-1000000)")]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("import.har", &v);
@@ -147,10 +156,11 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             })
         },
     );
-    for (name, doc, cap, run) in [
+    for (name, doc, example, cap, run) in [
         (
             "import.burp",
-            "Imports a Burp Suite items export (Proxy history or Target \"Save selected items\", XML with raw or base64 requests and responses) as exchanges (origin import; duplicates skipped). Returns {imported, skipped, failed, truncated, errors}.",
+            "Imports a Burp Suite XML items export as exchanges (origin import; duplicates skipped). Accepts raw or base64 requests/responses; returns {imported, skipped, failed, truncated, errors}.",
+            r#"import.burp("burp-items.xml", #{max: 5000})"#,
             kage_proxy::MAX_BURP,
             Traffic::import_burp
                 as fn(
@@ -161,7 +171,8 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         ),
         (
             "import.mitm",
-            "Imports a mitmproxy flow dump (mitmdump -w FILE; tnetstring flows) as exchanges (origin import; duplicates skipped): its HTTP flows. Returns {imported, skipped, failed, truncated, errors}.",
+            "Imports HTTP flows from a mitmproxy dump (mitmdump -w FILE) as exchanges (origin import; duplicates skipped). Returns {imported, skipped, failed, truncated, errors}.",
+            r#"import.mitm("flows.mitm", #{max: 5000})"#,
             kage_proxy::MAX_MITM,
             Traffic::import_mitm,
         ),
@@ -169,9 +180,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         r.register(
             FnDesc::new(name, Effect::Mutates)
                 .doc(doc)
-                .arg("file", "path", "the export (inside the project)")
+                .example(example)
+                .arg(
+                    "file",
+                    "path",
+                    "source export path (inside the project, ≤ 512 MiB)",
+                )
                 .returns("map")
-                .opts(&[("max", "int", "entries (default 20000)")]),
+                .opts(&[("max", "int", "max entries (default 20000, range 1-1000000)")]),
             move |cx: Cx, v| {
                 blocking(cx, move |cx| {
                     let a = Args::new(name, &v);
@@ -195,13 +211,14 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     }
     r.register(
         FnDesc::new("import.spec", Effect::Mutates)
-            .doc("Imports an API description: OpenAPI 3 or Swagger 2 (JSON or YAML), a Postman v2 collection, a GraphQL schema (SDL or an introspection result) or a WSDL document. Each operation becomes a request-only exchange (origin import) with example values, ready for repeater, intruder or `job start scan`. Returns {format, imported, skipped, failed, truncated, ids, errors}.")
-            .arg("file", "path", "the spec or collection (inside the project)")
+            .doc("Imports an API spec as request-only exchanges (origin import) with example values, ready for replay or scan. Accepts OpenAPI 3 / Swagger 2 (JSON/YAML), Postman v2, GraphQL SDL/introspection or WSDL; returns {format, imported, skipped, failed, truncated, ids, handles, errors}.")
+            .example(r#"import.spec("openapi.yaml", #{base_url: "https://api.t.com"})"#)
+            .arg("file", "path", "source spec path (inside the project, ≤ 16 MiB)")
             .returns("map")
             .opts(&[
-                ("base_url", "string", "absolute base URL; overrides the document's servers/host"),
+                ("base_url", "string", "absolute base URL overriding the document's servers/host"),
                 ("vars", "map", "Postman {{name}} and OpenAPI server variables"),
-                ("max", "int", "operations (default 2000)"),
+                ("max", "int", "max operations (default 2000; 0 uses default)"),
             ]),
         |cx: Cx, v| {
             blocking(cx, move |cx| {
@@ -213,7 +230,10 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                         .iter()
                         .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_owned)))
                         .collect(),
-                    Some(_) => return Err(CallError::usage("vars must be a map of name to value")),
+                    Some(_) => {
+                        return Err(CallError::usage("vars must be a map of name to value")
+                            .with_hint("pass e.g. vars: #{base: \"https://api.t.com\"}"));
+                    }
                 };
                 let opts = SpecImportOptions {
                     base_url: a.str_or("base_url", ""),
@@ -231,7 +251,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
     );
     r.register(
         FnDesc::new("export.snippet", Effect::Mutates)
-            .doc("A recorded request as code: curl (POSIX shell), python (requests) or http (raw HTTP/1.1). Credentials are kept: the snippet replays the request as recorded.")
+            .doc("Formats a recorded request as curl (POSIX shell), python (requests) or http (raw HTTP/1.1). Keeps recorded credentials; returns {text}.")
             .example("export.snippet(\"<id>\", #{format: \"python\"})")
             .arg("id", "string", "exchange id or handle")
             .returns("map")
@@ -244,14 +264,23 @@ pub(super) fn register(r: &mut Registry<Cx>) {
         |cx: Cx, v| {
             blocking(cx, move |cx| {
                 let a = Args::new("export.snippet", &v);
-                let h = Handle::id_of(&a.req_str("id")?, Kind::Exchange).map_err(|e| CallError::usage(e.to_string()))?;
-                let format: SnippetFormat = a.str_or("format", "curl").parse().map_err(CallError::usage)?;
+                let h = Handle::id_of(&a.req_str("id")?, Kind::Exchange).map_err(|e| {
+                    CallError::usage(e.to_string())
+                        .with_hint("pass an exchange id or kage://ex/<id> from `kage ls`")
+                })?;
+                let format: SnippetFormat = a
+                    .str_or("format", "curl")
+                    .parse()
+                    .map_err(|e| CallError::usage(e).with_hint("format must be curl, python or http"))?;
                 let text = cx
                     .d
                     .traffic
                     .export_snippet_at(&h.id, super::history::version_of(&a, &h)?, format)
                     .map_err(proxy_err)?
-                    .ok_or_else(|| CallError::not_found(format!("no exchange {}", h.id)))?;
+                    .ok_or_else(|| {
+                        CallError::not_found(format!("no exchange {}", h.id))
+                            .with_hint("list recorded exchanges with `kage ls`")
+                    })?;
                 if !cx.exec {
                     super::vault::audit_reveal(&cx, &format!("export.snippet/{}", Handle::exchange(&h.id)));
                 }

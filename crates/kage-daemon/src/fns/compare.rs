@@ -21,14 +21,16 @@ const MAX_HUNKS: usize = 200;
 fn side(a: &Args<'_>, k: &str, b64: bool) -> Result<Vec<u8>, CallError> {
     let raw = a.str(k).unwrap_or_default();
     let bytes = if b64 {
-        STANDARD
-            .decode(raw.trim())
-            .map_err(|e| CallError::usage(format!("{k} is not base64: {e}")))?
+        STANDARD.decode(raw.trim()).map_err(|e| {
+            CallError::usage(format!("{k} is not base64: {e}"))
+                .with_hint("pass valid base64 or drop b64=true")
+        })?
     } else {
         raw.into_bytes()
     };
     if bytes.len() > MAX_INPUT {
-        return Err(CallError::usage(format!("{k} over 1 MiB")));
+        return Err(CallError::usage(format!("{k} over 1 MiB"))
+            .with_hint("trim each side to at most 1 MiB (1048576 bytes)"));
     }
     Ok(bytes)
 }
@@ -47,7 +49,8 @@ fn diff_sides(
             .with_hint("unit: \"byte\"")
     };
     match unit {
-        "byte" if ignore.any() => Err(CallError::usage("ignore options do not apply to unit=byte")),
+        "byte" if ignore.any() => Err(CallError::usage("ignore options do not apply to unit=byte")
+            .with_hint("drop ignore_ws/ignore_case/ignore_headers, or use unit: \"line\"")),
         "byte" => Ok(bytes_diff(x, y, context, MAX_HUNKS)),
         u => {
             let xs = std::str::from_utf8(x).map_err(|_| utf8_err())?;
@@ -66,17 +69,18 @@ fn diff_sides(
 pub(crate) fn register(r: &mut Registry<Cx>) {
     r.register(
         FnDesc::new("compare.text", Effect::Reads)
-            .doc("Diffs two texts (≤ 1 MiB each): by line (unified hunks), word (inline [-removed-]{+added+}) or byte (line diff of 16-byte hex lines). Returns equal, ratio (similarity 0..1), hunks (≤ 200), truncated, a_len and b_len (bytes). With ignore_* options the hunks show the normalized text.")
-            .arg("a", "string", "the first text (base64 with b64)")
-            .arg("b", "string", "the second text (base64 with b64)")
+            .doc("Diffs two texts (≤ 1 MiB each) by line, word or byte. Returns {equal, ratio (0..1), hunks (≤ 200), truncated, a_len, b_len}; line emits unified hunks, word inline [-removed-]{+added+}, and byte diffs 16-byte hex lines. ignore_* options show normalized text.")
+            .example(r#"compare.text("a\nb\n", "a\nc\n", #{unit: "word"}).hunks"#)
+            .arg("a", "string", "first text (or base64 with b64=true)")
+            .arg("b", "string", "second text (or base64 with b64=true)")
             .returns("map")
             .opts(&[
                 ("unit", "string", "line (default), word or byte"),
-                ("context", "int", "unchanged lines around each change (default 3, ≤ 100)"),
-                ("b64", "bool", "a and b are base64"),
-                ("ignore_ws", "bool", "collapse runs of spaces/tabs and trim line ends before diffing"),
-                ("ignore_case", "bool", "lowercase both sides before diffing"),
-                ("ignore_headers", "bool", "drop everything up to the first blank line (CRLF or LF) on both sides"),
+                ("context", "int", "unchanged lines around each change (default 3, range 0-100)"),
+                ("b64", "bool", "decode a and b as base64 (default false)"),
+                ("ignore_ws", "bool", "collapse spaces/tabs and trim line ends (default false)"),
+                ("ignore_case", "bool", "lowercase both sides (default false)"),
+                ("ignore_headers", "bool", "drop through the first blank line, CRLF or LF (default false)"),
             ])
             .enum_values("unit", &["line", "word", "byte"]),
         |cx: Cx, v| {
