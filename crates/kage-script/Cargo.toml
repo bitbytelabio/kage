@@ -11,7 +11,7 @@ description = "kage's function registry (names, parameters, docs, effects, JSON 
 [features]
 default = []
 # The Rhai engine, its bindings over the registry and the `ref` documentation index.
-engine = ["dep:rhai", "dep:kage-hook", "dep:tokio", "dep:regex", "dep:url", "dep:form_urlencoded", "dep:base64"]
+engine = ["dep:rhai", "dep:kage-hook", "dep:tokio", "dep:regex", "dep:url", "dep:form_urlencoded", "dep:base64", "dep:kage-view", "dep:memchr"]
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
@@ -23,6 +23,8 @@ regex = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 form_urlencoded = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
+kage-view = { workspace = true, optional = true }
+memchr = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

@@ -1,5 +1,5 @@
-//! Embeds the bundled Rhai examples for `kage ref`: this crate's `examples/`, the Intruder
-//! attack scripts and the passive scan rules (files up to 32 KiB).
+//! Embeds the bundled Rhai examples for `kage ref`: the Intruder attack scripts and the passive
+//! scan rules (files up to 32 KiB).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -7,18 +7,17 @@ use std::path::Path;
 const MAX_EXAMPLE: u64 = 32 * 1024;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dirs = [
-        ("recipe", root.join("examples")),
         ("intruder", root.join("../kage-intruder/scripts")),
         ("scan", root.join("../kage-scan/scripts")),
     ];
     let mut out = String::from("pub(crate) static EXAMPLES: &[(&str, &str)] = &[\n");
     for (group, dir) in &dirs {
+        // Cargo takes a watched path that does not exist for a change and rebuilds every time.
+        let rd = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
         println!("cargo:rerun-if-changed={}", dir.display());
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            continue;
-        };
         let mut files: Vec<_> = rd
             .filter_map(Result::ok)
             .map(|e| e.path())

@@ -295,31 +295,55 @@ impl RefIndex {
             .map(|(_, i)| EXAMPLES[i])
     }
 
-    /// `kage ref <query>`: the top entries (signature, doc, example) separated by `---`, then
-    /// the best example.
+    /// `kage ref <query>`: an exact entry name prints that entry only (every overload of it);
+    /// otherwise, and for a name that is a namespace, a type or a method too, the top hit in
+    /// full, the rest as signature plus first sentence, then the best example.
     pub fn search(&self, query: &str, limit: usize) -> String {
+        let q = query.trim();
+        let exact: Vec<&RefEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.name.eq_ignore_ascii_case(q))
+            .collect();
+        // `secret` is a namespace besides the type `Secret`; `bake` is `codec.bake` besides the
+        // helper `bake`.
+        let only_these = exact.iter().any(|e| e.kind == "fn")
+            || !self.entries.iter().any(|e| {
+                e.name.split_once('.').is_some_and(|(ns, method)| {
+                    ns.eq_ignore_ascii_case(q) || method.eq_ignore_ascii_case(q)
+                })
+            });
+        if !exact.is_empty() && only_these {
+            let mut out = String::new();
+            for e in exact {
+                write_full(&mut out, e);
+            }
+            return out;
+        }
         let hits = self.rank(query, limit.max(1));
         let mut out = String::new();
-        if hits.is_empty() {
-            let _ = writeln!(out, "no matches for {query:?}; try `kage ref --dump`");
-        }
-        for e in &hits {
-            out.push_str(&e.signature);
-            if !e.effect.is_empty() {
-                let _ = write!(out, "  [{}]", e.effect);
-            }
-            out.push('\n');
-            if !e.doc.is_empty() {
-                out.push_str(&e.doc);
-                out.push('\n');
-            }
-            if !e.example.is_empty() {
-                let _ = writeln!(out, "Example: {}", e.example);
+        if let Some((first, rest)) = hits.split_first() {
+            write_full(&mut out, first);
+            if !rest.is_empty() {
+                out.push_str("---\n");
+                for e in rest {
+                    out.push_str(&e.signature);
+                    if !e.effect.is_empty() {
+                        let _ = write!(out, "  [{}]", e.effect);
+                    }
+                    let summary = first_sentence(&e.doc);
+                    if !summary.is_empty() {
+                        let _ = write!(out, " — {summary}");
+                    }
+                    out.push('\n');
+                }
             }
             out.push_str("---\n");
+        } else {
+            let _ = writeln!(out, "no matches for {query:?}; try `kage ref --dump`");
         }
         if let Some((name, text)) = self.best_example(query) {
-            let clipped: String = text.chars().take(3000).collect();
+            let clipped: String = text.chars().take(1200).collect();
             let _ = writeln!(out, "Example file {name}:\n{clipped}");
         }
         out
@@ -376,5 +400,112 @@ impl RefIndex {
             let _ = writeln!(out, "- `{name}`");
         }
         out
+    }
+}
+
+fn write_full(out: &mut String, e: &RefEntry) {
+    out.push_str(&e.signature);
+    if !e.effect.is_empty() {
+        let _ = write!(out, "  [{}]", e.effect);
+    }
+    out.push('\n');
+    if !e.doc.is_empty() {
+        out.push_str(&e.doc);
+        out.push('\n');
+    }
+    if !e.example.is_empty() {
+        let _ = writeln!(out, "Example: {}", e.example);
+    }
+}
+
+fn first_sentence(doc: &str) -> &str {
+    let line = doc.lines().next().unwrap_or_default().trim();
+    for (i, ch) in line.char_indices() {
+        if matches!(ch, '.' | '?' | '!') {
+            let next = i + ch.len_utf8();
+            if next == line.len() || line[next..].starts_with(char::is_whitespace) {
+                return &line[..next];
+            }
+        }
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Effect;
+
+    fn sample_descs() -> Vec<FnDesc> {
+        vec![
+            FnDesc::new("history.ls", Effect::Reads)
+                .doc("List recorded exchanges, newest first. Extra detail.")
+                .opts(&[("host", "string", "host substring")]),
+            FnDesc::new("history.get", Effect::Reads)
+                .doc("Fetch one exchange from history. Includes metadata.")
+                .arg("id", "string", "exchange id"),
+            FnDesc::new("http.send", Effect::Sends)
+                .doc("Send a request.")
+                .arg("req", "Request", "request"),
+        ]
+    }
+
+    #[test]
+    fn exact_name_prints_only_that_entry() {
+        let descs = sample_descs();
+        let idx = RefIndex::build(descs.iter(), Vec::new());
+        let out = idx.search("history.ls", 20);
+        assert!(out.starts_with("fn history.ls("), "{out}");
+        assert!(out.contains("host: string — host substring"), "{out}");
+        assert!(!out.contains("history.get"), "{out}");
+        assert!(!out.contains("http.send"), "{out}");
+        assert!(!out.contains("---"), "{out}");
+        assert!(!out.contains("Example file"), "{out}");
+    }
+
+    #[test]
+    fn exact_name_hides_neither_overloads_nor_registry_functions() {
+        let descs = [
+            FnDesc::new("codec.bake", Effect::Reads).doc("Run a recipe."),
+            FnDesc::new("secret.ls", Effect::Reads).doc("List secrets."),
+            FnDesc::new("secret.set", Effect::Mutates).doc("Store a secret."),
+        ];
+        let stdlib = [
+            ("bake", "bake(_: ?, _: array)"),
+            ("totp", "totp(_: string)"),
+            ("totp", "totp(_: string, _: int)"),
+        ]
+        .map(|(name, sig)| (name.to_owned(), sig.to_owned()));
+        let idx = RefIndex::build(descs.iter(), stdlib.to_vec());
+        assert_eq!(
+            idx.search("totp", 20),
+            "fn totp(_: string)\nfn totp(_: string, _: int)\n"
+        );
+        // Also the name of the type `Secret`.
+        let out = idx.search("secret", 20);
+        assert!(out.contains("fn secret.set("), "{out}");
+        assert!(out.contains("fn secret.ls("), "{out}");
+        assert!(idx.search("bake", 20).contains("fn codec.bake("));
+    }
+
+    #[test]
+    fn non_exact_query_prints_top_full_and_rest_compact() {
+        let descs = sample_descs();
+        let idx = RefIndex::build(descs.iter(), Vec::new());
+        let out = idx.search("history", 5);
+        let (head, tail) = out.split_once("---\n").expect("separator after top hit");
+        assert!(
+            head.contains("  "),
+            "top hit includes params/options:\n{head}"
+        );
+        let rest_lines: Vec<&str> = tail
+            .split_once("---\n")
+            .map_or(tail, |(r, _)| r)
+            .lines()
+            .collect();
+        assert_eq!(rest_lines.len(), 1, "{out}");
+        assert!(rest_lines[0].contains(" — "), "{out}");
+        assert!(!rest_lines[0].contains("Extra detail."), "{out}");
+        assert!(!rest_lines[0].contains("Includes metadata."), "{out}");
     }
 }

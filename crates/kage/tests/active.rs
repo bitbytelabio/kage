@@ -142,13 +142,55 @@ fn call_product(v: &str, marker: &str) -> Option<String> {
     Some((x.parse::<u64>().ok()? * y.parse::<u64>().ok()?).to_string())
 }
 
-/// The word of an `echo WORD$((7*191))` in `v`, printed as `WORD1337` by a shell.
+/// The word and product of an `echo WORD$((X*Y))` in `v`, printed as `WORD<X*Y>` by a shell.
 fn echo_word(v: &str) -> Option<String> {
-    let at = v.find("$((7*191))")?;
+    let at = v.find("$((")?;
     let before = &v[..at];
+    let expr_rest = &v[at + 3..];
+    let expr_end = expr_rest.find("))")?;
+    let (x, y) = expr_rest[..expr_end].split_once('*')?;
+    let product = x.trim().parse::<u64>().ok()? * y.trim().parse::<u64>().ok()?;
     let start = before.rfind("echo ")? + 5;
-    let word: String = before[start..].split_whitespace().next()?.to_owned();
-    (!word.is_empty()).then(|| format!("{word}1337"))
+    let word = before[start..].split_whitespace().next()?;
+    (!word.is_empty()).then(|| format!("{word}{product}"))
+}
+
+/// Whether `body` declares a general external entity for `file:///etc/passwd` in its DOCTYPE
+/// and references that entity after the DOCTYPE ends.
+fn xml_resolves_passwd(body: &str) -> bool {
+    let Some(dtd_start) = body.find("<!DOCTYPE") else {
+        return false;
+    };
+    let Some(dtd_end_rel) = body[dtd_start..].find("]>") else {
+        return false;
+    };
+    let dtd = &body[dtd_start..dtd_start + dtd_end_rel];
+    let doc = &body[dtd_start + dtd_end_rel + 2..];
+    let mut rest = dtd;
+    while let Some(pos) = rest.find("<!ENTITY") {
+        let after = &rest[pos + "<!ENTITY".len()..];
+        let Some(decl_end) = after.find('>') else {
+            return false;
+        };
+        let mut parts = after[..decl_end].split_whitespace();
+        let (Some(name), Some(kind), Some(uri)) = (parts.next(), parts.next(), parts.next()) else {
+            rest = &after[decl_end + 1..];
+            continue;
+        };
+        let uri = uri
+            .strip_prefix('"')
+            .and_then(|u| u.strip_suffix('"'))
+            .or_else(|| uri.strip_prefix('\'').and_then(|u| u.strip_suffix('\'')));
+        if name != "%"
+            && kind == "SYSTEM"
+            && uri == Some("file:///etc/passwd")
+            && doc.contains(&format!("&{name};"))
+        {
+            return true;
+        }
+        rest = &after[decl_end + 1..];
+    }
+    false
 }
 
 /// One `key="value"` attribute of an SSI directive's arguments.
@@ -193,10 +235,7 @@ fn soap_xml_points_xxe_and_xml_injection() {
     let p = Project::new("active-soap");
     p.ok("t", &["config", "set", "pacer.rps", "1000"]);
     let app = Target::start(|r| {
-        if r.body.contains("<soap:Body>")
-            && r.body.contains("SYSTEM \"file:///etc/passwd\"")
-            && r.body.contains("&kgx;")
-        {
+        if r.body.contains("<soap:Body>") && xml_resolves_passwd(&r.body) {
             return (
                 200,
                 "text/xml",
@@ -583,6 +622,88 @@ fn injection_checks_file_their_rules() {
     assert!(
         !found.iter().any(|(_, url)| url.contains("/plain")),
         "the benign page got findings: {found:?}"
+    );
+}
+
+#[test]
+fn reflected_payloads_get_no_injection_findings() {
+    let p = Project::new("active-reflect-safe");
+    p.ok("t", &["config", "set", "pacer.rps", "1000"]);
+    let app = Target::start(|r| {
+        let target = r.line.split_whitespace().nth(1).unwrap_or("/");
+        let path = target.split('?').next().unwrap_or("/");
+        let query = target.split_once('?').map_or("", |(_, q)| q);
+        let raw_v = query
+            .split('&')
+            .find_map(|kv| {
+                let (k, val) = kv.split_once('=')?;
+                (unescape(k) == "v").then_some(val)
+            })
+            .unwrap_or_default();
+        let decoded_v = unescape(raw_v);
+        match path {
+            "/verbatim" => (200, "text/plain", raw_v.to_owned()),
+            "/decoded" => (200, "text/plain", decoded_v),
+            "/escaped" => (
+                200,
+                "text/html",
+                format!("<p>{}</p>", html_escape(&decoded_v)),
+            ),
+            "/echo.php" => {
+                let body = format!(
+                    "raw={raw_v}\ndecoded={decoded_v}\nescaped={}\nbody={}",
+                    html_escape(&decoded_v),
+                    r.body
+                );
+                (200, "text/plain", body)
+            }
+            "/cgi-bin/echo.cgi" => {
+                let ua = r.header("user-agent").unwrap_or_default();
+                let referer = r.header("referer").unwrap_or_default();
+                let body = format!(
+                    "raw={raw_v}\ndecoded={decoded_v}\nescaped={}\nua={ua}\nreferer={referer}\n",
+                    html_escape(&decoded_v)
+                );
+                (200, "text/plain", body)
+            }
+            _ => (404, "text/plain", "nope".to_owned()),
+        }
+    });
+    let (tag, proxy) = (tag(&p), p.proxy());
+    let paths = [
+        "/verbatim?v=a",
+        "/decoded?v=a",
+        "/escaped?v=a",
+        "/echo.php?v=a",
+        "/cgi-bin/echo.cgi?v=a",
+    ];
+    let mut ids = Vec::new();
+    for path in paths {
+        fetch(&proxy, &tag, &app.url(path));
+        ids.push(exchange(&p, path));
+    }
+    let job = p.json(
+        "t",
+        &[
+            "job",
+            "start",
+            "scan",
+            "--from",
+            &ids.join(","),
+            "--builtin",
+            "nosqli,ldap,xpath,code-injection,ssti,ssi,xslt,cmdi,shellshock,php-cgi,xxe,xml-injection,param-tamper,suspect-transform",
+            "--strength",
+            "medium",
+        ],
+    );
+    let done = wait_job(&p, &job);
+    assert_eq!(done["state"], "done", "{done}");
+    let mut found = issues_with_url(&p);
+    // The pages lack security headers: passive findings are right.
+    found.retain(|(i, _)| i["source"] == "active");
+    assert!(
+        found.is_empty(),
+        "reflecting payloads produced false injection findings: {found:?}"
     );
 }
 

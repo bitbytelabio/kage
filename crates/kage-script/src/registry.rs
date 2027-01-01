@@ -770,34 +770,70 @@ fn schema_of(ty: &str, doc: &str, allowed: Option<&[&str]>) -> Value {
     Value::Object(m)
 }
 
-/// The candidate closest to `name` by edit distance (whole name, or the method part after
-/// the last `.`), when within a third of its length.
+/// The candidate closest to `name` by Damerau-Levenshtein distance (whole name first, then
+/// the method part after the last `.`) when within a third of its length, or the shortest
+/// candidate containing `name` (for names of at least 3 characters).
 pub fn suggest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {
     fn method(s: &str) -> &str {
         s.rsplit('.').next().unwrap_or(s)
     }
-    let mut best: Option<(usize, &str)> = None;
+    let q = name.to_ascii_lowercase();
+    let qm = method(&q);
+    let max_d = (q.len() / 3).max(2);
+    let mut best: Option<((usize, u8), &str)> = None;
+    let mut contains_best: Option<(usize, &str)> = None;
     for c in candidates {
-        let d = levenshtein(name, c).min(levenshtein(method(name), method(c)) + 1);
-        if best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, c));
+        let cl = c.to_ascii_lowercase();
+        let full_d = damerau_levenshtein(&q, &cl);
+        let meth_d = damerau_levenshtein(qm, method(&cl)) + 1;
+        let score = if full_d <= meth_d {
+            (full_d, 0)
+        } else {
+            (meth_d, 1)
+        };
+        if best.is_none_or(|(bs, _)| score < bs) {
+            best = Some((score, c));
+        }
+        if q.len() >= 3 && cl.contains(&q) {
+            let len = cl.len();
+            if contains_best.is_none_or(|(bl, _)| len < bl) {
+                contains_best = Some((len, c));
+            }
         }
     }
-    let (d, c) = best?;
-    (d <= (name.len() / 3).max(2)).then(|| c.to_owned())
+    if let Some(((d, _), c)) = best
+        && d <= max_d
+    {
+        return Some(c.to_owned());
+    }
+    contains_best.map(|(_, c)| c.to_owned())
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+/// Optimal string alignment distance: insertions, deletions, substitutions and adjacent
+/// transpositions each cost 1.
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev2 = vec![0; b.len() + 1];
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut cur = vec![0; b.len() + 1];
-    for (i, ca) in a.iter().enumerate() {
+    for i in 0..a.len() {
         cur[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let sub = prev[j] + usize::from(ca != cb);
-            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
+        for j in 0..b.len() {
+            let cost = usize::from(a[i] != b[j]);
+            let mut d = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+            if i > 0 && j > 0 && a[i] == b[j - 1] && a[i - 1] == b[j] {
+                d = d.min(prev2[j - 1] + 1);
+            }
+            cur[j + 1] = d;
         }
+        std::mem::swap(&mut prev2, &mut prev);
         std::mem::swap(&mut prev, &mut cur);
     }
     prev[b.len()]
@@ -1298,5 +1334,38 @@ mod tests {
         });
         assert!(res.is_err());
         assert!(!call_carries_secret());
+    }
+
+    #[test]
+    fn suggest_handles_transpositions_namespaces_and_substrings() {
+        assert_eq!(
+            suggest("lst", ["net", "ws", "ls", "show"].into_iter()).as_deref(),
+            Some("ls")
+        );
+        assert_eq!(
+            suggest("shwo", ["net", "ls", "send", "show"].into_iter()).as_deref(),
+            Some("show")
+        );
+        assert_eq!(
+            suggest(
+                "history.lss",
+                ["account.ls", "browser.ls", "history.ls"].into_iter()
+            )
+            .as_deref(),
+            Some("history.ls")
+        );
+        assert_eq!(
+            suggest("histroy.lss", ["account.ls", "history.ls"].into_iter()).as_deref(),
+            Some("history.ls")
+        );
+        assert_eq!(
+            suggest(
+                "header",
+                ["from", "url", "set-header", "del-header"].into_iter()
+            )
+            .as_deref(),
+            Some("set-header")
+        );
+        assert_eq!(suggest("zzz", ["from", "url", "host"].into_iter()), None);
     }
 }

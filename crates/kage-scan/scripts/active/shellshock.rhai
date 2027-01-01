@@ -8,11 +8,12 @@ fn check(ex) {
     }
     let base = scan.probe(ex.id);
     let t = kg_token();
-    let n = "" + kg_rand(1000, 9999);
-    let answer = t + "_" + n;
-    let q = "() { :;}; echo; echo " + answer;
+    let a = kg_rand(1000, 9999);
+    let b = kg_rand(1000, 9999);
+    let answer = t + ("" + (a * b));
+    let q = "() { :;}; echo; echo " + t + "$((" + a + "*" + b + "))";
     let r = scan.probe(ex.id, "", "", #{set_header: ["User-Agent: " + q, "Referer: " + q]});
-    if r.body.contains(answer) {
+    if r.body.contains(answer) && !base.body.contains(answer) {
         found.push(kg_req_issue("shellshock", "Shellshock (CVE-2014-6271)", "critical", "firm", r,
             "payload " + q + " → " + kg_around(r.body, answer),
             "Bash executed the function definition sent in the User-Agent header and echoed the result, so remote code execution as the web server user follows.",

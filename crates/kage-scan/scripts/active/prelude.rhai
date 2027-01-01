@@ -252,8 +252,8 @@ fn kg_blind(ex_id, point, payload, opts) {
     }
 }
 
-// A probe the session's scope may refuse (a Host naming another server under
-// scope.enforce): `()` when refused, so the check's other probes still run.
+// A probe the session's scope may refuse (a path excluded under scope.enforce): `()` when
+// refused, so the check's other probes still run.
 fn kg_probe_scoped(ex_id, point, payload, opts) {
     try {
         return scan.probe(ex_id, point, payload, opts);

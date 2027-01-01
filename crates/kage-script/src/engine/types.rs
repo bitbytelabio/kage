@@ -289,13 +289,11 @@ impl Request {
 
     /// `t` with the plaintext of every secret put into the request masked.
     pub(crate) fn masked(&self, t: &str) -> String {
-        let mut out = t.to_owned();
-        for (plain, mask) in &self.secrets {
-            if !plain.is_empty() && out.contains(plain.as_str()) {
-                out = out.replace(plain.as_str(), mask);
-            }
-        }
-        out
+        let masks = self
+            .secrets
+            .iter()
+            .map(|(plain, mask)| (plain, mask.as_str()));
+        kage_view::spans::replace(t, masks, memchr::memmem::find).unwrap_or_else(|| t.to_owned())
     }
 
     /// Remembers the secrets inside `v` (longest first, so a secret containing another
@@ -1296,6 +1294,18 @@ fn value_text(v: &Dynamic) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_secrets_leave_no_part_of_a_value() {
+        let req = Request {
+            secrets: vec![
+                ("hunter2secret".into(), "<pw>".into()),
+                ("token=h".into(), "<t>".into()),
+            ],
+            ..Request::default()
+        };
+        assert_eq!(req.masked("token=hunter2secret&a=1"), "<t>&a=1");
+    }
 
     #[test]
     fn request_edits() {

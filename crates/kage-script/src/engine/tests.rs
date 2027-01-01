@@ -17,6 +17,21 @@ fn registry() -> Arc<Registry<Arc<AtomicUsize>>> {
             .opts(&[("host", "string", "host substring"), ("limit", "int", "rows")]),
         |_, _| async { Ok(json!({"items": [{"id": "1-a", "m": "GET", "url": "https://a.t/api/me", "s": 200}], "meta": {"total": 1}})) },
     );
+    for name in [
+        "export.har",
+        "oast.new",
+        "history.match",
+        "page.eval",
+        "grpc.call",
+        "pack.import",
+    ] {
+        r.register(
+            FnDesc::new(name, Effect::Reads)
+                .arg("what", "any", "input")
+                .returns("map"),
+            move |_, v| async move { Ok(json!({"fn": name, "what": v["what"]})) },
+        );
+    }
     r.register(
         FnDesc::new("history.get", Effect::Reads)
             .arg("id", "string", "exchange id")
@@ -290,6 +305,111 @@ fn history_is_reserved() {
     )
     .unwrap();
     assert_eq!(v, json!(1));
+}
+
+#[test]
+fn a_variable_named_like_a_namespace_keeps_its_value() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let opts = ExecOptions::default();
+    for (src, want) in [
+        ("let oast = 1; oast", json!(1)),
+        (
+            "let history = []; history.push(7); history += 8; history",
+            json!([7, 8]),
+        ),
+        (
+            "let page = #{a: 1}; page.a = 2; page[\"b\"] = 3; page",
+            json!({"a": 2, "b": 3}),
+        ),
+        ("fn f(history) { history + 1 } f(4)", json!(5)),
+        ("let n = 0; for pack in [1, 2] { n += pack; } n", json!(3)),
+        (
+            "let grpc = |x| x + 1; grpc.call(1)",
+            json!({"fn": "grpc.call", "what": 1}),
+        ),
+        ("let oast = |x| x + 1; oast.call(1)", json!(2)),
+        // Registered functions stay callable, from closures too, whatever else has the name.
+        (
+            "let history = history.ls(); let n = [1].map(|x| history.ls().items.len() + history.items.len()); [n[0], history.items.len()]",
+            json!([2, 1]),
+        ),
+        (
+            "let s = \"é\"; /* é */ let oast = 5; `é\n${oast.new(oast).what}`",
+            json!("é\n5"),
+        ),
+        ("let oast = 6;\n  oast\n    .new(oast)\n    .what", json!(6)),
+        // Without a variable of its own the script means the namespace.
+        ("let h = pair; h.get(1, 2)", json!({"a": 1, "b": 2})),
+    ] {
+        let mut st = SessionState::default();
+        let got = run(&e, &mut st, src, &opts).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+        assert_eq!(got, want, "{src}");
+    }
+    for src in [
+        "oast.eval(1)",
+        "oast.call(1)",
+        "oast.nothing(1)",
+        "let oast = 1; oast.new(1, 2)",
+    ] {
+        let err = run(&e, &mut SessionState::default(), src, &opts).unwrap_err();
+        println!("{src}: {err:?}");
+        assert!(!err.message.contains(CALLED), "{src}: {err:?}");
+    }
+    // The variable lasts as long as the session.
+    run(
+        &e,
+        &mut st,
+        "let pack = 3; fn twice() { pack.import(2).what }",
+        &opts,
+    )
+    .unwrap();
+    let v = run(&e, &mut st, "[pack, twice(), pack.import(1).what]", &opts).unwrap();
+    assert_eq!(v, json!([3, 2, 1]));
+}
+
+#[test]
+fn words_rhai_reserves_are_names_where_only_a_name_fits() {
+    let (_rt, e) = engine();
+    let mut st = SessionState::default();
+    let opts = ExecOptions::default();
+    for (src, want) in [
+        ("export.har(1).fn", json!("export.har")),
+        ("oast.new(1).fn", json!("oast.new")),
+        ("history.match(1).fn", json!("history.match")),
+        ("page.eval(\"1\").fn", json!("page.eval")),
+        ("grpc.call(1).fn", json!("grpc.call")),
+        ("pack.import(1)?.fn", json!("pack.import")),
+        (
+            "oast.new(#{in: 1, limit: 2, fn: 3, new: 4, until: 5}).what",
+            json!({"in": 1, "limit": 2, "fn": 3, "new": 4, "until": 5}),
+        ),
+        ("#{match: 1, import: 2}.import", json!(2)),
+        // The language keeps its own use of these words.
+        ("let n = 0; for x in [1, 2] { n += x } n", json!(3)),
+        (
+            "[1, type_of(1), if 2 in [1, 2] { 5 } else { 6 }]",
+            json!([1, "i64", 5]),
+        ),
+        (
+            "fn add(a, b) { a + b } let f = Fn(\"add\"); f.call(1, 2)",
+            json!(3),
+        ),
+        ("`${oast.new(7).what} in`", json!("7 in")),
+    ] {
+        match run(&e, &mut st, src, &opts) {
+            Ok(v) => assert_eq!(v, want, "{src}"),
+            Err(err) => panic!("{src}: {err:?}"),
+        }
+    }
+    for src in [
+        "eval(\"1\")",
+        "\"1\".eval()",
+        "let x = new;",
+        "x.is_shared = eval",
+    ] {
+        run(&e, &mut st, src, &opts).expect_err(src);
+    }
 }
 
 #[test]
