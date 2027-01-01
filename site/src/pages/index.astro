@@ -153,10 +153,9 @@ const proofCrates = [
       </div>
 
       <div class="hero-visual">
-        <div class="video-plate">
+        <div class="video-plate" id="demo">
           {media.demoVideo ? (
             <video
-              id="demo"
               id="kage-hero-video"
               src={`${BASE_PATH}/${media.demoVideo}`}
               poster={media.demoPoster ? `${BASE_PATH}/${media.demoPoster}` : undefined}
