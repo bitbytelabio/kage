@@ -533,6 +533,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
 
+  # The site names the version in Cargo.toml, but the release commit is pushed with GITHUB_TOKEN, which
+  # starts no workflow. A dispatch is the exception, so ask for the deploy here.
+  pages:
+    needs: release
+    if: needs.release.outputs.prerelease != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Deploy the site with the new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --ref main --repo "$GITHUB_REPOSITORY"
+
   # Regenerate Formula/kage.rb (CLI tarballs) and Casks/kage-desktop.rb (Kage.app DMG) in
   # bitbytelabio/homebrew-tap through .github/scripts/push-homebrew-tap.sh. HOMEBREW_TAP_DEPLOY_KEY is
   # the private half of a write deploy key on that repo; without it the jobs warn and skip. Prereleases

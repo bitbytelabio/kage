@@ -1,0 +1,124 @@
+---
+import "../styles/site.css";
+import media from "../generated/media.json";
+import { BASE_PATH, REPO_URL, SITE_URL } from "../lib/guide";
+
+interface Props {
+  title: string;
+  description: string;
+  canonicalPath?: string;
+  current?: "home" | "guide";
+  jsonLd?: Record<string, unknown>;
+}
+
+const {
+  title,
+  description,
+  canonicalPath = `${BASE_PATH}/`,
+  current = "home",
+  jsonLd,
+} = Astro.props;
+
+const canonicalUrl = `${SITE_URL}${canonicalPath}`;
+const socialUrl = `${SITE_URL}${BASE_PATH}/${media.socialImage}`;
+const headPath =
+  "M196 210 L168 198 L192 184 L160 158 L198 160 L182 118 L218 140 L222 90 L248 130 L268 76 L280 128 L312 94 L308 142 L346 130 L324 166 L354 176 L324 190 L342 214 L316 214 L316 240 C312 270 296 290 278 300 L278 324 L234 324 L234 300 C216 290 200 270 198 240 Z M206 192 L250 214 C246 232 224 238 212 224 C206 216 204 204 206 192 Z M306 192 L262 214 C266 232 288 238 300 224 C306 216 308 204 306 192 Z";
+---
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#c4402f" />
+    <link rel="canonical" href={canonicalUrl} />
+    <link rel="sitemap" href={`${BASE_PATH}/sitemap.xml`} />
+
+    <link rel="icon" type="image/svg+xml" href={`${BASE_PATH}/media/kage-head.svg`} />
+    <link rel="icon" type="image/png" sizes="32x32" href={`${BASE_PATH}/media/icons/kage-icon-32.png`} />
+    <link rel="apple-touch-icon" href={`${BASE_PATH}/media/icons/apple-touch-icon.png`} />
+
+    <link rel="preload" as="font" type="font/woff2" href={`${BASE_PATH}/fonts/permanent-marker-400.woff2`} crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href={`${BASE_PATH}/fonts/inter-400.woff2`} crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href={`${BASE_PATH}/fonts/jetbrains-mono-400.woff2`} crossorigin />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Kage" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonicalUrl} />
+    <meta property="og:image" content={socialUrl} />
+    <meta property="og:image:width" content={String(media.socialWidth)} />
+    <meta property="og:image:height" content={String(media.socialHeight)} />
+    <meta property="og:image:alt" content="Kage (影) — open-source intercepting proxy and web security toolkit in Rust" />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={socialUrl} />
+    <meta name="twitter:image:alt" content="Kage (影) — open-source intercepting proxy and web security toolkit in Rust" />
+
+    {jsonLd && (
+      <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
+    )}
+
+    <script is:inline>
+      document.documentElement.classList.replace("no-js", "js");
+    </script>
+    <script defer src={`${BASE_PATH}/kage.js`}></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <div class="wrap header-inner">
+        <a class="brand-link" href={`${BASE_PATH}/`}>
+          <svg class="brand-head" viewBox="125 60 264 264" width="26" height="26" aria-hidden="true">
+            <path fill-rule="evenodd" d={headPath} />
+          </svg>
+          <span class="brand-word">KAGE</span>
+          <span class="brand-cjk" aria-hidden="true">影</span>
+        </a>
+        <nav class="site-nav" aria-label="Primary">
+          <a href={`${BASE_PATH}/guide/`} aria-current={current === "guide" ? "page" : undefined}>Guide</a>
+          <a href={`${BASE_PATH}/#proofs`}>Proofs</a>
+          <a href={`${BASE_PATH}/#agents`}>Agents</a>
+          <a href={`${BASE_PATH}/#install`}>Install</a>
+          <a href={REPO_URL}>GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <slot />
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap footer-grid">
+        <div>
+          <div class="footer-brand">
+            <svg class="brand-head" viewBox="125 60 264 264" width="24" height="24" aria-hidden="true">
+              <path fill-rule="evenodd" d={headPath} />
+            </svg>
+            <span class="brand-word">KAGE</span>
+            <span class="mono" style="color:var(--muted);font-size:0.78rem;">v{media.version}</span>
+          </div>
+          <p class="footer-note">
+            Use Kage only against systems you own or have permission to test. Apache-2.0 licensed; Copyright 2026 BITBYTELAB.
+          </p>
+        </div>
+        <ul class="footer-links">
+          <li><a href={`${BASE_PATH}/guide/`}>Guide</a></li>
+          <li><a href={`${BASE_PATH}/llms.txt`}>llms.txt</a></li>
+          <li><a href={`${BASE_PATH}/llms-full.txt`}>llms-full.txt</a></li>
+          <li><a href={`${REPO_URL}/blob/main/LICENSE`}>License</a></li>
+          <li><a href={`${REPO_URL}/blob/main/NOTICE`}>NOTICE</a></li>
+          <li><a href={`${REPO_URL}/security/advisories/new`}>Security</a></li>
+          <li><a href={REPO_URL}>GitHub</a></li>
+        </ul>
+      </div>
+    </footer>
+  </body>
+</html>

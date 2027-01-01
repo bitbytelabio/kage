@@ -1,0 +1,33 @@
+---
+import media from "../generated/media.json";
+import { BASE_PATH } from "../lib/guide";
+
+interface Props {
+  name: "history" | "browser" | "projects" | "intruder";
+  alt: string;
+  caption: string;
+}
+
+const { name, alt, caption } = Astro.props;
+const shot = media.screenshots[name];
+---
+
+<figure class="shot-frame" data-expected-src={shot.repoPath}>
+  {shot.exists && shot.src ? (
+    <img
+      src={`${BASE_PATH}/${shot.src}`}
+      width={shot.width}
+      height={shot.height}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+    />
+  ) : (
+    <div class="shot-placeholder" role="img" aria-label={`Placeholder for ${shot.repoPath}: ${alt}`}>
+      <span class="shot-ph-tag">Screenshot pending · 16:10</span>
+      <code class="shot-ph-path">{shot.repoPath}</code>
+      <p class="shot-ph-note">{alt}</p>
+    </div>
+  )}
+  <figcaption class="shot-cap">{caption}</figcaption>
+</figure>

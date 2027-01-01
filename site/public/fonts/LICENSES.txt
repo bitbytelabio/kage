@@ -1,0 +1,21 @@
+Self-hosted font subsets served from /kage/fonts/:
+
+- inter-400.woff2, inter-600.woff2
+  Inter by Rasmus Andersson (subset from assets/fonts/Inter-{Regular,SemiBold}.ttf).
+  License: SIL Open Font License 1.1 (see Inter-OFL.txt in repository assets/fonts/).
+
+- jetbrains-mono-400.woff2, jetbrains-mono-600.woff2
+  JetBrains Mono by JetBrains s.r.o. (subset).
+  License: SIL Open Font License 1.1 (https://github.com/JetBrains/JetBrainsMono/blob/master/OFL.txt).
+
+- gochi-hand-400.woff2
+  Gochi Hand by Huerta Tipográfica (subset).
+  License: SIL Open Font License 1.1 (https://github.com/google/fonts/blob/main/ofl/gochihand/OFL.txt).
+
+- yuji-boku-400.woff2
+  Yuji Boku by Kinuta Font Factory (subset to single glyph 影).
+  License: SIL Open Font License 1.1 (https://github.com/google/fonts/blob/main/ofl/yujiboku/OFL.txt).
+
+- permanent-marker-400.woff2
+  Permanent Marker by Font Diner (subset).
+  License: Apache License 2.0 (https://github.com/google/fonts/blob/main/apache/permanentmarker/LICENSE.txt).

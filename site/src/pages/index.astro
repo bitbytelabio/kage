@@ -1,0 +1,716 @@
+---
+import Base from "../layouts/Base.astro";
+import ScreenshotSlot from "../components/ScreenshotSlot.astro";
+import Terminal from "../components/Terminal.astro";
+import media from "../generated/media.json";
+import { BASE_PATH, INSTALL_CMD, REPO_URL, SITE_URL } from "../lib/guide";
+
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  name: "Kage",
+  alternateName: "影",
+  applicationCategory: "SecurityApplication",
+  operatingSystem: "macOS, Linux",
+  softwareVersion: media.version,
+  license: "https://www.apache.org/licenses/LICENSE-2.0",
+  url: `${SITE_URL}${BASE_PATH}/`,
+  downloadUrl: `${REPO_URL}/releases/latest`,
+  codeRepository: REPO_URL,
+  description:
+    "An open-source intercepting proxy and web security toolkit in Rust, built for security engineers and their coding agents.",
+  offers: {
+    "@type": "Offer",
+    price: "0",
+    priceCurrency: "USD",
+  },
+};
+
+const trafficRows = [
+  ["1796880000-0000002a", "GET", "200", "api.shop.example/v1/orders?page=2"],
+  ["1796880000-0000002b", "POST", "201", "api.shop.example/v1/cart/items"],
+  ["1796880000-0000002c", "GET", "304", "cdn.shop.example/app.4f1c.js"],
+  ["1796880000-0000002d", "POST", "401", "auth.shop.example/oauth/token"],
+  ["1796880000-0000002e", "PUT", "200", "api.shop.example/v1/users/me"],
+  ["1796880000-0000002f", "GET", "101", "ws.shop.example/live?topic=orders"],
+  ["1796880000-00000030", "POST", "200", "api.shop.example/graphql"],
+  ["1796880000-00000031", "DELETE", "403", "api.shop.example/v1/orders/2"],
+  ["1796880000-00000032", "GET", "200", "api.shop.example/v1/orders/2/invoice"],
+  ["1796880000-00000033", "POST", "500", "api.shop.example/v1/checkout"],
+  ["1796880000-00000034", "GET", "302", "shop.example/account/login"],
+  ["1796880000-00000035", "PATCH", "204", "api.shop.example/v1/cart"],
+] as const;
+
+const statusClass = (s: string) => {
+  const n = Number(s);
+  if (n >= 400) return "t-err";
+  if (n >= 300) return "t-warn";
+  return "t-ok";
+};
+
+const tornPath =
+  "M0 54 L0 38 L24 34 L48 40 L72 31 L96 36 L120 27 L144 33 L168 25 L192 31 L216 28 L240 21 L264 29 L288 23 L312 18 L336 27 L360 22 L384 15 L408 24 L432 19 L456 26 L480 17 L504 22 L528 14 L552 21 L576 16 L600 11 L624 19 L648 15 L672 22 L696 13 L720 18 L744 10 L768 17 L792 14 L816 20 L840 12 L864 16 L888 8 L912 15 L936 11 L960 18 L984 9 L1008 14 L1032 6 L1056 13 L1080 9 L1104 16 L1128 7 L1152 12 L1176 5 L1200 11 L1224 8 L1248 14 L1272 6 L1296 10 L1320 4 L1344 12 L1376 7 L1376 54 Z";
+
+const oneProjectCmd = `eval "$(kage env)"
+kage scope add http://127.0.0.1:18081
+kage scope enforce true
+kage --data @gui ls --status 5xx --fields id,m,url,s,len`;
+
+const replayCmd = `kage send 1798816026-c59d8372 --set-header 'X-Test: 1' --diff 1798816026-c59d8372`;
+
+const intruderCmd = `kage job start intruder --from ID --marker VALUE --payloads @list.txt --wait 50
+kage job start scan --host app.example.com --builtin sqli,xss,ssrf --wait 50
+kage oast new --label xxe --status 302 --header 'Location: http://169.254.169.254/latest/meta-data/'
+kage issue report --format sarif --out kage.sarif`;
+
+const browserCmd = `kage account new alice --gen-password 24 --mailbox new --profile new
+kage browser open alice https://app.example.com --headed`;
+
+const fpCmd = `kage fp profiles
+kage fp send --profile chrome-windows --http 3 https://quic.browserleaks.com/
+kage send ID --fingerprint profile:chrome-macos`;
+
+const mcpJson = `{
+  "mcpServers": {
+    "kage": {
+      "command": "kage",
+      "args": ["mcp", "--tools", "lean", "--approve", "auto"]
+    }
+  }
+}`;
+
+const profiles = [
+  ["Chrome", "macOS", "158, 159", "chrome-macos"],
+  ["Chrome", "Windows", "158, 159", "chrome-windows"],
+  ["Chrome", "Android", "159", "chrome-android"],
+  ["Edge", "Windows", "158", "edge-windows"],
+  ["Firefox", "macOS", "161, 162", "firefox-macos"],
+  ["Firefox", "Windows", "162", "firefox-windows"],
+  ["Safari", "macOS", "27", "safari-macos"],
+  ["Safari", "iOS", "26", "safari-ios"],
+] as const;
+
+const proofCrates = [
+  ["kage-http", "HTTP/1 body lengths, chunk sizes, and padded HTTP/2 data bounds."],
+  ["kage-quic", "QPACK insert counts and integers, QUIC variable-length integers, and packet numbers."],
+  ["kage-scope", "IP classification, reserved and private ranges, CIDR matching, and DNS names."],
+  ["kage-verdict", "Decisions over probe timing, SQLi, and race-condition responses."],
+  ["kage-view", "Union of overlapping redaction spans so matched bytes stay hidden."],
+] as const;
+---
+
+<Base
+  title="Kage (影) — Intercepting proxy and web security toolkit in Rust"
+  description="Kage is an open-source intercepting proxy and web security toolkit in Rust for security engineers and coding agents, with a desktop app, CLI, stdio MCP server, and Verus-proved security logic."
+  canonicalPath={`${BASE_PATH}/`}
+  current="home"
+  jsonLd={jsonLd}
+>
+  <!-- 1. Hero -->
+  <section class="hero">
+    <svg class="hero-splats" viewBox="0 0 1440 640" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <g fill="#121010">
+        <circle cx="52" cy="96" r="11" />
+        <circle cx="78" cy="84" r="3" />
+        <circle cx="40" cy="122" r="4" />
+        <circle cx="84" cy="118" r="2.5" />
+        <circle cx="1370" cy="72" r="9" />
+        <circle cx="1394" cy="96" r="3.5" />
+        <circle cx="1346" cy="90" r="2.5" />
+        <circle cx="960" cy="44" r="5" />
+        <circle cx="976" cy="36" r="2" />
+        <circle cx="948" cy="58" r="1.8" />
+        <circle cx="712" cy="542" r="8" />
+        <circle cx="732" cy="558" r="3" />
+        <circle cx="694" cy="560" r="2.4" />
+      </g>
+    </svg>
+
+    <div class="wrap hero-grid">
+      <div class="hero-copy">
+        <p class="hero-kicker">
+          <span class="hero-cjk" aria-hidden="true">影</span>
+          <span class="hero-tag">HTTP capture &amp; testing toolkit</span>
+        </p>
+        <h1 class="hero-title">KAGE</h1>
+        <p class="hero-lead">
+          An open-source intercepting proxy and web security toolkit in Rust, built for security engineers and their coding agents.
+        </p>
+
+        <div class="install-bar">
+          <code>{INSTALL_CMD}</code>
+          <button type="button" class="copy-btn" data-copy={INSTALL_CMD} aria-label="Copy install command">
+            Copy
+          </button>
+        </div>
+
+        <div class="hero-actions">
+          <a class="btn btn-ink" href={REPO_URL}>View on GitHub</a>
+          <a class="btn btn-chalk" href={`${BASE_PATH}/guide/`}>Read the guide</a>
+        </div>
+
+        <p class="hero-meta">macOS Apple silicon · Linux x86_64 &amp; aarch64 · Apache-2.0</p>
+      </div>
+
+      <div class="hero-visual">
+        <div class="video-plate">
+          {media.demoVideo ? (
+            <video
+              id="demo"
+              id="kage-hero-video"
+              src={`${BASE_PATH}/${media.demoVideo}`}
+              poster={media.demoPoster ? `${BASE_PATH}/${media.demoPoster}` : undefined}
+              width={media.demoPosterWidth}
+              height={media.demoPosterHeight}
+              muted
+              loop
+              playsinline
+              controls
+              preload="metadata"
+              aria-label="Kage intro video showing captured traffic and the Kage mark"
+            >
+              {media.demoPoster && (
+                <img
+                  src={`${BASE_PATH}/${media.demoPoster}`}
+                  width={media.demoPosterWidth}
+                  height={media.demoPosterHeight}
+                  alt="KAGE — intercepting proxy and web security toolkit"
+                />
+              )}
+            </video>
+          ) : (
+            media.demoPoster && (
+              <img
+                src={`${BASE_PATH}/${media.demoPoster}`}
+                width={media.demoPosterWidth}
+                height={media.demoPosterHeight}
+                alt="KAGE — intercepting proxy and web security toolkit"
+              />
+            )
+          )}
+          {media.demoVideo && (
+            <div class="video-controls">
+              <button
+                type="button"
+                id="kage-video-toggle"
+                class="video-btn"
+                aria-pressed="false"
+                aria-label="Play intro video"
+              >
+                Play
+              </button>
+              <span class="video-badge">
+                {media.demoVideoFallback ? "Intro · muted" : "Demo · muted"}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+
+    <svg class="hero-mascot" viewBox="96 60 330 452" width="148" height="203" aria-hidden="true">
+      <path fill="#f3eee6" d="M280 318 C318 312 360 298 414 266 C404 290 376 312 346 326 C366 324 388 326 404 318 C390 336 356 344 322 340 C306 338 292 338 282 336 Z" />
+      <path fill="#121010" d="M234 316 L278 316 L286 340 C322 346 354 356 374 372 C390 400 394 440 398 512 L114 512 C118 440 122 400 138 372 C158 356 190 346 226 340 Z" />
+      <path fill="#121010" d="M196 210 L168 198 L192 184 L160 158 L198 160 L182 118 L218 140 L222 90 L248 130 L268 76 L280 128 L312 94 L308 142 L346 130 L324 166 L354 176 L324 190 L342 214 L316 214 L316 240 C312 270 296 290 278 300 L278 324 L234 324 L234 300 C216 290 200 270 198 240 Z" />
+      <path fill="#f3eee6" d="M228 340 L200 354 L236 398 L250 364 Z" />
+      <path fill="#f3eee6" d="M284 340 L312 354 L276 398 L262 364 Z" />
+      <path fill="#f3eee6" d="M244 404 L256 430 L268 404 L272 474 L240 474 Z" />
+      <path fill="#f3eee6" d="M224 206 C234 194 250 198 252 214 C244 228 228 224 224 206 Z" />
+      <path fill="#f3eee6" d="M288 206 C278 194 262 198 260 214 C268 228 284 224 288 206 Z" />
+    </svg>
+
+    <div class="hero-torn" aria-hidden="true">
+      <svg viewBox="0 0 1376 54" preserveAspectRatio="none">
+        <path fill="#0b0909" d={tornPath} />
+      </svg>
+    </div>
+  </section>
+
+  <!-- Captured traffic strip -->
+  <div class="traffic-strip" aria-hidden="true">
+    <div class="traffic-track">
+      {[...trafficRows, ...trafficRows].map(([id, method, status, url]) => (
+        <span class="t-row">
+          <span class="t-id">{id}</span>
+          <span class="t-method">{method}</span>
+          <span class={statusClass(status)}>{status}</span>
+          <span class="t-url">{url}</span>
+        </span>
+      ))}
+    </div>
+  </div>
+
+  <!-- 2. You and your agent, one project -->
+  <section class="band" id="one-project">
+    <div class="wrap">
+      <p class="eyebrow">Shared daemon · one project directory</p>
+      <h2 class="section-title">You and your agent, one project</h2>
+      <p class="section-lead">
+        The desktop app and the CLI attach to the same <code>kaged</code> daemon and project directory. Browse requests in the UI while an agent filters, replays, and tests the same traffic from the shell with <code>--data @gui</code>.
+      </p>
+
+      <div class="split">
+        <div class="split-text">
+          <Terminal label="shell · shared @gui session" copyText={oneProjectCmd}>
+<span class="c-prompt">$ </span>eval "$(kage env)"
+<span class="c-prompt">$ </span>kage scope add http://127.0.0.1:18081
+<span class="c-prompt">$ </span>kage scope enforce true
+<span class="c-prompt">$ </span>kage --data @gui ls --status 5xx --fields id,m,url,s,len
+<span class="c-out">{`{"id":"1798816026-c59d8372","m":"GET","url":"http://127.0.0.1:18081/api/items/2","s":200,"len":52}`}</span>{"\n"}<span class="c-out">{`{"meta":{"total":1,"hidden":0,"scope":"in"}}`}</span></Terminal>
+          <a class="feature-link" href={`${BASE_PATH}/guide/projects/`}>Projects &amp; sharing guide →</a>
+        </div>
+        <div class="split-media">
+          <ScreenshotSlot
+            name="projects"
+            alt="Kage desktop project list and project switcher sharing projects with the CLI"
+            caption="kage-desktop and kage CLI share the same project list, kaged daemon, traffic, issues, and browser profiles."
+          />
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Four feature sections -->
+  <section class="band band-alt" id="features">
+    <div class="wrap">
+      <p class="eyebrow">01 // Capture &amp; replay</p>
+      <div class="split">
+        <div class="split-text">
+          <h2 class="feature-title">Replay requests with instant diffs</h2>
+          <p class="feature-body">
+            Route any shell through Kage with <code>eval "$(kage env)"</code>—it starts <code>kaged</code> on demand, tags proxy traffic, and exports CA trust for curl, Python, and Node. Replay any captured exchange with header, path, body, or persona edits and get a structural diff back. History keeps wire vs. original views and replaces sensitive values with <code>&lt;sensitive&gt;</code>.
+          </p>
+          <Terminal label="kage send · structural JSON diff" copyText={replayCmd}>
+<span class="c-prompt">$ </span>kage send 1798816026-c59d8372 --set-header 'X-Test: 1' --diff 1798816026-c59d8372
+<span class="c-out">{`{"id":"1798816026-c59d8373","url":"http://127.0.0.1:18081/api/items/2","s":200,"len":51,"ms":1,"mode":"raw","parent":"1798816026-c59d8372","sim":0.75,"diff":{"similarity":0.75,"kind":"json","status_equal":true,"changed":["$.x_test=\\"1\\"","$.x_test=null"]}}`}</span></Terminal>
+          <a class="feature-link" href={`${BASE_PATH}/guide/traffic/`}>Traffic &amp; rewriting guide →</a>
+        </div>
+        <div class="split-media">
+          <ScreenshotSlot
+            name="history"
+            alt="Kage desktop app showing captured HTTP history, request and response panes, and session filtering"
+            caption="HTTP history, request/response panes, wire vs. original views, and session filtering."
+          />
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="wrap">
+      <p class="eyebrow">02 // Fuzzing, scanning &amp; OAST</p>
+      <div class="split split-flip">
+        <div class="split-text">
+          <h2 class="feature-title">Intruder, 52 active checks, and Interactsh OAST</h2>
+          <p class="feature-body">
+            Run Turbo Intruder-style Rhai scripts across HTTP/1.1, HTTP/2, HTTP/3, and gated single-packet race attacks. Combine them with 52 built-in active scanner checks, a passive scanner, crawler, Sequencer, authorization matrix, gRPC/GraphQL clients, and a pure-Rust Interactsh v1 client. Export findings as SARIF, JSON, Markdown, HTML, or PDF.
+          </p>
+          <Terminal label="intruder · scan · oast · sarif" copyText={intruderCmd}>
+<span class="c-prompt">$ </span>kage job start intruder --from ID --marker VALUE --payloads @list.txt --wait 50
+<span class="c-prompt">$ </span>kage job start scan --host app.example.com --builtin sqli,xss,ssrf --wait 50
+<span class="c-prompt">$ </span>kage oast new --label xxe --status 302 --header 'Location: http://169.254.169.254/latest/meta-data/'
+<span class="c-prompt">$ </span>kage issue report --format sarif --out kage.sarif</Terminal>
+          <a class="feature-link" href={`${BASE_PATH}/guide/testing/`}>Testing &amp; APIs guide →</a>
+        </div>
+        <div class="split-media">
+          <ScreenshotSlot
+            name="intruder"
+            alt="Kage desktop Intruder view showing payloads, anomaly sorting, and request/response inspection"
+            caption="Intruder attacks, Rhai scripts, anomaly sorting, and single-packet HTTP/2 &amp; HTTP/3 groups."
+          />
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band band-alt">
+    <div class="wrap">
+      <p class="eyebrow">03 // Identity &amp; browsers</p>
+      <div class="split">
+        <div class="split-text">
+          <h2 class="feature-title">Browser profiles with vault-synced passkeys</h2>
+          <p class="feature-body">
+            Create test accounts with masked secrets, OTP codes, recovery codes, and ES256 software passkeys. Each browser profile launches anti-detect Chrome (ShardX) routed through the capture proxy with a WebAuthn authenticator synced to the vault, so you and your agent share logged-in sessions without handling raw passwords.
+          </p>
+          <Terminal label="account & browser profile" copyText={browserCmd}>
+<span class="c-prompt">$ </span>kage account new alice --gen-password 24 --mailbox new --profile new
+<span class="c-prompt">$ </span>kage browser open alice https://app.example.com --headed</Terminal>
+          <a class="feature-link" href={`${BASE_PATH}/guide/testing/#accounts-personas-browser-profiles-mail-passkeys-and-captcha`}>Identity &amp; browser profiles →</a>
+        </div>
+        <div class="split-media">
+          <ScreenshotSlot
+            name="browser"
+            alt="Kage browser profiles view managing Chrome profiles routed through the capture proxy with passkey sync"
+            caption="Isolated Chrome profiles routed through kaged with masked vault accounts and synced passkeys."
+          />
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="wrap">
+      <p class="eyebrow">04 // TLS, HTTP/2, QUIC &amp; HTTP/3</p>
+      <div class="split split-flip">
+        <div class="split-text">
+          <h2 class="feature-title">Browser-exact fingerprints upstream</h2>
+          <p class="feature-body">
+            Release binaries mirror each client's TLS ClientHello, HTTP/2 preface, QUIC transport parameters, and HTTP/3 SETTINGS upstream over BoringSSL—or impersonate any of 11 embedded browser profiles explicitly. Set <code>KAGE_BROWSER_FINGERPRINT=0</code> to switch back to <code>rustls</code> and <code>hyper</code>.
+          </p>
+          <Terminal label="kage fp · 11 embedded profiles" copyText={fpCmd}>
+<span class="c-prompt">$ </span>kage fp profiles
+<span class="c-prompt">$ </span>kage fp send --profile chrome-windows --http 3 https://quic.browserleaks.com/
+<span class="c-prompt">$ </span>kage send ID --fingerprint profile:chrome-macos</Terminal>
+          <a class="feature-link" href={`${BASE_PATH}/guide/fingerprints/`}>Browser fingerprints guide →</a>
+        </div>
+        <div class="split-media">
+          <div class="table-scroll">
+            <table class="data-table data-table-compact">
+              <thead>
+                <tr>
+                  <th scope="col">Family</th>
+                  <th scope="col">OS</th>
+                  <th scope="col">Majors</th>
+                  <th scope="col">Alias</th>
+                </tr>
+              </thead>
+              <tbody>
+                {profiles.map(([family, os, majors, alias]) => (
+                  <tr>
+                    <th scope="row">{family}</th>
+                    <td>{os}</td>
+                    <td class="mono">{majors}</td>
+                    <td class="mono" style="color:var(--blood-text);">{alias}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. Comparison table (from README.md) -->
+  <section class="band band-alt" id="compare">
+    <div class="wrap">
+      <p class="eyebrow">Side by side</p>
+      <h2 class="section-title">How Kage compares</h2>
+      <p class="section-lead">
+        Checked against Kage's source and each vendor's documentation on 2027-01-01. A dash means the vendor's documentation does not mention it, or that we could not measure it.
+      </p>
+      <p class="compare-scroll-hint">Scroll sideways to compare all five tools. The feature column stays pinned.</p>
+      <div class="table-scroll">
+        <table class="data-table data-table-compare">
+          <thead>
+            <tr>
+              <th scope="col">Feature</th>
+              <th scope="col" class="col-kage">Kage</th>
+              <th scope="col">Burp Community</th>
+              <th scope="col">Burp Professional</th>
+              <th scope="col">Caido</th>
+              <th scope="col">mitmproxy</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Upstream sees the client's own TLS, HTTP/2, QUIC and HTTP/3 fingerprint</th>
+              <td class="col-kage"><strong>Yes</strong></td>
+              <td>No, Java's TLS</td>
+              <td>No, Java's TLS</td>
+              <td>–</td>
+              <td>No, OpenSSL's TLS</td>
+            </tr>
+            <tr>
+              <th scope="row">Impersonate a browser from <code>curl</code> or a script</th>
+              <td class="col-kage"><strong>11 profiles</strong></td>
+              <td>Extension, ciphers only</td>
+              <td>Extension, ciphers only</td>
+              <td>–</td>
+              <td>Addon</td>
+            </tr>
+            <tr>
+              <th scope="row">Requests per second with recording on (<a href="/kage/guide/performance/">1 KiB, 64 connections</a>)</th>
+              <td class="col-kage"><strong>8,785</strong></td>
+              <td>–</td>
+              <td>–</td>
+              <td>–</td>
+              <td>1,553</td>
+            </tr>
+            <tr>
+              <th scope="row">Many browsers at once, each with its own fingerprint, cookies and passkeys</th>
+              <td class="col-kage"><strong>Yes</strong></td>
+              <td>Extension, cookies only</td>
+              <td>Extension, cookies only</td>
+              <td>Extension, cookies only</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <th scope="row">Intercept HTTP/3</th>
+              <td class="col-kage"><strong>Yes</strong></td>
+              <td>Extension</td>
+              <td>Extension</td>
+              <td>–</td>
+              <td><strong>Yes</strong></td>
+            </tr>
+            <tr>
+              <th scope="row">Single-packet race attacks</th>
+              <td class="col-kage"><strong>HTTP/2, HTTP/3</strong></td>
+              <td>HTTP/2; HTTP/3 by extension</td>
+              <td>HTTP/2; HTTP/3 by extension</td>
+              <td>HTTP/2</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <th scope="row">Vault with passkeys and one-time codes, values masked for agents</th>
+              <td class="col-kage"><strong>Yes</strong></td>
+              <td>Extension, codes only</td>
+              <td>Extension, codes only</td>
+              <td>–</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <th scope="row">CLI and desktop app live on the same project</th>
+              <td class="col-kage"><strong>Yes</strong></td>
+              <td>–</td>
+              <td>–</td>
+              <td>–</td>
+              <td>–</td>
+            </tr>
+            <tr>
+              <th scope="row">MCP server</th>
+              <td class="col-kage"><strong>Built in</strong></td>
+              <td>Extension</td>
+              <td><strong>Built in</strong></td>
+              <td>Third party</td>
+              <td>–</td>
+            </tr>
+            <tr>
+              <th scope="row">Scope enforced on what an agent sends, and an audit log</th>
+              <td class="col-kage"><strong>Both</strong></td>
+              <td>Approval per target</td>
+              <td>Call log</td>
+              <td>–</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <th scope="row">Authorization matrix over several accounts</th>
+              <td class="col-kage"><strong>Built in</strong></td>
+              <td>Extension</td>
+              <td>Extension</td>
+              <td>Plugin</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <th scope="row">WireGuard as upstream, with failover and rotation</th>
+              <td class="col-kage"><strong>Yes</strong></td>
+              <td>–</td>
+              <td>–</td>
+              <td>–</td>
+              <td>–</td>
+            </tr>
+            <tr>
+              <th scope="row">Security decisions proved with a theorem prover</th>
+              <td class="col-kage"><strong>Yes</strong></td>
+              <td>–</td>
+              <td>–</td>
+              <td>–</td>
+              <td>–</td>
+            </tr>
+            <tr>
+              <th scope="row">Out-of-band server</th>
+              <td class="col-kage"><strong>Self-hosted or public</strong></td>
+              <td>No</td>
+              <td><strong>Self-hosted or public</strong></td>
+              <td>Paid plans</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <th scope="row">Active scanner</th>
+              <td class="col-kage">52 checks</td>
+              <td>No</td>
+              <td><strong>Built in, with BChecks</strong></td>
+              <td>Plugin</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <th scope="row">Extension store</th>
+              <td class="col-kage">No (Rhai scripts, hooks)</td>
+              <td><strong>Yes</strong></td>
+              <td><strong>Yes</strong></td>
+              <td><strong>Yes</strong></td>
+              <td>Python addons</td>
+            </tr>
+            <tr>
+              <th scope="row">Windows</th>
+              <td class="col-kage">WSL only</td>
+              <td><strong>Yes</strong></td>
+              <td><strong>Yes</strong></td>
+              <td><strong>Yes</strong></td>
+              <td><strong>Yes</strong></td>
+            </tr>
+            <tr>
+              <th scope="row">Price</th>
+              <td class="col-kage"><strong>Free, Apache-2.0</strong></td>
+              <td>Free, closed</td>
+              <td>$499 a year, closed</td>
+              <td>Free tier, closed</td>
+              <td><strong>Free, MIT</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="compare-links">
+        <a class="feature-link" href={`${BASE_PATH}/guide/compare/`}>Row notes and source URLs →</a>
+        <a class="feature-link" href={`${BASE_PATH}/guide/performance/`}>Loopback benchmark method →</a>
+      </p>
+    </div>
+  </section>
+
+  <!-- 5. The proofs (three sentences for readers who do not know Verus) -->
+  <section class="band" id="proofs">
+    <div class="wrap">
+      <div class="proof-slab">
+        <p class="eyebrow">Formal verification · Verus</p>
+        <h2 class="section-title">The proofs</h2>
+        <p class="proof-sentences">
+          Most proxy bugs hide in the small rules that decide where a message ends, which addresses are safe to reach, or which bytes must be masked. Instead of only testing those rules on a handful of examples, Kage attaches mathematical proofs checked by Verus showing they hold for every possible input—with no shortcuts or unproved assumptions allowed. Whenever those five crates change, CI re-runs <code>scripts/verus.sh</code> and rejects the build if a single proof stops holding.
+        </p>
+
+        <ul class="proof-grid">
+          {proofCrates.map(([crate, desc]) => (
+            <li class="proof-item">
+              <span class="proof-crate">{crate}</span>
+              <p class="proof-desc">{desc}</p>
+            </li>
+          ))}
+        </ul>
+
+        <a class="btn btn-blood" href={`${BASE_PATH}/guide/architecture/#verus-proofs`}>
+          Inspect the proved crates →
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. Give it to your agent (tabs: Claude Code, Codex, omp, MCP) -->
+  <section class="band band-alt" id="agents">
+    <div class="wrap">
+      <p class="eyebrow">CLI · Skill · stdio MCP</p>
+      <h2 class="section-title">Give it to your agent</h2>
+      <p class="section-lead">
+        Kage skips embedding an in-app chat box so your existing coding agent drives it directly through NDJSON output, exit codes <code>0</code>–<code>9</code>, an installable skill, or a built-in stdio MCP server.
+      </p>
+
+      <div class="tabs" data-tabs>
+        <div class="tablist" role="tablist" aria-label="Agent setup">
+          <button type="button" class="tab-btn" role="tab" id="tab-claude" aria-controls="panel-claude" aria-selected="true">
+            Claude Code
+          </button>
+          <button type="button" class="tab-btn" role="tab" id="tab-codex" aria-controls="panel-codex" aria-selected="false" tabindex="-1">
+            Codex
+          </button>
+          <button type="button" class="tab-btn" role="tab" id="tab-omp" aria-controls="panel-omp" aria-selected="false" tabindex="-1">
+            omp
+          </button>
+          <button type="button" class="tab-btn" role="tab" id="tab-mcp" aria-controls="panel-mcp" aria-selected="false" tabindex="-1">
+            MCP
+          </button>
+        </div>
+
+        <div class="tab-panel" role="tabpanel" id="panel-claude" aria-labelledby="tab-claude">
+          <h3 class="tab-panel-head">Claude Code — install the skill into <code>~/.claude/skills/kage</code></h3>
+          <Terminal label="claude code" copyText="kage skill install --target claude">
+<span class="c-prompt">$ </span>kage skill install --target claude
+<span class="c-com"># writes SKILL.md, references/, and generated api.md</span>{"\n"}<span class="c-prompt">$ </span>kage mcp --tools lean --approve auto</Terminal>
+          <p class="tab-note">
+            Default <code>--tools lean</code> registers 14 typed tools plus <code>exec</code>, <code>ref</code>, <code>call</code>, and session tools. Use <code>kage ref "what you want"</code> to search the full API.
+          </p>
+        </div>
+
+        <div class="tab-panel" role="tabpanel" id="panel-codex" aria-labelledby="tab-codex">
+          <h3 class="tab-panel-head">Codex — install the skill into <code>~/.agents/skills/kage</code></h3>
+          <Terminal label="codex" copyText="kage skill install --target agents">
+<span class="c-prompt">$ </span>kage skill install --target agents
+<span class="c-com"># shared agent skills directory (~/.agents/skills/kage)</span>{"\n"}<span class="c-prompt">$ </span>eval "$(kage env)"
+<span class="c-prompt">$ </span>kage ls --fields id,m,url,s,len</Terminal>
+          <p class="tab-note">
+            Or run <code>kage skill install --dir /path/to/skills</code> to target a custom directory. Every command emits compact NDJSON when stdout is not a terminal.
+          </p>
+        </div>
+
+        <div class="tab-panel" role="tabpanel" id="panel-omp" aria-labelledby="tab-omp">
+          <h3 class="tab-panel-head">omp — default target (<code>~/.omp/agent/skills/kage</code>)</h3>
+          <Terminal label="omp" copyText="kage skill install --target omp">
+<span class="c-prompt">$ </span>kage skill install --target omp
+<span class="c-prompt">$ </span>eval "$(kage env)"
+<span class="c-prompt">$ </span>{`kage exec -e 'history.ls(#{host: "t.com", limit: 5}).items'`}
+          </Terminal>
+          <p class="tab-note">
+            <code>kage exec</code> runs sandboxed Rhai directly against the daemon API (1M ops, 30 s default; outputs above 16 KiB spill to <code>kage://out/&lt;n&gt;</code>). Long tasks return exit code <code>5</code> while running.
+          </p>
+        </div>
+
+        <div class="tab-panel" role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp">
+          <h3 class="tab-panel-head">MCP — built-in stdio server (<code>kage mcp</code>)</h3>
+          <Terminal label="mcpServers JSON" copyText={mcpJson}>
+{mcpJson}
+          </Terminal>
+          <p class="tab-note">
+            Serves MCP 2026-07-28 and 2025 revisions over stdio with <code>--tools lean|core|all</code>, subscribable <code>kage://</code> resources, event notifications, MCP tasks for jobs, and elicitation approval prompts (<code>--approve auto|sends|mutates|none</code>).
+          </p>
+        </div>
+      </div>
+
+      <ul class="agent-guards">
+        <li>Scope enforcement blocks agent sends outside target (exit 4)</li>
+        <li>Target data fenced in <code>&lt;&lt;&lt;kage:untrusted …&gt;&gt;&gt;</code></li>
+        <li>Vault secrets masked in all agent views</li>
+        <li>Every call recorded in <code>kage audit ls</code></li>
+      </ul>
+      <a class="feature-link" href={`${BASE_PATH}/guide/agents/`}>Agent CLI &amp; MCP guide →</a>
+    </div>
+  </section>
+
+  <!-- 7. Install options per platform -->
+  <section class="band" id="install">
+    <div class="wrap">
+      <p class="eyebrow">Release binaries · v{media.version}</p>
+      <h2 class="section-title">Install Kage</h2>
+      <p class="section-lead">
+        Prebuilt release binaries cover macOS Apple silicon (<code>aarch64-apple-darwin</code>) and Linux <code>x86_64</code> / <code>aarch64</code> (glibc).
+      </p>
+
+      <div class="install-grid">
+        <article class="install-card">
+          <h3>macOS (Apple silicon)</h3>
+          <p>Desktop app bundles <code>kage</code> and <code>kaged</code>. Or install the CLI alone with Homebrew or <code>install.sh</code>.</p>
+          <Terminal label="Desktop app" copyText="brew install --cask bitbytelabio/tap/kage-desktop">
+<span class="c-prompt">$ </span>brew install --cask bitbytelabio/tap/kage-desktop</Terminal>
+          <Terminal label="CLI only" copyText="brew install bitbytelabio/tap/kage">
+<span class="c-prompt">$ </span>brew install bitbytelabio/tap/kage</Terminal>
+        </article>
+
+        <article class="install-card">
+          <h3>Linux (x86_64 / aarch64)</h3>
+          <p>Verifies SHA-256 checksums and installs into <code>~/.local/bin</code> without touching shell rc files.</p>
+          <Terminal label="CLI only" copyText={INSTALL_CMD}>
+<span class="c-prompt">$ </span>{INSTALL_CMD}
+          </Terminal>
+          <Terminal label="Desktop app" copyText={`${INSTALL_CMD} -s -- --ui`}>
+<span class="c-prompt">$ </span>{INSTALL_CMD} -s -- --ui</Terminal>
+        </article>
+
+        <article class="install-card install-card-muted">
+          <h3>Windows (WSL) &amp; Source</h3>
+          <p>
+            Native Windows builds are not supported. Run the CLI under WSL using the Linux installer, or build from source with Rust <code>1.101.0</code> and CMake/BoringSSL dependencies.
+          </p>
+          <Terminal label="Source build" copyText="cargo build --release -p kage -p kage-daemon">
+<span class="c-prompt">$ </span>cargo build --release -p kage -p kage-daemon</Terminal>
+          <a class="feature-link" style="margin-top:auto;" href={`${BASE_PATH}/guide/install/`}>Full install &amp; build guide →</a>
+        </article>
+      </div>
+    </div>
+  </section>
+</Base>

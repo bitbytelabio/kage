@@ -1,0 +1,92 @@
+---
+import { getCollection, render } from "astro:content";
+import Base from "../../layouts/Base.astro";
+import { BASE_PATH, GUIDE_ORDER, REPO_URL, guideMetaFor } from "../../lib/guide";
+
+export async function getStaticPaths() {
+  const entries = await getCollection("guide");
+  return entries.map((entry) => {
+    const meta = guideMetaFor(entry.id);
+    return {
+      params: { slug: meta.slug || undefined },
+      props: { entry, meta },
+    };
+  });
+}
+
+const { entry, meta } = Astro.props;
+const { Content } = await render(entry);
+
+const orderIdx = GUIDE_ORDER.findIndex((g) => g.id === meta.id);
+const prev = orderIdx > 0 ? GUIDE_ORDER[orderIdx - 1] : null;
+const next = orderIdx >= 0 && orderIdx < GUIDE_ORDER.length - 1 ? GUIDE_ORDER[orderIdx + 1] : null;
+const editUrl = `${REPO_URL}/edit/main/docs/guide/${meta.file}`;
+const pageTitle = meta.id === "README" ? "Kage Guide — Reference documentation" : `${meta.title} — Kage Guide`;
+---
+
+<Base
+  title={pageTitle}
+  description={meta.summary || `Reference documentation for ${meta.title} in Kage.`}
+  canonicalPath={meta.href}
+  current="guide"
+>
+  <div class="wrap guide-shell">
+    <details class="guide-nav-mobile">
+      <summary>Guide navigation · {meta.title}</summary>
+      <nav aria-label="Guide">
+        <ul class="guide-nav-list">
+          {GUIDE_ORDER.map((item) => (
+            <li>
+              <a href={item.href} aria-current={item.id === meta.id ? "page" : undefined}>
+                {item.title}
+              </a>
+            </li>
+          ))}
+        </ul>
+      </nav>
+    </details>
+
+    <aside class="guide-sidebar-desktop">
+      <p class="guide-nav-title">Kage Guide</p>
+      <nav aria-label="Guide">
+        <ul class="guide-nav-list">
+          {GUIDE_ORDER.map((item) => (
+            <li>
+              <a href={item.href} aria-current={item.id === meta.id ? "page" : undefined}>
+                {item.title}
+              </a>
+            </li>
+          ))}
+        </ul>
+      </nav>
+    </aside>
+
+    <div class="guide-main">
+      <article class="prose">
+        <Content />
+      </article>
+
+      <nav class="guide-pager" aria-label="Guide pages">
+        {prev ? (
+          <a class="pager-link" href={prev.href} rel="prev">
+            <span class="pager-dir">← Previous</span>
+            <span class="pager-title">{prev.title}</span>
+          </a>
+        ) : (
+          <span />
+        )}
+        {next && (
+          <a class="pager-link" href={next.href} rel="next" style="text-align:right;margin-left:auto;">
+            <span class="pager-dir">Next →</span>
+            <span class="pager-title">{next.title}</span>
+          </a>
+        )}
+      </nav>
+
+      <div class="guide-edit">
+        <a href={editUrl}>Edit on GitHub</a>
+        <a href={`${BASE_PATH}/llms-full.txt`}>llms-full.txt</a>
+      </div>
+    </div>
+  </div>
+</Base>

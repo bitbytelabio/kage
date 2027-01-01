@@ -1,0 +1,20 @@
+---
+interface Props {
+  label: string;
+  copyText?: string;
+}
+
+const { label, copyText } = Astro.props;
+---
+
+<div class="term">
+  <div class="term-head">
+    <span class="term-label">{label}</span>
+    {copyText && (
+      <button type="button" class="term-copy" data-copy={copyText} aria-label={`Copy ${label}`}>
+        Copy
+      </button>
+    )}
+  </div>
+  <pre><code><slot /></code></pre>
+</div>
