@@ -5,6 +5,7 @@
 //! - [`v1`]: the versioned `Kage` API (sessions, `Call`, `Exec`, `Ref`, `Watch`, `ReadBlob`).
 //! - [`paths`]: the per-data-directory registry layout (`_kaged/`), socket paths and the
 //!   per-user daemon index.
+//! - [`projects`]: the user's projects, shared by the CLI and the desktop app.
 //! - [`uds`]: the Unix-socket channel; [`tcp`]: a control port's channel (`--control-tcp`).
 //! - [`spawn`]: locating, starting and probing `kaged`.
 //! - [`RpcError`]: kage error codes, hints and exit codes carried in gRPC metadata.
@@ -12,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod paths;
+pub mod projects;
 pub mod spawn;
 pub mod tcp;
 pub mod uds;

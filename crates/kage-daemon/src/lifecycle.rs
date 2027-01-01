@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use std::path::Path;
 
 use kage_rpc::paths::{DaemonPaths, Record, open_lock, user_index_dir, write_atomic_0600};
+use kage_rpc::projects::Projects;
 use kage_rpc::{RpcError, exit};
 
 /// The liveness lock, held (flocked) for the daemon's lifetime.
@@ -109,9 +110,15 @@ fn taken(addr: &str, e: &std::io::Error, what: &str) -> RpcError {
     .with_hint("free the port, or start once with `kaged --listen 127.0.0.1:<port>` to move it (re-run `eval \"$(kage env)\"` afterwards)")
 }
 
-/// Writes `kaged.json` and the per-user index entry.
+/// Writes `kaged.json` and the per-user index entry, and puts the project on the user's list.
 pub(crate) fn publish(paths: &DaemonPaths, rec: &Record) -> std::io::Result<()> {
     rec.write(&paths.record)?;
+    // The list only helps people find the project again: failing to write it stops nothing.
+    if let Some(Err(err)) =
+        Projects::of_user().map(|list| list.remember(&paths.data, rec.started_at))
+    {
+        tracing::warn!(%err, "[kaged] the project list was not updated");
+    }
     if let Some(dir) = user_index_dir()
         && kage_rpc::paths::create_dir_0700(&dir).is_ok()
     {
