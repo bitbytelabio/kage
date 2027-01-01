@@ -114,6 +114,7 @@ pub(super) fn index_body(c: &Connection, body: i64) -> Result<usize, DbError> {
     let Some(r) = rows.next()? else {
         return Ok(0);
     };
+    // Not by `INSERT … SELECT`, for the reason told at `fts_queue::insert_pending`.
     let text = column_text(r, 0)?;
     let len = text.len();
     exec_drain(

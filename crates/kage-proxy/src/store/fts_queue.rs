@@ -275,7 +275,18 @@ fn insert_pending(c: &Connection, rowid: i64, id: &str) -> Result<(), DbError> {
     let Some(r) = rows.next()? else {
         return Ok(());
     };
+    exec_drain(
+        c,
         "INSERT INTO ex_fts(rowid,content) VALUES(?,?)",
+        params![rowid, TextBytes(column_text(r, 0)?)],
+    )?;
+    let credentials = column_text(r, 1)?;
+    if !credentials.is_empty() {
+        exec_drain(
+            c,
+            "INSERT INTO ex_fts_cred(rowid,content) VALUES(?,?)",
+            params![rowid, TextBytes(credentials)],
+        )?;
     }
     Ok(())
 }

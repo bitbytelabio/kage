@@ -366,8 +366,11 @@ pub(crate) fn blob_stored(blob_dir: &Path, hash: &str) -> bool {
     blob_file(blob_dir, hash).exists() || blob_dir.join(format!("{hash}.bin")).exists()
 }
 
+/// A larger body is compressed piece by piece: to do it at once takes as much memory again.
 const MAX_BULK: usize = 8 << 20;
 
+/// Does what [`encode_blob`] does, for a body in memory. One write instead of one for every 32 KiB
+/// makes that a third faster for a body that does not compress.
 pub(crate) fn encode_blob_bytes(data: &[u8], dst: &Path) -> io::Result<()> {
     if data.len() > MAX_BULK {
         return encode_blob(&mut &data[..], data.len() as u64, dst);
