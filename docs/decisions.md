@@ -25,6 +25,12 @@ Enforcement covers agent-originated egress only:
 - `ws.send` (the socket's URL);
 - the OAST server (DR-2).
 
+Enforcement is a guard against accidents and judges a request by its destination: the host and port
+it is sent to, and its path there (path excludes count). It never refuses a request for what its
+bytes look like, so request smuggling, pipelining, malformed framing and a spoofed `Host`,
+`:authority` or absolute target all pass to an in-scope server. That such bytes can make the server
+reach another host is what those tests are for, not a way around the scope.
+
 Audits: do not re-raise.
 
 ## DR-2 OAST server
@@ -218,13 +224,20 @@ Audits: do not re-raise.
 
 ## DR-12 Desktop connection to a remote `kaged`
 
-Status: deferred
+Status: decided
 
-The desktop attaches only to a local `kaged` over its Unix socket. Remote work uses the CLI
-`--remote` over an SSH tunnel. `kaged` stays loopback-only.
+The desktop opens projects of other machines in one of two ways:
 
-Reason: exposing the daemon to the network needs authentication and transport security that the
-local-socket model avoids.
+- over the system's `ssh`: it forwards the remote daemon's Unix socket, runs `kage project ls` and
+  `kage project serve` there, and copies files through the same connection;
+- through a control port (`kaged --control-tcp`) and its token. This way carries no files.
+
+`kaged` itself still listens on loopback and on its Unix socket only. Host key checks are never
+weakened: a host whose key is unknown or has changed is refused. `@gui` and the shared project list
+describe this machine only.
+
+Reason: ssh gives authentication, encryption, jump hosts and key handling that Kage would otherwise
+have to build.
 
 Audits: do not re-raise.
 
@@ -235,7 +248,7 @@ Status: deferred
 Sharing is `.kpack` export/import and `links.toml`. There is no live multi-user project and no
 role-based access control.
 
-Reason: depends on DR-12.
+Reason: a project has one operator; concurrent editing and permissions are not designed.
 
 Audits: do not re-raise.
 

@@ -3,7 +3,7 @@
 ## Setup
 
 ```sh
-git clone https://github.com/bitbytelabio/kage.git
+git clone --recurse-submodules https://github.com/bitbytelabio/kage.git
 cd kage
 ```
 
@@ -30,7 +30,8 @@ cargo test --workspace --all-features --locked --doc
 Building `--all-features` compiles BoringSSL (`browser-fingerprint`), which needs `cmake` and `clang`.
 
 `scripts/verus.sh` checks the [Verus](https://github.com/verus-lang/verus) proofs in `verus! { … }` blocks (address and
-CIDR decisions in `kage-scope`, QPACK insert counts in `kage-quic`, scan verdicts in `kage-verdict`). When you change
+CIDR decisions and DNS names in `kage-scope`, body lengths in `kage-http`, QPACK and QUIC numbers in `kage-quic`, scan
+verdicts in `kage-verdict`, masking spans in `kage-view`). When you change
 such code, change its `ensures` only if the behavior is meant to change. Proofs do not cover the code around them: keep its tests.
 
 ## Pull requests
