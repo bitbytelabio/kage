@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::browser::{browser_err, check_headed_conflict, profile_of, start_with_widevine};
+use super::browser::{
+    browser_err, check_headed_conflict, profile_arg, profile_of, start_with_widevine,
+};
 use crate::daemon::{Cx, Daemon};
 
 /// Default wait of a selector or URL step.
@@ -805,7 +807,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.record_start", &v);
-            let name = a.req_str("name")?;
+            let name = profile_arg(&a)?;
             let url = a.req_str("url")?;
             let headed = a.get("headed").is_none() || a.bool("headed")?;
             let account = a.str("account").unwrap_or_default();
@@ -919,7 +921,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             .returns("map"),
         |cx: Cx, v| async move {
             let a = Args::new("browser.record_show", &v);
-            let name = a.req_str("name")?;
+            let name = profile_arg(&a)?;
             let m = lock(&cx.d.recordings);
             let rec = m
                 .get(&name)
@@ -939,7 +941,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             ]),
         |cx: Cx, v| async move {
             let a = Args::new("browser.record_stop", &v);
-            let name = a.req_str("name")?;
+            let name = profile_arg(&a)?;
             // Validate before tearing down the recording so a bad `success_url` or argument
             // never destroys a live recording.
             let (last, steps, account, rec_sid) = {
