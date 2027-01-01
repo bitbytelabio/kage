@@ -3,7 +3,7 @@ import Base from "../layouts/Base.astro";
 import ScreenshotSlot from "../components/ScreenshotSlot.astro";
 import Terminal from "../components/Terminal.astro";
 import media from "../generated/media.json";
-import { BASE_PATH, INSTALL_CMD, REPO_URL, SITE_URL } from "../lib/guide";
+import { INSTALL_CMD, REPO_URL, SITE_URL } from "../lib/guide";
 
 const jsonLd = {
   "@context": "https://schema.org",
@@ -14,7 +14,7 @@ const jsonLd = {
   operatingSystem: "macOS, Linux",
   softwareVersion: media.version,
   license: "https://www.apache.org/licenses/LICENSE-2.0",
-  url: `${SITE_URL}${BASE_PATH}/`,
+  url: `${SITE_URL}/`,
   downloadUrl: `${REPO_URL}/releases/latest`,
   codeRepository: REPO_URL,
   description:
@@ -102,7 +102,7 @@ const proofCrates = [
 <Base
   title="Kage (影) — Intercepting proxy and web security toolkit in Rust"
   description="Kage is an open-source intercepting proxy and web security toolkit in Rust for security engineers and coding agents, with a desktop app, CLI, stdio MCP server, and Verus-proved security logic."
-  canonicalPath={`${BASE_PATH}/`}
+  canonicalPath="/"
   current="home"
   jsonLd={jsonLd}
 >
@@ -146,7 +146,7 @@ const proofCrates = [
 
         <div class="hero-actions">
           <a class="btn btn-ink" href={REPO_URL}>View on GitHub</a>
-          <a class="btn btn-chalk" href={`${BASE_PATH}/guide/`}>Read the guide</a>
+          <a class="btn btn-chalk" href="/guide/">Read the guide</a>
         </div>
 
         <p class="hero-meta">macOS Apple silicon · Linux x86_64 &amp; aarch64 · Apache-2.0</p>
@@ -157,8 +157,8 @@ const proofCrates = [
           {media.demoVideo ? (
             <video
               id="kage-hero-video"
-              src={`${BASE_PATH}/${media.demoVideo}`}
-              poster={media.demoPoster ? `${BASE_PATH}/${media.demoPoster}` : undefined}
+              src={`/${media.demoVideo}`}
+              poster={media.demoPoster ? `/${media.demoPoster}` : undefined}
               width={media.demoPosterWidth}
               height={media.demoPosterHeight}
               muted
@@ -170,7 +170,7 @@ const proofCrates = [
             >
               {media.demoPoster && (
                 <img
-                  src={`${BASE_PATH}/${media.demoPoster}`}
+                  src={`/${media.demoPoster}`}
                   width={media.demoPosterWidth}
                   height={media.demoPosterHeight}
                   alt="KAGE — intercepting proxy and web security toolkit"
@@ -180,7 +180,7 @@ const proofCrates = [
           ) : (
             media.demoPoster && (
               <img
-                src={`${BASE_PATH}/${media.demoPoster}`}
+                src={`/${media.demoPoster}`}
                 width={media.demoPosterWidth}
                 height={media.demoPosterHeight}
                 alt="KAGE — intercepting proxy and web security toolkit"
@@ -256,7 +256,7 @@ const proofCrates = [
 <span class="c-prompt">$ </span>kage scope enforce true
 <span class="c-prompt">$ </span>kage --data @gui ls --status 5xx --fields id,m,url,s,len
 <span class="c-out">{`{"id":"1798816026-c59d8372","m":"GET","url":"http://127.0.0.1:18081/api/items/2","s":200,"len":52}`}</span>{"\n"}<span class="c-out">{`{"meta":{"total":1,"hidden":0,"scope":"in"}}`}</span></Terminal>
-          <a class="feature-link" href={`${BASE_PATH}/guide/projects/`}>Projects &amp; sharing guide →</a>
+          <a class="feature-link" href="/guide/projects/">Projects &amp; sharing guide →</a>
         </div>
         <div class="split-media">
           <ScreenshotSlot
@@ -282,7 +282,7 @@ const proofCrates = [
           <Terminal label="kage send · structural JSON diff" copyText={replayCmd}>
 <span class="c-prompt">$ </span>kage send 1798816026-c59d8372 --set-header 'X-Test: 1' --diff 1798816026-c59d8372
 <span class="c-out">{`{"id":"1798816026-c59d8373","url":"http://127.0.0.1:18081/api/items/2","s":200,"len":51,"ms":1,"mode":"raw","parent":"1798816026-c59d8372","sim":0.75,"diff":{"similarity":0.75,"kind":"json","status_equal":true,"changed":["$.x_test=\\"1\\"","$.x_test=null"]}}`}</span></Terminal>
-          <a class="feature-link" href={`${BASE_PATH}/guide/traffic/`}>Traffic &amp; rewriting guide →</a>
+          <a class="feature-link" href="/guide/traffic/">Traffic &amp; rewriting guide →</a>
         </div>
         <div class="split-media">
           <ScreenshotSlot
@@ -309,7 +309,7 @@ const proofCrates = [
 <span class="c-prompt">$ </span>kage job start scan --host app.example.com --builtin sqli,xss,ssrf --wait 50
 <span class="c-prompt">$ </span>kage oast new --label xxe --status 302 --header 'Location: http://169.254.169.254/latest/meta-data/'
 <span class="c-prompt">$ </span>kage issue report --format sarif --out kage.sarif</Terminal>
-          <a class="feature-link" href={`${BASE_PATH}/guide/testing/`}>Testing &amp; APIs guide →</a>
+          <a class="feature-link" href="/guide/testing/">Testing &amp; APIs guide →</a>
         </div>
         <div class="split-media">
           <ScreenshotSlot
@@ -334,7 +334,7 @@ const proofCrates = [
           <Terminal label="account & browser profile" copyText={browserCmd}>
 <span class="c-prompt">$ </span>kage account new alice --gen-password 24 --mailbox new --profile new
 <span class="c-prompt">$ </span>kage browser open alice https://app.example.com --headed</Terminal>
-          <a class="feature-link" href={`${BASE_PATH}/guide/testing/#accounts-personas-browser-profiles-mail-passkeys-and-captcha`}>Identity &amp; browser profiles →</a>
+          <a class="feature-link" href="/guide/testing/#accounts-personas-browser-profiles-mail-passkeys-and-captcha">Identity &amp; browser profiles →</a>
         </div>
         <div class="split-media">
           <ScreenshotSlot
@@ -360,7 +360,7 @@ const proofCrates = [
 <span class="c-prompt">$ </span>kage fp profiles
 <span class="c-prompt">$ </span>kage fp send --profile chrome-windows --http 3 https://quic.browserleaks.com/
 <span class="c-prompt">$ </span>kage send ID --fingerprint profile:chrome-macos</Terminal>
-          <a class="feature-link" href={`${BASE_PATH}/guide/fingerprints/`}>Browser fingerprints guide →</a>
+          <a class="feature-link" href="/guide/fingerprints/">Browser fingerprints guide →</a>
         </div>
         <div class="split-media">
           <div class="table-scroll">
@@ -429,7 +429,7 @@ const proofCrates = [
               <td>Addon</td>
             </tr>
             <tr>
-              <th scope="row">Requests per second with recording on (<a href="/kage/guide/performance/">1 KiB, 64 connections</a>)</th>
+              <th scope="row">Requests per second with recording on (<a href="/guide/performance/">1 KiB, 64 connections</a>)</th>
               <td class="col-kage"><strong>8,785</strong></td>
               <td>–</td>
               <td>–</td>
@@ -560,8 +560,8 @@ const proofCrates = [
         </table>
       </div>
       <p class="compare-links">
-        <a class="feature-link" href={`${BASE_PATH}/guide/compare/`}>Row notes and source URLs →</a>
-        <a class="feature-link" href={`${BASE_PATH}/guide/performance/`}>Loopback benchmark method →</a>
+        <a class="feature-link" href="/guide/compare/">Row notes and source URLs →</a>
+        <a class="feature-link" href="/guide/performance/">Loopback benchmark method →</a>
       </p>
     </div>
   </section>
@@ -585,7 +585,7 @@ const proofCrates = [
           ))}
         </ul>
 
-        <a class="btn btn-blood" href={`${BASE_PATH}/guide/architecture/#verus-proofs`}>
+        <a class="btn btn-blood" href="/guide/architecture/#verus-proofs">
           Inspect the proved crates →
         </a>
       </div>
@@ -667,7 +667,7 @@ const proofCrates = [
         <li>Vault secrets masked in all agent views</li>
         <li>Every call recorded in <code>kage audit ls</code></li>
       </ul>
-      <a class="feature-link" href={`${BASE_PATH}/guide/agents/`}>Agent CLI &amp; MCP guide →</a>
+      <a class="feature-link" href="/guide/agents/">Agent CLI &amp; MCP guide →</a>
     </div>
   </section>
 
@@ -707,7 +707,7 @@ const proofCrates = [
           </p>
           <Terminal label="Source build" copyText="cargo build --release -p kage -p kage-daemon">
 <span class="c-prompt">$ </span>cargo build --release -p kage -p kage-daemon</Terminal>
-          <a class="feature-link" style="margin-top:auto;" href={`${BASE_PATH}/guide/install/`}>Full install &amp; build guide →</a>
+          <a class="feature-link" style="margin-top:auto;" href="/guide/install/">Full install &amp; build guide →</a>
         </article>
       </div>
     </div>

@@ -4,8 +4,7 @@ import { remarkGuideLinks } from "./src/plugins/remark-guide-links.mjs";
 import { rehypeHeadingAnchors } from "./src/plugins/rehype-heading-anchors.mjs";
 
 export default defineConfig({
-  site: "https://bitbytelabio.github.io",
-  base: "/kage",
+  site: "https://kage.bitbytelab.io",
   output: "static",
   trailingSlash: "always",
   build: {

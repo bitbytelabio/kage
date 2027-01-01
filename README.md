@@ -15,9 +15,9 @@
 </p>
 
 <p align="center">
-  <a href="https://bitbytelabio.github.io/kage/">Website</a> ·
+  <a href="https://kage.bitbytelab.io/">Website</a> ·
   <a href="docs/guide/README.md">Guide</a> ·
-  <a href="https://bitbytelabio.github.io/kage/#demo">Demo video</a> ·
+  <a href="https://kage.bitbytelab.io/#demo">Demo video</a> ·
   <a href="https://github.com/bitbytelabio/kage/releases">Releases</a>
 </p>
 

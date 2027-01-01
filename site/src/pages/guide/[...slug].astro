@@ -1,7 +1,7 @@
 ---
 import { getCollection, render } from "astro:content";
 import Base from "../../layouts/Base.astro";
-import { BASE_PATH, GUIDE_ORDER, REPO_URL, guideMetaFor } from "../../lib/guide";
+import { GUIDE_ORDER, REPO_URL, guideMetaFor } from "../../lib/guide";
 
 export async function getStaticPaths() {
   const entries = await getCollection("guide");
@@ -85,7 +85,7 @@ const pageTitle = meta.id === "README" ? "Kage Guide — Reference documentation
 
       <div class="guide-edit">
         <a href={editUrl}>Edit on GitHub</a>
-        <a href={`${BASE_PATH}/llms-full.txt`}>llms-full.txt</a>
+        <a href="/llms-full.txt">llms-full.txt</a>
       </div>
     </div>
   </div>

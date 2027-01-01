@@ -1,7 +1,7 @@
 ---
 import "../styles/site.css";
 import media from "../generated/media.json";
-import { BASE_PATH, REPO_URL, SITE_URL } from "../lib/guide";
+import { REPO_URL, SITE_URL } from "../lib/guide";
 
 interface Props {
   title: string;
@@ -14,13 +14,13 @@ interface Props {
 const {
   title,
   description,
-  canonicalPath = `${BASE_PATH}/`,
+  canonicalPath = "/",
   current = "home",
   jsonLd,
 } = Astro.props;
 
 const canonicalUrl = `${SITE_URL}${canonicalPath}`;
-const socialUrl = `${SITE_URL}${BASE_PATH}/${media.socialImage}`;
+const socialUrl = `${SITE_URL}/${media.socialImage}`;
 const headPath =
   "M196 210 L168 198 L192 184 L160 158 L198 160 L182 118 L218 140 L222 90 L248 130 L268 76 L280 128 L312 94 L308 142 L346 130 L324 166 L354 176 L324 190 L342 214 L316 214 L316 240 C312 270 296 290 278 300 L278 324 L234 324 L234 300 C216 290 200 270 198 240 Z M206 192 L250 214 C246 232 224 238 212 224 C206 216 204 204 206 192 Z M306 192 L262 214 C266 232 288 238 300 224 C306 216 308 204 306 192 Z";
 ---
@@ -34,15 +34,15 @@ const headPath =
     <meta name="description" content={description} />
     <meta name="theme-color" content="#c4402f" />
     <link rel="canonical" href={canonicalUrl} />
-    <link rel="sitemap" href={`${BASE_PATH}/sitemap.xml`} />
+    <link rel="sitemap" href="/sitemap.xml" />
 
-    <link rel="icon" type="image/svg+xml" href={`${BASE_PATH}/media/kage-head.svg`} />
-    <link rel="icon" type="image/png" sizes="32x32" href={`${BASE_PATH}/media/icons/kage-icon-32.png`} />
-    <link rel="apple-touch-icon" href={`${BASE_PATH}/media/icons/apple-touch-icon.png`} />
+    <link rel="icon" type="image/svg+xml" href="/media/kage-head.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/media/icons/kage-icon-32.png" />
+    <link rel="apple-touch-icon" href="/media/icons/apple-touch-icon.png" />
 
-    <link rel="preload" as="font" type="font/woff2" href={`${BASE_PATH}/fonts/permanent-marker-400.woff2`} crossorigin />
-    <link rel="preload" as="font" type="font/woff2" href={`${BASE_PATH}/fonts/inter-400.woff2`} crossorigin />
-    <link rel="preload" as="font" type="font/woff2" href={`${BASE_PATH}/fonts/jetbrains-mono-400.woff2`} crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href="/fonts/permanent-marker-400.woff2" crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href="/fonts/inter-400.woff2" crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href="/fonts/jetbrains-mono-400.woff2" crossorigin />
 
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Kage" />
@@ -67,14 +67,14 @@ const headPath =
     <script is:inline>
       document.documentElement.classList.replace("no-js", "js");
     </script>
-    <script defer src={`${BASE_PATH}/kage.js`}></script>
+    <script defer src="/kage.js"></script>
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to content</a>
 
     <header class="site-header">
       <div class="wrap header-inner">
-        <a class="brand-link" href={`${BASE_PATH}/`}>
+        <a class="brand-link" href="/">
           <svg class="brand-head" viewBox="125 60 264 264" width="26" height="26" aria-hidden="true">
             <path fill-rule="evenodd" d={headPath} />
           </svg>
@@ -82,10 +82,10 @@ const headPath =
           <span class="brand-cjk" aria-hidden="true">影</span>
         </a>
         <nav class="site-nav" aria-label="Primary">
-          <a href={`${BASE_PATH}/guide/`} aria-current={current === "guide" ? "page" : undefined}>Guide</a>
-          <a href={`${BASE_PATH}/#proofs`}>Proofs</a>
-          <a href={`${BASE_PATH}/#agents`}>Agents</a>
-          <a href={`${BASE_PATH}/#install`}>Install</a>
+          <a href="/guide/" aria-current={current === "guide" ? "page" : undefined}>Guide</a>
+          <a href="/#proofs">Proofs</a>
+          <a href="/#agents">Agents</a>
+          <a href="/#install">Install</a>
           <a href={REPO_URL}>GitHub</a>
         </nav>
       </div>
@@ -110,9 +110,9 @@ const headPath =
           </p>
         </div>
         <ul class="footer-links">
-          <li><a href={`${BASE_PATH}/guide/`}>Guide</a></li>
-          <li><a href={`${BASE_PATH}/llms.txt`}>llms.txt</a></li>
-          <li><a href={`${BASE_PATH}/llms-full.txt`}>llms-full.txt</a></li>
+          <li><a href="/guide/">Guide</a></li>
+          <li><a href="/llms.txt">llms.txt</a></li>
+          <li><a href="/llms-full.txt">llms-full.txt</a></li>
           <li><a href={`${REPO_URL}/blob/main/LICENSE`}>License</a></li>
           <li><a href={`${REPO_URL}/blob/main/NOTICE`}>NOTICE</a></li>
           <li><a href={`${REPO_URL}/security/advisories/new`}>Security</a></li>

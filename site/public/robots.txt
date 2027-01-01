@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://bitbytelabio.github.io/kage/sitemap.xml
+Sitemap: https://kage.bitbytelab.io/sitemap.xml

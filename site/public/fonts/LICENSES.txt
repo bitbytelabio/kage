@@ -1,4 +1,4 @@
-Self-hosted font subsets served from /kage/fonts/:
+Self-hosted font subsets served from /fonts/:
 
 - inter-400.woff2, inter-600.woff2
   Inter by Rasmus Andersson (subset from assets/fonts/Inter-{Regular,SemiBold}.ttf).

@@ -1,7 +1,7 @@
 import type { APIRoute } from "astro";
 import fs from "node:fs";
 import path from "node:path";
-import { BASE_PATH, GUIDE_ORDER, REPO_URL, SITE_URL, absolutizeGuideMarkdown } from "../lib/guide";
+import { GUIDE_ORDER, REPO_URL, SITE_URL, absolutizeGuideMarkdown } from "../lib/guide";
 import { rewriteGuideHref } from "../plugins/remark-guide-links.mjs";
 
 export const GET: APIRoute = () => {
@@ -10,7 +10,7 @@ export const GET: APIRoute = () => {
     "# Kage — Full Guide Reference",
     "",
     `Source: ${REPO_URL} (docs/guide/)`,
-    `Site: ${SITE_URL}${BASE_PATH}/guide/`,
+    `Site: ${SITE_URL}/guide/`,
     "",
   ];
 

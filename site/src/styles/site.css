@@ -1,48 +1,48 @@
 @font-face {
   font-family: "Inter";
-  src: url("/kage/fonts/inter-400.woff2") format("woff2");
+  src: url("/fonts/inter-400.woff2") format("woff2");
   font-weight: 400 500;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: "Inter";
-  src: url("/kage/fonts/inter-600.woff2") format("woff2");
+  src: url("/fonts/inter-600.woff2") format("woff2");
   font-weight: 600 700;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: "JetBrains Mono";
-  src: url("/kage/fonts/jetbrains-mono-400.woff2") format("woff2");
+  src: url("/fonts/jetbrains-mono-400.woff2") format("woff2");
   font-weight: 400 500;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: "JetBrains Mono";
-  src: url("/kage/fonts/jetbrains-mono-600.woff2") format("woff2");
+  src: url("/fonts/jetbrains-mono-600.woff2") format("woff2");
   font-weight: 600 700;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: "Permanent Marker";
-  src: url("/kage/fonts/permanent-marker-400.woff2") format("woff2");
+  src: url("/fonts/permanent-marker-400.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: "Gochi Hand";
-  src: url("/kage/fonts/gochi-hand-400.woff2") format("woff2");
+  src: url("/fonts/gochi-hand-400.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: "Yuji Boku";
-  src: url("/kage/fonts/yuji-boku-400.woff2") format("woff2");
+  src: url("/fonts/yuji-boku-400.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: swap;

@@ -1,6 +1,5 @@
 ---
 import media from "../generated/media.json";
-import { BASE_PATH } from "../lib/guide";
 
 interface Props {
   name: "history" | "browser" | "projects" | "intruder";
@@ -15,7 +14,7 @@ const shot = media.screenshots[name];
 <figure class="shot-frame" data-expected-src={shot.repoPath}>
   {shot.exists && shot.src ? (
     <img
-      src={`${BASE_PATH}/${shot.src}`}
+      src={`/${shot.src}`}
       width={shot.width}
       height={shot.height}
       alt={alt}

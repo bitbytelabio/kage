@@ -1,6 +1,5 @@
 import path from "node:path";
 
-const SITE_BASE = "/kage";
 const REPO_BLOB = "https://github.com/bitbytelabio/kage/blob/main";
 
 export function rewriteGuideHref(rawHref, filePath) {
@@ -27,10 +26,10 @@ export function rewriteGuideHref(rawHref, filePath) {
   if (resolved.startsWith("docs/guide/") && resolved.endsWith(".md")) {
     const file = resolved.slice("docs/guide/".length);
     if (file === "README.md") {
-      return `${SITE_BASE}/guide/${hashPart}`;
+      return `/guide/${hashPart}`;
     }
     const slug = file.slice(0, -".md".length);
-    return `${SITE_BASE}/guide/${slug}/${hashPart}`;
+    return `/guide/${slug}/${hashPart}`;
   }
 
   // Links leaving docs/guide/ resolve directly to GitHub.

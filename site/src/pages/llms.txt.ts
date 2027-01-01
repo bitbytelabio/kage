@@ -1,5 +1,5 @@
 import type { APIRoute } from "astro";
-import { BASE_PATH, GUIDE_ORDER, INSTALL_CMD, REPO_URL, SITE_URL } from "../lib/guide";
+import { GUIDE_ORDER, INSTALL_CMD, REPO_URL, SITE_URL } from "../lib/guide";
 import media from "../generated/media.json";
 
 export const GET: APIRoute = () => {
@@ -24,11 +24,11 @@ export const GET: APIRoute = () => {
     "",
     "## Full documentation",
     "",
-    `- [Full guide text (llms-full.txt)](${SITE_URL}${BASE_PATH}/llms-full.txt): Complete Kage guide concatenated in reading order.`,
+    `- [Full guide text (llms-full.txt)](${SITE_URL}/llms-full.txt): Complete Kage guide concatenated in reading order.`,
     "",
     "## Project",
     "",
-    `- [Home](${SITE_URL}${BASE_PATH}/)`,
+    `- [Home](${SITE_URL}/)`,
     `- [GitHub repository](${REPO_URL})`,
     `- [Agent skill (SKILL.md)](${REPO_URL}/blob/main/skills/kage/SKILL.md)`,
     `- [Design decisions (DR-1 to DR-19)](${REPO_URL}/blob/main/docs/decisions.md)`,
