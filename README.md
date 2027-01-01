@@ -2,13 +2,24 @@
   <img src="assets/brand/kage-banner.gif" alt="KAGE — intercepting proxy and web security toolkit" width="100%">
 </p>
 
-# Kage
+<h1 align="center">Kage</h1>
 
-[![CI](https://github.com/bitbytelabio/kage/actions/workflows/ci.yml/badge.svg)](https://github.com/bitbytelabio/kage/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/bitbytelabio/kage)](https://github.com/bitbytelabio/kage/releases/latest) [![License](https://img.shields.io/github/license/bitbytelabio/kage)](LICENSE)
+<p align="center">
+  <a href="https://github.com/bitbytelabio/kage/actions/workflows/ci.yml"><img src="https://github.com/bitbytelabio/kage/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/bitbytelabio/kage/releases/latest"><img src="https://img.shields.io/github/v/release/bitbytelabio/kage" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/bitbytelabio/kage" alt="License"></a>
+</p>
 
-Kage (影) is an open-source intercepting proxy and web security toolkit in Rust, built for security engineers and their coding agents on macOS and Linux.
+<p align="center">
+  Kage (影) is an open-source intercepting proxy and web security toolkit in Rust, built for security engineers and their coding agents on macOS and Linux.
+</p>
 
-[Website](https://bitbytelabio.github.io/kage/) · [Guide](docs/guide/README.md) · [Demo video](https://bitbytelabio.github.io/kage/#demo) · [Releases](https://github.com/bitbytelabio/kage/releases)
+<p align="center">
+  <a href="https://bitbytelabio.github.io/kage/">Website</a> ·
+  <a href="docs/guide/README.md">Guide</a> ·
+  <a href="https://bitbytelabio.github.io/kage/#demo">Demo video</a> ·
+  <a href="https://github.com/bitbytelabio/kage/releases">Releases</a>
+</p>
 
 <p align="center">
   <img src="docs/images/history.png" alt="Kage desktop app showing captured HTTP history, request and response panes, and session filtering" width="100%">
