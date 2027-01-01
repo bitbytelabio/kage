@@ -8,6 +8,7 @@ exclude = ["crates/kage-rewrite/fuzz"]
 version = "4.1.3"
 edition = "2024"
 rust-version = "1.100"
+license = "Apache-2.0"
 publish = false
 repository = "https://github.com/bitbytelabio/kage"
 
@@ -43,7 +44,7 @@ kage-verdict = { path = "crates/kage-verdict" }
 kage-vault = { path = "crates/kage-vault", default-features = false }
 
 # third-party
-gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 aes = "0.9"
 arc-swap = "1"
 cookie = "0.18"
@@ -51,12 +52,12 @@ zstd = "0.14"
 cfb-mode = "0.9"
 ctr = "0.10"
 rsa = "0.10"
-aws-lc-rs = "1.19"
+aws-lc-rs = "1.20"
 base64 = "0.23"
 bytes = "1"
 # Userspace WireGuard (kage-proxy WireGuard listener).
 boringtun = { version = "0.7.1", default-features = false }
-flate2 = "1.1"
+flate2 = "1.2"
 form_urlencoded = "1.2.3"
 futures-util = "0.3"
 getrandom = "0.4"
@@ -70,7 +71,7 @@ h2 = "0.4"
 hyper-util = "0.1"
 etherparse = "0.21"
 idna = "1.1"
-jiff = "1.1"
+jiff = "1.2"
 loona-hpack = "0.4.3"
 # Inlay hint types for the desktop editor; the version gpui-kit's editor uses.
 lsp-types = "0.97"
@@ -79,24 +80,24 @@ netstack-smoltcp = "0.2.5"
 # Client-side TCP/IP stack of the WireGuard upstreams (kage-proxy); the version netstack-smoltcp uses,
 # so `socket-tcp-cubic` also becomes the congestion control of the device listeners.
 smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-udp", "socket-dns", "async", "dns-max-server-count-4", "dns-max-result-count-8", "assembler-max-segment-count-32"] }
-pem = "3"
+pem = "4"
 # QUIC transport for HTTP/3 (kage-quic). Crypto is pluggable: rustls for raw sends, BoringSSL
 # (btls) for browser-fingerprinted upstreams.
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
 # HTTP/3 interop oracle for kage-quic tests only.
-h3 = "=0.0.8"
-h3-quinn = "=0.0.10"
+h3 = "=0.0.9"
+h3-quinn = "=0.0.12"
 percent-encoding = "2.3.2"
 rcgen = { version = "0.14", default-features = false }
-pest = "2.8"
-pest_derive = "2.8"
+pest = "2.9"
+pest_derive = "2.9"
 regex = "1.13"
 roxmltree = "0.21"
 rmpv = "1"
-similar = "2"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy", "stream", "socks", "gzip", "json", "form"] }
-rusqlite = "0.43"
+similar = "3"
+reqwest = { version = "0.13.6", default-features = false, features = ["rustls", "http2", "system-proxy", "stream", "socks", "gzip", "json", "form"] }
+rusqlite = "0.44"
 rustls = "0.23"
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
@@ -104,13 +105,13 @@ serde = "1"
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
 sha2 = "0.11"
-thiserror = "2.0.21"
+thiserror = "2.0.30"
 time = "0.3"
 tokio = "1"
 tokio-rustls = "0.26.6"
 tokio-tungstenite = "0.30"
 tokio-util = "0.7.20"
-tracing = "0.1.44"
+tracing = "0.1.45"
 url = "2"
 # Proofs (scripts/verus.sh). Verus checks the code against exactly this version; kage, noruma
 # and sato end up in one binary, so all three pin the same one.
@@ -129,10 +130,10 @@ tonic-prost-build = "0.14"
 protox = "0.10"
 tokio-stream = "0.1"
 tower = "0.5"
-tower-http = { version = "0.6", default-features = false }
+tower-http = { version = "0.7", default-features = false }
 toml = "1"
 # QR enrolment of OTP seeds (kage-vault).
-rqrr = "0.11"
+rqrr = "0.12"
 image = { version = "0.25", default-features = false }
 # CBOR / COSE for the software passkey authenticator (kage-vault).
 ciborium = "0.2"
@@ -144,7 +145,7 @@ webauthn-rs-core = "0.6"
 anyhow = "1"
 dirs = "7"
 rand = "0.10"
-zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 libc = "0.2"
 # Substring search in daemon body scans (kage-daemon).
 memchr = "2"
@@ -152,11 +153,11 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storag
 # Passphrase-encrypted secret parts of .kpack files (kage-vault).
 age = "0.13"
 # RFC 5322 / MIME parsing of received mail (kage-assist).
-mail-parser = "1.0"
+mail-parser = "1.1"
 # BoringSSL client for the browser-fingerprint upstream (kage-engine feature). Git pin: crates.io
 # btls 0.5.6 lacks the Chrome 152+ knobs (trust_anchors, sigalg GREASE, ML-DSA sigalgs).
-btls = { git = "https://github.com/0x676e67/btls", rev = "7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1" }
-tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "7c07fbab70c6e9cb6dcae08c4311d2a72119f9b1" }
+btls = { git = "https://github.com/0x676e67/btls", rev = "48b7799c7f24646e5bd7916e29b41ae056bdeb3b" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "48b7799c7f24646e5bd7916e29b41ae056bdeb3b" }
 http2 = "0.5.20"
 hmac = "0.13"
 sha1 = "0.11"
@@ -178,14 +179,14 @@ chardetng = "1"
 # Public Suffix List for cookie domains (kage-session).
 psl = "2.1"
 serde_norway = "0.9"
-rhai = { version = "1.27", default-features = false }
+rhai = { version = "1.28", default-features = false }
 x509-parser = "0.18"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4.6"
 clap_complete_nushell = "4.6"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Official MCP SDK (kage mcp), stdio server.
-rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io", "elicitation"] }
+rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io", "elicitation"] }
 # PKCS#11 client keys and PKCS#12 import (mTLS).
 cryptoki = "0.12"
 p12-keystore = "0.4"

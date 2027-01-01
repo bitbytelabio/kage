@@ -60,7 +60,7 @@ pub fn text_diff(a: &str, b: &str, unit: Unit, context: usize, max_hunks: usize)
 }
 
 /// One word-mode hunk: the ops' tokens, changes wrapped in `[-…-]` and `{+…+}`.
-fn word_hunk<'a>(diff: &similar::TextDiff<'a, 'a, 'a, str>, ops: &[DiffOp]) -> String {
+fn word_hunk(diff: &similar::TextDiff<'_, '_, str>, ops: &[DiffOp]) -> String {
     let mut out = String::new();
     for op in ops {
         for change in diff.iter_changes(op) {

@@ -5,11 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "HTTP header-name canonicalization, HPACK encoding and editable HTTP/1 message text shared by kage crates"
+
+[package.metadata.verus]
+verify = true
 
 [dependencies]
 percent-encoding = { workspace = true }
 serde_json = { workspace = true }
+vstd = { workspace = true }
 
 [dev-dependencies]
 loona-hpack = { workspace = true }

@@ -48,24 +48,24 @@ fn macro_gate_with_err(cx: &Cx, err: Option<GateErr>) -> MacroGate {
                 }
                 msg
             };
-            crate::egress::check_url(&cx, url.as_str()).map_err(&capture)?;
+            crate::egress::check_url(&cx, url.as_str()).map_err(capture)?;
             let host = url.host_str().unwrap_or_default().to_owned();
             let pool =
                 cx.d.pools
                     .get(cx.job.as_ref().map_or("default", |j| j.pool.as_str()))
-                    .map_err(&capture)?;
+                    .map_err(capture)?;
             pool.backoff(&host, cx.job.as_deref())
                 .await
-                .map_err(&capture)?;
+                .map_err(capture)?;
             // Paced first: the pacer wait holds no slot and cancels promptly with the job.
             let rps = cx.d.config.get().pacer.rps.unwrap_or(10.0);
             if !host.is_empty() && rps > 0.0 {
                 cx.d.pacer
                     .acquire_ctl(&host, rps, cx.job.as_deref())
                     .await
-                    .map_err(&capture)?;
+                    .map_err(capture)?;
             }
-            super::http::spend_async(&cx, 1).await.map_err(&capture)?;
+            super::http::spend_async(&cx, 1).await.map_err(capture)?;
             let permit = pool.try_slot();
             Ok(MacroAdmit {
                 resolve: crate::egress::EgressGate::for_session(&cx)

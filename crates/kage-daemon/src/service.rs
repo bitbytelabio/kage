@@ -232,7 +232,7 @@ impl Kage for Service {
         let s = self.d.session_for(&r.session).map_err(|e| e.to_status())?;
         self.d.sessions.touch(&s);
         let call_err = |e: CallError| call_status(self.d.mask_error(&s, e));
-        let (desc, _) = self.d.registry().handler(&r.r#fn).map_err(&call_err)?;
+        let (desc, _) = self.d.registry().handler(&r.r#fn).map_err(call_err)?;
         let args: Value = if r.args_json.trim().is_empty() {
             json!({})
         } else {
@@ -358,7 +358,7 @@ impl Kage for Service {
                 ),
             )
             .await
-            .map_err(&call_err)?;
+            .map_err(call_err)?;
         let text = match &idem {
             // The cache only ever holds masked output (it outlives the reveal setting).
             Some((_, hash)) => {

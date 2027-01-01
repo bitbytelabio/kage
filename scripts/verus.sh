@@ -53,7 +53,7 @@ grep -q "^$toolchain-" <<<"$(rustup toolchain list)" || rustup toolchain install
 cd "$(dirname "$0")/.."
 export PATH="$cache/verus-$platform:$PATH"
 if (($# == 0)); then
-    set -- -p kage-scope -p kage-quic -p kage-verdict
+    set -- -p kage-http -p kage-quic -p kage-scope -p kage-verdict -p kage-view
 fi
 for crate in "$@"; do
     [[ "$crate" == -* ]] && continue

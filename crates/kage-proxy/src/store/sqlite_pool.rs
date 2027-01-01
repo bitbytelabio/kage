@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, ValueRef};
 use rusqlite::{Connection, Error as SqliteErr, ErrorCode, OpenFlags, Params, Row, ToSql};
 
 use crate::store::cleanup::normalize_lexically;
@@ -52,7 +52,7 @@ fn sqlite_message(err: &SqliteErr) -> impl fmt::Display + '_ {
         let SqliteErr::SqliteFailure(ffi_err, detail) = err else {
             return fmt::Display::fmt(err, f);
         };
-        let primary = ffi_err.extended_code & 0xff;
+        let primary = ffi_err.extended_code.get() & 0xff;
         let base = sqlite_primary_errstr(ffi_err.code, primary);
         f.write_str(base)?;
         if let Some(msg) = detail
@@ -111,8 +111,8 @@ fn sqlite_primary_errstr(code: ErrorCode, primary: i32) -> &'static str {
 pub struct TextBytes<'a>(pub &'a [u8]);
 
 impl ToSql for TextBytes<'_> {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.0)))
+    fn to_sql(&self, a: Assign<'_>) -> rusqlite::Result<()> {
+        ValueRef::Text(self.0).to_sql(a)
     }
 }
 

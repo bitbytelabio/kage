@@ -5,7 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Agent views of captured traffic: clipping, grep, ranges, line wrapping, untrusted fences, header redaction, secret masks, the kage:// handle grammar, body pretty-printing, the message inspector and hex views"
+
+[package.metadata.verus]
+verify = true
 
 [dependencies]
 kage-charset = { workspace = true }
@@ -21,6 +25,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
+vstd = { workspace = true }
 
 [lints]
 workspace = true
