@@ -10,6 +10,8 @@ Desktop app (`Kage.app`, bundles `kage` and `kaged`):
 brew install --cask bitbytelabio/tap/kage-desktop
 ```
 
+Or download `Kage-<version>-aarch64-apple-darwin.dmg` from the [latest release](https://github.com/bitbytelabio/kage/releases/latest) and drag Kage to Applications. Since 4.2.1 the macOS app and CLI are signed with a Developer ID and notarized by Apple.
+
 CLI only (`kage` and `kaged`):
 
 ```sh
