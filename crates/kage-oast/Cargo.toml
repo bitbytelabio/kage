@@ -3,7 +3,7 @@ name = "kage-oast"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 description = "Pure-Rust Interactsh v1 client: register, poll and decrypt out-of-band interactions, deregister"
@@ -35,7 +35,8 @@ hyper = { workspace = true, features = ["http1", "server"], optional = true }
 hyper-util = { workspace = true, features = ["tokio"], optional = true }
 
 [dev-dependencies]
-kage-oast = { workspace = true, features = ["mock"] }
+# No version: the published manifest leaves it out.
+kage-oast = { path = ".", features = ["mock"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]

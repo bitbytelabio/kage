@@ -1,6 +1,6 @@
 #!/bin/sh
 # Packs the Linux desktop release binaries into a tarball laid out like a prefix. The release workflow's
-# desktop-linux job runs it after `cargo build --release -p kage -p kage-daemon -p kage-desktop --features kage/browser-fingerprint,kage-daemon/browser-fingerprint --target <target>`:
+# desktop-linux job runs it after `cargo build --release -p kage-toolkit -p kage-desktop --features kage-toolkit/browser-fingerprint --target <target>`:
 #
 #   .github/scripts/package-linux-desktop.sh <version> <target> <bin-dir> <out.tar.gz>
 #

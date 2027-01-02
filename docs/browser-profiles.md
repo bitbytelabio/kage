@@ -28,7 +28,7 @@ expected on `2027-01-05`.
 
 ## 2. Prerequisites
 
-- `cargo build --release -p kage --features browser-fingerprint`, or pass an already-built binary
+- `cargo build --release -p kage-toolkit --features browser-fingerprint`, or pass an already-built binary
   with `--kage /opt/homebrew/bin/kage`.
 - Host browsers: keep the installed versions untouched when capturing a different release by
   unpacking the vendor's official stable build into a temporary directory and running it with a
@@ -165,7 +165,7 @@ Steps 4 and 5 can run together: `--android emulator-5554 --vphone myphone`.
 ## 7. Verify
 
 ```sh
-cargo test -p kage-engine --features browser-fingerprint fingerprint::
+cargo test -p kage-toolkit-engine --features browser-fingerprint fingerprint::
 uv run scripts/fp-versions.py --vphone myphone      # refreshed rows read ok
 ```
 

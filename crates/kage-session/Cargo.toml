@@ -1,12 +1,15 @@
 [package]
-name = "kage-session"
+name = "kage-toolkit-session"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 description = "Personas: per-identity headers and cookie jars applied to replays, with singleflight refresh macros"
+
+[lib]
+name = "kage_session"
 
 [dependencies]
 kage-charset = { workspace = true }

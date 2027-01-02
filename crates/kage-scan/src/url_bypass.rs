@@ -79,13 +79,14 @@ pub fn tag(name: &str) -> Option<u8> {
 /// Payloads of `list` (`all`: every list, in [`LISTS`] order) carrying every bit of `tags`.
 ///
 /// # Errors
-/// `list` is neither `all` nor one of [`LISTS`].
+/// `list` is neither `all` nor one of [`LISTS`]. Without cheat sheets every name is accepted and
+/// selects nothing.
 pub fn select(
     list: &str,
     tags: u8,
 ) -> Result<impl Iterator<Item = &'static Payload> + use<>, String> {
     // `None` = every list; borrowing the 'static slug keeps the iterator free of `list`.
-    let only: Option<&'static str> = if list == "all" {
+    let only: Option<&'static str> = if list == "all" || PAYLOADS.is_empty() {
         None
     } else {
         Some(LISTS.iter().copied().find(|l| *l == list).ok_or_else(|| {

@@ -15,6 +15,21 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=scripts");
     embed("scripts", "rhai", "builtin.rs");
+    // The crates.io package has no cheat sheets: PortSwigger publishes them without a license.
+    if !manifest_dir()
+        .join("../../data/url-cheatsheet-data")
+        .exists()
+    {
+        for out in [
+            "url_lists.rs",
+            "url_payloads.rs",
+            "xss_categories.rs",
+            "xss_vectors.rs",
+        ] {
+            write_out(out, "&[]");
+        }
+        return;
+    }
     let dir = manifest_dir().join("../../data/url-cheatsheet-data/src");
     println!("cargo:rerun-if-changed={}", dir.display());
     url_cheatsheet(&dir);

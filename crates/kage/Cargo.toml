@@ -1,16 +1,23 @@
 [package]
-name = "kage"
+name = "kage-toolkit"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+homepage.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "kage: the agent CLI over kaged (sessions, traffic views, exec, events) plus standalone proxy tools"
+keywords = ["proxy", "mitm", "pentest", "security", "http"]
+categories = ["command-line-utilities", "network-programming"]
+description = "Kage, an intercepting proxy for HTTP, WebSocket and HTTP/3 with a CLI for people and agents: installs `kage` and its daemon `kaged`"
 
 [[bin]]
 name = "kage"
 path = "src/main.rs"
+
+# In this package so that `cargo install kage-toolkit` installs both.
+[[bin]]
+name = "kaged"
+path = "src/bin/kaged.rs"
 
 [features]
 # Upstream connections mirror the client's TLS/HTTP-2 fingerprint (see kage-engine).

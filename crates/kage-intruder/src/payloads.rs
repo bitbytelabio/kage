@@ -258,6 +258,9 @@ pub fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, String> {
         }
         #[cfg(feature = "cheatsheets")]
         "url" => {
+            if kage_scan::url_bypass::PAYLOADS.is_empty() {
+                return Err(bad(kage_scan::NO_CHEATSHEETS));
+            }
             // ALLOWED comes last so it may hold `:port`. An empty or missing host keeps its
             // `<attacker>` / `<allowed>` slot for a later `replace:` rule.
             let mut parts = rest.splitn(4, ':');
@@ -277,6 +280,9 @@ pub fn generate(spec: &str, read: ReadFile<'_>) -> Result<Vec<String>, String> {
         #[cfg(feature = "cheatsheets")]
         "xss" => {
             use kage_scan::xss_cheatsheet::{self, Filter};
+            if xss_cheatsheet::VECTORS.is_empty() {
+                return Err(bad(kage_scan::NO_CHEATSHEETS));
+            }
             let mut parts = rest.splitn(3, ':');
             let category = parts
                 .next()

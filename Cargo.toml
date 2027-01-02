@@ -9,39 +9,40 @@ version = "4.2.1"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
-publish = false
 repository = "https://github.com/bitbytelabio/kage"
+homepage = "https://kage.bitbytelab.io"
 
 [workspace.dependencies]
-# internal
-kage-http = { path = "crates/kage-http" }
-kage-engine = { path = "crates/kage-engine" }
-kage-rewrite = { path = "crates/kage-rewrite" }
-kage-hook = { path = "crates/kage-hook" }
-kage-proxy = { path = "crates/kage-proxy" }
-kage-oast = { path = "crates/kage-oast" }
-kage-intruder = { path = "crates/kage-intruder" }
-kage-scope = { path = "crates/kage-scope" }
-kage-api = { path = "crates/kage-api" }
-kage-wire = { path = "crates/kage-wire" }
-kage-session = { path = "crates/kage-session" }
-kage-quic = { path = "crates/kage-quic" }
-kage-rpc = { path = "crates/kage-rpc" }
-kage-view = { path = "crates/kage-view" }
-kage-script = { path = "crates/kage-script" }
-kage-daemon = { path = "crates/kage-daemon" }
-kage-diff = { path = "crates/kage-diff" }
-kage-query = { path = "crates/kage-query" }
-kage-scan = { path = "crates/kage-scan" }
-kage-assist = { path = "crates/kage-assist" }
-kage-shardx = { path = "crates/kage-shardx" }
-kage-browser = { path = "crates/kage-browser" }
-kage-sys = { path = "crates/kage-sys" }
-kage-mime = { path = "crates/kage-mime" }
-kage-charset = { path = "crates/kage-charset" }
-kage-verdict = { path = "crates/kage-verdict" }
+# internal: one version, which the release workflow bumps with the one above. kage-engine and
+# kage-session are other people's crates on crates.io, hence the package names.
+kage-http = { path = "crates/kage-http", version = "=4.2.1" }
+kage-engine = { package = "kage-toolkit-engine", path = "crates/kage-engine", version = "=4.2.1" }
+kage-rewrite = { path = "crates/kage-rewrite", version = "=4.2.1" }
+kage-hook = { path = "crates/kage-hook", version = "=4.2.1" }
+kage-proxy = { path = "crates/kage-proxy", version = "=4.2.1" }
+kage-oast = { path = "crates/kage-oast", version = "=4.2.1" }
+kage-intruder = { path = "crates/kage-intruder", version = "=4.2.1" }
+kage-scope = { path = "crates/kage-scope", version = "=4.2.1" }
+kage-api = { path = "crates/kage-api", version = "=4.2.1" }
+kage-wire = { path = "crates/kage-wire", version = "=4.2.1" }
+kage-session = { package = "kage-toolkit-session", path = "crates/kage-session", version = "=4.2.1" }
+kage-quic = { path = "crates/kage-quic", version = "=4.2.1" }
+kage-rpc = { path = "crates/kage-rpc", version = "=4.2.1" }
+kage-view = { path = "crates/kage-view", version = "=4.2.1" }
+kage-script = { path = "crates/kage-script", version = "=4.2.1" }
+kage-daemon = { path = "crates/kage-daemon", version = "=4.2.1" }
+kage-diff = { path = "crates/kage-diff", version = "=4.2.1" }
+kage-query = { path = "crates/kage-query", version = "=4.2.1" }
+kage-scan = { path = "crates/kage-scan", version = "=4.2.1" }
+kage-assist = { path = "crates/kage-assist", version = "=4.2.1" }
+kage-shardx = { path = "crates/kage-shardx", version = "=4.2.1" }
+kage-browser = { path = "crates/kage-browser", version = "=4.2.1" }
+kage-sys = { path = "crates/kage-sys", version = "=4.2.1" }
+kage-mime = { path = "crates/kage-mime", version = "=4.2.1" }
+kage-charset = { path = "crates/kage-charset", version = "=4.2.1" }
+kage-verdict = { path = "crates/kage-verdict", version = "=4.2.1" }
 # Without `store` only the OTP algorithms build (kage-hook uses them).
-kage-vault = { path = "crates/kage-vault", default-features = false }
+kage-vault = { path = "crates/kage-vault", version = "=4.2.1", default-features = false }
 
 # third-party
 gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
@@ -156,9 +157,10 @@ age = "0.13"
 # RFC 5322 / MIME parsing of received mail (kage-assist).
 mail-parser = "1.1"
 # BoringSSL client for the browser-fingerprint upstream (kage-engine feature). Git pin: crates.io
-# btls 0.5.6 lacks the Chrome 152+ knobs (trust_anchors, sigalg GREASE, ML-DSA sigalgs).
-btls = { git = "https://github.com/0x676e67/btls", rev = "48b7799c7f24646e5bd7916e29b41ae056bdeb3b" }
-tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "48b7799c7f24646e5bd7916e29b41ae056bdeb3b" }
+# btls 0.5.6 lacks the Chrome 152+ knobs (trust_anchors, sigalg GREASE, ML-DSA sigalgs) and the
+# QUIC API. `version` only lets the crates be published; `browser-fingerprint` does not build there.
+btls = { git = "https://github.com/0x676e67/btls", rev = "48b7799c7f24646e5bd7916e29b41ae056bdeb3b", version = "0.5.6" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "48b7799c7f24646e5bd7916e29b41ae056bdeb3b", version = "0.5.6" }
 http2 = "0.5.20"
 hmac = "0.13"
 sha1 = "0.11"

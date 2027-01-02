@@ -95,6 +95,10 @@ confidence-threshold = 0.8
 exceptions = [
     # Kage Desktop: gpui-kit → gpui-component → notify. Revisit on upgrade.
     { crate = "xxhash-rust@0.8.21", allow = ["BSL-1.0"] },
+    # Files bundled with these, named in NOTICE.
+    { crate = "kage-scan", allow = ["LGPL-3.0-only"] },
+    { crate = "kage-intruder", allow = ["AGPL-3.0-only"] },
+    { crate = "kage-script", allow = ["AGPL-3.0-only"] },
 ]
 
 # Some crates don't have (easily) machine readable licensing information,

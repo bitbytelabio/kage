@@ -3,9 +3,11 @@ name = "kage-script"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+homepage.workspace = true
 repository.workspace = true
-license.workspace = true
+# bundled/intruder/micro-crawl.rhai: see NOTICE. `kage ref` leaves out scripts over 32 KiB.
+license = "Apache-2.0 AND AGPL-3.0-only"
+exclude = ["bundled/scan/active", "bundled/scan/secrets_keyword.rhai"]
 description = "kage's function registry (names, parameters, docs, effects, JSON handlers) and, behind the `engine` feature, the Rhai exec engine with persistent sessions, budgets and the `ref` index"
 
 [features]

@@ -150,6 +150,9 @@ curl -fsSL https://raw.githubusercontent.com/bitbytelabio/kage/main/install.sh |
 
 # Linux desktop app (kage-desktop, kaged, kage, .desktop entry, icon)
 curl -fsSL https://raw.githubusercontent.com/bitbytelabio/kage/main/install.sh | sh -s -- --ui
+
+# From crates.io: builds kage and kaged, without browser fingerprints (see docs/guide/install.md)
+cargo install kage-toolkit --locked
 ```
 
 On macOS you can also open the DMG from the [latest release](https://github.com/bitbytelabio/kage/releases/latest). The macOS app and CLI are signed with a Developer ID and notarized by Apple.

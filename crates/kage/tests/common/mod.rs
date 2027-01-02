@@ -7,25 +7,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 
 use serde_json::Value;
 
-/// Builds `kaged` once and returns its path.
+/// The path of `kaged`.
 pub(crate) fn kaged() -> PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let status = Command::new(env!("CARGO"))
-            .args(["build", "-q", "-p", "kage-daemon", "--bin", "kaged"])
-            .status()
-            .expect("cargo build kaged");
-        assert!(status.success());
-        let bin = PathBuf::from(env!("CARGO_BIN_EXE_kage"));
-        let p = bin.with_file_name("kaged");
-        assert!(p.is_file(), "{}", p.display());
-        p
-    })
-    .clone()
+    PathBuf::from(env!("CARGO_BIN_EXE_kaged"))
 }
 
 /// One isolated project: its data dir, runtime and state dirs, and a free proxy port.

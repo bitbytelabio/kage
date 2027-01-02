@@ -9,8 +9,17 @@ fn main() {
     println!("cargo:rerun-if-changed=profiles");
     println!("cargo:rerun-if-changed=build.rs");
 
-    let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
-        .join("profiles");
+    let manifest_dir =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    // Outside the repository btls comes from crates.io, whose release lacks APIs this feature uses.
+    assert!(
+        std::env::var_os("CARGO_FEATURE_BROWSER_FINGERPRINT").is_none()
+            || manifest_dir.join("../../crates/kage-engine").exists(),
+        "browser-fingerprint does not build from crates.io: install a release build \
+         (https://kage.bitbytelab.io/guide/install/) or build the repository"
+    );
+
+    let dir = manifest_dir.join("profiles");
     let mut files = Vec::new();
     for entry in std::fs::read_dir(&dir).expect("read profiles/") {
         let path = entry.expect("profiles/ entry").path();

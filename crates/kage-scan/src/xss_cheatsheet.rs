@@ -138,13 +138,14 @@ pub fn version(s: &str) -> Option<u32> {
 /// Vectors of `category` (`all`: every category, in [`CATEGORIES`] order) that fit `f`.
 ///
 /// # Errors
-/// `category` is neither `all` nor one of [`CATEGORIES`].
+/// `category` is neither `all` nor one of [`CATEGORIES`]. Without cheat sheets every name is
+/// accepted and selects nothing.
 pub fn select<'a>(
     category: &str,
     f: Filter<'a>,
 ) -> Result<impl Iterator<Item = &'static Vector> + use<'a>, String> {
     // `None` = every category; borrowing the 'static slug keeps the iterator free of `category`.
-    let only: Option<&'static str> = if category == "all" {
+    let only: Option<&'static str> = if category == "all" || VECTORS.is_empty() {
         None
     } else {
         Some(

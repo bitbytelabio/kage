@@ -3,9 +3,10 @@ name = "kage-intruder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+homepage.workspace = true
 repository.workspace = true
-license.workspace = true
+# wordlists/ (SecLists) and scripts/micro-crawl.rhai with its seeds: see NOTICE.
+license = "Apache-2.0 AND MIT AND AGPL-3.0-only"
 description = "Turbo Intruder port: Rhai-scripted HTTP/1.1 and HTTP/2 request engines with gates and the single-packet attack"
 
 [features]

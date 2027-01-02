@@ -3,14 +3,10 @@ name = "kage-daemon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+homepage.workspace = true
 repository.workspace = true
 license.workspace = true
 description = "kaged: the kage daemon owning the capture proxy, store, sessions, events, function registry and Rhai exec, served over gRPC on a Unix socket"
-
-[[bin]]
-name = "kaged"
-path = "src/main.rs"
 
 [features]
 browser-fingerprint = ["kage-proxy/browser-fingerprint", "kage-engine/browser-fingerprint", "kage-intruder/browser-fingerprint"]

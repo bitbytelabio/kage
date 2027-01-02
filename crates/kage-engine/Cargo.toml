@@ -1,12 +1,17 @@
 [package]
-name = "kage-engine"
+name = "kage-toolkit-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+homepage.workspace = true
 repository.workspace = true
 license.workspace = true
+# The fixtures: a test CA and other projects' presets. Only the tests read them.
+exclude = ["tests"]
 description = "kage proxy engine: MITM HTTP/HTTPS/WebSocket interception and certificate handling (go-mitmproxy v1.9.2 semantics)"
+
+[lib]
+name = "kage_engine"
 
 [features]
 # Upstream TLS/HTTP-2 mirrors the client's own ClientHello and HTTP/2 preface (BoringSSL + http2).

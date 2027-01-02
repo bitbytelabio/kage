@@ -5705,45 +5705,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kage"
-version = "4.2.1"
-dependencies = [
- "base64 0.23.1",
- "bytes",
- "clap",
- "clap_complete",
- "clap_complete_nushell",
- "http",
- "jiff 1.2.0",
- "kage-daemon",
- "kage-engine",
- "kage-oast",
- "kage-proxy",
- "kage-rpc",
- "kage-script",
- "kage-view",
- "kage-wire",
- "nix 0.32.0",
- "regex",
- "rmcp",
- "rtnetlink",
- "serde",
- "serde_json",
- "serde_norway",
- "sha2",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "toml 1.2.3+spec-1.1.0",
- "tonic",
- "tracing-subscriber",
- "tun-rs",
- "uuid",
- "x509-parser",
- "zstd",
-]
-
-[[package]]
 name = "kage-api"
 version = "4.2.1"
 dependencies = [
@@ -5758,10 +5719,10 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "kage-engine",
  "kage-hook",
  "kage-mime",
  "kage-quic",
+ "kage-toolkit-engine",
  "percent-encoding",
  "prost",
  "prost-reflect",
@@ -5837,7 +5798,6 @@ dependencies = [
  "kage-browser",
  "kage-charset",
  "kage-diff",
- "kage-engine",
  "kage-hook",
  "kage-http",
  "kage-intruder",
@@ -5850,7 +5810,8 @@ dependencies = [
  "kage-scan",
  "kage-scope",
  "kage-script",
- "kage-session",
+ "kage-toolkit-engine",
+ "kage-toolkit-session",
  "kage-vault",
  "kage-view",
  "libc",
@@ -5925,56 +5886,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kage-engine"
-version = "4.2.1"
-dependencies = [
- "aws-lc-rs",
- "base64 0.23.1",
- "brotli-decompressor",
- "btls",
- "bytes",
- "cryptoki",
- "flate2",
- "futures-util",
- "h2",
- "hex",
- "http",
- "http-body-util",
- "http2",
- "hyper",
- "hyper-util",
- "kage-http",
- "kage-mime",
- "kage-quic",
- "kage-scope",
- "loona-hpack",
- "nix 0.32.0",
- "p12-keystore",
- "pem",
- "percent-encoding",
- "quinn",
- "quinn-proto",
- "rcgen",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "thiserror 2.0.30",
- "time",
- "tokio",
- "tokio-btls",
- "tokio-rustls",
- "tokio-tungstenite",
- "tokio-util",
- "tracing",
- "url",
- "uuid",
- "x509-parser",
- "zstd",
-]
-
-[[package]]
 name = "kage-hook"
 version = "4.2.1"
 dependencies = [
@@ -6046,7 +5957,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "kage-charset",
- "kage-engine",
  "kage-hook",
  "kage-http",
  "kage-proxy",
@@ -6054,6 +5964,7 @@ dependencies = [
  "kage-quic",
  "kage-scan",
  "kage-scope",
+ "kage-toolkit-engine",
  "kage-view",
  "kage-wire",
  "loona-hpack",
@@ -6126,7 +6037,6 @@ dependencies = [
  "hyper-util",
  "jiff 1.2.0",
  "kage-charset",
- "kage-engine",
  "kage-hook",
  "kage-http",
  "kage-mime",
@@ -6134,8 +6044,9 @@ dependencies = [
  "kage-quic",
  "kage-rewrite",
  "kage-scope",
- "kage-session",
  "kage-sys",
+ "kage-toolkit-engine",
+ "kage-toolkit-session",
  "kage-view",
  "kage-wire",
  "memchr",
@@ -6289,22 +6200,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kage-session"
-version = "4.2.1"
-dependencies = [
- "cookie",
- "kage-charset",
- "kage-query",
- "psl",
- "regex",
- "serde",
- "serde_json",
- "thiserror 2.0.30",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "kage-shardx"
 version = "4.2.1"
 dependencies = [
@@ -6327,6 +6222,111 @@ name = "kage-sys"
 version = "4.2.1"
 dependencies = [
  "nix 0.32.0",
+]
+
+[[package]]
+name = "kage-toolkit"
+version = "4.2.1"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "clap",
+ "clap_complete",
+ "clap_complete_nushell",
+ "http",
+ "jiff 1.2.0",
+ "kage-daemon",
+ "kage-oast",
+ "kage-proxy",
+ "kage-rpc",
+ "kage-script",
+ "kage-toolkit-engine",
+ "kage-view",
+ "kage-wire",
+ "nix 0.32.0",
+ "regex",
+ "rmcp",
+ "rtnetlink",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
+ "tonic",
+ "tracing-subscriber",
+ "tun-rs",
+ "uuid",
+ "x509-parser",
+ "zstd",
+]
+
+[[package]]
+name = "kage-toolkit-engine"
+version = "4.2.1"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "brotli-decompressor",
+ "btls",
+ "bytes",
+ "cryptoki",
+ "flate2",
+ "futures-util",
+ "h2",
+ "hex",
+ "http",
+ "http-body-util",
+ "http2",
+ "hyper",
+ "hyper-util",
+ "kage-http",
+ "kage-mime",
+ "kage-quic",
+ "kage-scope",
+ "loona-hpack",
+ "nix 0.32.0",
+ "p12-keystore",
+ "pem",
+ "percent-encoding",
+ "quinn",
+ "quinn-proto",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.30",
+ "time",
+ "tokio",
+ "tokio-btls",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "x509-parser",
+ "zstd",
+]
+
+[[package]]
+name = "kage-toolkit-session"
+version = "4.2.1"
+dependencies = [
+ "cookie",
+ "kage-charset",
+ "kage-query",
+ "psl",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.30",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -6393,9 +6393,9 @@ dependencies = [
  "bytes",
  "flate2",
  "http",
- "kage-engine",
  "kage-http",
  "kage-quic",
+ "kage-toolkit-engine",
  "loona-hpack",
  "thiserror 2.0.30",
  "tokio",

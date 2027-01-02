@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
-publish.workspace = true
+homepage.workspace = true
 repository.workspace = true
 description = "Charset of HTTP bodies: a Rust port of jsdom/html-encoding-sniffer (WHATWG prescan) plus kage's decode helpers"
 

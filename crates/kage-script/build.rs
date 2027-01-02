@@ -1,5 +1,5 @@
 //! Embeds the bundled Rhai examples for `kage ref`: the Intruder attack scripts and the passive
-//! scan rules (files up to 32 KiB).
+//! scan rules (files up to 32 KiB). `bundled/` links to the crates that own them.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -10,8 +10,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dirs = [
-        ("intruder", root.join("../kage-intruder/scripts")),
-        ("scan", root.join("../kage-scan/scripts")),
+        ("intruder", root.join("bundled/intruder")),
+        ("scan", root.join("bundled/scan")),
     ];
     let mut out = String::from("pub(crate) static EXAMPLES: &[(&str, &str)] = &[\n");
     for (group, dir) in &dirs {

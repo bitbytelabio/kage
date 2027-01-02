@@ -107,6 +107,9 @@ jobs:
       - run: cargo doc --workspace --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: Build every crate from its crates.io package
+        if: github.event_name != 'pull_request'
+        run: cargo publish --workspace --dry-run --locked
 
   verus:
     name: verus

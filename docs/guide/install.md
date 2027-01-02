@@ -40,6 +40,19 @@ curl -fsSL https://raw.githubusercontent.com/bitbytelabio/kage/main/install.sh |
 
 Linux desktop binaries need shared libraries such as `libxkbcommon-x11-0`, `libwayland-client0`, `libvulkan1`, and `libfontconfig1` (Debian/Ubuntu package names). `install.sh` checks each binary with `--version` and prints any missing libraries before writing to the prefix.
 
+## From crates.io
+
+[`kage-toolkit`](https://crates.io/crates/kage-toolkit) builds `kage` and `kaged` from source (Rust 1.100 or newer and a C compiler):
+
+```sh
+cargo install kage-toolkit --locked
+```
+
+This build lacks two things the release binaries have:
+
+- Browser fingerprint mirroring and the `kage fp` profiles: the BoringSSL bindings they need are not on crates.io yet.
+- PortSwigger's URL validation bypass and XSS cheat sheets, which have no license that allows publishing them there. The active scanner runs without the payloads taken from them.
+
 ## Installer options
 
 | Option | Environment variable | Effect |
@@ -74,14 +87,14 @@ cd kage
 Build the CLI and daemon (without browser fingerprint mirroring):
 
 ```sh
-cargo build --release -p kage -p kage-daemon
+cargo build --release -p kage-toolkit
 ./target/release/kage --help
 ```
 
 Build with browser TLS/HTTP/2/QUIC/HTTP/3 fingerprint mirroring enabled (release binaries include this feature):
 
 ```sh
-cargo build --release -p kage -p kage-daemon --features kage/browser-fingerprint,kage-daemon/browser-fingerprint
+cargo build --release -p kage-toolkit --features browser-fingerprint
 ```
 
 Without the feature, or with `KAGE_BROWSER_FINGERPRINT=0`, upstream connections use `rustls` and `hyper`.
@@ -89,8 +102,7 @@ Without the feature, or with `KAGE_BROWSER_FINGERPRINT=0`, upstream connections 
 Build the desktop app (`kage-desktop` in `app/`, macOS and Linux):
 
 ```sh
-cargo build --release -p kage -p kage-daemon -p kage-desktop \
-  --features kage/browser-fingerprint,kage-daemon/browser-fingerprint
+cargo build --release -p kage-toolkit -p kage-desktop --features kage-toolkit/browser-fingerprint
 ```
 
 Keep `kage` and `kaged` side by side in the same directory, or set `KAGED=/path/to/kaged` so `kage` can spawn the daemon on demand.

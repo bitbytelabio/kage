@@ -329,7 +329,7 @@ pub(super) fn register(r: &mut Registry<Cx>) {
             Ok(json!({
                 "items": items,
                 "lists": url_bypass::LISTS,
-                "meta": {"total": matches.len()},
+                "meta": cheatsheet_meta(matches.len(), url_bypass::PAYLOADS.is_empty()),
             }))
         },
     );
@@ -421,10 +421,19 @@ pub(super) fn register(r: &mut Registry<Cx>) {
                 "items": items,
                 "categories": xss_cheatsheet::CATEGORIES,
                 "tags": xss_cheatsheet::ranked_tags(&matches),
-                "meta": {"total": matches.len()},
+                "meta": cheatsheet_meta(matches.len(), xss_cheatsheet::VECTORS.is_empty()),
             }))
         },
     );
+}
+
+/// `meta` of the cheat sheet functions: `{total}`, and a `note` when the build has no cheat sheets.
+fn cheatsheet_meta(total: usize, missing: bool) -> Value {
+    let mut meta = json!({"total": total});
+    if missing {
+        meta["note"] = json!(kage_scan::NO_CHEATSHEETS);
+    }
+    meta
 }
 
 #[cfg(test)]

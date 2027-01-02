@@ -1024,7 +1024,7 @@ impl Drop for StopDaemon {
     }
 }
 
-/// Needs built binaries: `cargo build -p kage -p kage-daemon`, then
+/// Needs built binaries: `cargo build -p kage-toolkit`, then
 /// `cargo test -p kage-desktop remote_project_with_the_real -- --ignored`. `KAGE_BIN_DIR` names
 /// another directory than `target/debug`.
 #[tokio::test]

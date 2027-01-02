@@ -65,6 +65,11 @@ use std::sync::{Arc, LazyLock};
 use rhai::{AST, Array, CallFnOptions, Dynamic, Engine, ImmutableString, Map, Scope};
 use serde::{Deserialize, Serialize};
 
+/// For callers that were asked for cheat sheet entries in a build without them (see `build.rs`):
+/// the selectors then select nothing, so that the active checks go on with their own payloads.
+pub const NO_CHEATSHEETS: &str = "this build has no PortSwigger cheat sheets: crates.io packages leave them out; \
+     install a release build (https://kage.bitbytelab.io/guide/install/)";
+
 /// Longest evidence, title or dedup key.
 const MAX_EVIDENCE: usize = 200;
 /// Characters of a secret shown in evidence.

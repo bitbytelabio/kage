@@ -88,7 +88,7 @@ jobs:
             exit 1
           fi
           current=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "kage") | .version' | head -1)
+            | jq -r '.packages[] | select(.name == "kage-toolkit") | .version' | head -1)
           if [ -n "$VERSION_INPUT" ]; then
             if ! [[ "$VERSION_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
               echo "::error::version '$VERSION_INPUT' is not MAJOR.MINOR.PATCH[-PRERELEASE]"
@@ -134,6 +134,7 @@ jobs:
         run: |
           set -euo pipefail
           sed -i '/^\[workspace.package\]/,/^\[/ s/^version = ".*"/version = "'"$NEW"'"/' Cargo.toml
+          sed -i 's|\(path = "crates/[^"]*", version = "=\)[^"]*|\1'"$NEW"'|' Cargo.toml
           cargo update --workspace --offline || cargo update --workspace
           git diff --stat
 
@@ -236,7 +237,7 @@ jobs:
           key: desktop-aarch64-apple-darwin
 
       - name: Build
-        run: cargo build --release --locked -p kage -p kage-daemon -p kage-desktop --features kage/browser-fingerprint,kage-daemon/browser-fingerprint --target "$TARGET"
+        run: cargo build --release --locked -p kage-toolkit -p kage-desktop --features kage-toolkit/browser-fingerprint --target "$TARGET"
 
       - name: Smoke test
         run: |
@@ -417,7 +418,7 @@ jobs:
           key: desktop-jammy-${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --locked -p kage -p kage-daemon -p kage-desktop --features kage/browser-fingerprint,kage-daemon/browser-fingerprint --target "$TARGET"
+        run: cargo build --release --locked -p kage-toolkit -p kage-desktop --features kage-toolkit/browser-fingerprint --target "$TARGET"
 
       # clap answers --version before gpui starts, so no display is needed.
       - name: Smoke test
@@ -544,6 +545,42 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+
+  # crates.io: kage-toolkit and the crates it is made of, last because a published version is final.
+  # Trusted Publishing: crates.io trusts this workflow file, so no token is stored; its token lasts 30
+  # minutes. scripts/publish-crates.py says what a new crate needs first.
+  crates:
+    needs: [release, desktop, linux-publish]
+    if: ${{ !inputs.republish }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Read toolchain channel
+        id: toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n1)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: scripts/publish-crates.py
 
   # The site names the version in Cargo.toml, but the release commit is pushed with GITHUB_TOKEN, which
   # starts no workflow. A dispatch is the exception, so ask for the deploy here.

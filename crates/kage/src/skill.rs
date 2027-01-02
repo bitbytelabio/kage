@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::output::{self, Fmt};
 
-const SKILL_MD: &str = include_str!("../../../skills/kage/SKILL.md");
+const SKILL_MD: &str = include_str!("../skill/SKILL.md");
 
 /// `(name, text)` of every `references/<name>.md`, sorted by name (see `build.rs`).
 const REFERENCES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/references.rs"));

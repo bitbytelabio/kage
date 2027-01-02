@@ -1,10 +1,10 @@
-//! Embeds every `skills/kage/references/*.md` as the bundled skill references in
+//! Embeds every `skill/references/*.md` (a link to `skills/kage`) as the bundled skill references in
 //! `$OUT_DIR/references.rs`, sorted by name.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const DIR: &str = "../../skills/kage/references";
+const DIR: &str = "skill/references";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
