@@ -152,6 +152,8 @@ curl -fsSL https://raw.githubusercontent.com/bitbytelabio/kage/main/install.sh |
 curl -fsSL https://raw.githubusercontent.com/bitbytelabio/kage/main/install.sh | sh -s -- --ui
 ```
 
+On macOS you can also open the DMG from the [latest release](https://github.com/bitbytelabio/kage/releases/latest). The macOS app and CLI are signed with a Developer ID and notarized by Apple.
+
 See [docs/guide/install.md](docs/guide/install.md) for installer flags and building from source.
 
 ## Authorized use
