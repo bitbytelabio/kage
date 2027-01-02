@@ -116,7 +116,7 @@ tracing = "0.1.45"
 url = "2"
 # Proofs (scripts/verus.sh). Verus checks the code against exactly this version; kage, noruma
 # and sato end up in one binary, so all three pin the same one.
-vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false }
+vstd = { version = "=0.0.0-2026-12-27-0304", default-features = false }
 uuid = "1"
 brotli-decompressor = "6"
 prost = "0.14"
